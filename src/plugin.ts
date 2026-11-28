@@ -56,18 +56,17 @@ type CursorAuth = Auth | StoredAuth
 type ApiCredential = { type: "api"; key: string; metadata?: Record<string, string> }
 type SessionCredential = Extract<CursorAuth, { type: "oauth" }>
 
-/**
- * Raw `crsr_` key behind an API-key login: under `metadata.apiKey` (saved at
- * login, and merged there from the prompt inputs by OpenCode's CLI), or as
- * `key` itself when OpenCode stored the typed key without our exchange.
- */
-/**
- * The tool results of one OpenCode 1.x assistant message, as 1.19.6
- * `message-v2.ts` gives them to the model. Pending and running calls have none.
- */
 type StepToolResult = { toolCallId: string; toolName: string; output: { type: "text" | "error-text"; value: string } }
 
-function stepToolResults(parts: unknown): StepToolResult[] {
+/**
+ * The tool results of one OpenCode 1.x assistant message, as the request path
+ * gives them to Cursor: stored parts go through `normalizeClassicInterruptedResults`
+ * first (an interrupted call stays a failure with its progress text, a shell
+ * timeout or non-zero exit keeps its notice), then 1.19.6 `message-v2.ts`'s
+ * projection. Pending and running calls have none.
+ */
+function stepToolResults(message: unknown): StepToolResult[] {
+  const parts = (normalizeClassicInterruptedResults([message])[0] as { parts?: unknown } | undefined)?.parts
   if (!Array.isArray(parts)) return []
   return parts.flatMap((raw): StepToolResult[] => {
     const part = raw as { type?: unknown; callID?: unknown; tool?: unknown; state?: Record<string, unknown> } | null
@@ -78,17 +77,18 @@ function stepToolResults(parts: unknown): StepToolResult[] {
       const compacted = !!(state.time as { compacted?: unknown } | undefined)?.compacted
       return [{ ...call, output: { type: "text" as const, value: compacted ? "[Old tool result content cleared]" : state.output } }]
     }
-    if (state?.status === "error") {
-      const interrupted = (state.metadata as { interrupted?: unknown; output?: unknown } | undefined)
-      if (interrupted?.interrupted === true && typeof interrupted.output === "string") {
-        return [{ ...call, output: { type: "text" as const, value: interrupted.output } }]
-      }
-      return typeof state.error === "string" ? [{ ...call, output: { type: "error-text" as const, value: state.error } }] : []
+    if (state?.status === "error" && typeof state.error === "string") {
+      return [{ ...call, output: { type: "error-text" as const, value: state.error } }]
     }
     return []
   })
 }
 
+/**
+ * Raw `crsr_` key behind an API-key login: under `metadata.apiKey` (saved at
+ * login, and merged there from the prompt inputs by OpenCode's CLI), or as
+ * `key` itself when OpenCode stored the typed key without our exchange.
+ */
 function storedApiKey(auth: ApiCredential): string | undefined {
   const fromMetadata = auth.metadata?.apiKey
   if (typeof fromMetadata === "string" && isExchangeableApiKey(fromMetadata)) return fromMetadata
@@ -210,7 +210,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
         const info = entry?.info
         if (info?.role !== "assistant" || info.summary === true || info.mode === "compaction") continue
         if (info.providerID !== CURSOR_PROVIDER_ID) return { latestAnswer: "other", toolResults: [] }
-        return { latestAnswer: "cursor", toolResults: stepToolResults(entry?.parts) }
+        return { latestAnswer: "cursor", toolResults: stepToolResults(entry) }
       }
       return { latestAnswer: "cursor", toolResults: [] }
     } catch {

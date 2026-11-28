@@ -38,6 +38,7 @@ import {
 } from "../src/host-agent-mode.js"
 import { reapBackgroundSpawn } from "./background-spawn.js"
 import { withTempHostCache } from "./host-cache.js"
+import { withHostShellExitNotice } from "../src/shell-timeout.js"
 
 // Characters safeLabel must remove from emitted names/keys (issue #2).
 const INVALID = new RegExp("[()<>&\"'`]")
@@ -1675,20 +1676,27 @@ describe("chat.params on a compaction turn", () => {
     const step = assistant("cursor")
     step.parts = [
       { type: "text", text: "Running" },
-      tool("c1", { status: "completed", output: "built", time: {} }),
-      tool("c2", { status: "completed", output: "old", time: { compacted: 1 } }),
-      tool("c3", { status: "error", error: "exit 2", metadata: {} }),
-      tool("c4", { status: "error", error: "aborted", metadata: { interrupted: true, output: "partial" } }),
-      tool("c5", { status: "running" }),
+      tool("cursor_c1", { status: "completed", output: "built", time: {} }),
+      tool("cursor_c2", { status: "completed", output: "old", time: { compacted: 1 } }),
+      tool("cursor_c3", { status: "error", error: "exit 2", metadata: {} }),
+      // Interrupted work stays a failure, with its progress (`normalizeClassicInterruptedResults`).
+      tool("cursor_c4", { status: "error", error: "aborted", metadata: { interrupted: true, output: "partial" } }),
+      tool("cursor_c5", { status: "running" }),
+      tool("cursor_c6", { status: "completed", output: "built", metadata: { exit: 2 }, time: {} }),
       { type: "tool", tool: "bash", state: { status: "completed", output: "no id" } },
     ] as never
     const options = await compactionParams(async () => ({ data: [user, step] }))
-    expect(options.opencodeCompactionToolResults).toEqual([
-      { toolCallId: "c1", toolName: "bash", output: { type: "text", value: "built" } },
-      { toolCallId: "c2", toolName: "bash", output: { type: "text", value: "[Old tool result content cleared]" } },
-      { toolCallId: "c3", toolName: "bash", output: { type: "error-text", value: "exit 2" } },
-      { toolCallId: "c4", toolName: "bash", output: { type: "text", value: "partial" } },
+    const results = options.opencodeCompactionToolResults as Array<{ toolCallId: string; toolName: string; output: { type: string; value: string } }>
+    expect(results.slice(0, 4)).toEqual([
+      { toolCallId: "cursor_c1", toolName: "bash", output: { type: "text", value: "built" } },
+      { toolCallId: "cursor_c2", toolName: "bash", output: { type: "text", value: "[Old tool result content cleared]" } },
+      { toolCallId: "cursor_c3", toolName: "bash", output: { type: "error-text", value: "exit 2" } },
+      { toolCallId: "cursor_c4", toolName: "bash", output: { type: "error-text", value: "aborted\n\npartial" } },
     ])
+    // A non-zero shell exit keeps its notice, as on the request path.
+    expect(results[4]!.toolCallId).toBe("cursor_c6")
+    expect(results[4]!.output.value).toBe(withHostShellExitNotice("built", 2))
+    expect(results).toHaveLength(5)
     // Another model's latest answer, or a step without results, passes none.
     expect((await compactionParams(async () => ({ data: [user, step, assistant("anthropic")] }))).opencodeCompactionToolResults)
       .toBeUndefined()
