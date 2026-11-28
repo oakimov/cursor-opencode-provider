@@ -43,6 +43,11 @@ export type SummarizeRunInput = {
   heartbeatMs: number
   signal?: AbortSignal
   /**
+   * After a Stop, how long Cursor may take to end the Run before its stream is
+   * closed (default 3 s, a turn Stop's `HOST_INTERRUPT_GRACE_MS`).
+   */
+  cancelGraceMs?: number
+  /**
    * `summary` (default): a `summarize_action` Run, which must yield summary
    * text. `turn`: a user turn whose only purpose is its checkpoint (the import
    * turn before a summary of history Cursor did not hold); its reply is ignored.
@@ -120,12 +125,19 @@ export async function pumpSummarizeRun(
   }, input.heartbeatMs)
   heartbeat.unref?.()
   let cancelled = false
+  let cancelDeadline: ReturnType<typeof setTimeout> | undefined
   // Like a turn's Stop: send cancel_action, then drain until Cursor ends the
   // Run (its frames are ignored). Destroying at once would reset the stream
-  // with the cancel still buffered. The read-idle watchdog bounds the drain.
+  // with the cancel still buffered. The grace is fixed: frames Cursor keeps
+  // sending renew the read-idle watchdog, so only this deadline ends the drain.
   const cancel = () => {
     if (cancelled) return
     cancelled = true
+    cancelDeadline = setTimeout(() => {
+      trace(`summarize: Cursor did not end the cancelled Run conversationId=${input.conversationId}; closing it`)
+      stream.destroy()
+    }, input.cancelGraceMs ?? 3_000)
+    cancelDeadline.unref?.()
     void writeStreamMessage(stream, buildCancelAction("Host stopped the compaction"), "summarize cancel")
       .catch(() => stream.destroy())
   }
@@ -223,6 +235,7 @@ export async function pumpSummarizeRun(
     throw error
   } finally {
     clearInterval(heartbeat)
+    clearTimeout(cancelDeadline)
     input.signal?.removeEventListener("abort", cancel)
     stream.destroy()
   }

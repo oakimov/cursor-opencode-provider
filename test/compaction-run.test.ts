@@ -213,6 +213,36 @@ describe("summarize_action Run edges", () => {
     expect(read(execReply).get(1)?.[0]).toBe(6)
   })
 
+  it("closes a cancelled Run that Cursor keeps open past the grace", async () => {
+    const abort = new AbortController()
+    const writes: Uint8Array[] = []
+    let destroyed = false
+    let sent = 0
+    const limit = 2_000
+    const stream = {
+      write(bytes: Uint8Array) { writes.push(bytes); return true },
+      end() {}, destroy() { destroyed = true }, isClosed: () => destroyed, onTerminal: () => () => {},
+      // Cursor keeps streaming (summary_started over and over) and does not end
+      // the Run; the bound only keeps a regression from hanging the suite.
+      frames: () => ({ async *[Symbol.asyncIterator]() {
+        while (!destroyed && sent < limit) {
+          sent++
+          yield frame(update(10))
+          await Bun.sleep(1)
+        }
+      } }),
+    } as unknown as BidiStream
+    const run = pumpSummarizeRun(stream, input({ signal: abort.signal, cancelGraceMs: 20 }), deps)
+    await Bun.sleep(5)
+    abort.abort()
+    await expect(run).rejects.toBeInstanceOf(CursorLocalCancellationError)
+    expect(destroyed).toBe(true)
+    // The grace closed the stream, not the end of the fake's frames.
+    expect(sent).toBeLessThan(limit / 4)
+    // conversation_action(4){cancel_action=3}
+    expect(writes.some((w) => sub(w, 4, 3) !== undefined)).toBe(true)
+  })
+
   it("cancels the Run on an interaction query", async () => {
     // interaction_query(7)
     const { stream, writes } = fakeStream([frame(message([{ no: 7, value: message([{ no: 1, value: 1 }]) }]))])

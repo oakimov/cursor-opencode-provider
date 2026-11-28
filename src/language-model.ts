@@ -1324,6 +1324,7 @@ async function runSummarizeAction(input: {
       requestContext,
       heartbeatMs: resolveContinuationPolicy(input.options.continuation).heartbeatMs,
       signal: stop.signal,
+      cancelGraceMs: HOST_INTERRUPT_GRACE_MS,
       onCheckpoint: (bytes) => { latestCheckpoint = bytes },
     }, { endStreamError: connectFrameError })
     if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
