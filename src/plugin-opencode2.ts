@@ -50,7 +50,7 @@ import { registerCursorImageSaveTool } from "./opencode2/image-save-tool.js"
 import { OPENCODE_2_TOOL_DIALECT } from "./protocol/tools.js"
 import { clearSessionTodos } from "./todo-store.js"
 import { markCompactionSession } from "./compaction-marker.js"
-import { currentTurnStartId, hookPrompt, isBackgroundCompaction, summarizeThroughModel } from "./opencode2/compaction-hook.js"
+import { hookPrompt, isBackgroundCompaction, modelRequestSettings, summarizeThroughModel } from "./opencode2/compaction-hook.js"
 import { awaitHostHistoryRewrite, noteHostHistoryRewrite } from "./host-history-rewrite.js"
 import { getSessionDirectory, markSessionDirectory } from "./session-directory.js"
 import { rememberHostSkillFiles } from "./context/skills.js"
@@ -575,20 +575,30 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         if (!language) return decline("unavailable")
         const { [CURSOR_COMPACTION_HOOK_OPTION]: _ignored, ...providerOptions } = event.options
         const directory = getSessionDirectory(event.sessionID)
-        const { summary, mode } = await summarizeThroughModel(language, {
+        // The host's own call would carry the model's and its variant's settings
+        // through the AI SDK route; this direct call adds them itself.
+        const listed = hostModels ? await hostModels.list().catch(() => undefined) : undefined
+        const model = listed?.data.find(({ providerID, id }) => providerID === event.model.providerID && id === event.model.id)
+        const { summary } = await summarizeThroughModel(language, {
           prompt: hookPrompt(event.system, event.messages),
           headers: {
             "x-opencode-session-id": event.sessionID,
             ...(directory ? { "x-opencode-directory": encodeURIComponent(directory) } : {}),
           },
           providerOptions: {
-            cursor: { ...providerOptions, [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" },
+            cursor: {
+              ...modelRequestSettings(model, event.model.variant),
+              ...providerOptions,
+              [CURSOR_COMPACTION_OPTION]: true,
+              [CURSOR_COMPACTION_HOOK_OPTION]: "hook",
+            },
           },
         } as LanguageModelV3CallOptions)
-        // A fork summarizes only up to the in-flight turn: keep that turn verbatim.
-        const keepID = mode === "fork" ? currentTurnStartId(event.messages) : undefined
-        event.result = { summary, ...(keepID ? { metadata: { keepID } } : {}) }
-        trace(`compaction hook: answered sessionID=${event.sessionID} mode=${mode ?? "-"} chars=${summary.length}`)
+        // No `keepID`: Cursor summarized the whole conversation, and OpenCode
+        // keeps its own verbatim tail for every other model.
+        event.result = { summary }
+        trace(`compaction hook: answered sessionID=${event.sessionID} variant=${event.model.variant ?? "-"} ` +
+          `chars=${summary.length}`)
       } catch (error) {
         decline("failed")
         trace(`compaction hook: summary failed sessionID=${event.sessionID}: ${error instanceof Error ? error.message : String(error)}`)

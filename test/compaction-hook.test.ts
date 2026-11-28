@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import { currentTurnStartId, hookPrompt, isBackgroundCompaction, summarizeThroughModel } from "../src/opencode2/compaction-hook.js"
+import { hookPrompt, isBackgroundCompaction, modelRequestSettings, summarizeThroughModel } from "../src/opencode2/compaction-hook.js"
 
 // The 2.x hook's messages are `@opencode/ai` Messages: parts `text`, `reasoning`,
 // `tool-call{id,name,input}`, `tool-result{id,name,result{type,value}}` (upstream
@@ -62,10 +62,29 @@ describe("isBackgroundCompaction", () => {
   })
 })
 
-describe("currentTurnStartId", () => {
-  it("is the latest user message with an id", () => {
-    expect(currentTurnStartId([{ id: "u1", role: "user" }, { id: "a", role: "assistant" }, { role: "user" }])).toBe("u1")
-    expect(currentTurnStartId(undefined)).toBeUndefined()
+describe("modelRequestSettings", () => {
+  // Upstream 2.4.2 `model-resolver.ts` `withVariant` and `aisdk.ts` `requestSettings`.
+  const model = {
+    settings: { cursorWireModelId: "claude-opus-5-5", apiKey: "k", baseURL: "https://x" },
+    variants: [
+      { id: "fast-high", settings: { reasoningEffort: "high", cursorParameters: [{ id: "fast", value: "true" }], cache: { x: 1 } } },
+      { id: "low" },
+    ],
+  }
+
+  it("puts the variant's settings over the model's, without cache or provider construction settings", () => {
+    expect(modelRequestSettings(model, "fast-high")).toEqual({
+      cursorWireModelId: "claude-opus-5-5",
+      reasoningEffort: "high",
+      cursorParameters: [{ id: "fast", value: "true" }],
+    })
+  })
+
+  it("keeps the model's settings for the default, an unknown or a settings-less variant, and no model", () => {
+    for (const variant of [undefined, "default", "missing", "low"]) {
+      expect(modelRequestSettings(model, variant)).toEqual({ cursorWireModelId: "claude-opus-5-5" })
+    }
+    expect(modelRequestSettings(undefined, "fast-high")).toEqual({})
   })
 })
 
@@ -82,7 +101,7 @@ describe("summarizeThroughModel", () => {
     await expect(summarizeThroughModel(model([{ type: "text-delta", delta: "  " }]), {} as never)).rejects.toThrow("no summary")
   })
 
-  it("returns the text without a mode when the finish carries none", async () => {
+  it("returns the streamed text", async () => {
     expect(await summarizeThroughModel(model([{ type: "text-delta", delta: "S" }, { type: "finish", providerMetadata: {} }]), {} as never))
       .toEqual({ summary: "S" })
   })

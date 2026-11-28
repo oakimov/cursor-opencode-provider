@@ -124,34 +124,40 @@ export function isBackgroundCompaction(
   return !(hookMessages ?? []).some((message) => rec(message)?.id === anchor.id)
 }
 
-/** Id of the hook transcript's latest user message: the start of the turn in progress. */
-export function currentTurnStartId(messages: readonly unknown[] | undefined): string | undefined {
-  const user = [...(messages ?? [])].reverse().map(rec).find((message) => message?.role === "user" && typeof message.id === "string")
-  return user?.id as string | undefined
+/**
+ * The provider settings OpenCode 2 sends with this model and variant
+ * (upstream 2.4.2 `model-resolver.ts` `withVariant`: the variant's settings,
+ * without `cache`, over the model's; `aisdk.ts` `requestSettings` drops the
+ * provider's construction settings). Cursor's settings are flat, so a shallow
+ * merge matches. `"default"` or an unknown variant leaves the model's alone.
+ */
+export function modelRequestSettings(
+  model: { settings?: Record<string, unknown>; variants?: readonly { id: string; settings?: Record<string, unknown> }[] } | undefined,
+  variantID: string | undefined,
+): Record<string, unknown> {
+  const variant = variantID && variantID !== "default"
+    ? model?.variants?.find((entry) => entry.id === variantID)
+    : undefined
+  const { cache: _cache, ...variantSettings } = variant?.settings ?? {}
+  const merged: Record<string, unknown> = { ...model?.settings, ...variantSettings }
+  for (const key of ["accessToken", "apiKey", "authToken", "baseURL", "fetch"]) delete merged[key]
+  return merged
 }
 
-/**
- * Run the provider's compaction through its language model and read back the
- * summary text and how it was made (`providerMetadata.cursor.compactionMode`).
- */
+/** Run the provider's compaction through its language model and read back the summary text. */
 export async function summarizeThroughModel(
   language: Pick<LanguageModelV3, "doStream">,
   callOptions: LanguageModelV3CallOptions,
-): Promise<{ summary: string; mode?: string }> {
+): Promise<{ summary: string }> {
   const { stream } = await language.doStream(callOptions)
   const reader = stream.getReader()
   let summary = ""
-  let mode: string | undefined
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break
     if (value.type === "text-delta") summary += value.delta
     if (value.type === "error") throw value.error instanceof Error ? value.error : new Error(String(value.error))
-    if (value.type === "finish") {
-      const cursor = rec(rec(value.providerMetadata)?.cursor)
-      if (typeof cursor?.compactionMode === "string") mode = cursor.compactionMode
-    }
   }
   if (!summary.trim()) throw new Error("Cursor returned no summary")
-  return { summary, ...(mode ? { mode } : {}) }
+  return { summary }
 }

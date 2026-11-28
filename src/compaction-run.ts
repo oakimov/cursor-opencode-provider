@@ -8,9 +8,7 @@
  *
  * Verified live 2026-11-28 (private run report, issue 203): Cursor asks for the
  * request context with a `request_context_args` exec, the summary text arrives
- * in `SummaryUpdate`, and `turn_ended` carries no usage counters. The same
- * action on a new conversation id with another conversation's checkpoint and
- * blobs summarizes a fork, as Cursor CLI's fork copies blobs and the latest root.
+ * in `SummaryUpdate`, and `turn_ended` carries no usage counters.
  *
  * This module pumps that Run only. The caller opens the stream (so opening
  * keeps the provider's cancellation and gzip handling) and decides where the
@@ -29,13 +27,10 @@ import { writeStreamMessage } from "./stream-write.js"
 import { trace } from "./debug.js"
 
 export type SummarizeRunInput = {
-  /** The conversation id the Run names: the live one, or a fork's new id. */
+  /** The conversation id the Run names. */
   conversationId: string
-  /**
-   * Blob store the Run reads and writes. `conversationId` is where blobs Cursor
-   * stores land; `preload` serves blobs another conversation holds (a fork).
-   */
-  blobs: { conversationId: string; preload?: Map<string, Uint8Array> }
+  /** Blob store the Run reads and writes: the conversation whose blobs Cursor stores and reads. */
+  blobs: { conversationId: string }
   /** Answer to Cursor's `request_context_args` exec: the conversation's frozen RequestContext. */
   requestContext: Record<string, unknown>
   /** Every checkpoint the Run streams, in order. */
@@ -112,7 +107,7 @@ export async function pumpSummarizeRun(
   deps: SummarizeRunDeps,
 ): Promise<SummarizeRunResult> {
   const kvSession = {
-    blobs: input.blobs.preload ?? new Map<string, Uint8Array>(),
+    blobs: new Map<string, Uint8Array>(),
     conversationId: input.blobs.conversationId,
   }
   const write = async (message: Uint8Array, operation: string) => {

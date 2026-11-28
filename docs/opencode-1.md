@@ -128,11 +128,15 @@ OpenCode's compaction on a Cursor model is Cursor's own summary
 compaction prompt's template and streams Cursor's summary as the reply, so its
 sections follow Cursor's layout. The conversation id stays the same and the next
 turn continues on the summarized checkpoint. When the compaction comes while
-Cursor waits on tool results, Cursor summarizes a copy of the checkpoint, and
-the waiting Run continues. A result OpenCode compacted away before it reached
-Cursor is answered with a note that the tool ran but its output was removed,
-not a cancel. When that turn ends, the conversation is summarized in place
-before the next turn. When Cursor does not hold the session's history (another
+Cursor waits on tool results, the provider first ends that turn, as a new user
+turn would: the plugin reads the step's tool results from the session's
+messages, the provider delivers them, cancels any call without one (saying the
+tool may have run) and waits for Cursor to end the turn. Then the conversation
+is summarized in place, once. OpenCode then continues with its synthetic
+"Continue" message on the summarized checkpoint. Cursor CLI never compacts a busy
+conversation from the client, and OpenCode does not resume the waiting Run after
+a compaction. If Cursor does not end the turn cleanly, the transcript is
+imported instead. When Cursor does not hold the session's history (another
 model answered, no checkpoint, a restart with unanswered tool calls), the
 provider imports OpenCode's transcript as earlier turns first, without the
 template's instructions, then summarizes it. The plugin reads the session's

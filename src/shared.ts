@@ -27,6 +27,13 @@ export const CURSOR_COMPACTION_HOOK_OPTION = "opencodeCompactionHook"
  * another model answered after Cursor's checkpoint.
  */
 export const CURSOR_COMPACTION_LATEST_ANSWER_OPTION = "opencodeCompactionLatestAnswer"
+/**
+ * OpenCode 1.x compaction: the tool results of the session's latest Cursor
+ * step, read from its messages, as `{ toolCallId, toolName, output }` with an
+ * AI SDK `text` or `error-text` output. The compaction ends the held turn with
+ * them; the transcript in the compaction prompt carries none as result parts.
+ */
+export const CURSOR_COMPACTION_TOOL_RESULTS_OPTION = "opencodeCompactionToolResults"
 /** Current OpenCode primary agent; used to invalidate incompatible checkpoints. */
 export const CURSOR_HOST_AGENT_OPTION = "opencodeHostAgent"
 /**

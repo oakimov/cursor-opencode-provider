@@ -50,11 +50,17 @@ summary (`summarize_action`, as Cursor CLI's `/summarize`), so OpenCode skips
 its model request and its summary-template check. The conversation id stays the
 same and the next turn continues on the summarized checkpoint.
 
-- **Mid-turn** (Cursor waits on tool results): Cursor summarizes a copy of the
-  latest checkpoint; the waiting Run continues untouched, and the hook keeps the
-  current turn verbatim beside the summary (`keepID`). When the turn ends, the
-  conversation is summarized in place before the next turn opens, so OpenCode
-  does not compact again on every step.
+- **Mid-turn** (Cursor waits on tool results): the provider first ends that
+  turn with the tool results in the hook's messages, cancels any call without
+  one (saying the tool may have run) and waits for Cursor to end the turn. Then
+  the conversation is summarized in place, once. OpenCode does not resume the
+  waiting Run after a compaction: its next request opens with the summary as a
+  `<conversation-checkpoint>` user message. Cursor's checkpoint already holds the
+  summary, so the first Run after the compaction leaves that message out and
+  continues the task. If Cursor does not end the turn cleanly, the hook's
+  messages are imported instead.
+- The summary runs with the session's model variant: the plugin adds the
+  model's and the variant's settings, as OpenCode's own model call would.
 - **History Cursor does not hold** (another model answered, no checkpoint, a
   history rewrite, a restart with unanswered tool calls): the hook's messages
   are imported into a fresh conversation as earlier turns, then summarized.

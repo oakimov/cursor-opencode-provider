@@ -579,6 +579,15 @@ These are failure lessons shared by both hosts, not a replacement for
   is ignored by Cursor's cloud. Verify protocol claims live: the CLI's own
   import path looked right in source and did nothing on the wire
   (`test/native-compaction.test.ts`, `test/compaction-run.test.ts`).
+- **Read the host's next request before designing what continues.** A fork
+  summary assumed the held Run would go on after a mid-turn compaction; both
+  hosts open the next request as a new user turn (1.x a synthetic "Continue",
+  2.4 a `<conversation-checkpoint>` user message), so every compaction ran two
+  summaries and resent OpenCode's copy to Cursor. Trace the host's
+  post-compaction prompt in its source, and where Cursor CLI refuses a primitive
+  while busy (`/fork`), do not use it mid-turn. A direct hook call into the
+  model also skips what the host's route adds (variant settings)
+  (`test/native-compaction.test.ts`, `test/plugin-opencode2.test.ts`).
 - **Do not seed Cursor's rendered root prompt.** Client entries suppressed rules
   and subagents. Rebuilt history belongs in the user transcript; host instructions
   need the typed `global` rule, not a seeded system message, untyped rule or

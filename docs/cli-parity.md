@@ -67,7 +67,7 @@ Parity target is interactive `cursor-agent` (`Run` client: TUI and `--print`). `
 |---|---|---|---|
 | Tool-call display variants (read/write/edit/shell/mcp/web-search/image/ask/switch/plan/todos/…) | Full UI | Mirrors finalized todo/plan state and opens edit tool rows while arguments stream; unbound rows close without host execution ([bridge](../src/protocol/tool-call-bridge.ts), [early rows](../src/early-tool-rows.ts)) | 🔶 |
 | Thinking blocks (`thinking_delta`) | Yes (--show-thinking) | Yes (`thinking.ts`) | ✅ |
-| Compaction (`summarize_action`) | Native | Native `summarize_action` on the live conversation; a held Run's checkpoint is summarized as a fork; history Cursor lacks is imported as earlier turns first (`src/compaction-run.ts`, `compactionStream`) | ✅ |
+| Compaction (`summarize_action`) | Native | Native `summarize_action` on the live conversation; a held Run's turn is ended first with the host's tool results (Cursor CLI never compacts a busy conversation); history Cursor lacks is imported as earlier turns first (`src/compaction-run.ts`, `compactionStream`) | ✅ |
 
 ## Persistence & state
 

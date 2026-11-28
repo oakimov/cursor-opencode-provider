@@ -1798,7 +1798,7 @@ describe("review publication", () => {
       expect(body.body).not.toMatch(/PRRT_/)
       expect(body.comments.every((comment) => !comment.body.includes("GitHub actions after approval (replies remain proposals):") && !/PRRT_/.test(comment.body))).toBe(true)
       expect(callsOf(state)).toEqual([])
-      const again = renderReview(source, path.join(directory, "second.json"), env)
+      renderReview(source, path.join(directory, "second.json"), env)
       expect(fs.readFileSync(payload, "utf8")).toBe(fs.readFileSync(path.join(directory, "second.json"), "utf8"))
       expect(run(["stamp", payload], env).status).toBe(0)
       const shown = run(["show", payload], env)
@@ -3715,7 +3715,7 @@ describe("review thread resolution", () => {
   it("requires both a matching mutation receipt and resolved readback", () => {
     for (const flag of ["GH_RESOLVE_WRONG_RECEIPT", "GH_RESOLVE_NOT_APPLIED"]) {
       const fixture = freshReview("review-resolution-receipt-")
-      const { directory, payload, approval, state } = fixture
+      const { directory, payload, approval } = fixture
       try {
         const { env } = resolutionDraft(fixture)
         expect(approve(payload, approval, env).status).toBe(0)

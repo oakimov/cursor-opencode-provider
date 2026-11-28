@@ -140,22 +140,21 @@ describe("summarize_action Run", () => {
     expect(writes.some((w) => read(w).has(2))).toBe(false)
   })
 
-  it("serves a fork's blobs from the preloaded copy and keeps new ones under the fork id", async () => {
+  it("serves blobs the conversation holds", async () => {
     const liveBlob = Uint8Array.from({ length: 32 }, () => 9)
-    const preload = new Map([[Buffer.from(liveBlob).toString("hex"), Uint8Array.of(1, 2, 3)]])
+    setConversationBlob("conv-live", liveBlob, Uint8Array.of(1, 2, 3))
     const { stream, writes } = fakeStream([
       frame(message([{ no: 4, value: message([{ no: 1, value: 5 }, { no: 2, value: message([{ no: 1, value: liveBlob }]) }]) }])),
-      frame(update(9, message([{ no: 1, value: "fork summary" }]))),
+      frame(update(9, message([{ no: 1, value: "live summary" }]))),
       frame(update(14)),
     ])
     const result = await pumpSummarizeRun(stream, {
-      conversationId: "conv-fork", blobs: { conversationId: "conv-fork", preload }, requestContext: {}, heartbeatMs: 60_000,
+      conversationId: "conv-live", blobs: { conversationId: "conv-live" }, requestContext: {}, heartbeatMs: 60_000,
     }, deps)
-    expect(result.summary).toBe("fork summary")
+    expect(result.summary).toBe("live summary")
     // kv_client_message(3){get_blob_result=2{blob_data=1}}
     const kvReply = writes.map((w) => read(w).get(3)?.[0] as Uint8Array | undefined).find(Boolean)!
     expect(sub(kvReply, 2, 1)).toEqual(Uint8Array.of(1, 2, 3))
-    expect(getConversationBlob("conv-live", liveBlob)).toBeUndefined()
   })
 
   it("a host stop sends cancel_action and ends as a local cancellation", async () => {

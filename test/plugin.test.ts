@@ -1670,6 +1670,31 @@ describe("chat.params on a compaction turn", () => {
     ] }))).opencodeCompactionLatestAnswer).toBe("other")
   })
 
+  it("passes the latest Cursor step's tool results, as OpenCode 1.x gives them to the model", async () => {
+    const tool = (callID: string, state: Record<string, unknown>) => ({ type: "tool", callID, tool: "bash", state })
+    const step = assistant("cursor")
+    step.parts = [
+      { type: "text", text: "Running" },
+      tool("c1", { status: "completed", output: "built", time: {} }),
+      tool("c2", { status: "completed", output: "old", time: { compacted: 1 } }),
+      tool("c3", { status: "error", error: "exit 2", metadata: {} }),
+      tool("c4", { status: "error", error: "aborted", metadata: { interrupted: true, output: "partial" } }),
+      tool("c5", { status: "running" }),
+      { type: "tool", tool: "bash", state: { status: "completed", output: "no id" } },
+    ] as never
+    const options = await compactionParams(async () => ({ data: [user, step] }))
+    expect(options.opencodeCompactionToolResults).toEqual([
+      { toolCallId: "c1", toolName: "bash", output: { type: "text", value: "built" } },
+      { toolCallId: "c2", toolName: "bash", output: { type: "text", value: "[Old tool result content cleared]" } },
+      { toolCallId: "c3", toolName: "bash", output: { type: "error-text", value: "exit 2" } },
+      { toolCallId: "c4", toolName: "bash", output: { type: "text", value: "partial" } },
+    ])
+    // Another model's latest answer, or a step without results, passes none.
+    expect((await compactionParams(async () => ({ data: [user, step, assistant("anthropic")] }))).opencodeCompactionToolResults)
+      .toBeUndefined()
+    expect((await compactionParams(async () => ({ data: [user, assistant("cursor")] }))).opencodeCompactionToolResults).toBeUndefined()
+  })
+
   it("reports unknown when the session's messages cannot be read", async () => {
     expect((await compactionParams(undefined)).opencodeCompactionLatestAnswer).toBe("unknown")
     expect((await compactionParams(async () => { throw new Error("offline") })).opencodeCompactionLatestAnswer).toBe("unknown")

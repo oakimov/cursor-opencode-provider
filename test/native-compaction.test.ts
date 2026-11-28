@@ -18,7 +18,8 @@ import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
 import { sessionManager } from "../src/session.js"
 import {
-  COMPACTED_TOOL_RESULT_NOTE,
+  COMPACTION_CONTINUE_TEXT,
+  COMPACTION_PENDING_CANCEL_REASON,
   compactionCallHistory,
   HISTORY_IMPORT_ACK,
   resetTurnStateForTests,
@@ -29,7 +30,12 @@ import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationPersistenceForTests, setConversationPersistenceHookForTests } from "../src/protocol/conversation-persistence.js"
 import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
-import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_LATEST_ANSWER_OPTION, CURSOR_COMPACTION_OPTION } from "../src/shared.js"
+import {
+  CURSOR_COMPACTION_HOOK_OPTION,
+  CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
+  CURSOR_COMPACTION_OPTION,
+  CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
+} from "../src/shared.js"
 import { getCheckpoint } from "../src/protocol/checkpoint.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { seedText } from "./seed-text.js"
@@ -175,6 +181,24 @@ function answer(run: Run, message: Record<string, any>, summaryText = "CURSOR SU
   run.end()
 }
 
+/** The first Run waits on a shell call; once it gets a result it ends its turn (or just closes). */
+const heldFirst = (opts: { endsWithoutTurnEnded?: boolean } = {}) => (run: Run, message: Record<string, any>) => {
+  if (runs.indexOf(run) === 0) {
+    if (message.run_request) {
+      run.send({ conversation_checkpoint_update: checkpoint(1) })
+      run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+    } else if (message.exec_client_message) {
+      if (!opts.endsWithoutTurnEnded) {
+        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ interaction_update: { turn_ended: {} } })
+      }
+      run.end()
+    }
+    return
+  }
+  answer(run, message)
+}
+
 describe("native compaction", () => {
   it("summarizes the idle conversation in place, and the next turn continues on the summary's checkpoint", async () => {
     script = (run, message) => answer(run, message)
@@ -257,49 +281,84 @@ describe("native compaction", () => {
     expect(runs[1]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
   })
 
-  it("summarizes a fork of a held Run, notes a result compacted away, then summarizes the live conversation at turn end", async () => {
-    script = (run, message) => {
-      if (runs.indexOf(run) === 0) {
-        if (message.run_request) {
-          run.send({ conversation_checkpoint_update: checkpoint(1) })
-          run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
-        } else if (message.exec_client_message) {
-          run.send({ conversation_checkpoint_update: checkpoint(2) })
-          run.send({ interaction_update: { turn_ended: {} } })
-          run.end()
-        }
-        return
-      }
-      answer(run, message)
-    }
+  it("ends a held turn with OpenCode 1.x's step results, then summarizes the conversation in place once", async () => {
+    script = heldFirst()
     const first = await read({ prompt: [user("Run make")], tools })
-    expect(first.some((part) => part.type === "tool-call")).toBe(true)
+    const call = first.find((part) => part.type === "tool-call")
+    expect(call?.type).toBe("tool-call")
     const liveId = runs[0]!.request.conversation_id
 
-    // OpenCode compacts mid-turn while Cursor waits on the shell result.
-    const summary = await compaction([user("Summarize.")])
+    // OpenCode 1.x compacts mid-turn; its plugin read the step's result from the session.
+    const results = [{ toolCallId: call!.type === "tool-call" ? call!.toolCallId : "", toolName: "bash",
+      output: { type: "text", value: "make: all targets built" } }]
+    const summary = await compaction([user("<conversation>\n[User]: Run make\n</conversation>\n\nSummarize.")],
+      { [CURSOR_COMPACTION_TOOL_RESULTS_OPTION]: results })
     expect(textOf(summary)).toBe("CURSOR SUMMARY")
-    const fork = runs[1]!.request
-    expect(fork.action.summarize_action).toEqual({})
-    expect(fork.conversation_id).not.toBe(liveId)
-    expect(Array.from(fork.conversation_state)).toEqual(Array.from(checkpoint(1)))
-    // The held Run is untouched: no result, no cancel.
-    expect(runs[0]!.received.filter((message) => message.exec_client_message || message.conversation_action)).toEqual([])
+    expect(JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))).toContain("make: all targets built")
+    // One summary, in place, on the checkpoint of the ended turn.
+    expect(runs).toHaveLength(2)
+    const summarize = runs[1]!.request
+    expect(summarize.action.summarize_action).toEqual({})
+    expect(summarize.conversation_id).toBe(liveId)
+    expect(Array.from(summarize.conversation_state)).toEqual(Array.from(checkpoint(2)))
 
-    // OpenCode 1.x continues with a synthetic user message; the shell result fell outside its tail.
+    // OpenCode 1.x continues with a synthetic user message, on the summary's checkpoint.
     await read({ prompt: [user("Summarize."), assistant("CURSOR SUMMARY"), user("Continue if you have next steps.")], tools })
-    const delivered = JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))
-    expect(delivered).toContain("removed by context compaction")
-    expect(delivered).not.toContain("Host started a new user turn")
-    // The turn ended: Cursor summarizes the live conversation before the next Run opens on it.
-    const live = runs[2]!.request
-    expect(live.action.summarize_action).toEqual({})
-    expect(live.conversation_id).toBe(liveId)
-    expect(Array.from(live.conversation_state)).toEqual(Array.from(checkpoint(2)))
-    const next = runs[3]!.request
+    const next = runs[2]!.request
     expect(next.conversation_id).toBe(liveId)
-    expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(93)))
-    expect(COMPACTED_TOOL_RESULT_NOTE).toContain("removed by context compaction")
+    expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(92)))
+    expect(next.action.user_message_action.user_message.text).toContain("Continue if you have next steps.")
+  })
+
+  it("cancels a pending exec without a result, saying the tool may have run", async () => {
+    script = heldFirst()
+    await read({ prompt: [user("Run make")], tools })
+    expect(textOf(await compaction([user("Summarize.")]))).toBe("CURSOR SUMMARY")
+    const delivered = JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))
+    expect(delivered).toContain(COMPACTION_PENDING_CANCEL_REASON.slice(0, 40))
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+  })
+
+  it("ends a held turn with the 2.x hook's results; the next Run leaves out OpenCode's copy of the summary", async () => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const liveId = runs[0]!.request.conversation_id
+    const hookPrompt: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built by 2.x" } }] },
+    ]
+    expect(textOf(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    expect(JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))).toContain("built by 2.x")
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+
+    // OpenCode 2.4 opens its next request with the summary as a user message
+    // (upstream `session/runner/to-llm-message.ts`), and nothing after it mid-turn.
+    const carrier = user("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n" +
+      "<summary>\nCURSOR SUMMARY\n</summary>\n\n<recent-context>\n[User]: Run make\n</recent-context>\n</conversation-checkpoint>")
+    await read({ prompt: [carrier], tools })
+    const next = runs[2]!.request
+    expect(next.conversation_id).toBe(liveId)
+    expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(92)))
+    expect(next.action.user_message_action.user_message.text).toContain(COMPACTION_CONTINUE_TEXT)
+    expect(next.action.user_message_action.user_message.text).not.toContain("CURSOR SUMMARY")
+
+    // Only that first Run: a later request carries the summary as history again.
+    await read({ prompt: [carrier, assistant("Cursor answer"), user("Next")], tools })
+    expect(runs[3]!.request.action.user_message_action.user_message.text).toContain("Next")
+  })
+
+  it("keeps a new message after OpenCode 2's summary copy on an idle compaction", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+      .toBe("CURSOR SUMMARY")
+    await read({ prompt: [user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>"), user("Next")], tools })
+    const text = runs[2]!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain("Next")
+    expect(text).not.toContain("CURSOR SUMMARY")
   })
 })
 
@@ -353,52 +412,16 @@ describe("native compaction guards", () => {
 })
 
 describe("native compaction edge cases", () => {
-  /** The first Run waits on a shell call; it ends once it gets a result. */
-  const heldFirst = (withCheckpoint: boolean, liveSummaryFails = false) => (run: Run, message: Record<string, any>) => {
-    if (runs.indexOf(run) === 0) {
-      if (message.run_request) {
-        if (withCheckpoint) run.send({ conversation_checkpoint_update: checkpoint(1) })
-        run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
-      } else if (message.exec_client_message) {
-        run.send({ conversation_checkpoint_update: checkpoint(2) })
-        run.send({ interaction_update: { turn_ended: {} } })
-        run.end()
-      }
-      return
-    }
-    if (liveSummaryFails && message.run_request?.action.summarize_action && runs.indexOf(run) === 2) {
-      run.send({ interaction_update: { turn_ended: {} } })
-      run.end()
-      return
-    }
-    answer(run, message)
-  }
-
-  it("imports into an isolated conversation when the held Run has no checkpoint yet, leaving the Run alone", async () => {
-    script = heldFirst(false)
+  it("imports the host history when the held turn ends without turn_ended", async () => {
+    script = heldFirst({ endsWithoutTurnEnded: true })
     await read({ prompt: [user("Run make")], tools })
     const liveId = runs[0]!.request.conversation_id
-    const parts = await compaction([user("Build it"), assistant("Running make"), user("Summarize.")])
-    expect(textOf(parts)).toBe("CURSOR SUMMARY")
-    const finish = parts.find((part) => part.type === "finish")
-    expect(finish?.type === "finish" && finish.providerMetadata?.cursor?.compactionMode).toBe("fork")
+    expect(textOf(await compaction([user("Build it"), assistant("Running make"), user("Summarize.")]))).toBe("CURSOR SUMMARY")
     const imported = runs[1]!.request
     expect(imported.conversation_id).not.toBe(liveId)
     expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
     expect(runs[2]!.request.action.summarize_action).toEqual({})
-    expect(runs[0]!.received.filter((message) => message.exec_client_message || message.conversation_action)).toEqual([])
-  })
-
-  it("goes on from the unsummarized checkpoint when the live summary after a fork fails", async () => {
-    script = heldFirst(true, true)
-    await read({ prompt: [user("Run make")], tools })
-    const liveId = runs[0]!.request.conversation_id
-    expect(textOf(await compaction([user("Summarize.")]))).toBe("CURSOR SUMMARY")
-    await read({ prompt: [user("Summarize."), assistant("CURSOR SUMMARY"), user("Continue.")], tools })
-    expect(runs[2]!.request.action.summarize_action).toEqual({})
-    const next = runs[3]!.request
-    expect(next.conversation_id).toBe(liveId)
-    expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(2)))
+    expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
   })
 
   it("opens no summary Run for a request that is already aborted", async () => {

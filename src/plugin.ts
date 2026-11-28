@@ -3,6 +3,7 @@ import type { Auth } from "@opencode-ai/sdk"
 import {
   CURSOR_API_HOST,
   CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
+  CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_HOST_AGENT_OPTION,
   CURSOR_PROVIDER_ID,
@@ -60,6 +61,34 @@ type SessionCredential = Extract<CursorAuth, { type: "oauth" }>
  * login, and merged there from the prompt inputs by OpenCode's CLI), or as
  * `key` itself when OpenCode stored the typed key without our exchange.
  */
+/**
+ * The tool results of one OpenCode 1.x assistant message, as 1.19.6
+ * `message-v2.ts` gives them to the model. Pending and running calls have none.
+ */
+type StepToolResult = { toolCallId: string; toolName: string; output: { type: "text" | "error-text"; value: string } }
+
+function stepToolResults(parts: unknown): StepToolResult[] {
+  if (!Array.isArray(parts)) return []
+  return parts.flatMap((raw): StepToolResult[] => {
+    const part = raw as { type?: unknown; callID?: unknown; tool?: unknown; state?: Record<string, unknown> } | null
+    if (part?.type !== "tool" || typeof part.callID !== "string" || typeof part.tool !== "string") return []
+    const state = part.state
+    const call = { toolCallId: part.callID, toolName: part.tool }
+    if (state?.status === "completed" && typeof state.output === "string") {
+      const compacted = !!(state.time as { compacted?: unknown } | undefined)?.compacted
+      return [{ ...call, output: { type: "text" as const, value: compacted ? "[Old tool result content cleared]" : state.output } }]
+    }
+    if (state?.status === "error") {
+      const interrupted = (state.metadata as { interrupted?: unknown; output?: unknown } | undefined)
+      if (interrupted?.interrupted === true && typeof interrupted.output === "string") {
+        return [{ ...call, output: { type: "text" as const, value: interrupted.output } }]
+      }
+      return typeof state.error === "string" ? [{ ...call, output: { type: "error-text" as const, value: state.error } }] : []
+    }
+    return []
+  })
+}
+
 function storedApiKey(auth: ApiCredential): string | undefined {
   const fromMetadata = auth.metadata?.apiKey
   if (typeof fromMetadata === "string" && isExchangeableApiKey(fromMetadata)) return fromMetadata
@@ -155,27 +184,37 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
     : undefined
   const sessionMessages = (sessionClient as { messages?: (args: unknown) => Promise<unknown> } | undefined)?.messages
   /**
-   * Which provider gave the session's latest real answer (OpenCode 1.x
-   * `session.messages`: assistant `providerID`, compaction summaries skipped).
-   * `unknown` when the messages cannot be read; the provider then imports
-   * the transcript rather than summarize a checkpoint that may miss turns.
+   * What a compaction needs from the session (OpenCode 1.x `session.messages`):
+   * which provider gave the latest real answer (assistant `providerID`,
+   * compaction summaries skipped; `unknown` when the messages cannot be read,
+   * so the provider imports the transcript rather than summarize a checkpoint
+   * that may miss turns), and the tool results of the latest Cursor step, which
+   * end the held turn before the summary. 1.19.6 `message-v2.ts` gives those to
+   * the model as `output-available` (completed, or an interrupted error with
+   * output) or `output-error`; the compaction prompt carries none of them.
    */
-  const latestAnswer = async (sessionID: string): Promise<"cursor" | "other" | "unknown"> => {
-    if (typeof sessionMessages !== "function") return "unknown"
+  const compactionFacts = async (sessionID: string): Promise<{
+    latestAnswer: "cursor" | "other" | "unknown"
+    toolResults: StepToolResult[]
+  }> => {
+    const unknown = { latestAnswer: "unknown" as const, toolResults: [] }
+    if (typeof sessionMessages !== "function") return unknown
     try {
       const response = await sessionMessages.call(sessionClient, { path: { id: sessionID } }) as unknown
       const list = Array.isArray(response) ? response
         : Array.isArray((response as { data?: unknown } | undefined)?.data) ? (response as { data: unknown[] }).data
           : undefined
-      if (!list) return "unknown"
+      if (!list) return unknown
       for (let index = list.length - 1; index >= 0; index--) {
-        const info = (list[index] as { info?: Record<string, unknown> } | undefined)?.info
+        const entry = list[index] as { info?: Record<string, unknown>; parts?: unknown } | undefined
+        const info = entry?.info
         if (info?.role !== "assistant" || info.summary === true || info.mode === "compaction") continue
-        return info.providerID === CURSOR_PROVIDER_ID ? "cursor" : "other"
+        if (info.providerID !== CURSOR_PROVIDER_ID) return { latestAnswer: "other", toolResults: [] }
+        return { latestAnswer: "cursor", toolResults: stepToolResults(entry?.parts) }
       }
-      return "cursor"
+      return { latestAnswer: "cursor", toolResults: [] }
     } catch {
-      return "unknown"
+      return unknown
     }
   }
 
@@ -482,7 +521,9 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
       // the provider never has to guess from an empty tool list.
       if (hookInput.agent === "compaction") {
         output.options[CURSOR_COMPACTION_OPTION] = true
-        output.options[CURSOR_COMPACTION_LATEST_ANSWER_OPTION] = await latestAnswer(hookInput.sessionID)
+        const facts = await compactionFacts(hookInput.sessionID)
+        output.options[CURSOR_COMPACTION_LATEST_ANSWER_OPTION] = facts.latestAnswer
+        if (facts.toolResults.length > 0) output.options[CURSOR_COMPACTION_TOOL_RESULTS_OPTION] = facts.toolResults
       }
     },
 

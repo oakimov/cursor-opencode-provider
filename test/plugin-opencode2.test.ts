@@ -3185,10 +3185,11 @@ describe("opencode2 setup", () => {
       { id: "m3", role: "tool", content: [{ type: "tool-result", id: "call-1", name: "bash", result: { type: "text", value: "ok" } }] },
       { id: "m4", role: "user", content: [{ type: "text", text: "Now test it" }] },
     ]
-    async function setupWith(language: unknown, context?: unknown[]) {
+    async function setupWith(language: unknown, context?: unknown[], models?: unknown[]) {
       const { ctx, hooks, sessionLocations } = fakeContext()
       sessionLocations.set("s-native", "/proj")
       if (context) ctx.session.context = async () => context
+      if (models) ctx.model = { list: async () => ({ data: models }) } as never
       await setupPlugin(ctx)
       hooks.get("aisdk.language")!({ model: { providerID: "cursor", id: "composer-2.5", modelID: "composer-2.5" }, language })
       return hooks
@@ -3214,12 +3215,21 @@ describe("opencode2 setup", () => {
       ])
     })
 
-    test("keeps the in-flight turn verbatim when a fork answered", async () => {
-      const { language } = fakeLanguage(summaryParts("fork"))
-      const hooks = await setupWith(language)
-      const event: any = compactionEvent(transcript)
+    test("sends the session's variant settings, as OpenCode's own model call would", async () => {
+      const { language, calls } = fakeLanguage(summaryParts("live"))
+      const hooks = await setupWith(language, undefined, [{
+        providerID: "cursor", id: "composer-2.5",
+        settings: { cursorWireModelId: "composer-2.5" },
+        variants: [{ id: "fast-high", settings: { reasoningEffort: "high", cursorVariant: "variant-default" } }],
+      }])
+      const event: any = { ...compactionEvent(transcript), model: { providerID: "cursor", id: "composer-2.5", variant: "fast-high" } }
       await hooks.get("session.compaction")!(event)
-      expect(event.result.metadata).toEqual({ keepID: "m4" })
+      // The variant over the model; the hook's own options over both.
+      expect(calls[0].providerOptions.cursor).toMatchObject({
+        cursorWireModelId: "composer-2.5", reasoningEffort: "high", cursorVariant: "fast", opencodeCompactionHook: "hook",
+      })
+      // No kept range of its own: OpenCode keeps its usual verbatim tail.
+      expect(event.result).toEqual({ summary: "Summary:\n1. Primary Request" })
     })
 
     test("declines a background precompute without asking the model", async () => {
