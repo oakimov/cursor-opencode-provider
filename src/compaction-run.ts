@@ -120,11 +120,14 @@ export async function pumpSummarizeRun(
   }, input.heartbeatMs)
   heartbeat.unref?.()
   let cancelled = false
+  // Like a turn's Stop: send cancel_action, then drain until Cursor ends the
+  // Run (its frames are ignored). Destroying at once would reset the stream
+  // with the cancel still buffered. The read-idle watchdog bounds the drain.
   const cancel = () => {
+    if (cancelled) return
     cancelled = true
     void writeStreamMessage(stream, buildCancelAction("Host stopped the compaction"), "summarize cancel")
-      .catch(() => {})
-      .finally(() => stream.destroy())
+      .catch(() => stream.destroy())
   }
   input.signal?.addEventListener("abort", cancel, { once: true })
   if (input.signal?.aborted) cancel()
@@ -134,7 +137,21 @@ export async function pumpSummarizeRun(
   let turnEnded: Record<string, unknown> | undefined
   try {
     for await (const frame of stream.frames()) {
-      if (cancelled) break
+      if (cancelled) {
+        // Draining after a Stop: nothing Cursor still sends is kept, but blob
+        // and request-context probes are answered so Cursor can end the Run.
+        if (frame.flags & 0x02) break
+        const drained = decodeMessage<Record<string, unknown>>("AgentServerMessage", decodeFramePayload(frame))
+        if ((drained.interaction_update as Record<string, unknown> | undefined)?.turn_ended) break
+        const kv = drained.kv_server_message as Record<string, unknown> | undefined
+        const handled = kv ? handleKvServerMessage(kv, kvSession) : null
+        if (handled) await write(handled.reply, `summarize drain kv ${handled.kind} id=${handled.id}`)
+        const exec = drained.exec_server_message as Record<string, unknown> | undefined
+        if (exec?.request_context_args) {
+          await write(buildRequestContextResult((exec.id as number) ?? 0, input.requestContext), "summarize drain request-context")
+        }
+        continue
+      }
       if (frame.flags & 0x02) {
         const payload = frame.payload.length > 0 ? new TextDecoder().decode(decodeFramePayload(frame)) : ""
         throw payload ? deps.endStreamError(payload) : new CursorSummarizeError("Cursor ended the summary Run before turn_ended")

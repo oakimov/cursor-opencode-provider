@@ -26,10 +26,12 @@ import {
 } from "../src/language-model.js"
 import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
-import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
+import { resetConversationPersistenceForTests, setConversationPersistenceHookForTests } from "../src/protocol/conversation-persistence.js"
 import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
-import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION } from "../src/shared.js"
+import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_LATEST_ANSWER_OPTION, CURSOR_COMPACTION_OPTION } from "../src/shared.js"
+import { getCheckpoint } from "../src/protocol/checkpoint.js"
+import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { seedText } from "./seed-text.js"
 
 const ORIGIN = "https://agentn.native-compaction-test.cursor.sh"
@@ -298,6 +300,137 @@ describe("native compaction", () => {
     expect(next.conversation_id).toBe(liveId)
     expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(93)))
     expect(COMPACTED_TOOL_RESULT_NOTE).toContain("removed by context compaction")
+  })
+})
+
+describe("native compaction guards", () => {
+  it("imports the 1.x transcript when another model gave the latest answer after Cursor's checkpoint", async () => {
+    script = (run, message) => answer(run, message, "IMPORTED SUMMARY")
+    await read({ prompt: [user("Hello")], tools })
+    const transcript = [user("<conversation>\n[User]: Hello\n[Assistant]: Cursor answer\n\n[User]: Other model, go\n" +
+      "[Assistant]: OTHER MODEL WORK\n</conversation>\n\nSummarize.")]
+    expect(textOf(await compaction(transcript, { [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "other" }))).toBe("IMPORTED SUMMARY")
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(imported.conversation_id).not.toBe(runs[0]!.request.conversation_id)
+    expect(seedText(imported.action.user_message_action)).toContain("OTHER MODEL WORK")
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
+  })
+
+  it("a host Stop cancels the summary Run and keeps the conversation's checkpoint", async () => {
+    let started: () => void = () => {}
+    const summaryOpened = new Promise<void>((resolve) => { started = resolve })
+    script = (run, message) => {
+      // Ask for the request context first: its answer proves the summary Run's
+      // pump is reading, so the Stop lands after the upload, not during it.
+      if (message.run_request?.action.summarize_action) {
+        run.send({ exec_server_message: { id: 9, request_context_args: {} } })
+        return
+      }
+      if (message.exec_client_message?.request_context_result) {
+        run.send({ interaction_update: { summary_started: {} } })
+        started()
+        return
+      }
+      if (message.conversation_action?.cancel_action) {
+        run.send({ conversation_checkpoint_update: checkpoint(77) })
+        run.end()
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const conversationId = runs[0]!.request.conversation_id
+    const pending = compaction([user("Summarize.")]).then(() => undefined, (error: unknown) => error)
+    await summaryOpened
+    await notifyHostInterrupt(SESSION, "user")
+    const failure = await pending
+    expect(failure).toBeInstanceOf(Error)
+    expect(runs[1]!.received.some((message) => message.conversation_action?.cancel_action)).toBe(true)
+    expect(Array.from(getCheckpoint(conversationId) ?? [])).toEqual(Array.from(checkpoint(1)))
+  })
+})
+
+describe("native compaction edge cases", () => {
+  /** The first Run waits on a shell call; it ends once it gets a result. */
+  const heldFirst = (withCheckpoint: boolean, liveSummaryFails = false) => (run: Run, message: Record<string, any>) => {
+    if (runs.indexOf(run) === 0) {
+      if (message.run_request) {
+        if (withCheckpoint) run.send({ conversation_checkpoint_update: checkpoint(1) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      } else if (message.exec_client_message) {
+        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+      }
+      return
+    }
+    if (liveSummaryFails && message.run_request?.action.summarize_action && runs.indexOf(run) === 2) {
+      run.send({ interaction_update: { turn_ended: {} } })
+      run.end()
+      return
+    }
+    answer(run, message)
+  }
+
+  it("imports into an isolated conversation when the held Run has no checkpoint yet, leaving the Run alone", async () => {
+    script = heldFirst(false)
+    await read({ prompt: [user("Run make")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const parts = await compaction([user("Build it"), assistant("Running make"), user("Summarize.")])
+    expect(textOf(parts)).toBe("CURSOR SUMMARY")
+    const finish = parts.find((part) => part.type === "finish")
+    expect(finish?.type === "finish" && finish.providerMetadata?.cursor?.compactionMode).toBe("fork")
+    const imported = runs[1]!.request
+    expect(imported.conversation_id).not.toBe(liveId)
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[0]!.received.filter((message) => message.exec_client_message || message.conversation_action)).toEqual([])
+  })
+
+  it("goes on from the unsummarized checkpoint when the live summary after a fork fails", async () => {
+    script = heldFirst(true, true)
+    await read({ prompt: [user("Run make")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    expect(textOf(await compaction([user("Summarize.")]))).toBe("CURSOR SUMMARY")
+    await read({ prompt: [user("Summarize."), assistant("CURSOR SUMMARY"), user("Continue.")], tools })
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    const next = runs[3]!.request
+    expect(next.conversation_id).toBe(liveId)
+    expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(2)))
+  })
+
+  it("opens no summary Run for a request that is already aborted", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const abort = new AbortController()
+    abort.abort()
+    const failure = await read({ prompt: [user("Summarize.")], tools: [], abortSignal: abort.signal,
+      providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true } } }).then(() => undefined, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(Error)
+    expect(runs).toHaveLength(1)
+  })
+
+  it("still answers with the summary when its snapshot save fails", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await settleRunSavesForTests()
+    setConversationPersistenceHookForTests((phase) => {
+      if (phase === "before-write") throw new Error("disk full")
+    })
+    try {
+      expect(textOf(await compaction([user("Summarize.")]))).toBe("CURSOR SUMMARY")
+    } finally {
+      setConversationPersistenceHookForTests(undefined)
+    }
+  })
+
+  it("fails a compaction with nothing to summarize, without a Run", async () => {
+    const failure = await compaction([]).then(() => undefined, (error: unknown) => error)
+    expect(APICallError.isInstance(failure)).toBe(true)
+    expect((failure as APICallError).message).toContain("Nothing to compact yet")
+    expect(runs).toHaveLength(0)
   })
 })
 

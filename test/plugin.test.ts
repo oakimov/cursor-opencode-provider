@@ -1641,3 +1641,38 @@ describe("loadModels on cache miss", () => {
     expect(JSON.parse(serverConfigBodies[0])).toEqual({ telem_enabled: true })
   })
 })
+
+describe("chat.params on a compaction turn", () => {
+  const compactionParams = async (messages: ((args: { path: { id: string } }) => Promise<unknown>) | undefined) => {
+    const hooks = await CursorPlugin({
+      worktree: "/repo",
+      project: { worktree: "/repo" },
+      client: { session: { promptAsync: async () => {}, ...(messages ? { messages } : {}) } },
+    } as any)
+    const params = { options: {} as Record<string, unknown> }
+    await hooks["chat.params"]!({ sessionID: "s-compact", model: { providerID: "cursor" }, agent: "compaction" } as any, params as any)
+    return params.options
+  }
+  const assistant = (providerID: string, extra: Record<string, unknown> = {}) => ({ info: { role: "assistant", providerID, mode: "build", ...extra }, parts: [] })
+  const user = { info: { role: "user" }, parts: [] }
+
+  it("reports which provider gave the latest answer, skipping compaction summaries", async () => {
+    expect((await compactionParams(async () => ({ data: [user] }))).opencodeCompactionLatestAnswer).toBe("cursor")
+    expect((await compactionParams(async () => [user, assistant("anthropic")])).opencodeCompactionLatestAnswer).toBe("other")
+    expect((await compactionParams(async () => ({ data: [user, assistant("cursor")] })))).toMatchObject({
+      opencodeCompaction: true, opencodeCompactionLatestAnswer: "cursor",
+    })
+    expect((await compactionParams(async () => ({ data: [user, assistant("cursor"), user, assistant("anthropic")] })))
+      .opencodeCompactionLatestAnswer).toBe("other")
+    // The compaction's own summary message and an earlier summary do not count.
+    expect((await compactionParams(async () => ({ data: [
+      user, assistant("anthropic"), assistant("cursor", { summary: true, mode: "compaction" }),
+    ] }))).opencodeCompactionLatestAnswer).toBe("other")
+  })
+
+  it("reports unknown when the session's messages cannot be read", async () => {
+    expect((await compactionParams(undefined)).opencodeCompactionLatestAnswer).toBe("unknown")
+    expect((await compactionParams(async () => { throw new Error("offline") })).opencodeCompactionLatestAnswer).toBe("unknown")
+    expect((await compactionParams(async () => ({ error: "nope" }))).opencodeCompactionLatestAnswer).toBe("unknown")
+  })
+})

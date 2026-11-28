@@ -170,6 +170,67 @@ describe("summarize_action Run", () => {
   })
 })
 
+describe("summarize_action Run edges", () => {
+  const input = (extra: Record<string, unknown> = {}) => ({
+    conversationId: "c", blobs: { conversationId: "c" }, requestContext: { rules: [] }, heartbeatMs: 60_000, ...extra,
+  })
+
+  it("reads no summary from a malformed checkpoint", () => {
+    expect(checkpointSummaryText(Uint8Array.of(0x0a, 0xff), () => undefined)).toBeUndefined()
+    expect(checkpointSummaryText(undefined, () => undefined)).toBeUndefined()
+  })
+
+  it("sends client heartbeats while the Run is open", async () => {
+    const writes: Uint8Array[] = []
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const stream = {
+      write(message: Uint8Array) { writes.push(message); return true },
+      end() {}, destroy() {}, isClosed: () => false, onTerminal: () => () => {},
+      frames: () => ({ async *[Symbol.asyncIterator]() {
+        await gate
+        yield frame(update(9, message([{ no: 1, value: "S" }])))
+        yield frame(update(14))
+      } }),
+    } as unknown as BidiStream
+    const run = pumpSummarizeRun(stream, input({ heartbeatMs: 1 }), deps)
+    await Bun.sleep(20)
+    release()
+    expect((await run).summary).toBe("S")
+    // client_heartbeat(7)
+    expect(writes.some((w) => read(w).has(7))).toBe(true)
+  })
+
+  it("answers a request-context probe while draining after a Stop", async () => {
+    const abort = new AbortController()
+    abort.abort()
+    const { stream, writes } = fakeStream([
+      frame(message([{ no: 2, value: message([{ no: 1, value: 6 }, { no: 10, value: empty }]) }])),
+      frame(update(14)),
+    ])
+    await expect(pumpSummarizeRun(stream, input({ signal: abort.signal }), deps)).rejects.toBeInstanceOf(CursorLocalCancellationError)
+    const execReply = writes.map((w) => read(w).get(2)?.[0] as Uint8Array | undefined).find(Boolean)!
+    expect(read(execReply).get(1)?.[0]).toBe(6)
+  })
+
+  it("cancels the Run on an interaction query", async () => {
+    // interaction_query(7)
+    const { stream, writes } = fakeStream([frame(message([{ no: 7, value: message([{ no: 1, value: 1 }]) }]))])
+    await expect(pumpSummarizeRun(stream, input(), deps)).rejects.toThrow("interaction query")
+    expect(writes.some((w) => sub(w, 4, 3) !== undefined)).toBe(true)
+  })
+
+  it("an import turn needs only its checkpoint; its reply is ignored", async () => {
+    const checkpoint = message([{ no: 5, value: message([{ no: 1, value: 3 }]) }])
+    const ok = fakeStream([frame(update(1, message([{ no: 1, value: "OK" }]))), frame(message([{ no: 3, value: checkpoint }])), frame(update(14))])
+    const turn = await pumpSummarizeRun(ok.stream, input({ expect: "turn" }), deps)
+    expect(turn.summary).toBe("")
+    expect(Array.from(turn.checkpoint!)).toEqual(Array.from(checkpoint))
+    const none = fakeStream([frame(update(14))])
+    await expect(pumpSummarizeRun(none.stream, input({ expect: "turn" }), deps)).rejects.toThrow("no checkpoint")
+  })
+})
+
 describe("summarize and history placement on the wire", () => {
   it("summarize Runs carry an empty summarize_action, the checkpoint and no request context", () => {
     const state = message([{ no: 5, value: message([{ no: 1, value: 10 }]) }])

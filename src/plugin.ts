@@ -2,6 +2,7 @@ import type { Hooks, PluginInput, AuthOAuthResult, Config } from "@opencode-ai/p
 import type { Auth } from "@opencode-ai/sdk"
 import {
   CURSOR_API_HOST,
+  CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_HOST_AGENT_OPTION,
   CURSOR_PROVIDER_ID,
@@ -152,6 +153,31 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
   const getSession = typeof sessionGet === "function"
     ? (sessionID: string) => sessionGet.call(sessionClient, { path: { id: sessionID } })
     : undefined
+  const sessionMessages = (sessionClient as { messages?: (args: unknown) => Promise<unknown> } | undefined)?.messages
+  /**
+   * Which provider gave the session's latest real answer (OpenCode 1.x
+   * `session.messages`: assistant `providerID`, compaction summaries skipped).
+   * `unknown` when the messages cannot be read; the provider then imports
+   * the transcript rather than summarize a checkpoint that may miss turns.
+   */
+  const latestAnswer = async (sessionID: string): Promise<"cursor" | "other" | "unknown"> => {
+    if (typeof sessionMessages !== "function") return "unknown"
+    try {
+      const response = await sessionMessages.call(sessionClient, { path: { id: sessionID } }) as unknown
+      const list = Array.isArray(response) ? response
+        : Array.isArray((response as { data?: unknown } | undefined)?.data) ? (response as { data: unknown[] }).data
+          : undefined
+      if (!list) return "unknown"
+      for (let index = list.length - 1; index >= 0; index--) {
+        const info = (list[index] as { info?: Record<string, unknown> } | undefined)?.info
+        if (info?.role !== "assistant" || info.summary === true || info.mode === "compaction") continue
+        return info.providerID === CURSOR_PROVIDER_ID ? "cursor" : "other"
+      }
+      return "cursor"
+    } catch {
+      return "unknown"
+    }
+  }
 
   let lastPersistAttempt: string | undefined
 
@@ -456,6 +482,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
       // the provider never has to guess from an empty tool list.
       if (hookInput.agent === "compaction") {
         output.options[CURSOR_COMPACTION_OPTION] = true
+        output.options[CURSOR_COMPACTION_LATEST_ANSWER_OPTION] = await latestAnswer(hookInput.sessionID)
       }
     },
 

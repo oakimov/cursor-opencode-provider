@@ -349,6 +349,7 @@ import { resolveAgentUrl } from "./agent-url.js"
 import {
   CURSOR_API_HOST,
   CURSOR_COMPACTION_HOOK_OPTION,
+  CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_HISTORY_REWRITE_OPTION,
   CURSOR_HOST_AGENT_OPTION,
@@ -466,12 +467,17 @@ const postCompactionRebaseBySession = new Set<string>()
 const forkCompactionBySession = new Map<string, string>()
 
 function markForkCompaction(sessionKey: string, conversationId: string): void {
-  forkCompactionBySession.delete(sessionKey)
-  forkCompactionBySession.set(sessionKey, conversationId)
-  while (forkCompactionBySession.size > MAX_TURN_STATE_SESSIONS) {
-    const oldest = forkCompactionBySession.keys().next().value as string | undefined
+  rememberBounded(forkCompactionBySession, sessionKey, conversationId)
+}
+
+/** Set `key` as the newest entry and drop the oldest past MAX_TURN_STATE_SESSIONS. */
+function rememberBounded<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > MAX_TURN_STATE_SESSIONS) {
+    const oldest = map.keys().next().value as string | undefined
     if (oldest === undefined) break
-    forkCompactionBySession.delete(oldest)
+    map.delete(oldest)
   }
 }
 type PromptIdentity = { hostAgent?: string; systemPromptHash?: string }
@@ -854,13 +860,7 @@ export function connectFrameError(payload: string): CursorProviderError {
 }
 
 function rememberToolCatalog(sessionKey: string, tools: OpencodeToolDef[]): void {
-  toolCatalogBySession.delete(sessionKey)
-  toolCatalogBySession.set(sessionKey, structuredClone(tools))
-  while (toolCatalogBySession.size > MAX_TURN_STATE_SESSIONS) {
-    const oldest = toolCatalogBySession.keys().next().value as string | undefined
-    if (!oldest) break
-    toolCatalogBySession.delete(oldest)
-  }
+  rememberBounded(toolCatalogBySession, sessionKey, structuredClone(tools))
 }
 
 /** Restore the epoch catalog for the next nonempty host turn. */
@@ -1189,6 +1189,18 @@ export function createCursorLanguageModel(
   }
 }
 
+/**
+ * The region-specific Run stream origin, resolved once per process (memoized
+ * in agent-url.ts). Explicit agent host overrides skip GetServerConfig but
+ * still go through the Cursor agent-host allowlist.
+ */
+async function resolveRunAgentBaseUrl(token: string, options: CreateCursorOptions): Promise<string> {
+  return resolveExplicitAgentBaseURL(options) ?? await resolveAgentUrl(token, {
+    apiBaseURL: resolveApiBaseURL(options),
+    telemetryEnabled: resolveTelemetryEnabled(options),
+  })
+}
+
 /** Bearer token for a new Run from whichever single credential source `options` carries. */
 function resolveRunBearerToken(options: CreateCursorOptions, forceRefresh = false): Promise<string> {
   return resolveBearerToken({
@@ -1232,10 +1244,7 @@ async function resolveCompactionTarget(
   callOptions: LanguageModelV3CallOptions,
 ): Promise<CompactionTarget> {
   const token = await resolveRunBearerToken(options)
-  const agentBaseUrl = resolveExplicitAgentBaseURL(options) ?? await resolveAgentUrl(token, {
-    apiBaseURL: resolveApiBaseURL(options),
-    telemetryEnabled: resolveTelemetryEnabled(options),
-  })
+  const agentBaseUrl = await resolveRunAgentBaseUrl(token, options)
   const providerOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
   const picked = extractCursorVariantParameters(providerOptions)
   const cursorModelId = resolveCursorWireModelId(providerOptions, modelId)
@@ -1287,18 +1296,43 @@ async function runSummarizeAction(input: {
   })
   trace(`summarize: conversationId=${conversationId} persist=${input.persist} model=${target.cursorModelId} ` +
     `checkpointBytes=${input.checkpoint.length}`)
-  const stream = await openRunWithRequest(target.token, {
-    baseURL: target.agentBaseUrl,
-    headers: input.options.headers,
-  }, request, "summarize", { signal: input.signal, stoppedWithSessionId: sessionKey, requestedAt: input.requestedAt })
-  const result = await pumpSummarizeRun(stream, {
-    conversationId,
-    blobs: { conversationId, preload: input.preload },
-    requestContext,
-    heartbeatMs: resolveContinuationPolicy(input.options.continuation).heartbeatMs,
-    signal: input.signal,
-    onCheckpoint: input.persist ? (bytes) => setCheckpoint(conversationId, bytes) : undefined,
-  }, { endStreamError: connectFrameError })
+  // The whole Run follows a host Stop, not only its upload: OpenCode 2's
+  // compaction hook has no abort signal, and this Run is not in sessionManager,
+  // whose Stop handling covers turn Runs. A Stop before or during the summary
+  // cancels it, and nothing it returned is kept.
+  const stop = new AbortController()
+  const stopNow = () => { if (!stop.signal.aborted) stop.abort() }
+  const previousStop = sessionKey ? hostInterrupts.get(sessionKey) : undefined
+  if (input.signal?.aborted || (previousStop && previousStop.reason !== "shutdown" && input.requestedAt < previousStop.at)) {
+    stopNow()
+  }
+  input.signal?.addEventListener("abort", stopNow, { once: true })
+  const unsubscribe = onHostInterrupt((stoppedSessionId, reason, at) => {
+    if (reason !== "shutdown" && stoppedSessionId && stoppedSessionId === sessionKey && input.requestedAt < at) stopNow()
+  })
+  let latestCheckpoint: Uint8Array | undefined
+  let result: Awaited<ReturnType<typeof pumpSummarizeRun>>
+  try {
+    if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+    const stream = await openRunWithRequest(target.token, {
+      baseURL: target.agentBaseUrl,
+      headers: input.options.headers,
+    }, request, "summarize", { signal: stop.signal, stoppedWithSessionId: sessionKey, requestedAt: input.requestedAt })
+    result = await pumpSummarizeRun(stream, {
+      conversationId,
+      blobs: { conversationId, preload: input.preload },
+      requestContext,
+      heartbeatMs: resolveContinuationPolicy(input.options.continuation).heartbeatMs,
+      signal: stop.signal,
+      onCheckpoint: (bytes) => { latestCheckpoint = bytes },
+    }, { endStreamError: connectFrameError })
+    if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+  } finally {
+    unsubscribe()
+    input.signal?.removeEventListener("abort", stopNow)
+  }
+  // Only a summary that completed replaces the conversation's checkpoint.
+  if (input.persist && latestCheckpoint) setCheckpoint(conversationId, latestCheckpoint)
   trace(`summarize: done conversationId=${conversationId} source=${result.source} chars=${result.summary.length}`)
   if (sessionKey && input.recordStepFor) {
     beginEmittedStep(sessionKey, input.recordStepFor)
@@ -1365,12 +1399,8 @@ async function summarizeAfterForkCompaction(input: {
 
 /** A stream controller that drops every part: the history-import turn's reply is not shown. */
 function discardingController(): ReadableStreamDefaultController<V3Part> {
-  return {
-    desiredSize: 1,
-    enqueue() {},
-    close() {},
-    error() {},
-  } as unknown as ReadableStreamDefaultController<V3Part>
+  const ignore = () => {}
+  return { desiredSize: 1, enqueue: ignore, close: ignore, error: ignore } as unknown as ReadableStreamDefaultController<V3Part>
 }
 
 /**
@@ -1433,7 +1463,13 @@ export async function summarizeForHostCompaction(input: {
     // restart or a lost Run): the checkpoint predates results the host has.
     const step = getTurnProvenance(sessionKey)
     const owesResults = !held && step?.conversationId === liveId && step.toolCallIds.length > 0
-    if (checkpoint?.length && !rewrite && !foreign && !owesResults) {
+    // OpenCode 1.x sends a serialized transcript with no assistant messages, so
+    // its plugin reports whether the latest answer was Cursor's. Another model's
+    // answer, or not knowing, means the checkpoint may miss turns: import.
+    const latestAnswer = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
+      ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
+    const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
+    if (checkpoint?.length && !rewrite && !foreign && !owesResults && !hostSaysForeign) {
       const summary = await runSummarizeAction({
         target, options, sessionKey, conversationId: liveId, checkpoint, persist: true, signal, requestedAt,
         ...(input.recordStep ? { recordStepFor: liveId } : {}),
@@ -1442,7 +1478,7 @@ export async function summarizeForHostCompaction(input: {
     }
     trace(`summarize: importing host history first sessionKey=${sessionKey} ` +
       `reason=${rewrite ? "host-history-rewrite" : foreign ? `foreign-history:${foreign}`
-        : owesResults ? "unanswered-tool-calls" : "no-checkpoint"}`)
+        : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}` : "no-checkpoint"}`)
   }
 
   const history = input.history.filter((message) => message.role !== "system")
@@ -2836,15 +2872,7 @@ async function startSession(
   }
   const availableModels = await loadAvailableModels(cacheDir)
 
-  // Resolve the region-specific Run stream origin once per process (memoized
-  // in agent-url.ts). Explicit agent host overrides skip GetServerConfig but
-  // still go through the Cursor agent-host allowlist.
-  const agentBaseUrl =
-    resolveExplicitAgentBaseURL(options) ??
-    (await resolveAgentUrl(token, {
-      apiBaseURL: resolveApiBaseURL(options),
-      telemetryEnabled: resolveTelemetryEnabled(options),
-    }))
+  const agentBaseUrl = await resolveRunAgentBaseUrl(token, options)
 
   // OpenCode merges model, agent, and selected-variant options before placing
   // them under providerOptions.cursor. Read only the plugin's dedicated nested

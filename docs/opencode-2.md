@@ -64,6 +64,7 @@ same and the next turn continues on the summarized checkpoint.
   `compaction.background: false` to skip them.
 - A failed summary fails the compaction (`compaction.failed`) without a 413 or
   an overflow message, so OpenCode neither shrinks nor retries it.
+- A Stop cancels a summary in progress; the conversation keeps its checkpoint.
 
 ## Compaction with another provider
 

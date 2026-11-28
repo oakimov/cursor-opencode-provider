@@ -135,8 +135,11 @@ not a cancel. When that turn ends, the conversation is summarized in place
 before the next turn. When Cursor does not hold the session's history (another
 model answered, no checkpoint, a restart with unanswered tool calls), the
 provider imports OpenCode's transcript as earlier turns first, without the
-template's instructions, then summarizes it. A failed summary fails the
-compaction; nothing is reseeded.
+template's instructions, then summarizes it. The plugin reads the session's
+messages to see whether another model gave the latest answer; if it cannot
+read them, the provider imports too. A Stop cancels a summary in progress and
+the conversation keeps its checkpoint. A failed summary fails the compaction;
+nothing is reseeded.
 
 ## Planning and session edit rules
 
