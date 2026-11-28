@@ -5,6 +5,9 @@ import {
   clearContextEpoch,
   endContextEpoch,
   getContextEpoch,
+  isProvisionalContextEpoch,
+  markProvisionalContextEpoch,
+  MAX_CONTEXT_EPOCHS,
   resetContextEpochsForTests,
 } from "../src/context/epoch.js"
 import { transferFrozenRequestContext, resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
@@ -237,5 +240,55 @@ describe("context epoch (V2-style)", () => {
     clearContextEpoch("c")
     clearContextEpoch("c")
     expect(getContextEpoch("c")).toBeUndefined()
+  })
+})
+
+describe("provisional context epoch (history import)", () => {
+  beforeEach(() => resetContextEpochsForTests())
+  const admit = (extra: Partial<Parameters<typeof admitContextEpoch>[0]>) => admitContextEpoch({
+    conversationId: "conv-import", hasCheckpoint: false, workspaceRoot: "/workspace/demo", ...extra,
+  })
+
+  it("lets the first ordinary Run replace an import's baseline once, without updates", () => {
+    admit({ hostSystem: "You summarize.", hostAgent: "compaction", provisional: true })
+    expect(isProvisionalContextEpoch("conv-import")).toBe(true)
+    // A retried import keeps the mark.
+    admit({ hostSystem: "You summarize.", hostAgent: "compaction", provisional: true, hasCheckpoint: true })
+    expect(isProvisionalContextEpoch("conv-import")).toBe(true)
+
+    const replaced = admit({ hostSystem: "You are build.", hostAgent: "build", hasCheckpoint: true,
+      oneShotReminders: ["<system_reminder>\nPlan mode active.\n</system_reminder>"] })
+    expect(replaced.action).toBe("initialize")
+    expect(replaced.seedSystemPrompt).toBeUndefined()
+    expect(replaced.epoch.baselineSystemPrompt).toBe("You are build.")
+    expect(replaced.midConversationMessage).toBe("<system_reminder>\nPlan mode active.\n</system_reminder>")
+    expect(isProvisionalContextEpoch("conv-import")).toBe(false)
+
+    // Frozen again: a later change is an update.
+    const later = admit({ hostSystem: "You are build. Lint too.", hostAgent: "build", hasCheckpoint: true })
+    expect(later.action).toBe("updated")
+    expect(later.epoch.baselineSystemPrompt).toBe("You are build.")
+  })
+
+  it("seeds the replacement on a Run without a checkpoint", () => {
+    admit({ hostSystem: "You summarize.", provisional: true })
+    expect(admit({ hostSystem: "You are build." }).seedSystemPrompt).toBe("You are build.")
+  })
+
+  it("restores the mark before the epoch exists, or onto a live one, and bounds the restored set", () => {
+    markProvisionalContextEpoch("")
+    markProvisionalContextEpoch("conv-import")
+    expect(isProvisionalContextEpoch("conv-import")).toBe(true)
+    expect(admit({ hostSystem: "You are build.", hasCheckpoint: true }).action).toBe("initialize")
+    expect(isProvisionalContextEpoch("conv-import")).toBe(false)
+
+    markProvisionalContextEpoch("conv-import")
+    expect(getContextEpoch("conv-import")?.provisional).toBe(true)
+
+    for (let index = 0; index <= MAX_CONTEXT_EPOCHS; index++) markProvisionalContextEpoch(`conv-${index}`)
+    expect(isProvisionalContextEpoch("conv-0")).toBe(false)
+    expect(isProvisionalContextEpoch(`conv-${MAX_CONTEXT_EPOCHS}`)).toBe(true)
+    clearContextEpoch(`conv-${MAX_CONTEXT_EPOCHS}`)
+    expect(isProvisionalContextEpoch(`conv-${MAX_CONTEXT_EPOCHS}`)).toBe(false)
   })
 })

@@ -64,6 +64,9 @@ same and the next turn continues on the summarized checkpoint.
 - **History Cursor does not hold** (another model answered, no checkpoint, a
   history rewrite, a restart with unanswered tool calls): the hook's messages
   are imported into a fresh conversation as earlier turns, then summarized.
+  The import carries the compaction agent's system prompt, so the next turn
+  replaces that conversation's system rule with the session agent's once,
+  instead of resending the agent's prompt as a context update.
 - **Background summaries** (`compaction.background`, on by default) are
   declined without a Run: Cursor summarizes in the background itself. OpenCode
   stops asking after two declines until the next compaction; set

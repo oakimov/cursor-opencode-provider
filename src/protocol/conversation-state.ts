@@ -11,6 +11,7 @@ import {
   getFrozenRequestContext,
   setFrozenRequestContext,
 } from "../context/frozen.js"
+import { isProvisionalContextEpoch, markProvisionalContextEpoch } from "../context/epoch.js"
 import {
   boundConversationId,
   isActiveConversationBinding,
@@ -286,6 +287,7 @@ export async function hydrateConversationState(
   restoreConversationBlobs(persisted.conversationId, persisted.blobs)
   if (replacing) clearFrozenRequestContext(persisted.conversationId)
   setFrozenRequestContext(persisted.conversationId, persisted.requestContext)
+  if (persisted.provisionalBaseline) markProvisionalContextEpoch(persisted.conversationId)
   const provenance = persisted.turnProvenance ? parseTurnProvenance(persisted.turnProvenance) : undefined
   if (provenance?.conversationId === persisted.conversationId) restoreTurnProvenance(sessionKey, provenance)
   restoreHeldHistoryImages(sessionKey, persisted.conversationId, {
@@ -397,6 +399,7 @@ async function saveConversationState(cacheDir: string, input: ConversationStateS
     planOperations: serializePlanOperations(input.sessionKey),
     ...(heldImages ? { sentImageHashes: heldImages.hashes, sentImagesCheckpoint: heldImages.checkpoint } : {}),
     ...(sessionEditsDenySent(input.conversationId) ? { sessionEditsDenySent: true } : {}),
+    ...(isProvisionalContextEpoch(input.conversationId) ? { provisionalBaseline: true } : {}),
     ...(provenance?.conversationId === input.conversationId
       ? { turnProvenance: serializeTurnProvenance(provenance) }
       : {}),

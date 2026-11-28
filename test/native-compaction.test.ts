@@ -27,6 +27,7 @@ import {
 } from "../src/language-model.js"
 import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
+import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { resetConversationPersistenceForTests, setConversationPersistenceHookForTests } from "../src/protocol/conversation-persistence.js"
 import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
@@ -454,6 +455,66 @@ describe("native compaction edge cases", () => {
     expect(APICallError.isInstance(failure)).toBe(true)
     expect((failure as APICallError).message).toContain("Nothing to compact yet")
     expect(runs).toHaveLength(0)
+  })
+})
+
+describe("native compaction import baseline", () => {
+  const system = (text: string): LanguageModelV3Prompt[number] => ({ role: "system", content: text })
+  const ruleOf = (run: Run) => JSON.stringify(run.request.action.user_message_action.request_context.rules ?? [])
+  const COMPACTION_AGENT = "COMPACTION AGENT PROMPT: summarize the conversation."
+  const BUILD_AGENT = "BUILD AGENT PROMPT: you are the coding agent."
+
+  /** Another model answered, then OpenCode 2 compacts on Cursor: the hook's prompt carries the compaction agent's system. */
+  async function importThenSummarize() {
+    script = (run, message) => answer(run, message, "IMPORTED SUMMARY")
+    const hookPrompt = [system(COMPACTION_AGENT), user("Build it"), assistant("OTHER MODEL WORK")]
+    expect(textOf(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("IMPORTED SUMMARY")
+    const imported = runs[0]!
+    expect(imported.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(ruleOf(imported)).toContain(COMPACTION_AGENT)
+    return imported.request.conversation_id as string
+  }
+  const nextTurn = (text = "Next") => read({
+    prompt: [system(BUILD_AGENT), user("<conversation-checkpoint>\n<summary>\nIMPORTED SUMMARY\n</summary>\n</conversation-checkpoint>"), user(text)],
+    tools,
+  })
+
+  it("replaces an import's baseline with the agent's on the first ordinary Run, sending no update", async () => {
+    const conversationId = await importThenSummarize()
+    await nextTurn()
+    const next = runs[2]!
+    expect(next.request.conversation_id).toBe(conversationId)
+    expect(ruleOf(next)).toContain(BUILD_AGENT)
+    expect(ruleOf(next)).not.toContain(COMPACTION_AGENT)
+    const text = next.request.action.user_message_action.user_message.text as string
+    expect(text).toContain("Next")
+    expect(text).not.toContain("Host system instructions were updated")
+    expect(text).not.toContain("Host primary agent is now")
+    expect(text).not.toContain(BUILD_AGENT)
+
+    // The replacement is one-time: a later change rides an update as before.
+    await read({ prompt: [system(BUILD_AGENT + " Also run the linter."), user("More")], tools })
+    expect(ruleOf(runs[3]!)).toContain(BUILD_AGENT)
+    expect(ruleOf(runs[3]!)).not.toContain("Also run the linter.")
+    expect(runs[3]!.request.action.user_message_action.user_message.text).toContain("Host system instructions were updated")
+  })
+
+  it("replaces it after a restart too", async () => {
+    await importThenSummarize()
+    await settleRunSavesForTests()
+    // A host restart: in-memory state is gone; the snapshot on disk holds the provisional mark.
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    await nextTurn()
+    const next = runs[2]!
+    expect(Array.from(next.request.conversation_state ?? [])).toEqual(Array.from(checkpoint(92)))
+    expect(ruleOf(next)).toContain(BUILD_AGENT)
+    expect(ruleOf(next)).not.toContain(COMPACTION_AGENT)
+    expect(next.request.action.user_message_action.user_message.text).not.toContain("Host system instructions")
   })
 })
 

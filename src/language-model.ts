@@ -2862,6 +2862,9 @@ async function startSession(
       workspaceRoot,
       oneShotReminders,
       recoveredBaseline: systemInstructionsRuleText(getFrozenRequestContext(conversationId) ?? {}),
+      // A compaction's history import carries the compaction call's prompt (OpenCode 2:
+      // the compaction agent's; a 1.x transcript: none), not the session agent's.
+      provisional: isCompaction,
     })
     systemPrompt = startedWithCheckpoint ? undefined : admitted.seedSystemPrompt
     userText = appendMidConversationMessage(userText, admitted.midConversationMessage)

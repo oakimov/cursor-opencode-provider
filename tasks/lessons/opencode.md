@@ -570,6 +570,12 @@ These are failure lessons shared by both hosts, not a replacement for
   descriptors/order; new names append. Permission is independently current.
   A reminted conversation (history import, rebase) transfers workspace context
   (`test/context-epoch.test.ts`, `test/prompt-history.test.ts`).
+- **Freeze a baseline only from the conversation's own sources.** A compaction's
+  import Run froze the compaction agent's prompt (1.x: none), and the next turn
+  resent the agent's ~44k-char prompt as an update in Cursor's `conversation`
+  category, where a later summary could drop it. That baseline is provisional
+  and the first ordinary Run replaces it; Cursor follows a replaced rule on a
+  resumed checkpoint (`test/native-compaction.test.ts`, import baseline).
 - **Never put history inside the request.** When a seed overflows the window,
   Cursor's harness summarizes the live user message, request included, and the
   model answers something else (#203: OpenCode's "did not match the required
