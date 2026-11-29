@@ -28,6 +28,11 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Observe races while active.** Completed-file checks missed transient growth;
   a shell trace disproved a lost-TERM diagnosis. Stress the producer and inspect
   its actual wait/state transitions (`test/terminal-runner.test.ts`).
+- **A provider completion trace can precede durable host state.** The compaction
+  eval could stop OpenCode before it stored the summary, or read the previous
+  summary after a failed second compaction. Pin the host session, require a new
+  compaction row, and check the summary's identifiers apart from later replies
+  (`test/compaction-eval-score.test.ts`).
 
 ## Boundaries and tool contracts
 

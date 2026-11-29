@@ -212,6 +212,17 @@ describe("summarize_action Run edges", () => {
     expect(read(execReply).get(1)?.[0]).toBe(6)
   })
 
+  it("leaves a transport failure during a Stop for the summarize caller to cancel", async () => {
+    const abort = new AbortController()
+    abort.abort()
+    const broken = new Error("summary stream failed")
+    const stream = {
+      write() { return true }, end() {}, destroy() {}, isClosed: () => false, onTerminal: () => () => {},
+      frames: () => ({ async *[Symbol.asyncIterator]() { throw broken } }),
+    } as unknown as BidiStream
+    await expect(pumpSummarizeRun(stream, input({ signal: abort.signal }), deps)).rejects.toBe(broken)
+  })
+
   it("closes a cancelled Run that Cursor keeps open past the grace", async () => {
     const abort = new AbortController()
     const writes: Uint8Array[] = []

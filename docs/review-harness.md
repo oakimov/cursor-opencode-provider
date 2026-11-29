@@ -28,7 +28,8 @@ It does **not** decide that a diff is correct; a human (or Cloud Agent following
    only an exact local `approve` lets `post` talk to GitHub. Artifacts live in
    gitignored `.review-artifacts/` (or `REVIEW_ARTIFACT_DIR`).
 4. **Optionally live-tests the plugin** — after a separate trust decision,
-   `--live` runs OpenCode against this checkout with `CURSOR_API_KEY`.
+   `--live` runs the reply smoke test and `--live-compaction` checks native
+   compaction on both majors with `CURSOR_API_KEY`.
 
 Trusted local edits use `scripts/test-harness.py` (full suite / Docker backend).
 That path is not the untrusted-PR boundary.
@@ -44,6 +45,7 @@ That path is not the untrusted-PR boundary.
 | `scripts/review-model-cache-contract.mjs` | Node localhost Run capture across equal-timestamp cache generations and recovery after corrupt metadata |
 | `scripts/review-retention-contracts.mjs` | expiry, quarantine recovery, provenance, writer temps and inherited test settings against archived source |
 | `scripts/review-supervisor-contracts.mjs` | idle wait cleanup, record finalization and payload shutdown after supervisor or group-leader death on Linux |
+| `scripts/review-compaction-contracts.mjs` | summarize wire shape, history cap, persistence and host hook registration |
 | `scripts/complete-resolutions.py` | finish approved thread resolves after a confirmed review |
 | `scripts/cloud-agent-install.sh` | Cloud Agent bootstrap |
 | `eval/review/` | offline detection fixtures and scorer |
@@ -68,7 +70,7 @@ fails that test and is cleared before the next one. Subprocess regressions in
 `test/test-isolation.test.ts` exercise inherited settings and that recovery.
 
 After build and typecheck, isolated PR checks run the harness's catalog,
-model-cache, retention and supervisor probes and the subject unit suite independently. A contract failure
+model-cache, retention, supervisor and compaction probes and the subject unit suite independently. A contract failure
 stays visible while the other checks run; an unavailable boundary stops them.
 Each contract also runs on the merge base. A failure with the same scenario
 and diagnostic on a completed base run is reported as pre-existing.
@@ -115,8 +117,10 @@ must reply exactly `pong`.
   `LIVE_TEST=skipped` and exits 0 — it does not call Cursor.
 - Uses `scripts/configure-opencode.sh` as the only config writer (default
   `.opencode-local/`; `OPENCODE_REVIEW_HOME` relocates the private roots).
-- Refuses to prompt until `opencode plugin list` shows the plugin import once,
-  then requires `setup` once. Default model is `cursor/composer-2.5`
+- Proves the worktree plugin from the run itself. The run must log
+  `CURSOR_REVIEW_PLUGIN=<path> version=` once and
+  `CURSOR_REVIEW_PLUGIN_INIT count=1 path=<path>` once. A missing, wrong, or
+  duplicate plugin fails that major. Default model is `cursor/default`
   (`OPENCODE_LIVE_MODEL` overrides it).
 - Needs a deadline command: GNU `timeout` / `gtimeout`, or `LIVE_TEST_TIMEOUT`
   naming an executable that accepts `SECONDS COMMAND...`.
@@ -146,6 +150,21 @@ checkout's** `scripts/live-test.sh` (read-only harness mount + private config
 under the boundary temp). Passing unit tests never sets the trust variables. A
 failed check never receives the key. The PR's own `scripts/live-test.sh` is not
 executed.
+
+Use `--live-compaction` with the same trust variables to exercise changes to
+compaction. The harness checks the PR diff before forwarding the key. The
+boundary mounts this checkout's `src` and `node_modules` beside `scripts`
+so the context helper loads this checkout's catalog; it does not import the
+archived subject's TypeScript. The
+local equivalent, `scripts/live-compaction.sh`, plants facts, forces two
+summaries and checks that the original conversation answers the recall prompt.
+`scripts/compaction-eval.sh` additionally scores the stored summary and the
+follow-up answers. Its import scenario preserves the host transcript and
+starts Cursor with an empty checkpoint cache. Use `EVAL_COMPACTION_SCENARIOS`
+to select a space-separated subset of `s1 s2 s3 s4`. The grader has its own
+configuration, denies all tools, and reads the summary as data. Set
+`OPENCODE_REVIEW_HOME` for the live check or `OPENCODE_EVAL_HOME` for the eval
+to retain private logs and results in a fresh subdirectory.
 
 #### Incorporating a live test into a review
 

@@ -12,6 +12,7 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { CursorLocalCancellationError } from "../src/errors.js"
 import { createCursor } from "../src/index.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
@@ -38,6 +39,9 @@ import {
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
 } from "../src/shared.js"
 import { getCheckpoint } from "../src/protocol/checkpoint.js"
+import { decodeConversationTokenDetails } from "../src/protocol/token-details.js"
+import { emptyLanguageModelV3Usage } from "../src/usage.js"
+import { setSummarizeReadIdleMsForTests } from "../src/language-model.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { seedText } from "./seed-text.js"
 
@@ -48,7 +52,9 @@ type Run = {
   request: Record<string, any>
   received: Array<Record<string, any>>
   send: (message: Record<string, unknown>) => void
+  raw: (bytes: Buffer) => void
   end: () => void
+  fail: (error: Error) => void
 }
 let server: http2.Http2Server
 let client: http2.ClientHttp2Session
@@ -85,7 +91,9 @@ beforeAll(async () => {
             request: message.run_request,
             received: [],
             send: (value) => { if (!stream.closed) stream.write(frame(encodeMessage("AgentServerMessage", value))) },
+            raw: (bytes) => { if (!stream.closed) stream.write(bytes) },
             end: () => { if (!stream.closed) stream.end() },
+            fail: (error) => { if (!stream.closed) stream.destroy(error) },
           }
           runs.push(run)
         } else {
@@ -119,10 +127,23 @@ afterAll(async () => {
 
 let previousCache: string | undefined
 let root = ""
-beforeEach(() => {
+
+async function ensureClient(): Promise<void> {
+  if (!client || client.closed || client.destroyed) {
+    const address = server.address() as net.AddressInfo
+    client = http2.connect(`http://127.0.0.1:${address.port}`)
+    await new Promise<void>((resolve, reject) => {
+      client.once("connect", () => resolve())
+      client.once("error", reject)
+    })
+  }
+  cacheHttp2SessionForTests(ORIGIN, client)
+}
+
+beforeEach(async () => {
   previousCache = getHostCacheDirOverride()
   root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-native-compaction-"))
-  cacheHttp2SessionForTests(ORIGIN, client)
+  await ensureClient()
 })
 
 afterEach(async () => {
@@ -363,6 +384,164 @@ describe("native compaction", () => {
   })
 })
 
+describe("native compaction occupancy and a second summary", () => {
+  const occupancyCheckpoint = () => encodeMessage("ConversationStateStructure", {
+    token_details: { used_tokens: 6299, max_tokens: 200_000 },
+  })
+
+  it("keeps the summary checkpoint's occupancy, and the compaction finish stays unbilled", async () => {
+    script = (run, message) => {
+      if (!message.run_request) return
+      if (message.run_request.action?.summarize_action) {
+        run.send({ interaction_update: { summary: { summary: "CURSOR SUMMARY" } } })
+        run.send({ conversation_checkpoint_update: occupancyCheckpoint() })
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+        return
+      }
+      if (runs.length === 1) {
+        answer(run, message)
+        return
+      }
+      // The next turn sends no new occupancy. Its finish reports the summary checkpoint.
+      run.send({ interaction_update: { text_delta: { text: "Cursor answer" } } })
+      run.send({ interaction_update: { turn_ended: {} } })
+      run.end()
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const parts = await compaction([user("Summarize.")])
+    const finish = parts.find((part) => part.type === "finish")
+    expect(finish?.type === "finish" && finish.usage).toEqual(emptyLanguageModelV3Usage())
+    expect(finish?.type === "finish" && finish.providerMetadata?.copilot).toEqual({ totalNanoAiu: 0 })
+    expect(finish?.type === "finish" && finish.providerMetadata?.cursor?.occupancyOnly).toBe(true)
+    expect(decodeConversationTokenDetails(getCheckpoint(runs[0]!.request.conversation_id))?.usedTokens).toBe(6299)
+
+    const next = await read({
+      prompt: [user("Hello"), assistant("Cursor answer"), user("Summarize."), assistant("CURSOR SUMMARY"), user("Next")],
+      tools,
+    })
+    const nextFinish = next.find((part) => part.type === "finish")
+    const context = nextFinish?.type === "finish" ? nextFinish.providerMetadata?.cursor?.context as { usedTokens?: number } | undefined : undefined
+    expect(context?.usedTokens).toBe(6299)
+  })
+
+  it("summarizes a second time on the same conversation and leaves only that summary out", async () => {
+    const summaries = ["FIRST SUMMARY", "SECOND SUMMARY"]
+    script = (run, message) => {
+      if (!message.run_request) return
+      if (message.run_request.action?.summarize_action) {
+        const text = summaries.shift() ?? "UNEXPECTED SUMMARY"
+        run.send({ interaction_update: { summary: { summary: text } } })
+        run.send({ conversation_checkpoint_update: checkpoint(90 + runs.length) })
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+      .toBe("FIRST SUMMARY")
+    await read({
+      prompt: [
+        user("<conversation-checkpoint>\n<summary>\nFIRST SUMMARY\n</summary>\n</conversation-checkpoint>"),
+        user("Keep parseHeader"),
+      ],
+      tools,
+    })
+    expect(textOf(await compaction([
+      user("Hello"),
+      assistant("Cursor answer"),
+      user("<conversation-checkpoint>\n<summary>\nFIRST SUMMARY\n</summary>\n</conversation-checkpoint>"),
+      user("Keep parseHeader"),
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("SECOND SUMMARY")
+
+    const summarized = runs.filter((run) => run.request.action?.summarize_action)
+    expect(summarized).toHaveLength(2)
+    expect(summarized.every((run) => JSON.stringify(run.request.action.summarize_action) === "{}")).toBe(true)
+    expect(summarized.every((run) => run.request.conversation_id === liveId)).toBe(true)
+    expect(summarized.every((run) => run.request.action.user_message_action === undefined)).toBe(true)
+
+    await read({
+      prompt: [
+        user("FIRST SUMMARY stays as an earlier note"),
+        user("<conversation-checkpoint>\n<summary>\nSECOND SUMMARY\n</summary>\n</conversation-checkpoint>"),
+        user("Ship the parser"),
+      ],
+      tools,
+    })
+    expect(runs).toHaveLength(5)
+    const text = runs.at(-1)!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain("Ship the parser")
+    expect(text).toContain("FIRST SUMMARY stays")
+    expect(text).not.toContain("SECOND SUMMARY")
+  })
+
+  it("fails a Connect end-stream, a silent summarize stream, and a failed hook without retrying or moving the checkpoint", async () => {
+    const endFrame = (payload: string) => {
+      const body = Buffer.from(payload)
+      const header = Buffer.alloc(5)
+      header[0] = 0x02
+      header.writeUInt32BE(body.length, 1)
+      return Buffer.concat([header, body])
+    }
+    const fail = async (runScript: (run: Run, message: Record<string, any>) => void, extra: Record<string, unknown> = {}) => {
+      await ensureClient()
+      script = runScript
+      await read({ prompt: [user("Hello")], tools })
+      const before = Array.from(getCheckpoint(runs[0]!.request.conversation_id) ?? [])
+      const opened = runs.length
+      const failure = await compaction([user("Summarize.")], extra).then(() => undefined, (error: unknown) => error)
+      expect(APICallError.isInstance(failure)).toBe(true)
+      const error = failure as APICallError
+      expect(error.statusCode).toBeLessThan(500)
+      expect(error.statusCode).not.toBe(413)
+      expect(error.isRetryable).toBe(false)
+      expect(error.responseHeaders?.["x-should-retry"]).toBe("false")
+      expect(Array.from(getCheckpoint(runs[0]!.request.conversation_id) ?? [])).toEqual(before)
+      return opened
+    }
+
+    const opened = await fail((run, message) => {
+      if (message.run_request?.action?.summarize_action) {
+        run.send({ conversation_checkpoint_update: occupancyCheckpoint() })
+        run.raw(endFrame(JSON.stringify({ error: { code: "resource_exhausted" } })))
+        return
+      }
+      answer(run, message)
+    })
+    expect(runs.length).toBe(opened + 1)
+
+    sessionManager.dispose()
+    await settleRunSavesForTests()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetToolRequestsListedSeenForTests()
+    runs = []
+    setSummarizeReadIdleMsForTests(400)
+    const silentOpened = await fail((run, message) => {
+      if (message.run_request?.action?.summarize_action) return
+      answer(run, message)
+    })
+    expect(runs.length).toBe(silentOpened + 1)
+    setSummarizeReadIdleMsForTests(undefined)
+
+    sessionManager.dispose()
+    await settleRunSavesForTests()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetToolRequestsListedSeenForTests()
+    runs = []
+    const hookOpened = await fail((run, message) => answer(run, message), { [CURSOR_COMPACTION_HOOK_OPTION]: "failed" })
+    expect(runs.length).toBe(hookOpened)
+  })
+})
+
 describe("native compaction guards", () => {
   it("imports the 1.x transcript when another model gave the latest answer after Cursor's checkpoint", async () => {
     script = (run, message) => answer(run, message, "IMPORTED SUMMARY")
@@ -408,6 +587,36 @@ describe("native compaction guards", () => {
     const failure = await pending
     expect(failure).toBeInstanceOf(Error)
     expect(runs[1]!.received.some((message) => message.conversation_action?.cancel_action)).toBe(true)
+    expect(Array.from(getCheckpoint(conversationId) ?? [])).toEqual(Array.from(checkpoint(1)))
+  })
+
+  it("a Stop that races a broken summary stream stays a cancellation and keeps the checkpoint", async () => {
+    let started: () => void = () => {}
+    const summaryReading = new Promise<void>((resolve) => { started = resolve })
+    script = (run, message) => {
+      if (message.run_request?.action.summarize_action) {
+        run.send({ exec_server_message: { id: 9, request_context_args: {} } })
+        return
+      }
+      if (message.exec_client_message?.request_context_result) {
+        started()
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const conversationId = runs[0]!.request.conversation_id
+    const pending = compaction([user("Summarize.")]).then(() => undefined, (error: unknown) => error)
+    await summaryReading
+    await notifyHostInterrupt(SESSION, "user")
+    runs[1]!.fail(new Error("summary stream failed"))
+    const failure = await pending
+    expect(failure).toBeInstanceOf(CursorLocalCancellationError)
+    expect((failure as Error).message).toBe("Cursor Run setup cancelled")
+    const raced = (failure as Error & { cause?: unknown }).cause
+    expect(raced).toBeInstanceOf(CursorLocalCancellationError)
+    expect((raced as Error).message).toBe("Cursor summary cancelled")
+    expect((raced as Error & { cause?: unknown }).cause).toBeInstanceOf(Error)
     expect(Array.from(getCheckpoint(conversationId) ?? [])).toEqual(Array.from(checkpoint(1)))
   })
 })

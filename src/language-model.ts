@@ -1294,6 +1294,17 @@ async function resolveCompactionTarget(
 }
 
 /**
+ * Inbound silence limit for a summarize Run. Production leaves this unset so
+ * the Run uses the transport's read-idle default. Tests set a short limit for
+ * a stream that never sends a frame.
+ */
+let summarizeReadIdleMsForTests: number | undefined
+
+export function setSummarizeReadIdleMsForTests(ms: number | undefined): void {
+  summarizeReadIdleMsForTests = ms
+}
+
+/**
  * One `summarize_action` Run on a conversation the provider holds. A completed
  * summary's checkpoint becomes the conversation's own, and the snapshot is saved.
  */
@@ -1347,7 +1358,12 @@ async function runSummarizeAction(input: {
     const stream = await openRunWithRequest(target.token, {
       baseURL: target.agentBaseUrl,
       headers: input.options.headers,
-    }, request, "summarize", { signal: stop.signal, stoppedWithSessionId: sessionKey, requestedAt: input.requestedAt })
+    }, request, "summarize", {
+      signal: stop.signal,
+      stoppedWithSessionId: sessionKey,
+      requestedAt: input.requestedAt,
+      ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
+    })
     result = await pumpSummarizeRun(stream, {
       conversationId,
       blobs: { conversationId },
@@ -1358,6 +1374,21 @@ async function runSummarizeAction(input: {
       onCheckpoint: (bytes) => { latestCheckpoint = bytes },
     }, { endStreamError: connectFrameError })
     if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+  } catch (error) {
+    // A failed summary ends the compaction. Replay-safe offline failures still
+    // wait in doStream; every other failure, including a Connect end-stream and
+    // a stream that never sends a frame, is final. OpenCode must not retry it
+    // or treat it as a context overflow.
+    // A Stop can race a transport failure. The pump reports that failure as it
+    // happened; this is the layer that keeps it a cancellation.
+    if (stop.signal.aborted || error instanceof CursorLocalCancellationError) {
+      throw error instanceof CursorLocalCancellationError
+        ? error
+        : new CursorLocalCancellationError("Cursor summary cancelled", error)
+    }
+    if (error instanceof CursorSummarizeError || isOfflineFailure(error)) throw error
+    const message = error instanceof Error ? error.message : "Cursor summary failed"
+    throw new CursorSummarizeError(message, { cause: error })
   } finally {
     unsubscribe()
     input.signal?.removeEventListener("abort", stopNow)
@@ -2518,7 +2549,7 @@ async function openRunWithRequest(
   options: { baseURL: string; headers?: Record<string, string> },
   request: Uint8Array,
   operation: string,
-  owner: { signal?: AbortSignal; stoppedWithSessionId?: string; requestedAt: number },
+  owner: { signal?: AbortSignal; stoppedWithSessionId?: string; requestedAt: number; readIdleMs?: number },
 ): Promise<BidiStream> {
   let stream: BidiStream | undefined
   let cancelled = false
@@ -2539,7 +2570,7 @@ async function openRunWithRequest(
     if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
     await compressRunRequestAhead(request)
     if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
-    stream = await bidiRunStream(token, options)
+    stream = await bidiRunStream(token, { ...options, readIdleMs: owner.readIdleMs })
     if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
     try {
       await writeWithBackpressure(stream, request, operation)
@@ -2548,7 +2579,7 @@ async function openRunWithRequest(
       if (cancelled || !stream.compressionRejected?.()) throw error
       trace(`Run compression: ${operation} refused while uploading; sending it once more uncompressed`)
       stream.destroy()
-      stream = await bidiRunStream(token, options)
+      stream = await bidiRunStream(token, { ...options, readIdleMs: owner.readIdleMs })
       if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
       await writeWithBackpressure(stream, request, operation)
     }
@@ -9403,6 +9434,7 @@ export function resolveTurnConversationReset(input: {
 }
 
 export function resetTurnStateForTests(): void {
+  summarizeReadIdleMsForTests = undefined
   resetRetryBudgetsForTests()
   resetToolRequestsListedSeenForTests()
   toolCatalogBySession.clear()

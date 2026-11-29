@@ -223,11 +223,6 @@ export async function pumpSummarizeRun(
     const text = summary.trim() ? summary : fromCheckpoint
     if (!text) throw new CursorSummarizeError("Cursor's summary Run returned no summary")
     return { summary: text, source: summary.trim() ? "update" : "checkpoint", checkpoint, turnEnded }
-  } catch (error) {
-    if (cancelled || input.signal?.aborted) {
-      throw error instanceof CursorLocalCancellationError ? error : new CursorLocalCancellationError("Cursor summary cancelled", error)
-    }
-    throw error
   } finally {
     clearInterval(heartbeat)
     clearTimeout(cancelDeadline)

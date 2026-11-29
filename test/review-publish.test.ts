@@ -3084,8 +3084,9 @@ print(json.dumps({"body":body,"comments":comments}))
     } finally { fs.rmSync(f.directory, { recursive: true, force: true }) }
   })
 
-  it("refuses a changed body, changed author, missing target or wrong state without creating another post", () => {
-    for (const change of ["body", "author", "missing", "state", "unstamped"]) {
+  it.each(["body", "author", "missing", "state", "unstamped"])(
+    "refuses an invalid update target (%s) without creating another post",
+    (change) => {
       const f = fixture()
       try {
         const review = { ...f.original }
@@ -3098,11 +3099,12 @@ print(json.dumps({"body":body,"comments":comments}))
         expect(postsOf(f.state)).toBe(0)
         expect(puts(f.state)).toBe(0)
       } finally { fs.rmSync(f.directory, { recursive: true, force: true }) }
-    }
-  })
+    },
+  )
 
-  it("pins the update target in the approved bytes and rechecks the remote body immediately before sending", () => {
-    for (const mode of ["target", "head", "denial", "concurrent"]) {
+  it.each(["target", "head", "denial", "concurrent"])(
+    "pins the approved update target and refuses changes before sending (%s)",
+    (mode) => {
       const f = fixture()
       try {
         if (mode === "target") {
@@ -3118,8 +3120,8 @@ print(json.dumps({"body":body,"comments":comments}))
         expect(postsOf(f.state)).toBe(0)
         expect(puts(f.state)).toBe(0)
       } finally { fs.rmSync(f.directory, { recursive: true, force: true }) }
-    }
-  })
+    },
+  )
 
   it("recovers a delivered update whose response was lost without sending it again", () => {
     const f = fixture()

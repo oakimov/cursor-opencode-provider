@@ -280,6 +280,33 @@ class Lifecycles(unittest.TestCase):
     def test_repeated_signals_do_not_interrupt_cleanup(self):
         self.scenario("repeated", signal.SIGTERM, signal.SIGINT)
 
+    def test_compaction_deadline_settles_the_group_after_exit_or_term(self):
+        for mode, stop, status in (("success", None, 0), ("failure", None, 7), ("hang", signal.SIGTERM, 143)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="compaction-command-") as temporary:
+                state = Path(temporary)
+                command = [
+                    sys.executable, "-B", str(ROOT / "scripts/lib/compaction-command.py"), "15",
+                    sys.executable, "-B", str(ROOT / "test/fixtures/harness-process.py"), "leader", str(state), mode,
+                ]
+                child = subprocess.Popen(command, cwd=state, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                try:
+                    self.wait_for(lambda: (state / "leader.ready").exists())
+                    if stop:
+                        child.send_signal(stop)
+                    _, stderr = child.communicate(timeout=10)
+                    self.assertEqual(child.returncode, status, stderr)
+                    self.assertFalse(self.alive(int((state / "descendant.pid").read_text())))
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                        child.communicate(timeout=10)
+                    pid_file = state / "descendant.pid"
+                    if pid_file.exists():
+                        pid = int(pid_file.read_text())
+                        if self.alive(pid):
+                            os.kill(pid, signal.SIGKILL)
+                            self.wait_for(lambda: not self.alive(pid))
+
 
 if __name__ == "__main__":
     unittest.main()

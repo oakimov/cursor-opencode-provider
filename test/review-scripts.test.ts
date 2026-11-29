@@ -174,6 +174,7 @@ describe("configure opencode", () => {
       expect(config.agents.explore.model.providerID).toBe("cursor")
       expect(config.mcp).toBeUndefined()
       expect(config.provider).toBeUndefined()
+      expect(config.compaction).toBeUndefined()
       const env = fs.readFileSync(path.join(directory, ".opencode-local/env"), "utf8")
       expect(env).toContain("dir with space")
       expect(env).toContain("'")
@@ -190,6 +191,7 @@ describe("configure opencode", () => {
       expect(classicConfig.plugin[0]).toContain("cursor-review.mjs")
       expect(classicConfig.provider.cursor.npm).toContain("index.js")
       expect(classicConfig.permission.bash["*"]).toBe("deny")
+      expect(classicConfig.compaction).toBeUndefined()
       const classic = fs.readFileSync(path.join(directory, ".opencode-local-1/cursor-review.mjs"), "utf8")
       expect(classic).toContain("dist/plugin.js")
       expect(classic).toContain("export async function CursorPlugin")
@@ -199,6 +201,73 @@ describe("configure opencode", () => {
       expect(classicEnv).not.toContain("CURSOR_OPENCODE2_DEV_ENTRY=")
     } finally {
       fs.rmSync(parent, { recursive: true, force: true })
+    }
+  })
+
+  it("writes compaction settings only when the review env asks for them", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "configure-compaction-"))
+    fs.mkdirSync(path.join(directory, "dist"))
+    fs.writeFileSync(path.join(directory, "dist/index.js"), "export {}\n")
+    fs.writeFileSync(path.join(directory, "dist/plugin.js"), "export async function CursorPlugin() { return {} }\n")
+    fs.writeFileSync(path.join(directory, "dist/plugin-opencode2.js"), "export default {}\n")
+    fs.mkdirSync(path.join(directory, "scripts"))
+    fs.copyFileSync(path.join(root, "scripts/configure-opencode.sh"), path.join(directory, "scripts/configure-opencode.sh"))
+    try {
+      const result = run("bash", [path.join(directory, "scripts/configure-opencode.sh")], {
+        env: {
+          ...process.env,
+          OPENCODE_COMPACTION_BUFFER: "12000",
+          OPENCODE_COMPACTION_BACKGROUND: "0",
+          OPENCODE_COMPACTION_RESERVED: "8000",
+          OPENCODE_COMPACTION_AUTO: "1",
+          OPENCODE_COMPACTION_INPUT: "200000",
+          OPENCODE_COMPACTION_MODEL: "composer-2.5",
+        },
+      })
+      expect(result.status, result.stderr).toBe(0)
+      const config = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local/opencode.json"), "utf8"))
+      expect(config.compaction).toEqual({ buffer: 12000, background: false })
+      const classic = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local-1/opencode.json"), "utf8"))
+      expect(classic.compaction).toEqual({ reserved: 8000, auto: true })
+      expect(classic.provider.cursor.models["composer-2.5"].limit).toEqual({
+        context: 200000,
+        input: 200000,
+        output: 32000,
+      })
+      expect(config.permission.read["*"]).toBe("allow")
+      expect(config.permission.grep).toBeUndefined()
+      expect(config.tools).toBeUndefined()
+      expect(config.agents.build).toBeUndefined()
+      expect(classic.agent).toBeUndefined()
+      expect(classic.tools).toBeUndefined()
+      const prompted = run("bash", [path.join(directory, "scripts/configure-opencode.sh")], {
+        env: { ...process.env, OPENCODE_COMPACTION_AGENT_PROMPT: "Do not call tools." },
+      })
+      expect(prompted.status, prompted.stderr).toBe(0)
+      const promptedConfig = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local/opencode.json"), "utf8"))
+      expect(promptedConfig.agents.build).toEqual({ prompt: "Do not call tools." })
+      expect(promptedConfig.agents.explore.mode).toBe("subagent")
+      expect(promptedConfig.tools).toBeUndefined()
+      expect(promptedConfig.permission.read["*"]).toBe("allow")
+      const promptedClassic = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local-1/opencode.json"), "utf8"))
+      expect(promptedClassic.agent.build).toEqual({ mode: "primary", prompt: "Do not call tools." })
+      const denied = run("bash", [path.join(directory, "scripts/configure-opencode.sh")], {
+        env: { ...process.env, OPENCODE_COMPACTION_DENY_TOOLS: "1" },
+      })
+      expect(denied.status, denied.stderr).toBe(0)
+      const deniedConfig = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local/opencode.json"), "utf8"))
+      expect(deniedConfig.tools).toBeUndefined()
+      expect(deniedConfig.permission.read).toEqual({ "*": "deny" })
+      expect(deniedConfig.permission.grep).toEqual({ "*": "deny" })
+      expect(deniedConfig.permission.execute).toEqual({ "*": "deny" })
+      expect(deniedConfig.permission.webfetch).toBe("deny")
+      expect(deniedConfig.permission.websearch).toBe("deny")
+      const deniedClassic = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local-1/opencode.json"), "utf8"))
+      expect(deniedClassic.permission.webfetch).toBe("deny")
+      expect(deniedClassic.permission.websearch).toBe("deny")
+      expect(deniedClassic.agent).toBeUndefined()
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
     }
   })
 
@@ -667,10 +736,8 @@ if [ "$1" = "--version" ]; then
 fi
 mkdir -p "$TMPDIR/runtime-created"
 printf native-library > "$TMPDIR/runtime-created/library.bin"
-if [ "$1" = plugin ]; then
-  exec ${JSON.stringify(python)} ${JSON.stringify(path.join(bin, "read-marker.py"))}
-fi
 if [ "$1" = run ]; then
+  ${JSON.stringify(python)} ${JSON.stringify(path.join(bin, "read-marker.py"))}
   printf '%s\\n' "CURSOR_REVIEW_PLUGIN_INIT count=1 path=$CURSOR_REVIEW_PLUGIN_PATH" >&2
   printf '%s\\n' '{"type":"text","part":{"type":"text","text":"pong"}}'
   exit 0
@@ -747,8 +814,9 @@ exit 1
       expect(passed.stdout.match(/PLUGIN_INIT_COUNT=1/g)).toEqual(["PLUGIN_INIT_COUNT=1", "PLUGIN_INIT_COUNT=1"])
       expect(fs.existsSync(path.join(tree, ".opencode-local"))).toBe(false)
       const deadlines = fs.readFileSync(timeoutLog, "utf8")
-      expect(deadlines).toContain("60 ")
+      expect(deadlines).toContain("30 ")
       expect(deadlines).toContain("180 ")
+      expect(deadlines).not.toContain("plugin")
 
       fs.writeFileSync(
         path.join(bin, "opencode"),
@@ -784,7 +852,7 @@ exit 0
       expect(failed.stdout).toContain("LIVE_TEST=failed")
       expect(failed.stdout).toContain("did not load")
       expect(fs.readdirSync(tempRoot)).toEqual(["preexisting"])
-      expect(fs.existsSync(path.join(tree, "ran-model"))).toBe(false)
+      expect(fs.existsSync(path.join(tree, "ran-model"))).toBe(true)
     } finally {
       if (aliasParent) fs.rmSync(aliasParent, { recursive: true, force: true })
       fs.rmSync(tree, { recursive: true, force: true })
@@ -1719,7 +1787,7 @@ describe("live test deadlines and cleanup", () => {
     const pause = () => new Promise((resolve) => setTimeout(resolve, 50))
     try {
       while (!fs.existsSync(pidFile)) {
-        if (Date.now() - started > 8000) throw new Error("plugin list did not start")
+        if (Date.now() - started > 8000) throw new Error("OpenCode did not start")
         await pause()
       }
       child.kill(signal)
@@ -1769,7 +1837,7 @@ describe("live test deadlines and cleanup", () => {
       const discovery = run("bash", ["scripts/live-test.sh"], { env })
       expect(discovery.status, `${discovery.stdout}\n${discovery.stderr}`).toBe(1)
       expect(discovery.stdout).toContain("LIVE_TEST=failed")
-      expect(discovery.stdout).toContain("plugin_list_exit=23")
+      expect(discovery.stdout).toContain("opencode_exit=23")
       expect(discovery.stdout).toContain("deliberate-failure")
       expect(fs.readdirSync(path.join(reviewHome, "tmp")).filter((name) => name.startsWith("tmp."))).toEqual([])
 
@@ -1796,7 +1864,7 @@ exit 23
       const expired = run("bash", ["scripts/live-test.sh"], { env })
       expect(expired.status, `${expired.stdout}\n${expired.stderr}`).toBe(1)
       expect(expired.stdout).toContain("LIVE_TEST=failed")
-      expect(expired.stdout).toContain("plugin_list_exit=124")
+      expect(expired.stdout).toContain("opencode_exit=124")
       expect(expired.stdout).toContain("deadline-fired")
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })

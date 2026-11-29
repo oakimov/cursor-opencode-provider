@@ -441,13 +441,17 @@ Run a live OpenCode test when the diff changes plugin behavior: the provider, pr
 
 Skip it when the diff is docs, rules, or a refactor the unit tests already cover. Say why you skipped it.
 
-Passing the checks is not permission to pass `CURSOR_API_KEY`. Set `CURSOR_REVIEW_TRUST=1` and `CURSOR_REVIEW_TRUST_SHA` to the commit you decided to trust, then pass `--live`. The fetched head must be that commit, and the archive is that commit id. A new check failure does not receive the key. A contract failure classified `pre-existing` does not close that gate. The revision's shell is not run. The harness writes a private OpenCode 2 config that loads `dist/plugin-opencode2.js` from the copy, through one `plugins/cursor` directory. Before the prompt, `opencode plugin list` must log `CURSOR_REVIEW_PLUGIN=` once. The run must log `CURSOR_REVIEW_PLUGIN_INIT count=1` once. Keep the copy path, the plugin path, the version, and the init count in the private log. On a cloud agent, `opencode` is the current OpenCode release from the environment install.
+Passing the checks is not permission to pass `CURSOR_API_KEY`. Set `CURSOR_REVIEW_TRUST=1` and `CURSOR_REVIEW_TRUST_SHA` to the commit you decided to trust, then pass `--live`. The fetched head must be that commit, and the archive is that commit id. A new check failure does not receive the key. A contract failure classified `pre-existing` does not close that gate. The revision's shell is not run. The harness writes a private OpenCode 2 config that loads `dist/plugin-opencode2.js` from the copy, through one `plugins/cursor` directory. The run must log `CURSOR_REVIEW_PLUGIN=<worktree plugin> version=` once and `CURSOR_REVIEW_PLUGIN_INIT count=1 path=<that plugin>` once. A second init, or a path that is not the worktree plugin, fails the run. Keep the copy path, the plugin path, the version, and the init count in the private log. On a cloud agent, `opencode` is the current OpenCode release from the environment install.
 
 ```bash
 CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<commit> scripts/isolated-check.sh <pr-number-or-url> --live
 ```
 
-On your own checkout, `bun run live-test` does the same against the current build. It prints `LIVE_TEST=skipped` and exits 0 when `CURSOR_API_KEY` is unset. The live model is `cursor/composer-2.5` unless `OPENCODE_LIVE_MODEL` is set. The assistant reply must be exactly `pong`.
+On your own checkout, `bun run live-test` does the same against the current build. It prints `LIVE_TEST=skipped` and exits 0 when `CURSOR_API_KEY` is unset. The live model is `cursor/default` unless `OPENCODE_LIVE_MODEL` is set. The assistant reply must be exactly `pong`.
+
+For a diff that touches compaction, pass `--live-compaction` with the same
+trust variables. Record it separately from the credential-free compaction
+contract. See `docs/review-harness.md` for local runs and result retention.
 
 `CURSOR_API_KEY` is a Cursor user API key from https://cursor.com/settings. It is the only secret the live test reads.
 

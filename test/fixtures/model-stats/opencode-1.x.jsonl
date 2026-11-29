@@ -1,0 +1,3 @@
+{"type":"step_start","timestamp":0,"sessionID":"ses_fixture_1","part":{"id":"prt_fixture_1_1","messageID":"msg_fixture_1","sessionID":"ses_fixture_1","type":"step-start"}}
+{"type":"text","timestamp":259,"sessionID":"ses_fixture_1","part":{"id":"prt_fixture_1_2","messageID":"msg_fixture_1","sessionID":"ses_fixture_1","type":"text","text":"ACK","time":{"start":90,"end":250}}}
+{"type":"step_finish","timestamp":259,"sessionID":"ses_fixture_1","part":{"id":"prt_fixture_1_3","reason":"stop","messageID":"msg_fixture_1","sessionID":"ses_fixture_1","type":"step-finish","tokens":{"total":7640,"input":7623,"output":3,"reasoning":14,"cache":{"write":0,"read":0}},"cost":0}}

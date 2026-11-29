@@ -140,6 +140,37 @@ for path in (root, config_dir, config1, xdg_cache, xdg_data, xdg_state, xdg1_cac
             continue
         seen.append(text)
         external[f"{text}/*"] = "allow"
+def optional_int(name):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+def flag(name):
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true"):
+        return True
+    if raw in ("0", "false"):
+        return False
+    return None
+
+compaction = {}
+buffer = optional_int("OPENCODE_COMPACTION_BUFFER")
+background = flag("OPENCODE_COMPACTION_BACKGROUND")
+if buffer is not None:
+    compaction["buffer"] = buffer
+if background is not None:
+    compaction["background"] = background
+classic_compaction = {}
+reserved = optional_int("OPENCODE_COMPACTION_RESERVED")
+auto = flag("OPENCODE_COMPACTION_AUTO")
+if reserved is not None:
+    classic_compaction["reserved"] = reserved
+if auto is not None:
+    classic_compaction["auto"] = auto
 permission = {
     "bash": {"*": "deny"},
     "read": path_rules,
@@ -155,6 +186,24 @@ config = {
     },
     "plugins": [str(plug_dir)],
 }
+if compaction:
+    config["compaction"] = compaction
+# The eval sets this so the post-compact "continue the task" turn answers
+# instead of calling tools. Tool definitions stay in the request.
+agent_prompt = os.environ.get("OPENCODE_COMPACTION_AGENT_PROMPT", "").strip()
+if agent_prompt:
+    config["agents"]["build"] = {"prompt": agent_prompt}
+# Denying execution does not remove the tools from the request, so the
+# conversation stays sticky. The eval turns this on for the overflow turn
+# only, after the planted turns have built a prompt large enough to compact.
+deny_tools = os.environ.get("OPENCODE_COMPACTION_DENY_TOOLS", "").strip().lower() in ("1", "true")
+if deny_tools:
+    permission["read"] = {"*": "deny"}
+    permission["edit"] = {"*": "deny"}
+    for tool in ("grep", "glob", "list", "execute", "write", "task", "skill"):
+        permission[tool] = {"*": "deny"}
+    permission["webfetch"] = "deny"
+    permission["websearch"] = "deny"
 (config_dir / "opencode.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 classic_config = {
     "$schema": "https://opencode.ai/config.json",
@@ -169,6 +218,25 @@ classic_config = {
         },
     },
 }
+if classic_compaction:
+    classic_config["compaction"] = classic_compaction
+if agent_prompt:
+    classic_config["agent"] = {"build": {"mode": "primary", "prompt": agent_prompt}}
+input_limit = optional_int("OPENCODE_COMPACTION_INPUT")
+model_id = os.environ.get("OPENCODE_COMPACTION_MODEL", "").strip()
+if input_limit is not None and model_id:
+    # 1.x subtracts compaction.reserved from limit.input. A model that only
+    # advertises limit.context ignores reserved, so the overflow window sets both.
+    models = classic_config["provider"]["cursor"]["models"]
+    entry = models.get(model_id) if isinstance(models.get(model_id), dict) else {}
+    limit = entry.get("limit") if isinstance(entry.get("limit"), dict) else {}
+    # 1.x rejects a limit that has context and input but no output.
+    # 32000 is the provider's base-tier output.
+    limit["context"] = input_limit
+    limit["input"] = input_limit
+    limit["output"] = 32000
+    entry["limit"] = limit
+    models[model_id] = entry
 (config1 / "opencode.json").write_text(json.dumps(classic_config, indent=2) + "\n", encoding="utf-8")
 def write_env(path, config_directory, plugin_path, extra):
     lines = [

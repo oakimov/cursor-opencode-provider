@@ -115,6 +115,7 @@ const contractProcessAdapter = `
       *review-model-cache-contract.mjs*) label=MODEL_CACHE_CONTRACTS ;;
       *review-retention-contracts.mjs*) label=RETENTION_CONTRACTS ;;
       *review-supervisor-contracts.mjs*) label=SUPERVISOR_CONTRACTS ;;
+      *review-compaction-contracts.mjs*) label=COMPACTION_CONTRACTS ;;
       *) return "$code" ;;
     esac
     if [[ "\${PROBE_INCOMPLETE:-}" != "$CHECK_TREE/$label" ]]; then
