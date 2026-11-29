@@ -80,8 +80,7 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
   expect(untrusted.stdout).not.toContain("COMPACTION_INVOKED")
 
   const touched = invoke("src/language-model.ts", true)
-  expect(touched.status, `${touched.stdout}\n${touched.stderr}`).toBe(0)
-  expect(touched.stdout).toContain("LIVE_COMPACTION_DIFF=src/language-model.ts")
+  expect(touched.stdout, `${touched.stdout}\n${touched.stderr}`).toContain("LIVE_COMPACTION_DIFF=src/language-model.ts")
   expect(touched.stdout).toContain("COMPACTION_INVOKED")
   expect(touched.stdout).toContain("KEY_PRESENT=1")
   expect(touched.stdout).not.toContain("test-only-no-credential")

@@ -304,7 +304,9 @@ check_compaction_touching() {
     echo "LIVE_COMPACTION_DIFF=base-unavailable"
     return 2
   fi
-  local found=0
+  # A here-doc, not a process substitution: the review sandbox has no /dev/fd.
+  local found=0 diff_names path
+  diff_names="$(git -C "$ROOT" diff --name-only "$merge" "$head" || true)"
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
     case "$path" in
@@ -313,7 +315,9 @@ check_compaction_touching() {
         found=1
         ;;
     esac
-  done < <(git -C "$ROOT" diff --name-only "$merge" "$head")
+  done <<EOF
+$diff_names
+EOF
   if [[ "$found" -eq 0 ]]; then
     echo "LIVE_COMPACTION_DIFF=none"
     return 1
