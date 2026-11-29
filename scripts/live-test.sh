@@ -328,6 +328,7 @@ PY
   fi
   code=$?
   set -e
+  record_live_stats reply "reply-$major" "$stdout_file"
 
   if [[ "$major" == "1" ]]; then
     marker_count=$(grep -c -F "$marker" "$stdout_file" "$stderr_file" || true)
@@ -393,8 +394,39 @@ PY
   return 0
 }
 
+record_live_stats() {
+  local role="$1" call="$2" stdout="$3"
+  local lib="$SCRIPT_ROOT/scripts/lib/model-stats.sh"
+  if [[ ! -f "$lib" ]]; then
+    return 0
+  fi
+  # shellcheck source=scripts/lib/model-stats.sh
+  source "$lib"
+  model_stats_record \
+    --jsonl "$owned_tmp/model-stats.jsonl" \
+    --stdout "$stdout" \
+    --script live-test \
+    --scenario pong \
+    --run 1 \
+    --role "$role" \
+    --model "$model" \
+    --call "$call" \
+    --label "major=$major"
+}
+
+print_live_stats() {
+  local lib="$SCRIPT_ROOT/scripts/lib/model-stats.sh"
+  if [[ ! -f "$lib" ]]; then
+    return 0
+  fi
+  # shellcheck source=scripts/lib/model-stats.sh
+  source "$lib"
+  model_stats_report --jsonl "$owned_tmp/model-stats.jsonl"
+}
+
 run_major 2 opencode "$env_opencode2"
 run_major 1 opencode1 "$env_opencode1"
+print_live_stats
 if [[ "$major_failed" -ne 0 ]]; then
   exit 1
 fi

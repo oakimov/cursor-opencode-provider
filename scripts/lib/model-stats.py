@@ -1,31 +1,36 @@
 #!/usr/bin/env python3
-"""Record and total OpenCode token usage for an eval.
+"""Record per-call model statistics from OpenCode JSON output.
 
-Future evals reuse this script. It does not score answers and it does not
-start a model. One `record` reads a single `opencode run --format json`
-stdout and appends one JSON object to the run's JSONL. `report` prints
-EVAL_TOKENS lines for the runs, scenarios, majors, grader calls, and the
-whole eval.
+Harness scripts that run OpenCode pass caller labels (script, scenario, run,
+role, and any other key=value label) and the stdout of one `opencode run
+--format json`. This module does not start a model and does not score the
+reply. `record` appends one JSON object. `report` prints that JSONL, a
+subtotal for each label, and a final total.
 
-    python3 scripts/eval-tokens.py record \
-      --jsonl run/tokens.jsonl --stdout call.out \
-      --role plant --model cursor/default --call plant-0 \
-      --major 2 --scenario s1 --run 1
-    python3 scripts/eval-tokens.py report --root results/
+    python3 scripts/lib/model-stats.py record \
+      --jsonl calls.jsonl --stdout call.out \
+      --script live-test --scenario pong --run 1 --role reply \
+      --model cursor/default --call reply --label major=2
+    python3 scripts/lib/model-stats.py report --jsonl calls.jsonl
 
-The model flag above is only an example of `record`. The compaction eval's
-live model defaults to cursor/default.
-
-A call with no numeric usage is stored as usage "missing". A category
+OpenCode 1.x and 2.x put usage on a step_finish event. Categories are input
+(also read), output (also write), reasoning, cache_read, cache_write, total
+when OpenCode sends it, and any other numeric field. A call with no numeric
+usage is stored as usage "missing" and is left out of every sum. A category
 OpenCode omits is not stored as zero. Zero means OpenCode reported zero.
-`total`, when OpenCode sends it, is its own category. It is not added into
-input, output, reasoning, or cache.
+`total` is its own category. It is not added into the other fields.
+
+A compaction call stopped after the summary is written can pass
+--session-db. When stdout has no step_finish usage, the last compaction row
+is read. An assistant row is never substituted. A compaction row with no
+token object stays missing.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -53,7 +58,8 @@ ALIASES = {
     "cache_write": "cache_write",
     "cachewrite": "cache_write",
 }
-SCOPES = ("run", "scenario", "major", "grader", "total")
+PRIMARY = ("script", "scenario", "run", "role")
+RESERVED = set(PRIMARY) | {"model", "call"}
 
 
 def as_number(value):
@@ -145,7 +151,25 @@ def iter_events(path: Path):
             yield event
 
 
-def parse_call(stdout: Path, role, model, call, major, scenario, run):
+def parse_labels(items):
+    labels = {}
+    for item in items:
+        if "=" not in item:
+            raise SystemExit(f"MODEL_STATS label must be key=value: {item}")
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if not key or key in RESERVED:
+            raise SystemExit(f"MODEL_STATS label key is reserved or empty: {key}")
+        labels[key] = value
+    return labels
+
+
+def missing_names(categories):
+    missing = [name for name in STANDARD if name not in categories]
+    return missing
+
+
+def parse_stdout(stdout: Path):
     starts = 0
     finishes = []
     reported = []
@@ -182,20 +206,89 @@ def parse_call(stdout: Path, role, model, call, major, scenario, run):
         usage = "present"
     else:
         usage = "missing"
-    record = {
-        "call": call,
+    return {
         "categories": categories,
-        "major": major,
         "missing_categories": missing,
-        "model": model,
         "reported_models": list(dict.fromkeys(reported)),
-        "role": role,
-        "run": int(run) if str(run).isdigit() else run,
-        "scenario": scenario,
+        "source": "stdout",
         "steps": len(token_steps),
         "steps_missing": steps_missing,
         "usage": usage,
     }
+
+
+def compaction_tokens(db: Path, host_major: str):
+    """Last compaction row only. Assistant usage is a different call."""
+    if host_major != "2" or not db.is_file():
+        return None, "no-compaction-row"
+    try:
+        connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None, "no-compaction-row"
+    try:
+        try:
+            rows = connection.execute(
+                "select data from session_message where type='compaction' order by seq"
+            ).fetchall()
+        except sqlite3.Error:
+            return None, "no-compaction-row"
+    finally:
+        connection.close()
+    if not rows:
+        return None, "no-compaction-row"
+    raw = rows[-1][0]
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else {}
+    except json.JSONDecodeError:
+        return None, "no-tokens"
+    tokens = data.get("tokens") if isinstance(data, dict) else None
+    if not isinstance(tokens, dict):
+        usage = data.get("usage") if isinstance(data, dict) else None
+        tokens = usage if isinstance(usage, dict) else None
+    if not isinstance(tokens, dict):
+        return None, "no-tokens"
+    categories = flatten(tokens)
+    if not categories:
+        return None, "no-tokens"
+    return categories, "used"
+
+
+def apply_session(parsed, db_text, host_major):
+    if not db_text or parsed["usage"] != "missing":
+        return parsed
+    categories, note = compaction_tokens(Path(db_text), host_major)
+    parsed["session_usage"] = note
+    if not categories:
+        return parsed
+    parsed["categories"] = categories
+    parsed["missing_categories"] = missing_names(categories)
+    parsed["source"] = "session"
+    parsed["steps"] = 1
+    parsed["steps_missing"] = 0
+    parsed["usage"] = "partial" if parsed["missing_categories"] else "present"
+    return parsed
+
+
+def build_record(stdout, script, scenario, run, role, model, call, labels, session_db, host_major):
+    parsed = apply_session(parse_stdout(Path(stdout)), session_db, host_major)
+    record = {
+        "call": call,
+        "categories": parsed["categories"],
+        "labels": labels,
+        "missing_categories": parsed["missing_categories"],
+        "model": model,
+        "reported_models": parsed["reported_models"],
+        "role": role,
+        "run": str(run),
+        "scenario": scenario,
+        "script": script,
+        "source": parsed["source"],
+        "steps": parsed["steps"],
+        "steps_missing": parsed["steps_missing"],
+        "usage": parsed["usage"],
+    }
+    if "session_usage" in parsed:
+        record["session_usage"] = parsed["session_usage"]
     return record
 
 
@@ -239,7 +332,7 @@ def summarize(records):
 
 def render(scope, fields, records):
     summary = summarize(records)
-    parts = ["EVAL_TOKENS", f"scope={scope}"]
+    parts = ["MODEL_STATS", f"scope={scope}"]
     parts.extend(f"{key}={value}" for key, value in fields)
     parts.append(f"calls={summary['calls']}")
     parts.append(f"missing_calls={summary['missing_calls']}")
@@ -263,43 +356,50 @@ def group(records, key_fn):
     return grouped
 
 
-def report_lines(records, scopes, empty_run=None):
-    lines = []
-    if not records:
-        if "run" in scopes and empty_run:
-            lines.append(render("run", empty_run, []))
-        if "grader" in scopes:
-            lines.append(render("grader", [("major", "all")], []))
-        if "total" in scopes:
-            lines.append(render("total", [], []))
-        return lines
-    if "run" in scopes:
-        grouped = group(records, lambda record: (str(record.get("major") or "-"), str(record.get("scenario") or "-"), int(record.get("run") or 0)))
-        for major, scenario, run in sorted(grouped):
-            lines.append(render("run", [("major", major), ("scenario", scenario), ("run", run)], grouped[(major, scenario, run)]))
-    if "scenario" in scopes:
-        grouped = group(records, lambda record: (str(record.get("major") or "-"), str(record.get("scenario") or "-")))
-        for major, scenario in sorted(grouped):
-            lines.append(render("scenario", [("major", major), ("scenario", scenario)], grouped[(major, scenario)]))
-    if "major" in scopes:
-        grouped = group(records, lambda record: str(record.get("major") or "-"))
-        for major in sorted(grouped):
-            lines.append(render("major", [("major", major)], grouped[major]))
-    if "grader" in scopes:
-        majors = sorted({str(record.get("major") or "-") for record in records})
-        graders = [record for record in records if record.get("role") == "grader"]
-        by_major = group(graders, lambda record: str(record.get("major") or "-"))
-        for major in majors:
-            lines.append(render("grader", [("major", major)], by_major.get(major, [])))
-        lines.append(render("grader", [("major", "all")], graders))
-    if "total" in scopes:
-        lines.append(render("total", [], records))
+def extra_keys(records):
+    found = []
+    seen = set()
+    for record in records:
+        labels = record.get("labels") or {}
+        if not isinstance(labels, dict):
+            continue
+        for key in labels:
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(key)
+    return sorted(found)
+
+
+def report_lines(records):
+    lines = [record_line(record) for record in records]
+    for key in PRIMARY:
+        grouped = group(records, lambda record, key=key: str(record.get(key) or "-"))
+        for value in sorted(grouped):
+            lines.append(render(key, [(key, value)], grouped[value]))
+    for key in extra_keys(records):
+        grouped = {}
+        for record in records:
+            labels = record.get("labels") or {}
+            if not isinstance(labels, dict) or key not in labels:
+                continue
+            grouped.setdefault(str(labels[key]), []).append(record)
+        for value in sorted(grouped):
+            lines.append(render(key, [(key, value)], grouped[value]))
+    lines.append(render("total", [], records))
     return lines
+
+
+def record_line(record):
+    payload = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    return f"MODEL_STATS record={payload}"
 
 
 def load_records(paths):
     records = []
     for path in paths:
+        if not path.is_file():
+            continue
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -310,7 +410,7 @@ def load_records(paths):
 
 
 def jsonl_paths(root: Path):
-    return sorted(path for path in root.rglob("tokens.jsonl") if path.is_file())
+    return sorted(path for path in root.rglob("model-stats.jsonl") if path.is_file())
 
 
 def write_record(path: Path, record):
@@ -320,62 +420,49 @@ def write_record(path: Path, record):
 
 
 def parse_args(argv):
-    parser = argparse.ArgumentParser(description="Record and total OpenCode eval token usage.")
+    parser = argparse.ArgumentParser(description="Record OpenCode model-call statistics.")
     parser.add_argument("command", choices=("record", "report"))
     parser.add_argument("--jsonl")
     parser.add_argument("--stdout")
     parser.add_argument("--root")
+    parser.add_argument("--script", default="")
+    parser.add_argument("--scenario", default="")
+    parser.add_argument("--run", default="")
     parser.add_argument("--role", default="")
     parser.add_argument("--model", default="")
     parser.add_argument("--call", default="")
-    parser.add_argument("--major", default="")
-    parser.add_argument("--scenario", default="")
-    parser.add_argument("--run", default="")
-    parser.add_argument("--scopes", default=",".join(SCOPES))
+    parser.add_argument("--label", action="append", default=[])
+    parser.add_argument("--session-db", default="")
+    parser.add_argument("--host-major", default="")
     return parser.parse_args(argv)
-
-
-def scopes_of(text):
-    scopes = [part.strip() for part in text.split(",") if part.strip()]
-    unknown = [scope for scope in scopes if scope not in SCOPES]
-    if unknown:
-        raise SystemExit(f"unknown EVAL_TOKENS scope: {', '.join(unknown)}")
-    return scopes
 
 
 def main(argv):
     args = parse_args(argv)
     if args.command == "record":
-        if not args.jsonl or not args.stdout or not args.role or not args.call:
-            raise SystemExit("record needs --jsonl, --stdout, --role, and --call")
-        record = parse_call(
-            Path(args.stdout),
+        if not args.jsonl or not args.stdout or not args.script or not args.role or not args.call:
+            raise SystemExit("record needs --jsonl, --stdout, --script, --role, and --call")
+        record = build_record(
+            args.stdout,
+            args.script,
+            args.scenario,
+            args.run,
             args.role,
             args.model,
             args.call,
-            args.major,
-            args.scenario,
-            args.run,
+            parse_labels(args.label),
+            args.session_db,
+            args.host_major,
         )
         write_record(Path(args.jsonl), record)
         return 0
-    scopes = scopes_of(args.scopes)
     paths = []
     if args.root:
         paths.extend(jsonl_paths(Path(args.root)))
     if args.jsonl:
         paths.append(Path(args.jsonl))
     records = load_records(paths) if paths else []
-    empty_run = None
-    if args.major or args.scenario or args.run:
-        empty_run = []
-        if args.major:
-            empty_run.append(("major", args.major))
-        if args.scenario:
-            empty_run.append(("scenario", args.scenario))
-        if args.run:
-            empty_run.append(("run", args.run))
-    for line in report_lines(records, scopes, empty_run):
+    for line in report_lines(records):
         print(line)
     return 0
 

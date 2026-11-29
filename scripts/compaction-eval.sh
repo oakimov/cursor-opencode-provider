@@ -20,7 +20,6 @@ SEED="$ROOT/eval/compaction/parser-session.json"
 GRADER_DOC="$ROOT/eval/compaction/grader.md"
 SCORER="$ROOT/scripts/compaction-eval-score.py"
 MODELS="$ROOT/scripts/compaction-eval-models.py"
-TOKENS="$ROOT/scripts/eval-tokens.py"
 RUNS="${EVAL_COMPACTION_RUNS:-3}"
 MODEL="${OPENCODE_LIVE_MODEL:-cursor/default}"
 
@@ -196,7 +195,10 @@ PY
     # summarizes again on a new conversation.
     run_until_summarize() {
       local model_id="$1" prompt="$2" stdout="$3" stderr="$4" mark="$5"
-      local -a args
+      local -a args launch=("$bin")
+      if command -v stdbuf >/dev/null 2>&1; then
+        launch=(stdbuf -oL -eL "$bin")
+      fi
       if [[ "$major" == "2" ]]; then
         args=(run --standalone --print-logs --auto --format json --log-level info --model "$model_id")
       else
@@ -204,7 +206,7 @@ PY
       fi
       args+=(--continue "$prompt")
       set +e
-      (cd "$work_dir" && run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr") &
+      (cd "$work_dir" && run_deadline 300 "${launch[@]}" "${args[@]}" >"$stdout" 2>"$stderr") &
       local pid=$!
       local seen=0 i
       for i in $(seq 1 300); do
@@ -218,7 +220,11 @@ PY
         sleep 0.5
       done
       if [[ "$seen" -eq 1 ]]; then
-        sleep 0.5
+        # step_finish is the usage line. Stop as soon as it arrives so the
+        # continue turn cannot compact again. The bound is only the wait.
+        local before
+        before="$(model_stats_finish_count "$stdout")"
+        model_stats_wait_finish "$stdout" "$before" 8 "$pid" || true
         stop_tree "$pid"
       fi
       wait "$pid" || true
@@ -283,7 +289,7 @@ PY
       local stdout="$major_dir/compact.out" stderr="$major_dir/compact.err" mark
       mark="$(debug_offset "$debug_file")"
       run_until_summarize "$MODEL" "Summarize the parser session and keep every identifier. Do not use tools." "$stdout" "$stderr" "$mark"
-      record_call compact "$MODEL" "$call_name" "$stdout"
+      record_call compact "$MODEL" "$call_name" "$stdout" "$db"
       # summary_path is Cursor's compaction summary only. A missing read fails the run.
       if ! host_compaction_summary "$db" "$major" >"$summary_path"; then
         echo "EVAL_COMPACTION major=$major summary=missing" >&2
@@ -311,16 +317,32 @@ PY
     }
 
     record_call() {
-      local role="$1" model_id="$2" call="$3" stdout="$4"
-      PYTHONDONTWRITEBYTECODE=1 python3 "$TOKENS" record \
+      local role="$1" model_id="$2" call="$3" stdout="$4" session_db="${5:-}"
+      if [[ -n "$session_db" ]]; then
+        model_stats_record \
+          --jsonl "$TOKEN_JSONL" \
+          --stdout "$stdout" \
+          --script compaction-eval \
+          --scenario "$TOKEN_SCENARIO" \
+          --run "$TOKEN_RUN" \
+          --role "$role" \
+          --model "$model_id" \
+          --call "$call" \
+          --label "major=$TOKEN_MAJOR" \
+          --session-db "$session_db" \
+          --host-major "$TOKEN_MAJOR"
+        return
+      fi
+      model_stats_record \
         --jsonl "$TOKEN_JSONL" \
         --stdout "$stdout" \
+        --script compaction-eval \
+        --scenario "$TOKEN_SCENARIO" \
+        --run "$TOKEN_RUN" \
         --role "$role" \
         --model "$model_id" \
         --call "$call" \
-        --major "$TOKEN_MAJOR" \
-        --scenario "$TOKEN_SCENARIO" \
-        --run "$TOKEN_RUN"
+        --label "major=$TOKEN_MAJOR"
     }
 
     ask() {
@@ -402,15 +424,13 @@ Reply with the JSON object only."
     }
 
     token_report() {
-      PYTHONDONTWRITEBYTECODE=1 python3 "$TOKENS" report \
-        --jsonl "$TOKEN_JSONL" --scopes run \
-        --major "$TOKEN_MAJOR" --scenario "$TOKEN_SCENARIO" --run "$TOKEN_RUN"
+      model_stats_report --jsonl "$TOKEN_JSONL"
     }
 
     one_run() {
       local scenario="$1" run_dir="$2" plant_model="$3" run_index="$4"
       mkdir -p "$run_dir"
-      TOKEN_JSONL="$run_dir/tokens.jsonl"
+      TOKEN_JSONL="$run_dir/model-stats.jsonl"
       TOKEN_MAJOR="$major"
       TOKEN_SCENARIO="$scenario"
       TOKEN_RUN="$run_index"
@@ -498,7 +518,7 @@ PY
     python3 "$SCORER" score s4 "$major" "$scenario_dir" || failed=1
   done
   if [[ -d "$out" ]]; then
-    PYTHONDONTWRITEBYTECODE=1 python3 "$TOKENS" report --root "$out" --scopes scenario,major,grader,total || failed=1
+    model_stats_report --root "$out" || failed=1
   fi
   if [[ "$failed" -ne 0 ]]; then
     echo "EVAL_COMPACTION=failed"

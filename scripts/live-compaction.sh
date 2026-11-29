@@ -7,6 +7,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/lib/model-stats.sh
+source "$ROOT/scripts/lib/model-stats.sh"
 # shellcheck source=scripts/live-reply.py
 export CURSOR_PROVIDER_DEBUG="${CURSOR_PROVIDER_DEBUG:-1}"
 
@@ -323,10 +325,12 @@ live_compaction_main() {
     fi
 
     run_turn() {
-      local continue_flag="$1"
-      local prompt="$2"
-      local stdout="$3"
-      local stderr="$4"
+      local role="$1"
+      local call="$2"
+      local continue_flag="$3"
+      local prompt="$4"
+      local stdout="$5"
+      local stderr="$6"
       local -a args=(run --print-logs --auto --format json --log-level INFO --model "$model")
       if [[ "$major" == "2" ]]; then
         args=(run --standalone --print-logs --auto --format json --log-level info --model "$model")
@@ -339,6 +343,16 @@ live_compaction_main() {
       run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr"
       local code=$?
       set -e
+      model_stats_record \
+        --jsonl "$home/model-stats.jsonl" \
+        --stdout "$stdout" \
+        --script live-compaction \
+        --scenario compaction \
+        --run 1 \
+        --role "$role" \
+        --model "$model" \
+        --call "$call" \
+        --label "major=$major"
       cat "$stderr" >>"$debug_file"
       local inits
       inits="$(grep -c 'CURSOR_REVIEW_PLUGIN_INIT count=1' "$stderr" || true)"
@@ -362,7 +376,7 @@ live_compaction_main() {
       local stderr="$major_dir/plant-$turn.err"
       local flag=0
       [[ "$turn" -gt 1 ]] && flag=1
-      run_turn "$flag" "$1" "$stdout" "$stderr"
+      run_turn plant "plant-$turn" "$flag" "$1" "$stdout" "$stderr"
     }
     plant "Release REL-2041 owns the parser." || failed=1
     plant "The parser lives in src/parser.ts." || failed=1
@@ -400,7 +414,7 @@ live_compaction_main() {
     fi
     local filler_out="$major_dir/filler.out" filler_err="$major_dir/filler.err" filler_mark
     filler_mark="$(debug_offset "$debug_file")"
-    run_turn 1 "Reply with ACK only. Do not use tools." "$filler_out" "$filler_err" || failed=1
+    run_turn compact filler 1 "Reply with ACK only. Do not use tools." "$filler_out" "$filler_err" || failed=1
     local ids
     ids="$(summarize_since "$debug_file" "$filler_mark" || true)"
     local count
@@ -423,7 +437,7 @@ live_compaction_main() {
     fi
     local recall_out="$major_dir/recall.out" recall_err="$major_dir/recall.err" recall_mark
     recall_mark="$(debug_offset "$debug_file")"
-    run_turn 1 "What are the release id, the parser path, and the bug id? Reply with those three only. Do not use tools." "$recall_out" "$recall_err" || failed=1
+    run_turn recall recall 1 "What are the release id, the parser path, and the bug id? Reply with those three only. Do not use tools." "$recall_out" "$recall_err" || failed=1
     if [[ -n "$(summarize_since "$debug_file" "$recall_mark")" ]]; then
       echo "LIVE_COMPACTION major=$major compacted during recall"
       failed=1
@@ -465,7 +479,7 @@ live_compaction_main() {
     fi
     local second_out="$major_dir/second.out" second_err="$major_dir/second.err" second_mark
     second_mark="$(debug_offset "$debug_file")"
-    run_turn 1 "Reply with ACK only. Do not use tools." "$second_out" "$second_err" || failed=1
+    run_turn compact second 1 "Reply with ACK only. Do not use tools." "$second_out" "$second_err" || failed=1
     local second_ids
     second_ids="$(summarize_since "$debug_file" "$second_mark" || true)"
     local second_count second_conversation
@@ -486,6 +500,7 @@ live_compaction_main() {
       failed=1
     fi
   done
+  model_stats_report --jsonl "$home/model-stats.jsonl"
   if [[ "$failed" -ne 0 ]]; then
     echo "LIVE_COMPACTION=failed"
     return 1
