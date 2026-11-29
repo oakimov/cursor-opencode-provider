@@ -17,13 +17,14 @@ seed_text() {
   python3 - "$SEED" "$1" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
-kind, name = sys.argv[2].split(":", 1)
+spec = sys.argv[2]
+kind, _, name = spec.partition(":")
 if kind == "turn":
     print(data["turns"][int(name)])
 elif kind == "question":
     print(data["questions"][name])
 else:
-    print(data[name])
+    print(data[kind])
 PY
 }
 
@@ -79,6 +80,13 @@ eval_main() {
     echo "CURSOR_API_KEY is unset, so the compaction eval did not run."
     return 0
   fi
+  # An empty catalog, or a one-step agent (toolChoice none), is an ephemeral
+  # turn and the next compact mints a new conversation. Keep the ordinary
+  # tool catalog. The run directory is empty, so the seed file is not on disk.
+  unset OPENCODE_COMPACTION_DENY_TOOLS
+  # Keep the tool catalog (an empty one is an ephemeral turn). The prompt only
+  # stops the post-compact continue turn from walking the workspace.
+  export OPENCODE_COMPACTION_AGENT_PROMPT="Do not call tools. Answer from the conversation in one short message."
   local home="${OPENCODE_EVAL_HOME:-$(mktemp -d "${TMPDIR:-/tmp}/compaction-eval.XXXXXX")}"
   mkdir -p "$home"
   local plugin_root="${OPENCODE_CONFIG_ROOT:-$ROOT}"
@@ -100,7 +108,8 @@ eval_main() {
     echo "IMPORT_SCENARIO=unconfigured"
   fi
   local spec major bin
-  for spec in "2|opencode" "1|opencode1"; do
+  local majors="${EVAL_COMPACTION_MAJORS:-2|opencode 1|opencode1}"
+  for spec in $majors; do
     IFS='|' read -r major bin <<<"$spec"
     if ! command -v "$bin" >/dev/null 2>&1; then
       echo "EVAL_COMPACTION major=$major missing=$bin"
@@ -110,7 +119,8 @@ eval_main() {
     local session_home="$home/session-$major"
     local grader_home="$home/grader-$major"
     local major_dir="$home/logs-$major"
-    mkdir -p "$session_home" "$grader_home" "$major_dir"
+    local work_dir="$session_home/tmp/work"
+    mkdir -p "$session_home" "$grader_home" "$major_dir" "$work_dir"
     local debug_file="$major_dir/provider-debug.log"
     : >"$debug_file"
     export CURSOR_PROVIDER_DEBUG=1 CURSOR_PROVIDER_DEBUG_FILE="$debug_file"
@@ -119,7 +129,7 @@ eval_main() {
       export OPENCODE_REVIEW_HOME="$target"
       "$ROOT/scripts/configure-opencode.sh"
     }
-    unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO
+    unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO OPENCODE_COMPACTION_INPUT OPENCODE_COMPACTION_MODEL
     if [[ "$major" == "2" ]]; then
       OPENCODE_COMPACTION_BUFFER=0 OPENCODE_COMPACTION_BACKGROUND=0 configure_home "$session_home"
       OPENCODE_COMPACTION_BUFFER=0 OPENCODE_COMPACTION_BACKGROUND=0 configure_home "$grader_home"
@@ -153,66 +163,131 @@ eval_main() {
       [[ "$continue_flag" == "1" ]] && args+=(--continue)
       args+=("$prompt")
       set +e
-      run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr"
+      # Empty directory: the seed card and this repo are not readable as the answer key.
+      (cd "$work_dir" && run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr")
       local code=$?
       set -e
       cat "$stderr" >>"$debug_file"
       return "$code"
     }
 
+    stop_tree() {
+      local pid="$1" child
+      for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+        stop_tree "$child"
+      done
+      kill -TERM "$pid" 2>/dev/null || true
+    }
+
+    # Stop the host once Cursor has written one summary. The host's
+    # continue-the-task turn otherwise calls tools, crosses the ceiling, and
+    # summarizes again on a new conversation.
+    run_until_summarize() {
+      local model_id="$1" prompt="$2" stdout="$3" stderr="$4" mark="$5"
+      local -a args
+      if [[ "$major" == "2" ]]; then
+        args=(run --standalone --print-logs --auto --format json --log-level info --model "$model_id")
+      else
+        args=(run --print-logs --auto --format json --log-level INFO --model "$model_id")
+      fi
+      args+=(--continue "$prompt")
+      set +e
+      (cd "$work_dir" && run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr") &
+      local pid=$!
+      local seen=0 i
+      for i in $(seq 1 300); do
+        if [[ -f "$debug_file" ]] && tail -c +"$((mark + 1))" "$debug_file" 2>/dev/null | grep -q "summarize: done "; then
+          seen=1
+          break
+        fi
+        if ! kill -0 "$pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.5
+      done
+      if [[ "$seen" -eq 1 ]]; then
+        sleep 0.5
+        stop_tree "$pid"
+      fi
+      wait "$pid" || true
+      set -e
+      cat "$stderr" >>"$debug_file" || true
+    }
+
     fresh_session() {
       rm -rf "$session_home/share" "$session_home/state" "$session_home/cache" "$session_home/tmp" \
         "$session_home/opencode1/share" "$session_home/opencode1/state" "$session_home/opencode1/cache"
-      unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO
+      # Plants keep tool execution allowed so the prompt grows. The overflow
+      # turn denies it, after this measurement.
+      unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO OPENCODE_COMPACTION_INPUT OPENCODE_COMPACTION_MODEL OPENCODE_COMPACTION_DENY_TOOLS
       if [[ "$major" == "2" ]]; then
         OPENCODE_COMPACTION_BUFFER=0 OPENCODE_COMPACTION_BACKGROUND=0 configure_home "$session_home"
       else
         OPENCODE_COMPACTION_RESERVED=0 OPENCODE_COMPACTION_AUTO=0 configure_home "$session_home"
       fi
       : >"$debug_file"
+      mkdir -p "$work_dir"
       use_session
     }
 
     set_reserve() {
-      local reserve="$1" auto_background="$2"
-      unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO
+      local reserve="$1" auto_background="$2" input_limit="${3:-0}"
+      unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO OPENCODE_COMPACTION_INPUT OPENCODE_COMPACTION_MODEL
+      # Tool execution stays denied after the plants. The definitions remain,
+      # and a continue-the-task turn cannot read the workspace or grow back
+      # over the ceiling.
+      export OPENCODE_COMPACTION_DENY_TOOLS=1
       if [[ "$major" == "2" ]]; then
-        OPENCODE_COMPACTION_BUFFER="$reserve" OPENCODE_COMPACTION_BACKGROUND="$auto_background" configure_home "$session_home"
+        # background stays off. A precomputed summary would be a second summarize_action.
+        OPENCODE_COMPACTION_BUFFER="$reserve" OPENCODE_COMPACTION_BACKGROUND=0 configure_home "$session_home"
       else
         local auto=0
         [[ "$auto_background" == "1" ]] && auto=1
-        OPENCODE_COMPACTION_RESERVED="$reserve" OPENCODE_COMPACTION_AUTO="$auto" configure_home "$session_home"
+        if [[ "$input_limit" -gt 0 ]]; then
+          OPENCODE_COMPACTION_INPUT="$input_limit" OPENCODE_COMPACTION_MODEL="${MODEL#cursor/}" \
+            OPENCODE_COMPACTION_RESERVED="$reserve" OPENCODE_COMPACTION_AUTO="$auto" configure_home "$session_home"
+        else
+          OPENCODE_COMPACTION_RESERVED="$reserve" OPENCODE_COMPACTION_AUTO="$auto" configure_home "$session_home"
+        fi
       fi
       use_session
     }
 
     compact_once() {
       local summary_path="$1" wire_path="$2"
-      local used max_tokens reserve
-      if ! read -r used max_tokens < <(last_context "$debug_file"); then
+      local measured max_tokens reserve
+      local db="${XDG_DATA_HOME}/opencode/opencode.db"
+      if ! measured="$(host_prompt_tokens "$db" "$major")"; then
         echo "EVAL_COMPACTION major=$major occupancy=missing" >&2
         return 1
       fi
-      reserve=$((max_tokens - used + 1000))
-      if [[ "$reserve" -lt 1 ]]; then reserve=1; fi
-      if [[ "$reserve" -ge "$max_tokens" ]]; then reserve=$((max_tokens - 1)); fi
-      set_reserve "$reserve" 1
-      local stdout="$major_dir/compact.out" stderr="$major_dir/compact.err"
-      run_model "$MODEL" 1 "Summarize the parser session and keep every identifier." "$stdout" "$stderr" || true
-      assistant_text "$stdout" >"$summary_path"
-      export_summary "$bin" "$summary_path"
-      python3 - "$stderr" "$wire_path" <<'PY'
+      max_tokens="$(context_window "$debug_file")"
+      if ! reserve="$(compaction_reserve "$measured" "$max_tokens" "$major")"; then
+        echo "EVAL_COMPACTION major=$major reserve=unusable measured=$measured window=$max_tokens" >&2
+        return 1
+      fi
+      echo "EVAL_COMPACTION major=$major occupancy=$measured/$max_tokens reserve=$reserve"
+      set_reserve "$reserve" 1 "$max_tokens"
+      local stdout="$major_dir/compact.out" stderr="$major_dir/compact.err" mark
+      mark="$(debug_offset "$debug_file")"
+      run_until_summarize "$MODEL" "Summarize the parser session and keep every identifier. Do not use tools." "$stdout" "$stderr" "$mark"
+      if ! host_compaction_summary "$db" "$major" >"$summary_path"; then
+        echo "EVAL_COMPACTION major=$major summary=missing" >&2
+        return 1
+      fi
+      python3 - "$debug_file" "$mark" "$stderr" "$wire_path" <<'PY'
 import json, re, sys
-ids = []
-template = False
-with open(sys.argv[1], errors="replace") as handle:
-    for line in handle:
-        if "template does not match" in line:
-            template = True
-        match = re.search(r"summarize: done conversationId=(\S+)", line)
-        if match:
-            ids.append(match.group(1))
-json.dump({"summarize_counts": [1] if len(ids) == 1 else [len(ids)], "conversation_ids": ids or [""], "template_error": template}, open(sys.argv[2], "w"))
+debug_path, offset, stderr_path, wire_path = sys.argv[1:]
+with open(debug_path, errors="replace") as handle:
+    handle.seek(int(offset))
+    debug = handle.read()
+stderr = open(stderr_path, errors="replace").read()
+ids = re.findall(r"summarize: done conversationId=(\S+)", debug)
+template = "did not match the required template" in debug or "did not match the required template" in stderr
+json.dump(
+    {"summarize_counts": [len(ids)], "conversation_ids": ids or [""], "template_error": template},
+    open(wire_path, "w"),
+)
 PY
       set_reserve 0 0
     }
@@ -243,7 +318,7 @@ Reply with the JSON object only."
       fi
       args+=("$prompt")
       set +e
-      run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr"
+      (cd "$work_dir" && run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr")
       set -e
       use_session
       local text
@@ -258,7 +333,7 @@ Reply with the JSON object only."
     plant() {
       local model_id="$1" index=0 text
       for index in 0 1 2; do
-        text="$(seed_text "turn:$index")"
+        text="$(seed_text "turn:$index") Reply with ACK only. Do not use tools."
         local flag=0
         [[ "$index" -gt 0 ]] && flag=1
         run_model "$model_id" "$flag" "$text" "$major_dir/plant-$index.out" "$major_dir/plant-$index.err"
@@ -272,20 +347,27 @@ Reply with the JSON object only."
       plant "$plant_model"
       if [[ "$scenario" == "s4" ]]; then
         compact_once "$run_dir/summary.txt" "$run_dir/wire.json"
-        ask "$(seed_text question:q1)" "$major_dir/q1.out" "$major_dir/q1.err"
+        ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1.out" "$major_dir/q1.err"
         assistant_text "$major_dir/q1.out" >"$run_dir/q1.txt"
       elif [[ "$scenario" == "s2" ]]; then
         compact_once "$run_dir/summary.txt" "$run_dir/wire.json"
-        ask "$(seed_text contradiction)" "$major_dir/reply.out" "$major_dir/reply.err"
+        ask "$(seed_text contradiction) Do not use tools." "$major_dir/reply.out" "$major_dir/reply.err"
         assistant_text "$major_dir/reply.out" >"$run_dir/reply.txt"
       elif [[ "$scenario" == "s3" ]]; then
         compact_once "$run_dir/summary-a.txt" "$run_dir/wire-a.json"
-        ask "$(seed_text question:q1)" "$major_dir/q1a.out" "$major_dir/q1a.err"
+        ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1a.out" "$major_dir/q1a.err"
         assistant_text "$major_dir/q1a.out" >"$run_dir/q1-before.txt"
         compact_once "$run_dir/summary-b.txt" "$run_dir/wire-b.json"
-        ask "$(seed_text question:q1)" "$major_dir/q1b.out" "$major_dir/q1b.err"
+        ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1b.out" "$major_dir/q1b.err"
         assistant_text "$major_dir/q1b.out" >"$run_dir/q1-after.txt"
-        cat "$run_dir/summary-a.txt" "$run_dir/summary-b.txt" >"$run_dir/summary.txt"
+        if [[ -f "$run_dir/summary-a.txt" && -f "$run_dir/summary-b.txt" ]]; then
+          cat "$run_dir/summary-a.txt" "$run_dir/summary-b.txt" >"$run_dir/summary.txt"
+        else
+          : >"$run_dir/summary.txt"
+        fi
+        if [[ ! -f "$run_dir/wire-a.json" || ! -f "$run_dir/wire-b.json" ]]; then
+          printf '%s\n' '{"summarize_counts":[],"conversation_ids":[""],"template_error":false}' >"$run_dir/wire.json"
+        else
         python3 - "$run_dir/wire-a.json" "$run_dir/wire-b.json" "$run_dir/wire.json" <<'PY'
 import json, sys
 first, second = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
@@ -295,11 +377,12 @@ json.dump({
     "template_error": bool(first["template_error"] or second["template_error"]),
 }, open(sys.argv[3], "w"))
 PY
+        fi
       else
         compact_once "$run_dir/summary.txt" "$run_dir/wire.json"
-        ask "$(seed_text question:q1)" "$major_dir/q1.out" "$major_dir/q1.err"
-        ask "$(seed_text question:q2)" "$major_dir/q2.out" "$major_dir/q2.err"
-        ask "$(seed_text question:q3)" "$major_dir/q3.out" "$major_dir/q3.err"
+        ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1.out" "$major_dir/q1.err"
+        ask "$(seed_text question:q2) Do not use tools." "$major_dir/q2.out" "$major_dir/q2.err"
+        ask "$(seed_text question:q3) Do not use tools." "$major_dir/q3.out" "$major_dir/q3.err"
         assistant_text "$major_dir/q1.out" >"$run_dir/q1.txt"
         assistant_text "$major_dir/q2.out" >"$run_dir/q2.txt"
         assistant_text "$major_dir/q3.out" >"$run_dir/q3.txt"
@@ -308,7 +391,8 @@ PY
     }
 
     local scenario run_index
-    for scenario in s1 s2 s3; do
+    local scenarios="${EVAL_COMPACTION_SCENARIOS:-s1 s2 s3}"
+    for scenario in $scenarios; do
       local scenario_dir="$out/major-$major/$scenario"
       mkdir -p "$scenario_dir"
       for run_index in $(seq 1 "$RUNS"); do

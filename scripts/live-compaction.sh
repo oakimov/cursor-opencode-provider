@@ -57,31 +57,170 @@ print("".join(parts))
 PY
 }
 
-last_context() {
+context_window() {
   python3 - "$1" <<'PY'
 import re, sys
-used = max_tokens = None
+window = None
 with open(sys.argv[1], errors="replace") as handle:
     for line in handle:
-        match = re.search(r"context=(\d+)/(\d+)", line)
+        match = re.search(r"context=\d+/(\d+)", line)
         if match:
-            used, max_tokens = int(match.group(1)), int(match.group(2))
-if used is None:
-    raise SystemExit(1)
-print(f"{used} {max_tokens}")
+            window = int(match.group(1))
+print(window or 200000)
 PY
 }
 
-summarize_ids() {
-  python3 - "$1" <<'PY'
+# OpenCode's overflow count, not Cursor's usageEstimateIn. 2.x adds the last
+# assistant's input, cache, output and reasoning. 1.x uses tokens.total.
+host_prompt_tokens() {
+  python3 - "$1" "$2" <<'PY'
+import json, os, sqlite3, sys
+path, major = sys.argv[1], sys.argv[2]
+if not os.path.isfile(path):
+    raise SystemExit(1)
+con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+measured = None
+if major == "2":
+    session = con.execute(
+        "select session_id from session_message order by seq desc limit 1"
+    ).fetchone()
+    if session is None:
+        raise SystemExit(1)
+    rows = con.execute(
+        "select data from session_message where session_id=? and type='assistant' order by seq",
+        (session[0],),
+    )
+    for (data,) in rows:
+        tokens = json.loads(data).get("tokens") or {}
+        cache = tokens.get("cache") or {}
+        total = (
+            (tokens.get("input") or 0)
+            + (cache.get("read") or 0)
+            + (cache.get("write") or 0)
+            + (tokens.get("output") or 0)
+            + (tokens.get("reasoning") or 0)
+        )
+        if total > 0:
+            measured = total
+else:
+    session = con.execute(
+        "select session_id from message order by time_created desc limit 1"
+    ).fetchone()
+    if session is None:
+        raise SystemExit(1)
+    rows = con.execute(
+        "select data from message where session_id=? order by time_created",
+        (session[0],),
+    )
+    for (data,) in rows:
+        obj = json.loads(data)
+        if obj.get("role") != "assistant":
+            continue
+        tokens = obj.get("tokens") or {}
+        cache = tokens.get("cache") or {}
+        total = tokens.get("total") or (
+            (tokens.get("input") or 0)
+            + (tokens.get("output") or 0)
+            + (cache.get("read") or 0)
+            + (cache.get("write") or 0)
+        )
+        if total > 0:
+            measured = total
+if not measured:
+    raise SystemExit(1)
+print(measured)
+PY
+}
+
+# Reserve that puts the trigger between the planted prompt and a compacted
+# one. 2.x buffer and 1.x reserved are both subtracted from the window.
+compaction_reserve() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import sys
+measured, window, major = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+# A long 2.x prompt (tools and rules) is ~45k and a compacted step is ~20-32k.
+# A long 2.x prompt is ~45k and a compacted step is ~20-32k.
+# A short one is ~23k and the first compact drops it to ~14k.
+if major == "2" and measured > 42000:
+    headroom, floor = 8000, 34000
+elif major == "2":
+    headroom, floor = 1500, 0
+elif major == "1":
+    headroom, floor = 1500, 0
+else:
+    headroom, floor = 1200, 0
+ceiling = measured - headroom
+if floor and ceiling < floor and floor < measured:
+    ceiling = floor
+if ceiling <= 0 or ceiling >= measured or ceiling >= window:
+    raise SystemExit(1)
+print(window - ceiling)
+PY
+}
+
+# The text Cursor returned for the latest compaction, not the model's later reply.
+host_compaction_summary() {
+  python3 - "$1" "$2" <<'PY'
+import json, os, sqlite3, sys
+path, major = sys.argv[1], sys.argv[2]
+if not os.path.isfile(path):
+    raise SystemExit(1)
+con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+summary = None
+if major == "2":
+    session = con.execute(
+        "select session_id from session_message order by seq desc limit 1"
+    ).fetchone()
+    if session is None:
+        raise SystemExit(1)
+    rows = con.execute(
+        "select data from session_message where session_id=? and type='compaction' order by seq",
+        (session[0],),
+    )
+    for (data,) in rows:
+        text = json.loads(data).get("summary")
+        if isinstance(text, str) and text.strip():
+            summary = text
+else:
+    compact_ids = []
+    for message_id, data in con.execute("select id, data from message order by time_created"):
+        obj = json.loads(data)
+        if obj.get("role") == "assistant" and (
+            obj.get("mode") == "compaction" or obj.get("agent") == "compaction"
+        ):
+            compact_ids.append(message_id)
+    if compact_ids:
+        texts = []
+        for (data,) in con.execute(
+            "select data from part where message_id=? order by time_created",
+            (compact_ids[-1],),
+        ):
+            obj = json.loads(data)
+            if obj.get("type") == "text" and isinstance(obj.get("text"), str) and obj["text"].strip():
+                texts.append(obj["text"])
+        if texts:
+            summary = "\n".join(texts)
+if not summary:
+    raise SystemExit(1)
+sys.stdout.write(summary)
+if not summary.endswith("\n"):
+    sys.stdout.write("\n")
+PY
+}
+
+debug_offset() {
+  wc -c <"$1" | tr -d ' '
+}
+
+# summarize: done is a provider trace line, written to the debug file.
+summarize_since() {
+  python3 - "$1" "$2" <<'PY'
 import re, sys
-ids = []
-with open(sys.argv[1], errors="replace") as handle:
-    for line in handle:
-        match = re.search(r"summarize: done conversationId=(\S+)", line)
-        if match:
-            ids.append(match.group(1))
-print("\n".join(ids))
+path, offset = sys.argv[1], int(sys.argv[2])
+with open(path, errors="replace") as handle:
+    handle.seek(offset)
+    text = handle.read()
+print("\n".join(re.findall(r"summarize: done conversationId=(\S+)", text)))
 PY
 }
 
@@ -113,7 +252,7 @@ live_compaction_main() {
     local debug_file="$major_dir/provider-debug.log"
     : >"$debug_file"
     export CURSOR_PROVIDER_DEBUG_FILE="$debug_file"
-    unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO
+    unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO OPENCODE_COMPACTION_INPUT OPENCODE_COMPACTION_MODEL
     if [[ "$major" == "2" ]]; then
       OPENCODE_COMPACTION_BUFFER=0 OPENCODE_COMPACTION_BACKGROUND=0 \
         "$ROOT/scripts/configure-opencode.sh"
@@ -161,14 +300,15 @@ live_compaction_main() {
         echo "LIVE_COMPACTION major=$major init-count=${inits:-0}"
         return 1
       fi
-      if grep -q 'template does not match' "$stderr" "$stdout"; then
+      if grep -q 'did not match the required template' "$stderr"; then
         echo "LIVE_COMPACTION major=$major template-mismatch"
         return 1
       fi
       return "$code"
     }
 
-    local turn=0
+    local turn=0 plant_mark
+    plant_mark="$(debug_offset "$debug_file")"
     plant() {
       turn=$((turn + 1))
       local stdout="$major_dir/plant-$turn.out"
@@ -180,21 +320,25 @@ live_compaction_main() {
     plant "Release REL-2041 owns the parser." || failed=1
     plant "The parser lives in src/parser.ts." || failed=1
     plant "BUG-17 is still open." || failed=1
-    if grep -q 'summarize: done' "$major_dir"/plant-*.err; then
+    if [[ -n "$(summarize_since "$debug_file" "$plant_mark")" ]]; then
       echo "LIVE_COMPACTION major=$major compacted during planting"
       failed=1
     fi
-    local used max_tokens reserve
-    if ! read -r used max_tokens < <(last_context "$debug_file"); then
-      used=0
-      max_tokens=200000
-      echo "LIVE_COMPACTION major=$major occupancy=missing fallback=$used/$max_tokens"
+    local measured max_tokens reserve model_id="${model#cursor/}"
+    local db="${XDG_DATA_HOME}/opencode/opencode.db"
+    if ! measured="$(host_prompt_tokens "$db" "$major")"; then
+      echo "LIVE_COMPACTION major=$major occupancy=missing"
+      failed=1
+      measured=0
     fi
-    reserve=$((max_tokens - used + 1000))
-    if [[ "$reserve" -lt 1 ]]; then reserve=1; fi
-    if [[ "$reserve" -ge "$max_tokens" ]]; then reserve=$((max_tokens - 1)); fi
-    echo "LIVE_COMPACTION major=$major occupancy=$used/$max_tokens reserve=$reserve"
-    unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO
+    max_tokens="$(context_window "$debug_file")"
+    if ! reserve="$(compaction_reserve "$measured" "$max_tokens" "$major")"; then
+      echo "LIVE_COMPACTION major=$major reserve=unusable measured=$measured window=$max_tokens"
+      failed=1
+      reserve=1
+    fi
+    echo "LIVE_COMPACTION major=$major occupancy=$measured/$max_tokens reserve=$reserve"
+    unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO OPENCODE_COMPACTION_INPUT OPENCODE_COMPACTION_MODEL
     if [[ "$major" == "2" ]]; then
       OPENCODE_COMPACTION_BUFFER="$reserve" OPENCODE_COMPACTION_BACKGROUND=0 \
         "$ROOT/scripts/configure-opencode.sh"
@@ -202,14 +346,16 @@ live_compaction_main() {
       source "$home/env"
     else
       OPENCODE_COMPACTION_RESERVED="$reserve" OPENCODE_COMPACTION_AUTO=1 \
+        OPENCODE_COMPACTION_INPUT="$max_tokens" OPENCODE_COMPACTION_MODEL="$model_id" \
         "$ROOT/scripts/configure-opencode.sh"
       # shellcheck disable=SC1091
       source "$home/env-opencode1"
     fi
-    local filler_out="$major_dir/filler.out" filler_err="$major_dir/filler.err"
-    run_turn 1 "Note that the parser facts above still stand." "$filler_out" "$filler_err" || failed=1
+    local filler_out="$major_dir/filler.out" filler_err="$major_dir/filler.err" filler_mark
+    filler_mark="$(debug_offset "$debug_file")"
+    run_turn 1 "Reply with ACK only. Do not use tools." "$filler_out" "$filler_err" || failed=1
     local ids
-    ids="$(summarize_ids "$filler_err" || true)"
+    ids="$(summarize_since "$debug_file" "$filler_mark" || true)"
     local count
     count="$(printf '%s\n' "$ids" | grep -c . || true)"
     local conversation
@@ -218,7 +364,7 @@ live_compaction_main() {
     if [[ "$count" -ne 1 || -z "$conversation" ]]; then
       failed=1
     fi
-    unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO
+    unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO OPENCODE_COMPACTION_INPUT OPENCODE_COMPACTION_MODEL
     if [[ "$major" == "2" ]]; then
       OPENCODE_COMPACTION_BUFFER=0 OPENCODE_COMPACTION_BACKGROUND=0 \
         "$ROOT/scripts/configure-opencode.sh"
@@ -228,9 +374,10 @@ live_compaction_main() {
         "$ROOT/scripts/configure-opencode.sh"
       source "$home/env-opencode1"
     fi
-    local recall_out="$major_dir/recall.out" recall_err="$major_dir/recall.err"
-    run_turn 1 "What are the release id, the parser path, and the bug id? Reply with those three only." "$recall_out" "$recall_err" || failed=1
-    if grep -q 'summarize: done' "$recall_err"; then
+    local recall_out="$major_dir/recall.out" recall_err="$major_dir/recall.err" recall_mark
+    recall_mark="$(debug_offset "$debug_file")"
+    run_turn 1 "What are the release id, the parser path, and the bug id? Reply with those three only. Do not use tools." "$recall_out" "$recall_err" || failed=1
+    if [[ -n "$(summarize_since "$debug_file" "$recall_mark")" ]]; then
       echo "LIVE_COMPACTION major=$major compacted during recall"
       failed=1
     fi
@@ -247,29 +394,33 @@ live_compaction_main() {
       echo "LIVE_COMPACTION major=$major missing=$missing"
       failed=1
     fi
-    if ! read -r used max_tokens < <(last_context "$debug_file"); then
+    if ! measured="$(host_prompt_tokens "$db" "$major")"; then
       echo "LIVE_COMPACTION major=$major occupancy=missing-after-recall"
       failed=1
-      used=0
-      max_tokens=200000
+      measured=0
     fi
-    reserve=$((max_tokens - used + 1000))
-    if [[ "$reserve" -lt 1 ]]; then reserve=1; fi
-    if [[ "$reserve" -ge "$max_tokens" ]]; then reserve=$((max_tokens - 1)); fi
-    unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO
+    max_tokens="$(context_window "$debug_file")"
+    if ! reserve="$(compaction_reserve "$measured" "$max_tokens" "$major")"; then
+      echo "LIVE_COMPACTION major=$major reserve=unusable measured=$measured window=$max_tokens"
+      failed=1
+      reserve=1
+    fi
+    unset OPENCODE_COMPACTION_BUFFER OPENCODE_COMPACTION_BACKGROUND OPENCODE_COMPACTION_RESERVED OPENCODE_COMPACTION_AUTO OPENCODE_COMPACTION_INPUT OPENCODE_COMPACTION_MODEL
     if [[ "$major" == "2" ]]; then
       OPENCODE_COMPACTION_BUFFER="$reserve" OPENCODE_COMPACTION_BACKGROUND=0 \
         "$ROOT/scripts/configure-opencode.sh"
       source "$home/env"
     else
       OPENCODE_COMPACTION_RESERVED="$reserve" OPENCODE_COMPACTION_AUTO=1 \
+        OPENCODE_COMPACTION_INPUT="$max_tokens" OPENCODE_COMPACTION_MODEL="$model_id" \
         "$ROOT/scripts/configure-opencode.sh"
       source "$home/env-opencode1"
     fi
-    local second_out="$major_dir/second.out" second_err="$major_dir/second.err"
-    run_turn 1 "Keep the same parser facts." "$second_out" "$second_err" || failed=1
+    local second_out="$major_dir/second.out" second_err="$major_dir/second.err" second_mark
+    second_mark="$(debug_offset "$debug_file")"
+    run_turn 1 "Reply with ACK only. Do not use tools." "$second_out" "$second_err" || failed=1
     local second_ids
-    second_ids="$(summarize_ids "$second_err" || true)"
+    second_ids="$(summarize_since "$debug_file" "$second_mark" || true)"
     local second_count second_conversation
     second_count="$(printf '%s\n' "$second_ids" | grep -c . || true)"
     second_conversation="$(printf '%s\n' "$second_ids" | head -n 1)"
@@ -278,13 +429,17 @@ live_compaction_main() {
       echo "LIVE_COMPACTION major=$major conversation-changed"
       failed=1
     fi
-    if [[ "$major" == "1" ]]; then
-      if grep -q "CURSOR_REVIEW_PLUGIN path=${plugin_root}/dist/plugin.js" "$major_dir"/*.err; then
-        echo "PLUGIN_LOADED major=1 path=${plugin_root}/dist/plugin.js"
-      else
-        echo "PLUGIN_LOADED major=1 missing"
-        failed=1
-      fi
+    local marker=""
+    if [[ "$major" == "2" ]]; then
+      marker="$(grep -h '^CURSOR_REVIEW_PLUGIN=' "$major_dir"/plant-1.err | head -n 1 || true)"
+    else
+      marker="$(grep -h '^CURSOR_REVIEW_PLUGIN=' "$major_dir"/plant-1.err | head -n 1 || true)"
+    fi
+    if [[ -n "$marker" ]]; then
+      echo "PLUGIN_LOADED major=$major $(redact "$marker")"
+    else
+      echo "PLUGIN_LOADED major=$major missing"
+      failed=1
     fi
   done
   if [[ "$failed" -ne 0 ]]; then

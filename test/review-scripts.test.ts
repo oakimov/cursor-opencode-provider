@@ -220,6 +220,8 @@ describe("configure opencode", () => {
           OPENCODE_COMPACTION_BACKGROUND: "0",
           OPENCODE_COMPACTION_RESERVED: "8000",
           OPENCODE_COMPACTION_AUTO: "1",
+          OPENCODE_COMPACTION_INPUT: "200000",
+          OPENCODE_COMPACTION_MODEL: "composer-2.5",
         },
       })
       expect(result.status, result.stderr).toBe(0)
@@ -227,6 +229,43 @@ describe("configure opencode", () => {
       expect(config.compaction).toEqual({ buffer: 12000, background: false })
       const classic = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local-1/opencode.json"), "utf8"))
       expect(classic.compaction).toEqual({ reserved: 8000, auto: true })
+      expect(classic.provider.cursor.models["composer-2.5"].limit).toEqual({
+        context: 200000,
+        input: 200000,
+        output: 32000,
+      })
+      expect(config.permission.read["*"]).toBe("allow")
+      expect(config.permission.grep).toBeUndefined()
+      expect(config.tools).toBeUndefined()
+      expect(config.agents.build).toBeUndefined()
+      expect(classic.agent).toBeUndefined()
+      expect(classic.tools).toBeUndefined()
+      const prompted = run("bash", [path.join(directory, "scripts/configure-opencode.sh")], {
+        env: { ...process.env, OPENCODE_COMPACTION_AGENT_PROMPT: "Do not call tools." },
+      })
+      expect(prompted.status, prompted.stderr).toBe(0)
+      const promptedConfig = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local/opencode.json"), "utf8"))
+      expect(promptedConfig.agents.build).toEqual({ prompt: "Do not call tools." })
+      expect(promptedConfig.agents.explore.mode).toBe("subagent")
+      expect(promptedConfig.tools).toBeUndefined()
+      expect(promptedConfig.permission.read["*"]).toBe("allow")
+      const promptedClassic = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local-1/opencode.json"), "utf8"))
+      expect(promptedClassic.agent.build).toEqual({ mode: "primary", prompt: "Do not call tools." })
+      const denied = run("bash", [path.join(directory, "scripts/configure-opencode.sh")], {
+        env: { ...process.env, OPENCODE_COMPACTION_DENY_TOOLS: "1" },
+      })
+      expect(denied.status, denied.stderr).toBe(0)
+      const deniedConfig = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local/opencode.json"), "utf8"))
+      expect(deniedConfig.tools).toBeUndefined()
+      expect(deniedConfig.permission.read).toEqual({ "*": "deny" })
+      expect(deniedConfig.permission.grep).toEqual({ "*": "deny" })
+      expect(deniedConfig.permission.execute).toEqual({ "*": "deny" })
+      expect(deniedConfig.permission.webfetch).toBe("deny")
+      expect(deniedConfig.permission.websearch).toBe("deny")
+      const deniedClassic = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local-1/opencode.json"), "utf8"))
+      expect(deniedClassic.permission.webfetch).toBe("deny")
+      expect(deniedClassic.permission.websearch).toBe("deny")
+      expect(deniedClassic.agent).toBeUndefined()
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
