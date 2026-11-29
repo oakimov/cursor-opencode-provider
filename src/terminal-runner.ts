@@ -12,11 +12,12 @@ const START_DEADLINE_SECONDS = 10
 const LAUNCHER_POLL_SECONDS = 0.05
 /**
  * How long a hard-timed-out command may keep the launcher past its window:
- * the supervisor's three-second TERM grace plus its one-second cancellation
- * drain. With START_DEADLINE_SECONDS this stays inside the 15 s the host's
+ * the supervisor's three-second TERM grace, its cancellation drain, and slack
+ * for CPU-starved sleeps (4 s left only ~1 s after grace and flaked under
+ * load). With START_DEADLINE_SECONDS this stays inside the 15 s the host's
  * own timeout adds to the window.
  */
-const TIMEOUT_SETTLE_SECONDS = 4
+const TIMEOUT_SETTLE_SECONDS = 8
 /** Host-visible status of a launcher that reports a hard timeout, as timeout(1) uses. */
 export const TIMEOUT_EXIT_CODE = 124
 
@@ -639,11 +640,16 @@ if [ "$aborted" = 0 ]; then
   [ ! -f "$job/finishing" ] || exit 0
   # A supervisor that died abruptly cannot stop the helpers that do not hold
   # the lifeline. The lifeline stops the command group within its grace, but a
-  # descendant in its own process group can hold the output open indefinitely.
+  # descendant in its own process group can hold the output open indefinitely —
+  # waiting for collector EOF before TERM only delayed cleanup past a 12 s
+  # test budget under load. Stop the collector immediately, then KILL if needed.
   [ -z "$watchdog" ] || ! is_ours "$watchdog" "$job/runner.sh" || kill -TERM "$watchdog" 2>/dev/null
-  drain=0
-  while [ "$drain" -lt 50 ] && kill -0 "$collector" 2>/dev/null; do sleep 0.1; drain=$((drain + 1)); done
-  ! is_ours "$collector" "$job/collector.cjs" || kill -TERM "$collector" 2>/dev/null
+  if is_ours "$collector" "$job/collector.cjs"; then
+    kill -TERM "$collector" 2>/dev/null
+    grace=0
+    while [ "$grace" -lt 20 ] && kill -0 "$collector" 2>/dev/null; do sleep 0.1; grace=$((grace + 1)); done
+    kill -KILL "$collector" 2>/dev/null || true
+  fi
   ) 6<"$idle_pipe" 4>&- 7>&- &
   updater=$!
 fi

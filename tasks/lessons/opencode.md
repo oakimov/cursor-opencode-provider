@@ -745,6 +745,17 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Use clocks and retain real outcomes.** Poll counts exceeded promised
   deadlines; stdout markers impersonated timeout/exit records. Pick the owning
   outcome across marker types (`test/shell-timeout.test.ts`).
+- **Sleep deadlines overrun under CPU starvation.** A soft window shorter than
+  the command (200 ms vs `sleep 1`) finished as EXIT instead of BACKGROUND when
+  `cursor_deadline`'s sleep lagged; keep test margins like the other soft-handoff
+  cases (500 ms / 3–5 s). Hard-timeout settle must exceed the three-second TERM
+  grace by enough slack for drain (8 s, not 4). Retry `ps` when status is null so
+  cleanup does not strand TMPDIR entries (`test/terminal-runner.test.ts`,
+  `test/process-cleanup.ts`).
+- **Do not drain before stopping a collector when the pipe can stay open.** A
+  detached descendant holds stdout after supervisor SIGKILL; a five-second EOF
+  wait before TERM pushed cleanup past a 12 s assertion under load. TERM/KILL
+  immediately (`test/terminal-runner.test.ts`).
 - **Test every supported shell.** dash rejected bash-shaped `kill` syntax;
   macOS sh hid the problem. Disown lost exit status, and trapped bash `wait`
   could block after reaping a child (`test/terminal-runner.test.ts`).

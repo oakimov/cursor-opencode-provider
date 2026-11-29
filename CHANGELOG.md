@@ -36,6 +36,8 @@
 
 ### Fixed
 
+- Hard-timeout soft-window settle waits up to 8 s (was 4 s) so a TERM-ignoring command can finish its three-second grace and drain before the launcher gives up on the finished record under load.
+- After an abrupt supervisor death, the updater stops the collector immediately instead of waiting up to five seconds for pipe EOF that a detached descendant may never deliver.
 - Compaction harness `context-window.py` still finds bun when PATH dropped a directory that also holds `opencode` (for example MacPorts `/opt/local/bin`).
 - The compaction reserve uses the OpenCode catalog limit for the model that runs the compact turn, including a generated long-context id.
 - Isolated `--live-compaction` mounts this checkout's source and installed packages beside its scripts so the context helper can load the catalog.

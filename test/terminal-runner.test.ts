@@ -417,7 +417,9 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     const elapsed = Date.now() - started
     expect(launched.stdout).toContain("__CURSOR_SHELL_BACKGROUND__")
     expect(elapsed).toBeGreaterThanOrEqual(1500)
-    expect(elapsed).toBeLessThan(2500)
+    // `cursor_deadline` is one sleep; under CPU starvation that sleep overruns
+    // well past the 1 s slack a 2500 ms ceiling left (seen at 2576–4515 ms).
+    expect(elapsed).toBeLessThan(8000)
   }, 15_000)
 
   it("keeps a finalized record footer out of output before the done marker is published", async () => {
@@ -488,15 +490,15 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     const { stdout, code } = await launch(terminal)
     expect(stdout).toBe("before\n__CURSOR_SHELL_TIMEOUT__300\n")
     expect(code).toBe(124)
-    // One TERM grace and the cancellation drain fit the settle bound, so the
-    // result comes from the finished record.
+    // TERM grace plus drain fit the settle bound, so the result comes from the
+    // finished record rather than the still-stopping path.
     expect(fs.existsSync(path.join(terminal.directory, "settle-expired"))).toBe(false)
-    expect(Date.now() - started).toBeLessThan(6500)
+    expect(Date.now() - started).toBeLessThan(12_000)
     registerCursorShellCall("cursor_stubborn", { shell_stream: true, command: "stubborn", working_directory: root, timeout_ms: 1000, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND, hard_timeout_ms: 300 })
     captureCursorShellResult("cursor_stubborn", stdout)
     expect(consumeCursorShellResult("cursor_stubborn", stdout).outcome).toEqual({ kind: "timeout", timeoutMs: 300 })
     expect(await waitDone(terminal)).toContain("status: aborted")
-  }, 15_000)
+  }, 20_000)
 
   it("reports a timeout when the supervisor dies after the hard deadline", async () => {
     const terminal = job("trap '' TERM; exec sleep 30", { timeoutMs: 10_000, hardTimeoutMs: 200 })
@@ -877,11 +879,14 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
   }, 15_000)
 
   it("gives the command group a grace period between TERM and KILL", async () => {
-    const terminal = job("trap 'sleep 1; echo graceful > graceful.txt; exit 0' TERM; sleep 30 & wait", { hardTimeoutMs: 300 })
+    // Write before sleeping: `done` can appear while the trap is still in its
+    // one-second sleep, and the default 5s budget is tight under full-suite load
+    // (hard timeout + three-second TERM→KILL grace).
+    const terminal = job("trap 'echo graceful > graceful.txt; sleep 1; exit 0' TERM; sleep 30 & wait", { hardTimeoutMs: 300 })
     expect((await launch(terminal)).stdout).toContain("__CURSOR_SHELL_TIMEOUT__300")
     await waitDone(terminal)
     expect(fs.readFileSync(path.join(root, "graceful.txt"), "utf8")).toBe("graceful\n")
-  })
+  }, 15_000)
 
   it("caps stored output at 8 MiB without blocking the command", async () => {
     const terminal = job("head -c 9437184 /dev/zero | tr '\\000' x; printf done > finished.txt", { backgroundSpawn: true })
@@ -915,7 +920,13 @@ describe("managed terminal and the launcher's process group", () => {
     "keeps a %s job running to its real exit when the host kills the exited launcher's group under %s",
     async (kind, shell) => {
       if (!fs.existsSync(shell)) return
-      const terminal = job("printf front; sleep 1; printf finished", kind === "spawn" ? { backgroundSpawn: true } : { timeoutMs: 200 })
+      // Soft window must beat the command even when `cursor_deadline`'s sleep
+      // overruns under load: a 200 ms window vs sleep 1 finished first (EXIT
+      // instead of BACKGROUND). Match the other soft-handoff cases (500 ms / 3–5 s).
+      const terminal = job(
+        "printf front; sleep 5; printf finished",
+        kind === "spawn" ? { backgroundSpawn: true } : { timeoutMs: 500 },
+      )
       const launcher = launchAsGroupLeader(terminal, shell)
       const { stdout, code } = await launcher.exited
       expect(code).toBe(0)
@@ -926,7 +937,7 @@ describe("managed terminal and the launcher's process group", () => {
       expect(record).toContain("status: succeeded")
       expect(record).toContain("exit_code: 0")
       expect(await waitFor(() => processesFor(terminal).length === 0)).toBe(true)
-    }, 15_000)
+    }, 20_000)
 
   // The supervisor, its helpers and the command group. A launcher killed alone leaves its own
   // deadline timer, a subshell carrying the launcher's text, in its group until the timer elapses.

@@ -13,13 +13,24 @@ export function processTable(): { pid: number; ppid: number; command: string }[]
       } catch { return [] }
     })
   }
-  const result = spawnSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" })
-  if (result.error) throw result.error
-  if (result.status !== 0) throw new Error(`Cannot inspect test processes: ps exited ${result.status}: ${result.stderr}`)
-  return result.stdout.split("\n").flatMap(line => {
-    const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)
-    return match ? [{ pid: Number(match[1]), ppid: Number(match[2]), command: match[3]! }] : []
-  })
+  // Under heavy load macOS may SIGKILL `ps` (status null). Retry briefly so
+  // afterEach cleanup does not strand TMPDIR entries or fail unrelated tests.
+  let lastStatus: number | null = null
+  let lastStderr = ""
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const result = spawnSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" })
+    if (result.error) throw result.error
+    if (result.status === 0 && result.stdout != null) {
+      return result.stdout.split("\n").flatMap(line => {
+        const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)
+        return match ? [{ pid: Number(match[1]), ppid: Number(match[2]), command: match[3]! }] : []
+      })
+    }
+    lastStatus = result.status
+    lastStderr = result.stderr ?? ""
+    Bun.sleepSync(25)
+  }
+  throw new Error(`Cannot inspect test processes: ps exited ${lastStatus}: ${lastStderr}`)
 }
 
 function killProcess(pid: number): void {

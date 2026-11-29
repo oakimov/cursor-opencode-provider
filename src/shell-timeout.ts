@@ -11,8 +11,8 @@ export const CURSOR_TIMEOUT_BACKGROUND = 2
 const MAX_TRACKED_SHELL_CALLS = 512
 const OPENCODE_TIMEOUT_GRACE_MS = 15_000
 const POLL_INTERVAL_MS = 100
-/** Past the window, a hard-timed-out command gets the watchdog's 3 s TERM grace plus slack. */
-const TIMEOUT_SETTLE_MS = 4_000
+/** Past the window, a hard-timed-out command gets the watchdog's 3 s TERM grace plus load slack. */
+const TIMEOUT_SETTLE_MS = 8_000
 const BACKGROUND_MARKER = "__CURSOR_SHELL_BACKGROUND__"
 const EXIT_MARKER = "__CURSOR_SHELL_EXIT__"
 const TIMEOUT_MARKER = "__CURSOR_SHELL_TIMEOUT__"
