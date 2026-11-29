@@ -12,6 +12,7 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { CursorLocalCancellationError } from "../src/errors.js"
 import { createCursor } from "../src/index.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
@@ -53,6 +54,7 @@ type Run = {
   send: (message: Record<string, unknown>) => void
   raw: (bytes: Buffer) => void
   end: () => void
+  fail: (error: Error) => void
 }
 let server: http2.Http2Server
 let client: http2.ClientHttp2Session
@@ -91,6 +93,7 @@ beforeAll(async () => {
             send: (value) => { if (!stream.closed) stream.write(frame(encodeMessage("AgentServerMessage", value))) },
             raw: (bytes) => { if (!stream.closed) stream.write(bytes) },
             end: () => { if (!stream.closed) stream.end() },
+            fail: (error) => { if (!stream.closed) stream.destroy(error) },
           }
           runs.push(run)
         } else {
@@ -584,6 +587,36 @@ describe("native compaction guards", () => {
     const failure = await pending
     expect(failure).toBeInstanceOf(Error)
     expect(runs[1]!.received.some((message) => message.conversation_action?.cancel_action)).toBe(true)
+    expect(Array.from(getCheckpoint(conversationId) ?? [])).toEqual(Array.from(checkpoint(1)))
+  })
+
+  it("a Stop that races a broken summary stream stays a cancellation and keeps the checkpoint", async () => {
+    let started: () => void = () => {}
+    const summaryReading = new Promise<void>((resolve) => { started = resolve })
+    script = (run, message) => {
+      if (message.run_request?.action.summarize_action) {
+        run.send({ exec_server_message: { id: 9, request_context_args: {} } })
+        return
+      }
+      if (message.exec_client_message?.request_context_result) {
+        started()
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const conversationId = runs[0]!.request.conversation_id
+    const pending = compaction([user("Summarize.")]).then(() => undefined, (error: unknown) => error)
+    await summaryReading
+    await notifyHostInterrupt(SESSION, "user")
+    runs[1]!.fail(new Error("summary stream failed"))
+    const failure = await pending
+    expect(failure).toBeInstanceOf(CursorLocalCancellationError)
+    expect((failure as Error).message).toBe("Cursor Run setup cancelled")
+    const raced = (failure as Error & { cause?: unknown }).cause
+    expect(raced).toBeInstanceOf(CursorLocalCancellationError)
+    expect((raced as Error).message).toBe("Cursor summary cancelled")
+    expect((raced as Error & { cause?: unknown }).cause).toBeInstanceOf(Error)
     expect(Array.from(getCheckpoint(conversationId) ?? [])).toEqual(Array.from(checkpoint(1)))
   })
 })

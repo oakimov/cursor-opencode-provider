@@ -1379,6 +1379,8 @@ async function runSummarizeAction(input: {
     // wait in doStream; every other failure, including a Connect end-stream and
     // a stream that never sends a frame, is final. OpenCode must not retry it
     // or treat it as a context overflow.
+    // A Stop can race a transport failure. The pump reports that failure as it
+    // happened; this is the layer that keeps it a cancellation.
     if (stop.signal.aborted || error instanceof CursorLocalCancellationError) {
       throw error instanceof CursorLocalCancellationError
         ? error

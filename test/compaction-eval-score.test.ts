@@ -485,6 +485,11 @@ test("default compaction homes are removed and a supplied home stays", () => {
 
 test("the live plugin check matches configure-opencode.sh's marker", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-marker-"))
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-marker-src-"))
+  fs.mkdirSync(path.join(project, "dist"), { recursive: true })
+  for (const name of ["index.js", "plugin.js", "plugin-opencode2.js"]) {
+    fs.writeFileSync(path.join(project, "dist", name), "export {}\n")
+  }
   try {
     const configured = spawnSync("bash", [path.join(root, "scripts/configure-opencode.sh")], {
       encoding: "utf8",
@@ -492,7 +497,7 @@ test("the live plugin check matches configure-opencode.sh's marker", () => {
       env: {
         ...process.env,
         OPENCODE_REVIEW_HOME: home,
-        OPENCODE_CONFIG_ROOT: root,
+        OPENCODE_CONFIG_ROOT: project,
         CURSOR_PROVIDER_DEBUG: "",
         PYTHONDONTWRITEBYTECODE: "1",
       },
@@ -501,7 +506,7 @@ test("the live plugin check matches configure-opencode.sh's marker", () => {
     const classic = fs.readFileSync(path.join(home, "config/opencode1/cursor-review.mjs"), "utf8")
     const modern = fs.readFileSync(path.join(home, "config/opencode2/plugins/cursor/index.js"), "utf8")
     const prefixFor = (major: string) => {
-      const result = spawnSync(path.join(root, "scripts/live-compaction.sh"), ["marker-prefix", root, major], {
+      const result = spawnSync(path.join(root, "scripts/live-compaction.sh"), ["marker-prefix", project, major], {
         encoding: "utf8",
         env: {
           ...process.env,
@@ -533,6 +538,7 @@ test("the live plugin check matches configure-opencode.sh's marker", () => {
       expect(fs.statSync(path.join(root, "scripts", name)).mode & 0o111).toBe(0o111)
     }
   } finally {
+    fs.rmSync(project, { recursive: true, force: true })
     fs.rmSync(home, { recursive: true, force: true })
   }
 })
