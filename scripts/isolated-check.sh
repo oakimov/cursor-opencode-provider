@@ -22,10 +22,10 @@
 # (src/compaction-run.ts, src/opencode2/compaction-hook.ts,
 # src/language-model.ts, src/plugin.ts, or src/plugin-opencode2.ts). A diff
 # that does not is skipped and does not receive the key. The context helper
-# imports this checkout's catalog through scripts/lib → ../../src. The
-# archived subject is mounted at /src, so the boundary also mounts this
-# checkout's src at /opt/harness/src. It does not execute the subject's
-# TypeScript.
+# imports this checkout's catalog through scripts/lib → ../../src. That
+# graph includes installed packages. The archived subject is mounted at
+# /src, so the boundary also mounts this checkout's src and node_modules
+# beside the scripts. It does not execute the subject's TypeScript.
 #
 # Exit 0 when install, build, typecheck, unit tests, and any contract failure
 # the pull request introduces all pass. A contract diagnostic that already
@@ -279,14 +279,15 @@ check_run_live() {
 }
 
 # Same trust boundary as check_run_live. The script is this checkout's.
-# src is mounted beside it so the context helper's ../../src import resolves
-# to this checkout, not to the archived subject at /src.
+# src and node_modules are mounted beside it so the context helper resolves
+# this checkout's catalog, not the archived subject at /src.
 check_run_live_compaction() {
   local worktree="$1"
   check_supervise --src "$worktree" \
     --tool bun --tool node --tool git --tool python3 --tool opencode --tool opencode1 \
     --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
     --ro-bind "$ROOT/src:/opt/harness/src" \
+    --ro-bind "$ROOT/node_modules:/opt/harness/node_modules" \
     --env CURSOR_API_KEY \
     --set OPENCODE_CONFIG_ROOT=/src \
     --set OPENCODE_REVIEW_HOME=/tmp/review-opencode \

@@ -90,6 +90,11 @@ test("the harness layout loads this checkout's catalog, including a generated lo
   try {
     fs.mkdirSync(path.join(harness, "scripts", "lib"), { recursive: true })
     fs.cpSync(path.join(root, "src"), path.join(harness, "src"), { recursive: true })
+    fs.symlinkSync(
+      path.join(root, "node_modules"),
+      path.join(harness, "node_modules"),
+      process.platform === "win32" ? "junction" : "dir",
+    )
     for (const name of ["context-window.py", "model-context-limit.ts"]) {
       fs.copyFileSync(
         path.join(root, "scripts", "lib", name),
@@ -142,7 +147,9 @@ test("the harness layout loads this checkout's catalog, including a generated lo
     const compaction = isolated.slice(isolated.indexOf("check_run_live_compaction()"))
     const live = isolated.slice(isolated.indexOf("check_run_live()"), isolated.indexOf("check_run_live_compaction()"))
     expect(compaction).toContain('--ro-bind "$ROOT/src:/opt/harness/src"')
+    expect(compaction).toContain('--ro-bind "$ROOT/node_modules:/opt/harness/node_modules"')
     expect(live).not.toContain('--ro-bind "$ROOT/src:/opt/harness/src"')
+    expect(live).not.toContain('--ro-bind "$ROOT/node_modules:/opt/harness/node_modules"')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

@@ -153,9 +153,9 @@ executed.
 
 Use `--live-compaction` with the same trust variables to exercise changes to
 compaction. The harness checks the PR diff before forwarding the key. The
-boundary mounts this checkout's `src` beside `scripts` so the context helper
-loads this checkout's catalog; it does not import the archived subject's
-TypeScript. The
+boundary mounts this checkout's `src` and `node_modules` beside `scripts`
+so the context helper loads this checkout's catalog; it does not import the
+archived subject's TypeScript. The
 local equivalent, `scripts/live-compaction.sh`, plants facts, forces two
 summaries and checks that the original conversation answers the recall prompt.
 `scripts/compaction-eval.sh` additionally scores the stored summary and the
