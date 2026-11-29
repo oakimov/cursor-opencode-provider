@@ -267,7 +267,6 @@ test("the grader is rejected only when it is the model under test", () => {
           OPENCODE_LIVE_MODEL: item.live,
           OPENCODE_COMPACTION_GRADER_MODEL: item.grader,
           OPENCODE_EVAL_OTHER_MODEL: "cursor/gpt-5.5",
-          EVAL_COMPACTION_CATALOG: "",
           EVAL_COMPACTION_RUNS: "3",
           EVAL_COMPACTION_MAJORS: "2|compaction-eval-missing-bin",
           CURSOR_PROVIDER_DEBUG: "",
@@ -301,8 +300,8 @@ test("the grader is rejected only when it is the model under test", () => {
 })
 
 test("the import model is rejected when it is the model under test", () => {
-  // Provider prefix and a # or @ variant are the same model. -fast stays a
-  // different spelling until a catalog gives it the same wire id.
+  // Provider prefix and a # or @ variant are the same id. -fast stays a
+  // different id. cursor/auto is not cursor/default.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-other-"))
   const cases = [
     { other: "cursor/composer-2.5", live: "cursor/composer-2.5", reject: true },
@@ -310,6 +309,8 @@ test("the import model is rejected when it is the model under test", () => {
     { other: "Cursor/Composer-2.5#High", live: "composer-2.5", reject: true },
     { other: "cursor/composer-2.5@high", live: "composer-2.5", reject: true },
     { other: "cursor/composer-2.5-fast", live: "cursor/composer-2.5", reject: false },
+    { other: "cursor/composer-latest", live: "cursor/composer-2.5", reject: false },
+    { other: "cursor/auto", live: "cursor/default", reject: false },
     { other: "cursor/gpt-5.5", live: "cursor/default", reject: false },
   ]
   try {
@@ -338,117 +339,33 @@ test("the import model is rejected when it is the model under test", () => {
   }
 })
 
-test("the default models stay distinct, and a catalog wire id is reported", () => {
-  // The fixture is the live AvailableModels identity for Auto, Composer 2.5,
-  // and Grok 4.7: serverModelName, idAliases, and legacySlugs. Auto's server
-  // model is default, so it is not the grader or the import model. A catalog
-  // that points Auto at grok-4.7 is a collision and stops before a home.
+test("the default model ids are distinct spellings", () => {
+  // cursor/default, cursor/composer-2.5, and cursor/grok-4.7 differ as ids.
+  // The check does not ask what cursor/default routes to. Another setup is
+  // selected with the three env overrides.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-defaults-"))
-  const fixture = path.join(root, "test/fixtures/eval-models/available-models.json")
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-catalog-"))
   try {
     const defaults = runEval(tmp, {})
     const defaultsOutput = `${defaults.stdout}${defaults.stderr}`
     expect(defaults.status, defaultsOutput).toBe(1)
     expect(defaultsOutput).toContain("EVAL_COMPACTION models live=cursor/default other=cursor/composer-2.5 grader=cursor/grok-4.7")
-    expect(defaultsOutput).toContain("EVAL_COMPACTION default-wire=unknown")
     expect(defaultsOutput).not.toContain("grader=rejected")
     expect(defaultsOutput).not.toContain("other=rejected")
-    expect(defaultsOutput).not.toContain("catalog=unavailable")
+    expect(defaultsOutput).not.toContain("default-wire=")
     expect(defaultsOutput).toContain("missing=compaction-eval-missing-bin")
     expect(fs.readdirSync(tmp), defaultsOutput).toEqual([])
 
-    const listed = runEval(tmp, { EVAL_COMPACTION_CATALOG: fixture })
-    const listedOutput = `${listed.stdout}${listed.stderr}`
-    expect(listed.status, listedOutput).toBe(1)
-    expect(listedOutput).toContain("EVAL_COMPACTION default-wire=default grader-wire=grok-4.7 other-wire=composer-2.5")
-    expect(listedOutput).not.toContain("grader=rejected")
-    expect(listedOutput).not.toContain("other=rejected")
-    expect(listedOutput).toContain("missing=compaction-eval-missing-bin")
-    expect(fs.readdirSync(tmp), listedOutput).toEqual([])
-
-    const routed = JSON.parse(fs.readFileSync(fixture, "utf8")) as Array<Record<string, unknown>>
-    routed.find((model) => model.name === "default")!.serverModelName = "grok-4.7"
-    const routedPath = path.join(outside, "routed.json")
-    fs.writeFileSync(routedPath, JSON.stringify(routed))
-    const collision = runEval(tmp, { EVAL_COMPACTION_CATALOG: routedPath })
-    const collisionOutput = `${collision.stdout}${collision.stderr}`
-    expect(collision.status, collisionOutput).toBe(1)
-    expect(collisionOutput).toContain("EVAL_COMPACTION default-wire=grok-4.7 grader-wire=grok-4.7 other-wire=composer-2.5")
-    expect(collisionOutput).toContain("EVAL_COMPACTION grader=rejected model=cursor/grok-4.7 subject=cursor/default wire=grok-4.7")
-    expect(collisionOutput).not.toContain("missing=compaction-eval-missing-bin")
-    expect(fs.readdirSync(tmp), collisionOutput).toEqual([])
-
-    const alias = spawnSync("python3", [
-      path.join(root, "scripts/compaction-eval-models.py"),
-      "compare",
-      "--live", "cursor/composer-2.5",
-      "--other", "cursor/composer-latest",
-      "--grader", "cursor/composer",
-      "--catalog", fixture,
-    ], { encoding: "utf8" })
-    const aliasOutput = `${alias.stdout}${alias.stderr}`
-    expect(alias.status, aliasOutput).toBe(1)
-    expect(aliasOutput).toContain("EVAL_COMPACTION other=rejected model=cursor/composer-latest subject=cursor/composer-2.5 wire=composer-2.5")
-    expect(aliasOutput).toContain("EVAL_COMPACTION grader=rejected model=cursor/composer subject=cursor/composer-2.5 wire=composer-2.5")
-
-    const fast = spawnSync("python3", [
-      path.join(root, "scripts/compaction-eval-models.py"),
-      "compare",
-      "--live", "cursor/composer-2.5",
-      "--other", "cursor/composer-2.5-fast",
-      "--grader", "cursor/auto",
-      "--catalog", fixture,
-    ], { encoding: "utf8" })
-    const fastOutput = `${fast.stdout}${fast.stderr}`
-    expect(fast.status, fastOutput).toBe(1)
-    expect(fastOutput).toContain("EVAL_COMPACTION other=rejected model=cursor/composer-2.5-fast subject=cursor/composer-2.5 wire=composer-2.5")
-    expect(fastOutput).not.toContain("grader=rejected")
-    expect(fastOutput).toContain("EVAL_COMPACTION default-wire=default grader-wire=default other-wire=composer-2.5")
-
-    const spelling = spawnSync("python3", [
-      path.join(root, "scripts/compaction-eval-models.py"),
-      "compare",
-      "--live", "cursor/composer-2.5",
-      "--other", "cursor/composer-2.5-fast",
-      "--grader", "cursor/auto",
-    ], { encoding: "utf8" })
-    const spellingOutput = `${spelling.stdout}${spelling.stderr}`
-    expect(spelling.status, spellingOutput).toBe(0)
-    expect(spellingOutput).toContain("EVAL_COMPACTION default-wire=unknown")
-    expect(spellingOutput).not.toContain("rejected")
-
-    const shared = JSON.parse(fs.readFileSync(fixture, "utf8")) as Array<Record<string, unknown>>
-    shared.push(
-      { name: "claude-opus-5-5", serverModelName: "claude-opus-5-5", idAliases: ["opus"] },
-      { name: "claude-opus-5", serverModelName: "claude-opus-5", idAliases: ["opus"] },
-    )
-    const sharedPath = path.join(outside, "shared.json")
-    fs.writeFileSync(sharedPath, JSON.stringify(shared))
-    const sharedResult = spawnSync("python3", [
-      path.join(root, "scripts/compaction-eval-models.py"),
-      "compare",
-      "--live", "cursor/default",
-      "--other", "cursor/composer-2.5",
-      "--grader", "cursor/grok-4.7",
-      "--catalog", sharedPath,
-    ], { encoding: "utf8" })
-    const sharedOutput = `${sharedResult.stdout}${sharedResult.stderr}`
-    expect(sharedResult.status, sharedOutput).toBe(0)
-    expect(sharedOutput).toContain("EVAL_COMPACTION default-wire=default grader-wire=grok-4.7 other-wire=composer-2.5")
-    expect(sharedOutput).not.toContain("catalog=invalid")
-    const ambiguous = spawnSync("python3", [
-      path.join(root, "scripts/compaction-eval-models.py"),
-      "compare",
-      "--live", "cursor/default",
-      "--other", "cursor/composer-2.5",
-      "--grader", "cursor/opus",
-      "--catalog", sharedPath,
-    ], { encoding: "utf8" })
-    const ambiguousOutput = `${ambiguous.stdout}${ambiguous.stderr}`
-    expect(ambiguous.status, ambiguousOutput).toBe(0)
-    expect(ambiguousOutput).toContain("EVAL_COMPACTION grader-wire=ambiguous model=cursor/opus")
-    expect(ambiguousOutput).not.toContain("grader=rejected")
+    const sameDefault = runEval(tmp, {
+      OPENCODE_LIVE_MODEL: "cursor/default",
+      OPENCODE_COMPACTION_GRADER_MODEL: "cursor/default#high",
+      OPENCODE_EVAL_OTHER_MODEL: "default",
+    })
+    const sameOutput = `${sameDefault.stdout}${sameDefault.stderr}`
+    expect(sameDefault.status, sameOutput).toBe(1)
+    expect(sameOutput).toContain("EVAL_COMPACTION grader=rejected model=cursor/default#high subject=cursor/default")
+    expect(sameOutput).toContain("EVAL_COMPACTION other=rejected model=default subject=cursor/default")
+    expect(sameOutput).not.toContain("missing=compaction-eval-missing-bin")
+    expect(fs.readdirSync(tmp), sameOutput).toEqual([])
 
     for (const name of ["live-test.sh", "live-compaction.sh", "compaction-eval.sh"]) {
       const source = fs.readFileSync(path.join(root, "scripts", name), "utf8")
@@ -460,9 +377,10 @@ test("the default models stay distinct, and a catalog wire id is reported", () =
     expect(evalSource).toContain("OPENCODE_COMPACTION_GRADER_MODEL:-cursor/grok-4.7")
     expect(evalSource).not.toContain("opencode/big-pickle")
     expect(evalSource).not.toContain("IMPORT_SCENARIO=unconfigured")
+    expect(evalSource).not.toContain("fetch-eval-catalog")
+    expect(evalSource).not.toContain("default-wire=")
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
-    fs.rmSync(outside, { recursive: true, force: true })
   }
 })
 
@@ -590,7 +508,6 @@ function runEval(tmp: string, extra: Record<string, string>) {
       OPENCODE_REVIEW_HOME: "",
       OPENCODE_AUTH_CONTENT: "",
       PYTHONDONTWRITEBYTECODE: "1",
-      EVAL_COMPACTION_CATALOG: "",
       OPENCODE_LIVE_MODEL: "",
       OPENCODE_EVAL_OTHER_MODEL: "",
       OPENCODE_COMPACTION_GRADER_MODEL: "",

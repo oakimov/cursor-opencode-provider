@@ -5,12 +5,11 @@
 # OPENCODE_LIVE_MODEL defaults to cursor/default (Cursor Auto).
 # OPENCODE_EVAL_OTHER_MODEL defaults to cursor/composer-2.5, so S4 runs
 # without extra config. OPENCODE_COMPACTION_GRADER_MODEL defaults to
-# cursor/grok-4.7. The grader and the S4 model must not be the model under
-# test. A provider prefix or a # or @ variant is the same model. A catalog
-# wire id for cursor/default is reported; the same wire id is a rejection.
-# An alias claimed by two models is ambiguous and is not a match.
-# An unavailable catalog is reported and is not treated as a match.
-# Exit non-zero when that collision happens or a scenario fails.
+# cursor/grok-4.7. The grader and the S4 model must not be the same id as
+# the model under test. A provider prefix or a # or @ variant is the same
+# id. cursor/default is compared as that id. OPENCODE_LIVE_MODEL,
+# OPENCODE_EVAL_OTHER_MODEL, and OPENCODE_COMPACTION_GRADER_MODEL select a
+# different setup. Exit non-zero when that id matches or a scenario fails.
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -70,61 +69,17 @@ eval_main() {
   # stops the post-compact continue turn from walking the workspace.
   export OPENCODE_COMPACTION_AGENT_PROMPT="Do not call tools. Answer from the conversation in one short message."
   # The grader and the S4 model may be cursor/ models. Each must be a
-  # different model from the one under test. Check before any home is created.
-  # EVAL_COMPACTION_CATALOG is a slim AvailableModels file. A present host
-  # binary loads the live catalog instead. cursor/default's serverModelName
-  # is reported. The same wire id is rejected. No catalog means the route is
-  # unknown, which is not a match.
+  # different id from the model under test. A provider prefix and a # or @
+  # variant are spelling. cursor/default is that id. The env overrides select
+  # a different setup. Check before any home is created.
   local grader_model="${OPENCODE_COMPACTION_GRADER_MODEL:-cursor/grok-4.7}"
   local other_model="${OPENCODE_EVAL_OTHER_MODEL:-cursor/composer-2.5}"
   local majors="${EVAL_COMPACTION_MAJORS:-2|opencode 1|opencode1}"
-  local host_ready=0
-  local spec major bin
-  for spec in $majors; do
-    IFS='|' read -r major bin <<<"$spec"
-    if command -v "$bin" >/dev/null 2>&1; then
-      host_ready=1
-    fi
-  done
-  local catalog="" catalog_owned="" catalog_err="" compare_status=0
-  if [[ -n "${EVAL_COMPACTION_CATALOG:-}" ]]; then
-    catalog="$EVAL_COMPACTION_CATALOG"
-  elif [[ "$host_ready" -eq 1 ]]; then
-    catalog_owned="$(mktemp "${TMPDIR:-/tmp}/eval-catalog.XXXXXX")"
-    catalog_err="$(mktemp "${TMPDIR:-/tmp}/eval-catalog-err.XXXXXX")"
-    set +e
-    bun "$ROOT/scripts/fetch-eval-catalog.mjs" >"$catalog_owned" 2>"$catalog_err"
-    compare_status=$?
-    set -e
-    if [[ "$compare_status" -eq 0 ]]; then
-      catalog="$catalog_owned"
-    else
-      if [[ -n "${CURSOR_API_KEY:-}" ]] && grep -F -q -- "$CURSOR_API_KEY" "$catalog_err"; then
-        echo "EVAL_COMPACTION default-wire=unknown catalog=unavailable"
-      else
-        local catalog_reason
-        catalog_reason="$(tr '\n' ' ' <"$catalog_err" | cut -c1-160)"
-        echo "EVAL_COMPACTION default-wire=unknown catalog=unavailable reason=${catalog_reason}"
-      fi
-      rm -f "$catalog_owned"
-      catalog_owned=""
-    fi
-    rm -f "$catalog_err"
-    catalog_err=""
-    compare_status=0
-  fi
+  local compare_status=0
   set +e
-  if [[ -n "$catalog" ]]; then
-    python3 "$MODELS" compare --live "$MODEL" --grader "$grader_model" --other "$other_model" --catalog "$catalog"
-  else
-    python3 "$MODELS" compare --live "$MODEL" --grader "$grader_model" --other "$other_model"
-  fi
+  python3 "$MODELS" compare --live "$MODEL" --grader "$grader_model" --other "$other_model"
   compare_status=$?
   set -e
-  if [[ -n "$catalog_owned" ]]; then
-    rm -f "$catalog_owned"
-    catalog_owned=""
-  fi
   if [[ "$compare_status" -ne 0 ]]; then
     return "$compare_status"
   fi
@@ -145,6 +100,7 @@ eval_main() {
   local out="$home/results"
   mkdir -p "$out"
   local failed=0
+  local spec major bin
   for spec in $majors; do
     IFS='|' read -r major bin <<<"$spec"
     if ! command -v "$bin" >/dev/null 2>&1; then
