@@ -9,9 +9,12 @@ whole eval.
 
     python3 scripts/eval-tokens.py record \
       --jsonl run/tokens.jsonl --stdout call.out \
-      --role plant --model cursor/composer-2.5 --call plant-0 \
+      --role plant --model cursor/default --call plant-0 \
       --major 2 --scenario s1 --run 1
     python3 scripts/eval-tokens.py report --root results/
+
+The model flag above is only an example of `record`. The compaction eval's
+live model defaults to cursor/default.
 
 A call with no numeric usage is stored as usage "missing". A category
 OpenCode omits is not stored as zero. Zero means OpenCode reported zero.

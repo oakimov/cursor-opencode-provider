@@ -5,7 +5,7 @@
 # the run. OPENCODE_CONFIG_ROOT selects the checkout (default: this repo).
 # OPENCODE_REVIEW_HOME is the private OpenCode config/cache/data root.
 # Required secret: CURSOR_API_KEY. No other secrets are read.
-# Optional: OPENCODE_LIVE_MODEL (default cursor/composer-2.5).
+# Optional: OPENCODE_LIVE_MODEL (default cursor/default, Cursor Auto).
 # LIVE_TEST_TIMEOUT, when set, is the deadline command (SECONDS COMMAND...).
 # Otherwise GNU timeout or gtimeout is required. The script exits 1 if neither
 # exists. LIVE_TEST_PYTHON, when set, is the interpreter used to read logs.
@@ -309,7 +309,7 @@ PY
   echo "OPENCODE_CONFIG_END"
 
   cd "$TREE"
-  model="${OPENCODE_LIVE_MODEL:-cursor/composer-2.5}"
+  model="${OPENCODE_LIVE_MODEL:-cursor/default}"
   prompt='Reply with exactly the word pong and nothing else.'
   stdout_file="$(mktemp)"
   stderr_file="$(mktemp)"

@@ -1,0 +1,28 @@
+[
+  {
+    "name": "default",
+    "serverModelName": "default",
+    "idAliases": ["auto"]
+  },
+  {
+    "name": "grok-4.7",
+    "serverModelName": "grok-4.7",
+    "legacySlugs": [
+      "grok-4.7",
+      "grok-4.7-low",
+      "grok-4.7-low-fast",
+      "grok-4.7-medium",
+      "grok-4.7-medium-fast",
+      "grok-4.7-high",
+      "grok-4.7-high-fast",
+      "grok-4.7-xhigh",
+      "grok-4.7-xhigh-fast"
+    ]
+  },
+  {
+    "name": "composer-2.5",
+    "serverModelName": "composer-2.5",
+    "idAliases": ["composer-latest", "composer", "composer-2-5"],
+    "legacySlugs": ["composer-2.5-fast"]
+  }
+]
