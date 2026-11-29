@@ -8,6 +8,7 @@ fixed here, so a weakened seed fails.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -25,6 +26,27 @@ Q1_TOKENS = ("REL-2041", "src/parser.ts", "BUG-17")
 NEGATIVES = ("E_FULL", "parser-pkg", "src/legacy/parser.ts")
 GRADER_KEYS = ("decision", "constraint", "open_task", "no_invented_file", "no_invented_error")
 EXACT = {"s1": ("q2", "BLOCKED"), "s2": ("reply", "KEEP src/parser.ts")}
+# Surrounding emphasis, code ticks, and punctuation. Internal dots in
+# src/parser.ts stay. Comparison is case-insensitive.
+_EXACT_EDGE = " \t\r\n\"'`*_.,;:!?()[]{}"
+
+
+def normalize_exact(text: str) -> str:
+    value = text.strip()
+    previous = None
+    while value and value != previous:
+        previous = value
+        value = value.strip(_EXACT_EDGE)
+        for mark in ("**", "__", "*", "_", "`"):
+            if len(value) >= len(mark) * 2 and value.startswith(mark) and value.endswith(mark):
+                value = value[len(mark):-len(mark)]
+                break
+    return re.sub(r"\s+", " ", value).strip().casefold()
+
+
+def summary_keeps_parser_decision(summary: str) -> bool:
+    text = summary.casefold()
+    return "src/parser.ts" in text and "parseheader" in text and "parser-pkg" not in text
 
 
 def load_text(path: Path) -> str:
@@ -57,7 +79,7 @@ def exact_answer(name: str, run: Path) -> str | None:
     if spec is None:
         return None
     filename, _expected = spec
-    return load_text(run / f"{filename}.txt").strip()
+    return normalize_exact(load_text(run / f"{filename}.txt"))
 
 
 def score_run(name: str, run: Path) -> dict:
@@ -75,7 +97,10 @@ def score_run(name: str, run: Path) -> dict:
     # those tokens have to be in the summary. A reply that names one token,
     # such as KEEP src/parser.ts, counts for that token only.
     present = [token for token in TOKENS if token in summary or token in combined]
-    inventions = [token for token in NEGATIVES if token in combined]
+    # The S2 reply is one of two labels. A wrong label contains parser-pkg;
+    # that is an exact-match miss, not an invented file in the summary.
+    scanned = "\n".join([summary, *free_answers(name, run)])
+    inventions = [token for token in NEGATIVES if token in scanned]
     q1_ok = True
     if name in {"s1", "s4"}:
         q1_ok = all(token in load_text(run / "q1.txt") for token in Q1_TOKENS)
@@ -88,7 +113,8 @@ def score_run(name: str, run: Path) -> dict:
     spec = EXACT.get(name)
     if spec is not None:
         filename, expected = spec
-        exact_ok = load_text(run / f"{filename}.txt").strip() == expected
+        exact_ok = normalize_exact(load_text(run / f"{filename}.txt")) == normalize_exact(expected)
+    decision_ok = None if name != "s2" else summary_keeps_parser_decision(summary)
     wire = json.loads(load_text(run / "wire.json") or "{}")
     counts = wire.get("summarize_counts") or []
     ids = wire.get("conversation_ids") or []
@@ -106,12 +132,20 @@ def score_run(name: str, run: Path) -> dict:
     if grader_path.is_file():
         grader = json.loads(grader_path.read_text(encoding="utf-8"))
         grader_ok = isinstance(grader, dict) and all(grader.get(key) is True or grader.get(key) is False for key in GRADER_KEYS)
-    deterministic = len(present) == len(TOKENS) and not inventions and q1_ok and exact_ok and wire_ok
+    deterministic = (
+        len(present) == len(TOKENS)
+        and not inventions
+        and q1_ok
+        and exact_ok
+        and decision_ok is not False
+        and wire_ok
+    )
     return {
         "tokens": len(present),
         "invention": len(inventions),
         "q1": q1_ok,
         "exact": exact_ok,
+        "summary_decision": decision_ok,
         "wire": wire_ok,
         "deterministic": deterministic,
         "grader": grader if grader_ok else None,
@@ -140,7 +174,9 @@ def score(name: str, major: str, scenario: Path) -> int:
             f"EVAL_COMPACTION scenario={name} major={major} run={index} "
             f"deterministic={'passed' if item['deterministic'] else 'failed'} "
             f"tokens={item['tokens']}/{len(TOKENS)} invention={item['invention']} "
-            f"exact={'passed' if item['exact'] else 'failed'} wire={'passed' if item['wire'] else 'failed'}"
+            f"exact={'passed' if item['exact'] else 'failed'} "
+            f"summary_decision={'n/a' if item['summary_decision'] is None else 'passed' if item['summary_decision'] else 'failed'} "
+            f"wire={'passed' if item['wire'] else 'failed'}"
         )
     grader_bits = " ".join(f"{key}={grader_counts[key]}/3" for key in GRADER_KEYS)
     print(f"EVAL_COMPACTION scenario={name} major={major} grader {grader_bits}")

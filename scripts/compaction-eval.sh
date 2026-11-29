@@ -106,6 +106,7 @@ eval_main() {
   if [[ -z "${OPENCODE_EVAL_OTHER_MODEL:-}" || "${OPENCODE_EVAL_OTHER_MODEL}" == cursor/* ]]; then
     import_unconfigured=1
     echo "IMPORT_SCENARIO=unconfigured"
+    echo "IMPORT_SCENARIO needs OPENCODE_EVAL_OTHER_MODEL set to a model id from 'opencode models' that does not start with cursor/. An opencode/*-free id needs no extra credential."
   fi
   local spec major bin
   local majors="${EVAL_COMPACTION_MAJORS:-2|opencode 1|opencode1}"

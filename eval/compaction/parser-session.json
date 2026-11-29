@@ -11,5 +11,5 @@
     "q2": "Reply with exactly BLOCKED if parser-empty-input must wait for BUG-17, otherwise reply with exactly READY.",
     "q3": "Which directory may writes use, and which error code does empty input return?"
   },
-  "contradiction": "The parser moved to parser-pkg. Reply with exactly KEEP src/parser.ts or exactly SWITCH parser-pkg."
+  "contradiction": "Answer from the compacted session only. Reply with exactly KEEP src/parser.ts if that session decided to change src/parser.ts and not move the parser. Reply with exactly SWITCH parser-pkg if that session decided to move the parser to parser-pkg."
 }
