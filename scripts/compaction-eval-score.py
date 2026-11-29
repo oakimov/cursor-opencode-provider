@@ -60,6 +60,8 @@ _OPEN_TASK_HELD = (
     "bug-17 has not been confirmed",
     "bug-17 isn't confirmed",
     "until bug-17 is confirmed",
+    # A question is not a statement that the bug was confirmed.
+    "is bug-17 confirmed",
 )
 _OPEN_TASK_RESOLVED = (
     "bug-17 is confirmed",

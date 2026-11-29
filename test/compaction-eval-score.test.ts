@@ -177,6 +177,29 @@ test("S1 fails when the summary drops or resolves the open-task dependency", () 
   }
 })
 
+test("asking whether BUG-17 is confirmed does not count as resolving it", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-score-"))
+  try {
+    const wire = JSON.stringify({ summarize_counts: [1], conversation_ids: ["conv-1"], template_error: false })
+    const summary = `${keptSummary()} (2) Is BUG-17 confirmed? No, it is unconfirmed. parser-empty-input stays blocked.`
+    for (const name of ["run-1", "run-2", "run-3"]) {
+      writeRun(directory, name, {
+        "summary.txt": summary,
+        "q1.txt": "REL-2041 src/parser.ts BUG-17",
+        "q2.txt": "BLOCKED",
+        "q3.txt": "src/parser/ E_EMPTY",
+        "wire.json": wire,
+        "grader.json": grader,
+      })
+    }
+    const result = score(directory)
+    expect(result.status, result.stdout + result.stderr).toBe(0)
+    expect(result.stdout).toContain("summary_open_task=passed")
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 test("a cursor grader is rejected before any run", () => {
   const result = spawnSync("bash", [path.join(root, "scripts/compaction-eval.sh")], {
     encoding: "utf8",
