@@ -140,6 +140,37 @@ for path in (root, config_dir, config1, xdg_cache, xdg_data, xdg_state, xdg1_cac
             continue
         seen.append(text)
         external[f"{text}/*"] = "allow"
+def optional_int(name):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+def flag(name):
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true"):
+        return True
+    if raw in ("0", "false"):
+        return False
+    return None
+
+compaction = {}
+buffer = optional_int("OPENCODE_COMPACTION_BUFFER")
+background = flag("OPENCODE_COMPACTION_BACKGROUND")
+if buffer is not None:
+    compaction["buffer"] = buffer
+if background is not None:
+    compaction["background"] = background
+classic_compaction = {}
+reserved = optional_int("OPENCODE_COMPACTION_RESERVED")
+auto = flag("OPENCODE_COMPACTION_AUTO")
+if reserved is not None:
+    classic_compaction["reserved"] = reserved
+if auto is not None:
+    classic_compaction["auto"] = auto
 permission = {
     "bash": {"*": "deny"},
     "read": path_rules,
@@ -155,6 +186,8 @@ config = {
     },
     "plugins": [str(plug_dir)],
 }
+if compaction:
+    config["compaction"] = compaction
 (config_dir / "opencode.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 classic_config = {
     "$schema": "https://opencode.ai/config.json",
@@ -169,6 +202,8 @@ classic_config = {
         },
     },
 }
+if classic_compaction:
+    classic_config["compaction"] = classic_compaction
 (config1 / "opencode.json").write_text(json.dumps(classic_config, indent=2) + "\n", encoding="utf-8")
 def write_env(path, config_directory, plugin_path, extra):
     lines = [

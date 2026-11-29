@@ -174,6 +174,7 @@ describe("configure opencode", () => {
       expect(config.agents.explore.model.providerID).toBe("cursor")
       expect(config.mcp).toBeUndefined()
       expect(config.provider).toBeUndefined()
+      expect(config.compaction).toBeUndefined()
       const env = fs.readFileSync(path.join(directory, ".opencode-local/env"), "utf8")
       expect(env).toContain("dir with space")
       expect(env).toContain("'")
@@ -190,6 +191,7 @@ describe("configure opencode", () => {
       expect(classicConfig.plugin[0]).toContain("cursor-review.mjs")
       expect(classicConfig.provider.cursor.npm).toContain("index.js")
       expect(classicConfig.permission.bash["*"]).toBe("deny")
+      expect(classicConfig.compaction).toBeUndefined()
       const classic = fs.readFileSync(path.join(directory, ".opencode-local-1/cursor-review.mjs"), "utf8")
       expect(classic).toContain("dist/plugin.js")
       expect(classic).toContain("export async function CursorPlugin")
@@ -199,6 +201,34 @@ describe("configure opencode", () => {
       expect(classicEnv).not.toContain("CURSOR_OPENCODE2_DEV_ENTRY=")
     } finally {
       fs.rmSync(parent, { recursive: true, force: true })
+    }
+  })
+
+  it("writes compaction settings only when the review env asks for them", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "configure-compaction-"))
+    fs.mkdirSync(path.join(directory, "dist"))
+    fs.writeFileSync(path.join(directory, "dist/index.js"), "export {}\n")
+    fs.writeFileSync(path.join(directory, "dist/plugin.js"), "export async function CursorPlugin() { return {} }\n")
+    fs.writeFileSync(path.join(directory, "dist/plugin-opencode2.js"), "export default {}\n")
+    fs.mkdirSync(path.join(directory, "scripts"))
+    fs.copyFileSync(path.join(root, "scripts/configure-opencode.sh"), path.join(directory, "scripts/configure-opencode.sh"))
+    try {
+      const result = run("bash", [path.join(directory, "scripts/configure-opencode.sh")], {
+        env: {
+          ...process.env,
+          OPENCODE_COMPACTION_BUFFER: "12000",
+          OPENCODE_COMPACTION_BACKGROUND: "0",
+          OPENCODE_COMPACTION_RESERVED: "8000",
+          OPENCODE_COMPACTION_AUTO: "1",
+        },
+      })
+      expect(result.status, result.stderr).toBe(0)
+      const config = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local/opencode.json"), "utf8"))
+      expect(config.compaction).toEqual({ buffer: 12000, background: false })
+      const classic = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local-1/opencode.json"), "utf8"))
+      expect(classic.compaction).toEqual({ reserved: 8000, auto: true })
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
     }
   })
 
