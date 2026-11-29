@@ -90,7 +90,7 @@ eval_main() {
   # The grader is not the Cursor model under test. A cursor/ id is rejected
   # even when OPENCODE_COMPACTION_GRADER_MODEL sets it. Check before any home
   # is created.
-  local grader_model="${OPENCODE_COMPACTION_GRADER_MODEL:-opencode/deepseek-v4.1-flash-free}"
+  local grader_model="${OPENCODE_COMPACTION_GRADER_MODEL:-opencode/big-pickle}"
   if [[ "$grader_model" == cursor/* ]]; then
     echo "EVAL_COMPACTION=failed"
     echo "EVAL_COMPACTION grader=rejected model=$grader_model"
@@ -339,17 +339,26 @@ Reply with the JSON object only."
         args=(run --print-logs --auto --format json --log-level ERROR --model "$grader_model")
       fi
       args+=("$prompt")
-      set +e
-      (cd "$work_dir" && run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr")
-      set -e
-      use_session
-      local text
-      text="$(mktemp)"
-      assistant_text "$stdout" >"$text"
-      if ! json_object "$text" >"$dest"; then
-        rm -f "$dest"
-      fi
-      rm -f "$text"
+      local attempt text
+      for attempt in 1 2; do
+        set +e
+        (cd "$work_dir" && run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr")
+        set -e
+        use_session
+        text="$(mktemp)"
+        assistant_text "$stdout" >"$text"
+        if json_object "$text" >"$dest"; then
+          rm -f "$text"
+          return 0
+        fi
+        rm -f "$text" "$dest"
+        if [[ "$attempt" -eq 1 ]] && grep -q "Free usage limit" "$stderr"; then
+          echo "EVAL_COMPACTION grader=retry reason=free-limit"
+          sleep 20
+          continue
+        fi
+        return 0
+      done
     }
 
     plant() {
