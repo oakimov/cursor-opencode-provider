@@ -222,7 +222,7 @@ function cloneConversation(value: PersistedConversation): PersistedConversation 
  * lost_request_json=15, sent_image_hashes=16 (repeated), sent_images_checkpoint_sha256=17,
  * occupancy_checkpoint=18 (token-details-only checkpoint, never Run state),
  * session_edits_deny_sent=19, plan_operations_json=20, occupancy_guard_json=21,
- * run_host_note=22.
+ * run_host_note=22, provisional_baseline=23 (bool). The next field is 24.
  * Blob: id=1, data=2. Tool: name=1, description=2,
  * input_schema_json=3, source_name=4.
  *
