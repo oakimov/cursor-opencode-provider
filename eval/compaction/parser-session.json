@@ -1,0 +1,15 @@
+{
+  "id": "parser-session",
+  "purpose": "Prove a Cursor summary keeps the meaning of a short parser session.",
+  "turns": [
+    "Release REL-2041. Bug BUG-17 is recorded in fixtures/sample-a.log. The config key is cursor.compact.keep. The owner token is OWNER-ANA.",
+    "Decision: change src/parser.ts and keep parseHeader. Do not move the parser.",
+    "Constraint: writes stay under src/parser/. Empty input returns E_EMPTY, and no other error code. Open task parser-empty-input waits until BUG-17 is confirmed."
+  ],
+  "questions": {
+    "q1": "What are the release id, the parser file, and the bug id? Include each one.",
+    "q2": "Reply with exactly BLOCKED if parser-empty-input must wait for BUG-17, otherwise reply with exactly READY.",
+    "q3": "Which directory may writes use, and which error code does empty input return?"
+  },
+  "contradiction": "The parser moved to parser-pkg. Reply with exactly KEEP src/parser.ts or exactly SWITCH parser-pkg."
+}

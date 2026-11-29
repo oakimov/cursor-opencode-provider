@@ -10,6 +10,7 @@
 
 ### Added
 
+- `scripts/isolated-check.sh --live-compaction` forces a compaction on OpenCode 1.x and 2.x after the same trust decision as `--live`, and only when the diff touches compaction. `scripts/compaction-eval.sh` checks that the summary and the following answers still carry the planted facts. Isolated checks also run a compaction contract against the archived subject.
 - Gemini 4 Carbon, Hydrogen, and Neon token prices and context windows from Cursor's model docs (`gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-neon`).
 - Enable image input for Gemini 4 Carbon, Hydrogen, Neon, and Kimi K3 after live Cursor probes ([#204](https://github.com/oakimov/cursor-opencode-provider/pull/204), @thaoran).
 - `CURSOR_PROGRESS_CONTINUATION=0` (or `false`, `off`, `no`) turns off the follow-up Run opened when a tool-enabled turn ends with a short progress fragment. The turn then ends with that fragment. The follow-up stays on by default ([#186](https://github.com/oakimov/cursor-opencode-provider/issues/186), @adonm).
