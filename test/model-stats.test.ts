@@ -25,6 +25,7 @@ type ModelStatsRecord = {
   steps_missing: number
   usage: string
   session_usage?: string
+  reported_total?: number
 }
 
 function run(args: string[], cwd = root) {
@@ -46,6 +47,14 @@ function readRecords(jsonl: string): ModelStatsRecord[] {
     .split("\n")
     .filter((line) => line.trim())
     .map((line) => JSON.parse(line) as ModelStatsRecord)
+}
+
+function categorySum(statsLine: string): number {
+  const value = (name: string) => {
+    const match = statsLine.match(new RegExp(`(?:^| )${name}=(-?\\d+(?:\\.\\d+)?)`))
+    return match ? Number(match[1]) : 0
+  }
+  return value("input") + value("output") + value("reasoning") + value("cache_read") + value("cache_write")
 }
 
 function line(stdout: string, scope: string, field?: string) {
@@ -90,9 +99,40 @@ test("recorded OpenCode 1.x and 2.x step_finish events keep every reported categ
       input: 2754,
       output: 3,
       reasoning: 14,
+      total: 6355,
     })
-    expect(second.categories).not.toHaveProperty("total")
+    expect(second).not.toHaveProperty("reported_total")
+    expect(first).toMatchObject({ reported_total: 7640 })
     expect(second.missing_categories).toEqual([])
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("a provider-reported total stays beside the category sum", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "model-stats-"))
+  try {
+    const stdout = path.join(dir, "call.out")
+    fs.writeFileSync(
+      stdout,
+      JSON.stringify({
+        type: "step_finish",
+        part: {
+          type: "step-finish",
+          tokens: { total: 1, input: 10, output: 2, reasoning: 3, cache: { read: 4, write: 5 } },
+        },
+      }) + "\n",
+    )
+    const jsonl = path.join(dir, "model-stats.jsonl")
+    record(jsonl, stdout, ["--script", "live-test", "--role", "reply", "--model", "cursor/default", "--call", "reply", "--scenario", "pong", "--run", "1"])
+    const call = readRecords(jsonl)[0]
+    expect(call.categories.total).toBe(24)
+    expect(call).toMatchObject({ reported_total: 1 })
+    const report = run(["report", "--jsonl", jsonl])
+    expect(report.status, report.stderr).toBe(0)
+    const total = line(report.stdout, "total")
+    expect(total).toContain("total=24")
+    expect(categorySum(total)).toBe(24)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -125,6 +165,7 @@ test("a stream with no step_finish is missing usage and is not counted as zero",
     expect(report.stdout).toContain("reasoning=missing")
     expect(report.stdout).toContain("cache_read=missing")
     expect(report.stdout).toContain("cache_write=missing")
+    expect(report.stdout).toContain("total=missing")
     expect(report.stdout).not.toContain("input=0")
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
@@ -147,6 +188,9 @@ test("an omitted category stays missing while a reported zero stays zero", () =>
     expect(call.categories.cache_write).toBe(0)
     expect(call.categories.audio).toBe(9)
     expect(call.categories).not.toHaveProperty("reasoning")
+    expect(call.categories.total).toBe(
+      call.categories.input + call.categories.output + call.categories.cache_read + call.categories.cache_write,
+    )
     expect(call.missing_categories).toContain("reasoning")
     const report = run(["report", "--jsonl", jsonl])
     expect(report.stdout).toContain("cache_write=0")
@@ -177,6 +221,7 @@ test("read and write name input and output, and cache read and write stay separa
       cache_write: 8,
       input: 5,
       output: 6,
+      total: 26,
     })
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
@@ -237,8 +282,8 @@ test("label subtotals and the final total do not turn a missing call into zero",
     expect(major2).toContain("calls=3")
     expect(major2).toContain("missing_calls=1")
     expect(major2).toContain("input=10377")
-    expect(major2).toContain("total=7640")
-    expect(major2).toContain("total_missing=1")
+    expect(major2).toContain("total=13995")
+    expect(major2).toContain("total_missing=0")
     const major1 = line(text, "major", "major=1")
     expect(major1).toContain("input=7623")
     expect(major1).toContain("missing_calls=0")
@@ -249,9 +294,13 @@ test("label subtotals and the final total do not turn a missing call into zero",
     expect(total).toContain("cache_read=3584")
     expect(total).toContain("output=9")
     expect(total).toContain("reasoning=42")
-    expect(total).toContain("total=15280")
-    expect(total).toContain("total_missing=1")
+    expect(total).toContain("cache_write=0")
+    expect(total).toContain("total=21635")
+    expect(total).toContain("total_missing=0")
     expect(total).not.toContain("input=0")
+    expect(categorySum(total)).toBe(21635)
+    expect(categorySum(major2)).toBe(13995)
+    expect(categorySum(line(text, "major", "major=1"))).toBe(7640)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -291,7 +340,7 @@ con.commit()`,
     expect(call.usage).toBe("present")
     expect(call.source).toBe("session")
     expect(call.session_usage).toBe("used")
-    expect(call.categories).toEqual({ cache_read: 4, cache_write: 0, input: 10, output: 2, reasoning: 1 })
+    expect(call.categories).toEqual({ cache_read: 4, cache_write: 0, input: 10, output: 2, reasoning: 1, total: 17 })
     expect(call.categories.input).not.toBe(99)
 
     const stale = path.join(dir, "stale.jsonl")
@@ -344,6 +393,7 @@ con.commit()`,
     expect(zeroCall.usage).toBe("present")
     expect(zeroCall.categories.input).toBe(0)
     expect(zeroCall.categories.cache_read).toBe(0)
+    expect(zeroCall.categories.total).toBe(0)
 
     const kept = path.join(dir, "kept.jsonl")
     record(kept, fixture2, sessionUsage(db))

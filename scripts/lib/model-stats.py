@@ -14,11 +14,12 @@ subtotal for each label, and a final total.
     python3 scripts/lib/model-stats.py report --jsonl calls.jsonl
 
 OpenCode 1.x and 2.x put usage on a step_finish event. Categories are input
-(also read), output (also write), reasoning, cache_read, cache_write, total
-when OpenCode sends it, and any other numeric field. A call with no numeric
-usage is stored as usage "missing" and is left out of every sum. A category
-OpenCode omits is not stored as zero. Zero means OpenCode reported zero.
-`total` is its own category. It is not added into the other fields.
+(also read), output (also write), reasoning, cache_read, cache_write, and any
+other numeric field. A call with no numeric usage is stored as usage "missing"
+and is left out of every sum. A category OpenCode omits is not stored as zero.
+Zero means OpenCode reported zero. `total` is the sum of input, output,
+reasoning, cache_read, and cache_write for that call and for every subtotal.
+A provider-reported total is stored as `reported_total` and is not the sum.
 
 A compaction call stopped after the summary is written can pass --session-db
 and --session-marker captured before the call. When stdout has no step_finish
@@ -189,6 +190,29 @@ def missing_names(categories):
     return missing
 
 
+def computed_total(categories):
+    """Sum of the five standard categories. An omitted category adds nothing."""
+    total = 0
+    seen = False
+    for name in STANDARD:
+        if name not in categories:
+            continue
+        seen = True
+        total = add(total, categories[name])
+    return total if seen else None
+
+
+def store_computed_total(categories):
+    computed = computed_total(categories)
+    if computed is not None:
+        categories["total"] = computed
+    return computed
+
+
+def take_reported_total(categories):
+    return categories.pop("total", None)
+
+
 def parse_stdout(stdout: Path):
     starts = 0
     finishes = []
@@ -207,9 +231,17 @@ def parse_stdout(stdout: Path):
     bare_finishes = sum(1 for step in finishes if step is None)
     steps_missing = max(0, starts - (len(token_steps) + bare_finishes)) + bare_finishes
     categories = {}
+    reported_parts = []
     for step in token_steps:
+        reported_value = take_reported_total(step)
+        if reported_value is not None:
+            reported_parts.append(reported_value)
         for name, number in step.items():
             categories[name] = add(categories[name], number) if name in categories else number
+    store_computed_total(categories)
+    reported_total = None
+    for part in reported_parts:
+        reported_total = part if reported_total is None else add(reported_total, part)
     seen = set()
     for step in token_steps:
         seen.update(step)
@@ -234,17 +266,18 @@ def parse_stdout(stdout: Path):
         "steps": len(token_steps),
         "steps_missing": steps_missing,
         "usage": usage,
+        "reported_total": reported_total,
     }
 
 
 def compaction_tokens(db: Path, host_major: str, session_marker: str):
     """Last compaction row only. Assistant usage is a different call."""
     if host_major != "2" or not db.is_file():
-        return None, "no-compaction-row"
+        return None, "no-compaction-row", None
     try:
         connection = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
     except sqlite3.Error:
-        return None, "no-compaction-row"
+        return None, "no-compaction-row", None
     try:
         try:
             session, previous = json.loads(session_marker)
@@ -255,32 +288,36 @@ def compaction_tokens(db: Path, host_major: str, session_marker: str):
                 (session, previous, previous),
             ).fetchone()
         except sqlite3.Error:
-            return None, "no-compaction-row"
+            return None, "no-compaction-row", None
     finally:
         connection.close()
     if row is None:
-        return None, "no-compaction-row"
+        return None, "no-compaction-row", None
     raw = row[0]
     try:
         data = json.loads(raw) if isinstance(raw, str) else {}
     except json.JSONDecodeError:
-        return None, "no-tokens"
+        return None, "no-tokens", None
     tokens = data.get("tokens") if isinstance(data, dict) else None
     if not isinstance(tokens, dict):
         usage = data.get("usage") if isinstance(data, dict) else None
         tokens = usage if isinstance(usage, dict) else None
     if not isinstance(tokens, dict):
-        return None, "no-tokens"
+        return None, "no-tokens", None
     categories = flatten(tokens)
     if not categories:
-        return None, "no-tokens"
-    return categories, "used"
+        return None, "no-tokens", None
+    reported = take_reported_total(categories)
+    if not categories:
+        return None, "no-tokens", reported
+    store_computed_total(categories)
+    return categories, "used", reported
 
 
 def apply_session(parsed, db_text, host_major, session_marker):
     if not db_text or parsed["usage"] != "missing":
         return parsed
-    categories, note = compaction_tokens(Path(db_text), host_major, session_marker)
+    categories, note, reported = compaction_tokens(Path(db_text), host_major, session_marker)
     parsed["session_usage"] = note
     if not categories:
         return parsed
@@ -290,6 +327,8 @@ def apply_session(parsed, db_text, host_major, session_marker):
     parsed["steps"] = 1
     parsed["steps_missing"] = 0
     parsed["usage"] = "partial" if parsed["missing_categories"] else "present"
+    if reported is not None:
+        parsed["reported_total"] = reported
     return parsed
 
 
@@ -313,6 +352,8 @@ def build_record(stdout, script, scenario, run, role, model, call, labels, sessi
     }
     if "session_usage" in parsed:
         record["session_usage"] = parsed["session_usage"]
+    if parsed.get("reported_total") is not None:
+        record["reported_total"] = parsed["reported_total"]
     return record
 
 
@@ -363,7 +404,9 @@ def render(scope, fields, records):
     parts.append(f"partial_calls={summary['partial_calls']}")
     parts.append(f"steps_missing={summary['steps_missing']}")
     parts.append("models=" + (",".join(summary["models"]) if summary["models"] else "missing"))
-    ordered = list(STANDARD) + sorted(name for name in summary["names"] if name not in STANDARD)
+    ordered = list(STANDARD) + sorted(
+        name for name in summary["names"] if name not in STANDARD and name != "total"
+    ) + ["total"]
     for name in ordered:
         if name not in summary["sums"]:
             parts.append(f"{name}=missing")
