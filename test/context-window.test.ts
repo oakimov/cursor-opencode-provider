@@ -83,3 +83,67 @@ test("the compact turn uses that model's limit, not another model's checkpoint",
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("the harness layout loads this checkout's catalog, including a generated long-context id", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "context-window-harness-"))
+  const harness = path.join(dir, "opt", "harness")
+  try {
+    fs.mkdirSync(path.join(harness, "scripts", "lib"), { recursive: true })
+    fs.cpSync(path.join(root, "src"), path.join(harness, "src"), { recursive: true })
+    for (const name of ["context-window.py", "model-context-limit.ts"]) {
+      fs.copyFileSync(
+        path.join(root, "scripts", "lib", name),
+        path.join(harness, "scripts", "lib", name),
+      )
+    }
+    const cache = path.join(dir, "cursor-models.json")
+    fs.writeFileSync(cache, JSON.stringify({
+      fetchedAt: 1,
+      models: [{
+        id: "claude-opus-4-8",
+        maxContext: 200000,
+        maxContextForMaxMode: 1000000,
+        variants: [
+          {
+            key: "base",
+            displayName: "Opus",
+            parameterValues: [],
+            isDefaultNonMax: true,
+            isDefaultMax: false,
+          },
+          {
+            key: "max",
+            displayName: "Opus 1M",
+            parameterValues: [{ id: "context", value: "1m" }],
+            isDefaultNonMax: false,
+            isDefaultMax: true,
+          },
+        ],
+      }],
+    }))
+    const script = path.join(harness, "scripts", "lib", "context-window.py")
+    const long = spawnSync("python3", [script, "cursor/claude-opus-4-8-1m", cache], {
+      encoding: "utf8",
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    })
+    expect(long.status, long.stderr).toBe(0)
+    expect(long.stdout.trim()).toBe("1000000")
+    const missing = spawnSync("python3", [script, "cursor/default", path.join(dir, "missing.json")], {
+      encoding: "utf8",
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    })
+    expect(missing.status, missing.stderr).toBe(0)
+    expect(missing.stdout.trim()).toBe("256000")
+
+    const helper = fs.readFileSync(path.join(root, "scripts/lib/model-context-limit.ts"), "utf8")
+    expect(helper).toContain("modelsToConfig")
+    expect(helper).not.toContain('from "/src/')
+    const isolated = fs.readFileSync(path.join(root, "scripts/isolated-check.sh"), "utf8")
+    const compaction = isolated.slice(isolated.indexOf("check_run_live_compaction()"))
+    const live = isolated.slice(isolated.indexOf("check_run_live()"), isolated.indexOf("check_run_live_compaction()"))
+    expect(compaction).toContain('--ro-bind "$ROOT/src:/opt/harness/src"')
+    expect(live).not.toContain('--ro-bind "$ROOT/src:/opt/harness/src"')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
