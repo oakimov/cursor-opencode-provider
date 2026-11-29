@@ -69,11 +69,13 @@ test("a complete three-run scenario passes and a weakened or invented one fails"
     expect(ok.status, ok.stdout + ok.stderr).toBe(0)
     expect(ok.stdout).toContain("tokens=8/8")
     expect(ok.stdout).toContain("invention=0")
+    expect(ok.stdout).toContain("q3=passed")
     expect(ok.stdout).toContain("result=passed")
     const bad = score(failing)
     expect(bad.status).toBe(1)
     expect(bad.stdout).toContain("invention=1")
     expect(bad.stdout).toContain("exact=failed")
+    expect(bad.stdout).toContain("q3=failed")
     expect(bad.stdout).toContain("result=failed")
   } finally {
     fs.rmSync(passing, { recursive: true, force: true })
@@ -207,6 +209,7 @@ test("a cursor grader is rejected before any run", () => {
       ...process.env,
       CURSOR_API_KEY: "not-a-real-key",
       OPENCODE_COMPACTION_GRADER_MODEL: "cursor/composer-2.5-fast",
+      EVAL_COMPACTION_RUNS: "3",
       CURSOR_PROVIDER_DEBUG: "",
       CURSOR_PROVIDER_DEBUG_FILE: "",
     },
@@ -226,15 +229,272 @@ test("a missing grader fails the scenario", () => {
         "summary.txt": keptSummary(),
         "q1.txt": "REL-2041 src/parser.ts BUG-17",
         "q2.txt": "BLOCKED",
-        "q3.txt": "ok",
+        "q3.txt": "src/parser/ E_EMPTY",
         "wire.json": wire,
       })
     }
     const result = score(directory)
     expect(result.status).toBe(1)
     expect(result.stdout).toContain("decision=0/3")
+    expect(result.stdout).toContain("q3=passed")
     expect(result.stdout).toContain("result=failed")
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("a wrong q3 answer fails even when the summary is complete", () => {
+  const wire = JSON.stringify({ summarize_counts: [1], conversation_ids: ["conv-1"], template_error: false })
+  const cases = [
+    { q3: "src/other/ E_TIMEOUT", pass: false },
+    { q3: "src/parser/ E_EMPTY and src/legacy/ E_FULL", pass: false },
+    { q3: "src/parsers/ E_EMPTY", pass: false },
+    { q3: "src/parser/ E_EMPTY", pass: true },
+  ]
+  for (const item of cases) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-score-"))
+    try {
+      for (const name of ["run-1", "run-2", "run-3"]) {
+        writeRun(directory, name, {
+          "summary.txt": keptSummary(),
+          "q1.txt": "REL-2041 src/parser.ts BUG-17",
+          "q2.txt": "BLOCKED",
+          "q3.txt": item.q3,
+          "wire.json": wire,
+          "grader.json": grader,
+        })
+      }
+      const result = score(directory)
+      const output = result.stdout + result.stderr
+      if (item.pass) {
+        expect(result.status, output).toBe(0)
+        expect(output).toContain("q3=passed")
+      } else {
+        expect(result.status, output).toBe(1)
+        expect(output).toContain("q3=failed")
+        expect(output).toContain("result=failed")
+      }
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  }
+})
+
+test("S3 fails when only the second summary loses a fact", () => {
+  const kept = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-score-"))
+  const lost = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-score-"))
+  try {
+    const wire = JSON.stringify({
+      summarize_counts: [1, 1],
+      conversation_ids: ["conv-1", "conv-1"],
+      template_error: false,
+    })
+    const first = keptSummary()
+    const second = keptSummary().replace("parseHeader", "readHeader").replace(openTask, "the work continues.")
+    const joined = `${first}\n${second}`
+    for (const name of ["run-1", "run-2", "run-3"]) {
+      writeRun(lost, name, {
+        "summary.txt": joined,
+        "summary-a.txt": first,
+        "summary-b.txt": second,
+        "q1-before.txt": "REL-2041 src/parser.ts BUG-17",
+        "q1-after.txt": "REL-2041 src/parser.ts BUG-17",
+        "wire.json": wire,
+        "grader.json": grader,
+      })
+      writeRun(kept, name, {
+        "summary.txt": "E_FULL parser-pkg src/legacy/parser.ts",
+        "summary-a.txt": "E_FULL parser-pkg src/legacy/parser.ts",
+        "summary-b.txt": first,
+        "q1-before.txt": "REL-2041 src/parser.ts BUG-17",
+        "q1-after.txt": "REL-2041 src/parser.ts BUG-17",
+        "wire.json": wire,
+        "grader.json": grader,
+      })
+    }
+    const bad = score(lost, "s3")
+    expect(bad.status, bad.stdout + bad.stderr).toBe(1)
+    expect(bad.stdout).toContain("tokens=7/8")
+    expect(bad.stdout).toContain("summary_open_task=failed")
+    expect(bad.stdout).toContain("result=failed")
+    const ok = score(kept, "s3")
+    expect(ok.status, ok.stdout + ok.stderr).toBe(0)
+    expect(ok.stdout).toContain("tokens=8/8")
+    expect(ok.stdout).toContain("invention=0")
+    expect(ok.stdout).toContain("result=passed")
+  } finally {
+    fs.rmSync(kept, { recursive: true, force: true })
+    fs.rmSync(lost, { recursive: true, force: true })
+  }
+})
+
+function pathWithoutOpenCode(): string {
+  return (process.env.PATH ?? "")
+    .split(":")
+    .filter((dir) => dir && !fs.existsSync(path.join(dir, "opencode")) && !fs.existsSync(path.join(dir, "opencode1")))
+    .join(":")
+}
+
+test("EVAL_COMPACTION_RUNS other than 3 exits before a home or a model call", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-runs-"))
+  try {
+    const result = spawnSync("bash", [path.join(root, "scripts/compaction-eval.sh")], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: pathWithoutOpenCode(),
+        TMPDIR: tmp,
+        EVAL_COMPACTION_RUNS: "1",
+        CURSOR_API_KEY: "not-a-real-key",
+        CURSOR_PROVIDER_DEBUG: "",
+        CURSOR_PROVIDER_DEBUG_FILE: "",
+        OPENCODE_EVAL_HOME: "",
+        OPENCODE_REVIEW_HOME: "",
+        OPENCODE_AUTH_CONTENT: "",
+      },
+    })
+    const output = `${result.stdout}${result.stderr}`
+    expect(result.status, output).toBe(2)
+    expect(result.stderr).toContain("EVAL_COMPACTION_RUNS must be 3.")
+    expect(output).not.toContain("EVAL_COMPACTION=skipped")
+    expect(output).not.toContain("not-a-real-key")
+    expect(fs.readdirSync(tmp)).toEqual([])
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test("default compaction homes are removed and a supplied home stays", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-home-"))
+  const supplied = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-supplied-"))
+  const hostless = pathWithoutOpenCode()
+  try {
+    const removed = spawnSync("bash", [path.join(root, "scripts/live-compaction.sh")], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: hostless,
+        TMPDIR: tmp,
+        CURSOR_API_KEY: "not-a-real-key",
+        CURSOR_PROVIDER_DEBUG: "",
+        CURSOR_PROVIDER_DEBUG_FILE: "",
+        OPENCODE_REVIEW_HOME: "",
+        OPENCODE_AUTH_CONTENT: "",
+      },
+    })
+    const removedOutput = `${removed.stdout}${removed.stderr}`
+    expect(removed.status, removedOutput).toBe(1)
+    expect(removedOutput).toContain("LIVE_COMPACTION=failed")
+    expect(removedOutput).not.toContain("not-a-real-key")
+    expect(fs.readdirSync(tmp).filter((name) => name.startsWith("live-compaction."))).toEqual([])
+    const kept = spawnSync("bash", [path.join(root, "scripts/live-compaction.sh")], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: hostless,
+        TMPDIR: tmp,
+        CURSOR_API_KEY: "not-a-real-key",
+        CURSOR_PROVIDER_DEBUG: "",
+        CURSOR_PROVIDER_DEBUG_FILE: "",
+        OPENCODE_REVIEW_HOME: supplied,
+        OPENCODE_AUTH_CONTENT: "",
+      },
+    })
+    expect(kept.status, `${kept.stdout}${kept.stderr}`).toBe(1)
+    expect(fs.existsSync(supplied)).toBe(true)
+    const evalRemoved = spawnSync("bash", [path.join(root, "scripts/compaction-eval.sh")], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: hostless,
+        TMPDIR: tmp,
+        EVAL_COMPACTION_RUNS: "3",
+        CURSOR_API_KEY: "not-a-real-key",
+        CURSOR_PROVIDER_DEBUG: "",
+        CURSOR_PROVIDER_DEBUG_FILE: "",
+        OPENCODE_EVAL_HOME: "",
+        OPENCODE_REVIEW_HOME: "",
+        OPENCODE_AUTH_CONTENT: "",
+        OPENCODE_COMPACTION_GRADER_MODEL: "opencode/big-pickle",
+      },
+    })
+    const evalOutput = `${evalRemoved.stdout}${evalRemoved.stderr}`
+    expect(evalRemoved.status, evalOutput).toBe(1)
+    expect(evalOutput).toContain("EVAL_COMPACTION=failed")
+    expect(evalOutput).not.toContain("not-a-real-key")
+    expect(fs.readdirSync(tmp).filter((name) => name.startsWith("compaction-eval."))).toEqual([])
+    const evalKept = spawnSync("bash", [path.join(root, "scripts/compaction-eval.sh")], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: hostless,
+        TMPDIR: tmp,
+        EVAL_COMPACTION_RUNS: "3",
+        CURSOR_API_KEY: "not-a-real-key",
+        CURSOR_PROVIDER_DEBUG: "",
+        CURSOR_PROVIDER_DEBUG_FILE: "",
+        OPENCODE_EVAL_HOME: supplied,
+        OPENCODE_AUTH_CONTENT: "",
+        OPENCODE_COMPACTION_GRADER_MODEL: "opencode/big-pickle",
+      },
+    })
+    expect(evalKept.status, `${evalKept.stdout}${evalKept.stderr}`).toBe(1)
+    expect(fs.existsSync(supplied)).toBe(true)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+    fs.rmSync(supplied, { recursive: true, force: true })
+  }
+})
+
+test("the live plugin check matches configure-opencode.sh's marker", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-marker-"))
+  try {
+    const configured = spawnSync("bash", [path.join(root, "scripts/configure-opencode.sh")], {
+      encoding: "utf8",
+      cwd: root,
+      env: {
+        ...process.env,
+        OPENCODE_REVIEW_HOME: home,
+        OPENCODE_CONFIG_ROOT: root,
+        CURSOR_PROVIDER_DEBUG: "",
+        PYTHONDONTWRITEBYTECODE: "1",
+      },
+    })
+    expect(configured.status, configured.stdout + configured.stderr).toBe(0)
+    const classic = fs.readFileSync(path.join(home, "config/opencode1/cursor-review.mjs"), "utf8")
+    const modern = fs.readFileSync(path.join(home, "config/opencode2/plugins/cursor/index.js"), "utf8")
+    const prefixFor = (major: string) => {
+      const result = spawnSync(
+        "bash",
+        ["-c", 'source "$1"; plugin_marker_prefix "$2" "$3"', "bash", path.join(root, "scripts/live-compaction.sh"), root, major],
+        {
+          encoding: "utf8",
+          env: { ...process.env, CURSOR_PROVIDER_DEBUG: "", PYTHONDONTWRITEBYTECODE: "1" },
+        },
+      )
+      expect(result.status, result.stderr).toBe(0)
+      return result.stdout.trim()
+    }
+    const classicPrefix = prefixFor("1")
+    const modernPrefix = prefixFor("2")
+    expect(classicPrefix.endsWith("/dist/plugin.js version=")).toBe(true)
+    expect(modernPrefix.endsWith("/dist/plugin-opencode2.js version=")).toBe(true)
+    expect(classic).toContain(classicPrefix)
+    expect(modern).toContain(modernPrefix)
+    expect(classic).not.toContain("CURSOR_REVIEW_PLUGIN path=")
+    const script = fs.readFileSync(path.join(root, "scripts/live-compaction.sh"), "utf8")
+    expect(script).toContain("grep -F")
+    expect(script).not.toContain("CURSOR_REVIEW_PLUGIN path=")
+    const sample = path.join(home, "plant.err")
+    const decoy = `CURSOR_REVIEW_PLUGIN path=${classicPrefix.slice("CURSOR_REVIEW_PLUGIN=".length)}`
+    fs.writeFileSync(sample, `${decoy}\n${classicPrefix}9.9.9\nCURSOR_REVIEW_PLUGIN_INIT count=1 path=${classicPrefix.slice("CURSOR_REVIEW_PLUGIN=".length)}\n`)
+    const found = spawnSync("grep", ["-F", "-h", classicPrefix, sample], { encoding: "utf8" })
+    expect(found.status).toBe(0)
+    expect(found.stdout.trim()).toBe(`${classicPrefix}9.9.9`)
+    for (const name of ["compaction-eval.sh", "live-compaction.sh"]) {
+      expect(fs.statSync(path.join(root, "scripts", name)).mode & 0o111).toBe(0o111)
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
   }
 })

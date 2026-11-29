@@ -40,41 +40,11 @@ json.dump(parsed, sys.stdout)
 PY
 }
 
-export_summary() {
-  local bin="$1"
-  local out="$2"
-  if [[ "$bin" != "opencode" ]]; then
-    return 0
-  fi
-  local exported
-  exported="$(mktemp)"
-  if run_deadline 60 "$bin" session export --sanitize --standalone >"$exported" 2>/dev/null; then
-    python3 - "$exported" >>"$out" <<'PY'
-import json, sys
-parts = []
-def walk(node, role=None):
-    if isinstance(node, dict):
-        role = node.get("role") or role
-        for key in ("text", "summary"):
-            value = node.get(key)
-            if isinstance(value, str) and role in ("assistant", "summary"):
-                parts.append(value)
-        for value in node.values():
-            walk(value, role)
-    elif isinstance(node, list):
-        for item in node:
-            walk(item, role)
-try:
-    walk(json.load(open(sys.argv[1], encoding="utf-8")))
-except json.JSONDecodeError:
-    pass
-print("\n".join(parts))
-PY
-  fi
-  rm -f "$exported"
-}
-
 eval_main() {
+  if [[ "$RUNS" != "3" ]]; then
+    echo "EVAL_COMPACTION_RUNS must be 3." >&2
+    return 2
+  fi
   if [[ -z "${CURSOR_API_KEY:-}" ]]; then
     echo "EVAL_COMPACTION=skipped"
     echo "CURSOR_API_KEY is unset, so the compaction eval did not run."
@@ -97,7 +67,17 @@ eval_main() {
     echo "The compaction grader must not start with cursor/. Set OPENCODE_COMPACTION_GRADER_MODEL to a non-cursor id."
     return 1
   fi
-  local home="${OPENCODE_EVAL_HOME:-$(mktemp -d "${TMPDIR:-/tmp}/compaction-eval.XXXXXX")}"
+  unset COMPACTION_OWNED_HOME
+  local home
+  if [[ -n "${OPENCODE_EVAL_HOME:-}" ]]; then
+    home="$OPENCODE_EVAL_HOME"
+  else
+    home="$(mktemp -d "${TMPDIR:-/tmp}/compaction-eval.XXXXXX")"
+    COMPACTION_OWNED_HOME="$home"
+  fi
+  trap release_owned_home EXIT
+  trap 'exit 143' INT
+  trap 'exit 143' TERM
   mkdir -p "$home"
   local plugin_root="${OPENCODE_CONFIG_ROOT:-$ROOT}"
   export OPENCODE_CONFIG_ROOT="$plugin_root"
@@ -293,7 +273,12 @@ PY
       local stdout="$major_dir/compact.out" stderr="$major_dir/compact.err" mark
       mark="$(debug_offset "$debug_file")"
       run_until_summarize "$MODEL" "Summarize the parser session and keep every identifier. Do not use tools." "$stdout" "$stderr" "$mark"
+      # summary_path is Cursor's compaction summary only. A missing read fails the run.
       if ! host_compaction_summary "$db" "$major" >"$summary_path"; then
+        echo "EVAL_COMPACTION major=$major summary=missing" >&2
+        return 1
+      fi
+      if [[ ! -s "$summary_path" ]]; then
         echo "EVAL_COMPACTION major=$major summary=missing" >&2
         return 1
       fi
@@ -391,11 +376,11 @@ Reply with the JSON object only."
         compact_once "$run_dir/summary-b.txt" "$run_dir/wire-b.json"
         ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1b.out" "$major_dir/q1b.err"
         assistant_text "$major_dir/q1b.out" >"$run_dir/q1-after.txt"
-        if [[ -f "$run_dir/summary-a.txt" && -f "$run_dir/summary-b.txt" ]]; then
-          cat "$run_dir/summary-a.txt" "$run_dir/summary-b.txt" >"$run_dir/summary.txt"
-        else
-          : >"$run_dir/summary.txt"
+        if [[ ! -s "$run_dir/summary-b.txt" ]]; then
+          echo "EVAL_COMPACTION major=$major summary=missing" >&2
+          return 1
         fi
+        cp "$run_dir/summary-b.txt" "$run_dir/summary.txt"
         if [[ ! -f "$run_dir/wire-a.json" || ! -f "$run_dir/wire-b.json" ]]; then
           printf '%s\n' '{"summarize_counts":[],"conversation_ids":[""],"template_error":false}' >"$run_dir/wire.json"
         else
@@ -418,7 +403,15 @@ PY
         assistant_text "$major_dir/q2.out" >"$run_dir/q2.txt"
         assistant_text "$major_dir/q3.out" >"$run_dir/q3.txt"
       fi
-      grade "$run_dir/summary.txt" "$run_dir/grader.json" || true
+      local graded="$run_dir/summary.txt"
+      if [[ "$scenario" == "s3" ]]; then
+        graded="$run_dir/summary-b.txt"
+      fi
+      if [[ ! -s "$graded" ]]; then
+        echo "EVAL_COMPACTION major=$major summary=missing" >&2
+        return 1
+      fi
+      grade "$graded" "$run_dir/grader.json" || true
     }
 
     local scenario run_index

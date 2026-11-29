@@ -38,6 +38,42 @@ except subprocess.TimeoutExpired:
 PY
 }
 
+stop_descendants() {
+  local pid="$1" child
+  for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+    stop_descendants "$child"
+  done
+  if [[ "$pid" != "$$" ]]; then
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+}
+
+# Stop children, then remove only a home this process created.
+release_owned_home() {
+  local status=$?
+  trap - EXIT INT TERM
+  stop_descendants "$$"
+  sleep 0.2
+  local child
+  for child in $(pgrep -P "$$" 2>/dev/null || true); do
+    kill -KILL "$child" 2>/dev/null || true
+  done
+  if [[ -n "${COMPACTION_OWNED_HOME:-}" ]]; then
+    rm -rf -- "$COMPACTION_OWNED_HOME"
+  fi
+  exit "$status"
+}
+
+# Same string configure-opencode.sh writes: CURSOR_REVIEW_PLUGIN=<path> version=
+plugin_marker_prefix() {
+  local root="$1" major="$2" file
+  file="$root/dist/plugin-opencode2.js"
+  if [[ "$major" == "1" ]]; then
+    file="$root/dist/plugin.js"
+  fi
+  python3 -c 'import pathlib,sys; print("CURSOR_REVIEW_PLUGIN=" + str(pathlib.Path(sys.argv[1]).resolve()) + " version=")' "$file"
+}
+
 assistant_text() {
   python3 - "$1" <<'PY'
 import json, sys
@@ -231,7 +267,17 @@ live_compaction_main() {
     return 0
   fi
   local model="${OPENCODE_LIVE_MODEL:-cursor/composer-2.5}"
-  local home="${OPENCODE_REVIEW_HOME:-$(mktemp -d "${TMPDIR:-/tmp}/live-compaction.XXXXXX")}"
+  unset COMPACTION_OWNED_HOME
+  local home
+  if [[ -n "${OPENCODE_REVIEW_HOME:-}" ]]; then
+    home="$OPENCODE_REVIEW_HOME"
+  else
+    home="$(mktemp -d "${TMPDIR:-/tmp}/live-compaction.XXXXXX")"
+    COMPACTION_OWNED_HOME="$home"
+  fi
+  trap release_owned_home EXIT
+  trap 'exit 143' INT
+  trap 'exit 143' TERM
   mkdir -p "$home"
   local plugin_root="${OPENCODE_CONFIG_ROOT:-$ROOT}"
   export OPENCODE_CONFIG_ROOT="$plugin_root"
@@ -429,12 +475,9 @@ live_compaction_main() {
       echo "LIVE_COMPACTION major=$major conversation-changed"
       failed=1
     fi
-    local marker=""
-    if [[ "$major" == "2" ]]; then
-      marker="$(grep -h '^CURSOR_REVIEW_PLUGIN=' "$major_dir"/plant-1.err | head -n 1 || true)"
-    else
-      marker="$(grep -h '^CURSOR_REVIEW_PLUGIN=' "$major_dir"/plant-1.err | head -n 1 || true)"
-    fi
+    local marker="" prefix
+    prefix="$(plugin_marker_prefix "$plugin_root" "$major")"
+    marker="$(grep -F -h "$prefix" "$major_dir"/plant-1.err | head -n 1 || true)"
     if [[ -n "$marker" ]]; then
       echo "PLUGIN_LOADED major=$major $(redact "$marker")"
     else
