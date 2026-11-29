@@ -313,9 +313,6 @@ Summary:
 $(cat "$summary")
 
 Reply with the JSON object only."
-      export OPENCODE_REVIEW_HOME="$grader_home"
-      # shellcheck disable=SC1091
-      if [[ "$major" == "2" ]]; then source "$grader_home/env"; else source "$grader_home/env-opencode1"; fi
       local stdout="$major_dir/grade.out" stderr="$major_dir/grade.err"
       local -a args
       if [[ "$major" == "2" ]]; then
@@ -325,15 +322,20 @@ Reply with the JSON object only."
       fi
       args+=("$prompt")
       local attempt text
+      # Temperature 0 lives only in the grader home. A free-limit retry must
+      # load that home again; use_session points XDG back at the session.
       for attempt in 1 2; do
+        export OPENCODE_REVIEW_HOME="$grader_home"
+        # shellcheck disable=SC1091
+        if [[ "$major" == "2" ]]; then source "$grader_home/env"; else source "$grader_home/env-opencode1"; fi
         set +e
         (cd "$work_dir" && run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr")
         set -e
-        use_session
         text="$(mktemp)"
         assistant_text "$stdout" >"$text"
         if json_object "$text" >"$dest"; then
           rm -f "$text"
+          use_session
           return 0
         fi
         rm -f "$text" "$dest"
@@ -342,8 +344,10 @@ Reply with the JSON object only."
           sleep 20
           continue
         fi
-        return 0
+        break
       done
+      use_session
+      return 0
     }
 
     plant() {

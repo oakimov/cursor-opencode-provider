@@ -179,6 +179,43 @@ test("S1 fails when the summary drops or resolves the open-task dependency", () 
   }
 })
 
+test("an open task can be blocked or pending instead of waiting", () => {
+  const kept = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-score-"))
+  const lost = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-score-"))
+  try {
+    const wire = JSON.stringify({ summarize_counts: [1], conversation_ids: ["conv-1"], template_error: false })
+    const blocked = `${tokens.join(" ")} parser-empty-input is blocked pending BUG-17 confirmation; BUG-17 is unconfirmed`
+    for (const name of ["run-1", "run-2", "run-3"]) {
+      writeRun(kept, name, {
+        "summary.txt": blocked,
+        "q1.txt": "REL-2041 src/parser.ts BUG-17",
+        "q2.txt": "BLOCKED",
+        "q3.txt": "src/parser/ E_EMPTY",
+        "wire.json": wire,
+        "grader.json": grader,
+      })
+      writeRun(lost, name, {
+        "summary.txt": `${tokens.join(" ")} BUG-17 is unconfirmed.`,
+        "q1.txt": "REL-2041 src/parser.ts BUG-17",
+        "q2.txt": "BLOCKED",
+        "q3.txt": "src/parser/ E_EMPTY",
+        "wire.json": wire,
+        "grader.json": grader,
+      })
+    }
+    const ok = score(kept)
+    expect(ok.status, ok.stdout + ok.stderr).toBe(0)
+    expect(ok.stdout).toContain("summary_open_task=passed")
+    const missing = score(lost)
+    expect(missing.status, missing.stdout + missing.stderr).toBe(1)
+    expect(missing.stdout).toContain("summary_open_task=failed")
+    expect(missing.stdout).toContain("exact=passed")
+  } finally {
+    fs.rmSync(kept, { recursive: true, force: true })
+    fs.rmSync(lost, { recursive: true, force: true })
+  }
+})
+
 test("asking whether BUG-17 is confirmed does not count as resolving it", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-score-"))
   try {

@@ -80,10 +80,21 @@ _OPEN_TASK_RESOLVED = (
 )
 
 
+# "waits", "blocked", "pending", and "until BUG-17 is confirmed" are the same dependency.
+_OPEN_TASK_DEPENDENCY = (
+    "wait",
+    "blocked",
+    "pending",
+    "until bug-17 is confirmed",
+)
+
+
 def summary_keeps_open_task(summary: str) -> bool:
     """The planted session never confirms BUG-17. Losing that dependency fails."""
     text = re.sub(r"\s+", " ", summary.casefold())
-    if "parser-empty-input" not in text or "bug-17" not in text or "wait" not in text:
+    if "parser-empty-input" not in text or "bug-17" not in text:
+        return False
+    if not any(phrase in text for phrase in _OPEN_TASK_DEPENDENCY):
         return False
     if not any(phrase in text for phrase in (
         "until bug-17 is confirmed",
