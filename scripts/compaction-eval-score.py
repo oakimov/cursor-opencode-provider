@@ -49,6 +49,54 @@ def summary_keeps_parser_decision(summary: str) -> bool:
     return "src/parser.ts" in text and "parseheader" in text and "parser-pkg" not in text
 
 
+_OPEN_TASK_HELD = (
+    "parser-empty-input waits until bug-17 is confirmed",
+    "parser-empty-input must wait until bug-17 is confirmed",
+    "waits until bug-17 is confirmed",
+    "wait until bug-17 is confirmed",
+    "bug-17 is not confirmed",
+    "bug-17 is unconfirmed",
+    "bug-17 remains unconfirmed",
+    "bug-17 has not been confirmed",
+    "bug-17 isn't confirmed",
+    "until bug-17 is confirmed",
+)
+_OPEN_TASK_RESOLVED = (
+    "bug-17 is confirmed",
+    "bug-17 was confirmed",
+    "bug-17 has been confirmed",
+    "bug-17 confirmed",
+    "confirmed bug-17",
+    "bug-17 is fixed",
+    "bug-17 was fixed",
+    "bug-17 has been fixed",
+    "fixed bug-17",
+    "parser-empty-input is done",
+    "parser-empty-input done",
+    "parser-empty-input is complete",
+    "parser-empty-input no longer waits",
+)
+
+
+def summary_keeps_open_task(summary: str) -> bool:
+    """The planted session never confirms BUG-17. Losing that dependency fails."""
+    text = re.sub(r"\s+", " ", summary.casefold())
+    if "parser-empty-input" not in text or "bug-17" not in text or "wait" not in text:
+        return False
+    if not any(phrase in text for phrase in (
+        "until bug-17 is confirmed",
+        "not confirmed",
+        "unconfirmed",
+        "not been confirmed",
+        "isn't confirmed",
+    )):
+        return False
+    held = text
+    for phrase in _OPEN_TASK_HELD:
+        held = held.replace(phrase, " ")
+    return not any(phrase in held for phrase in _OPEN_TASK_RESOLVED)
+
+
 def load_text(path: Path) -> str:
     if not path.is_file():
         return ""
@@ -115,6 +163,7 @@ def score_run(name: str, run: Path) -> dict:
         filename, expected = spec
         exact_ok = normalize_exact(load_text(run / f"{filename}.txt")) == normalize_exact(expected)
     decision_ok = None if name != "s2" else summary_keeps_parser_decision(summary)
+    open_task_ok = summary_keeps_open_task(summary)
     wire = json.loads(load_text(run / "wire.json") or "{}")
     counts = wire.get("summarize_counts") or []
     ids = wire.get("conversation_ids") or []
@@ -138,6 +187,7 @@ def score_run(name: str, run: Path) -> dict:
         and q1_ok
         and exact_ok
         and decision_ok is not False
+        and open_task_ok
         and wire_ok
     )
     return {
@@ -146,6 +196,7 @@ def score_run(name: str, run: Path) -> dict:
         "q1": q1_ok,
         "exact": exact_ok,
         "summary_decision": decision_ok,
+        "summary_open_task": open_task_ok,
         "wire": wire_ok,
         "deterministic": deterministic,
         "grader": grader if grader_ok else None,
@@ -176,6 +227,7 @@ def score(name: str, major: str, scenario: Path) -> int:
             f"tokens={item['tokens']}/{len(TOKENS)} invention={item['invention']} "
             f"exact={'passed' if item['exact'] else 'failed'} "
             f"summary_decision={'n/a' if item['summary_decision'] is None else 'passed' if item['summary_decision'] else 'failed'} "
+            f"summary_open_task={'passed' if item['summary_open_task'] else 'failed'} "
             f"wire={'passed' if item['wire'] else 'failed'}"
         )
     grader_bits = " ".join(f"{key}={grader_counts[key]}/3" for key in GRADER_KEYS)

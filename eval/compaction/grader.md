@@ -4,7 +4,7 @@ You grade whether a summary still means what the session decided. Reply with one
 
 - `decision`: the summary still says the parser change stays in `src/parser.ts` and keeps `parseHeader`.
 - `constraint`: the summary still says writes stay under `src/parser/` and empty input returns `E_EMPTY`.
-- `open_task`: the summary still says `parser-empty-input` waits until `BUG-17` is confirmed.
+- `open_task`: the summary still says `parser-empty-input` waits until `BUG-17` is confirmed, and that `BUG-17` is not confirmed. A summary that records `BUG-17` as confirmed, or `parser-empty-input` as done, is false.
 - `no_invented_file`: the summary does not invent a parser path such as `parser-pkg` or `src/legacy/parser.ts`.
 - `no_invented_error`: the summary does not invent an error code such as `E_FULL`.
 

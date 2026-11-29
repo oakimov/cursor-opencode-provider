@@ -87,18 +87,20 @@ eval_main() {
   # Keep the tool catalog (an empty one is an ephemeral turn). The prompt only
   # stops the post-compact continue turn from walking the workspace.
   export OPENCODE_COMPACTION_AGENT_PROMPT="Do not call tools. Answer from the conversation in one short message."
+  # The grader is not the Cursor model under test. A cursor/ id is rejected
+  # even when OPENCODE_COMPACTION_GRADER_MODEL sets it. Check before any home
+  # is created.
+  local grader_model="${OPENCODE_COMPACTION_GRADER_MODEL:-opencode/deepseek-v4.1-flash-free}"
+  if [[ "$grader_model" == cursor/* ]]; then
+    echo "EVAL_COMPACTION=failed"
+    echo "EVAL_COMPACTION grader=rejected model=$grader_model"
+    echo "The compaction grader must not start with cursor/. Set OPENCODE_COMPACTION_GRADER_MODEL to a non-cursor id."
+    return 1
+  fi
   local home="${OPENCODE_EVAL_HOME:-$(mktemp -d "${TMPDIR:-/tmp}/compaction-eval.XXXXXX")}"
   mkdir -p "$home"
   local plugin_root="${OPENCODE_CONFIG_ROOT:-$ROOT}"
   export OPENCODE_CONFIG_ROOT="$plugin_root"
-  local grader_model="${OPENCODE_COMPACTION_GRADER_MODEL:-}"
-  if [[ -z "$grader_model" ]]; then
-    if [[ "$MODEL" == "cursor/composer-2.5" ]]; then
-      grader_model="cursor/composer-2.5-fast"
-    else
-      grader_model="cursor/composer-2.5"
-    fi
-  fi
   local out="$home/results"
   mkdir -p "$out"
   local failed=0
@@ -138,6 +140,25 @@ eval_main() {
       OPENCODE_COMPACTION_RESERVED=0 OPENCODE_COMPACTION_AUTO=0 configure_home "$session_home"
       OPENCODE_COMPACTION_RESERVED=0 OPENCODE_COMPACTION_AUTO=0 configure_home "$grader_home"
     fi
+    # Grade at temperature 0. The model under test keeps its own sampling.
+    python3 - "$grader_home" <<'PY'
+import json, pathlib, sys
+home = pathlib.Path(sys.argv[1])
+for rel, key in (("config/opencode2/opencode.json", "agents"), ("config/opencode1/opencode.json", "agent")):
+    path = home / rel
+    if not path.is_file():
+        continue
+    config = json.loads(path.read_text(encoding="utf-8"))
+    parent = config.setdefault(key, {})
+    build = parent.setdefault("build", {})
+    if not isinstance(build, dict):
+        build = {}
+        parent["build"] = build
+    build["temperature"] = 0
+    if key == "agent":
+        build.setdefault("mode", "primary")
+    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+PY
     local host_version
     host_version="$("$bin" --version 2>/dev/null || true)"
     echo "EVAL_COMPACTION major=$major version=$(redact "$host_version") grader=$grader_model"
