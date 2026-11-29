@@ -32,6 +32,27 @@ test("the compact turn uses that model's limit, not another model's checkpoint",
       models: [
         { id: "default", variants: [], maxContext: 300000 },
         { id: "composer-2.5", variants: [], maxContext: 200000 },
+        {
+          id: "claude-opus-4-8",
+          maxContext: 200000,
+          maxContextForMaxMode: 1000000,
+          variants: [
+            {
+              key: "base",
+              displayName: "Opus",
+              parameterValues: [],
+              isDefaultNonMax: true,
+              isDefaultMax: false,
+            },
+            {
+              key: "max",
+              displayName: "Opus 1M",
+              parameterValues: [{ id: "context", value: "1m" }],
+              isDefaultNonMax: false,
+              isDefaultMax: true,
+            },
+          ],
+        },
       ],
     }))
     const auto = windowFor("cursor/default", cache)
@@ -51,6 +72,13 @@ test("the compact turn uses that model's limit, not another model's checkpoint",
     expect(evalScript).not.toContain("context_window \"$debug_file\"")
     expect(live).not.toContain("context_window \"$debug_file\"")
     expect(live).not.toContain("print(window or 200000)")
+
+    const long = windowFor("cursor/claude-opus-4-8-1m", cache)
+    expect(long.status, long.stderr).toBe(0)
+    expect(long.stdout.trim()).toBe("1000000")
+    const base = windowFor("cursor/claude-opus-4-8", cache)
+    expect(base.status, base.stderr).toBe(0)
+    expect(base.stdout.trim()).toBe("200000")
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

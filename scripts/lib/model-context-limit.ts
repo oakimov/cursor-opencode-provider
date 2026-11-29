@@ -1,10 +1,11 @@
 import { readFileSync } from "node:fs"
-import { modelInfoToConfig } from "../../src/model-config.ts"
+import { modelInfoToConfig, modelsToConfig } from "../../src/model-config.ts"
 import { normalizeModelCache, type ModelInfo } from "../../src/models.ts"
 
 // OpenCode subtracts the compaction buffer from this model's limit.context.
-// That is the provider's advertised window, including the Auto fallback, not
-// a checkpoint left by a different model in the same debug log.
+// That is the catalog entry OpenCode advertises for the model that runs the
+// turn, including a generated long-context id, not a checkpoint left by a
+// different model in the same debug log.
 const modelArg = process.argv[2] ?? ""
 const cachePath = process.argv[3] ?? ""
 
@@ -19,20 +20,33 @@ function wireId(value: string): string {
   return bare
 }
 
+function contextLimit(config: { limit?: { context?: unknown } } | undefined): number | undefined {
+  const limit = config?.limit?.context
+  if (typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0) return undefined
+  return Math.trunc(limit)
+}
+
 const id = wireId(modelArg)
 if (!id) process.exit(1)
 
-let info: ModelInfo = { id, variants: [] }
+let limit: number | undefined
 if (cachePath) {
   try {
     const cache = normalizeModelCache(JSON.parse(readFileSync(cachePath, "utf8")))
-    const found = cache?.models.find((model) => model.id === id)
-    if (found) info = found
+    if (cache) {
+      // modelsToConfig emits ids such as "<id>-1m" that are not raw cache rows.
+      const catalog = modelsToConfig(cache.models) as Record<string, { limit?: { context?: unknown } }>
+      limit = contextLimit(catalog[id])
+      if (limit === undefined) {
+        const found = cache.models.find((model) => model.id === id)
+        limit = contextLimit(modelInfoToConfig(found ?? { id, variants: [] }))
+      }
+    }
   } catch {
     // A missing catalog still uses the same static fallback the provider publishes.
   }
 }
 
-const limit = (modelInfoToConfig(info) as { limit?: { context?: unknown } }).limit?.context
-if (typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0) process.exit(1)
-process.stdout.write(String(Math.trunc(limit)))
+limit ??= contextLimit(modelInfoToConfig({ id, variants: [] } satisfies ModelInfo))
+if (limit === undefined) process.exit(1)
+process.stdout.write(String(limit))

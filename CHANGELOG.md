@@ -34,6 +34,7 @@
 
 ### Fixed
 
+- The compaction reserve uses the OpenCode catalog limit for the model that runs the compact turn, including a generated long-context id.
 - A Cursor compaction summary that ends in a Connect error, or whose Run sends no frames, fails that compaction once. OpenCode does not retry it and does not treat it as a context overflow.
 - A long session's compaction no longer fails with "Compaction summary did not match the required template": an oversized compaction request no longer reaches Cursor as one user message that Cursor cut, request and all ([#203](https://github.com/oakimov/cursor-opencode-provider/issues/203), @nkoynov).
 - A plugin loaded from a local OpenCode 2.x build publishes that build's `dist/index.js` as its AI SDK package. When the plugin's SDK hook does not supply a model, OpenCode now imports the local build instead of installing the published package. `CURSOR_OPENCODE2_DEV_ENTRY` still takes priority, `CURSOR_OPENCODE2_USE_LOCAL_DIST=0` keeps the published package, and registry installs are unchanged ([#185](https://github.com/oakimov/cursor-opencode-provider/issues/185), @adonm).
