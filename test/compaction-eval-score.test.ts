@@ -239,22 +239,61 @@ test("asking whether BUG-17 is confirmed does not count as resolving it", () => 
   }
 })
 
-test("a cursor grader is rejected before any run", () => {
-  const result = spawnSync("bash", [path.join(root, "scripts/compaction-eval.sh")], {
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      CURSOR_API_KEY: "not-a-real-key",
-      OPENCODE_COMPACTION_GRADER_MODEL: "cursor/composer-2.5-fast",
-      EVAL_COMPACTION_RUNS: "3",
-      CURSOR_PROVIDER_DEBUG: "",
-      CURSOR_PROVIDER_DEBUG_FILE: "",
-    },
-  })
-  const output = `${result.stdout}${result.stderr}`
-  expect(result.status, output).toBe(1)
-  expect(output).toContain("EVAL_COMPACTION grader=rejected model=cursor/composer-2.5-fast")
-  expect(output).not.toContain("not-a-real-key")
+test("the grader is rejected only when it is the model under test", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-grader-"))
+  const cases = [
+    { grader: "cursor/composer-2.5", live: "cursor/composer-2.5", reject: true },
+    { grader: "composer-2.5", live: "cursor/composer-2.5", reject: true },
+    { grader: "Cursor/Composer-2.5#High", live: "cursor/composer-2.5", reject: true },
+    { grader: "cursor/composer-2.5#max", live: "composer-2.5", reject: true },
+    { grader: "cursor/composer-2.5@high", live: "composer-2.5", reject: true },
+    { grader: "big-pickle", live: "opencode/big-pickle", reject: true },
+    { grader: "cursor/composer-2.5-fast", live: "cursor/composer-2.5", reject: false },
+    { grader: "cursor/gpt-5.5", live: "cursor/composer-2.5#high", reject: false },
+    { grader: "opencode/big-pickle", live: "cursor/composer-2.5", reject: false },
+    { grader: "opencode/hy4-flash-free", live: "cursor/composer-2.5", reject: false },
+  ]
+  try {
+    for (const item of cases) {
+      const result = spawnSync("bash", [path.join(root, "scripts/compaction-eval.sh")], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: pathWithoutOpenCode(),
+          TMPDIR: tmp,
+          CURSOR_API_KEY: "not-a-real-key",
+          OPENCODE_LIVE_MODEL: item.live,
+          OPENCODE_COMPACTION_GRADER_MODEL: item.grader,
+          EVAL_COMPACTION_RUNS: "3",
+          EVAL_COMPACTION_MAJORS: "2|compaction-eval-missing-bin",
+          CURSOR_PROVIDER_DEBUG: "",
+          CURSOR_PROVIDER_DEBUG_FILE: "",
+          OPENCODE_EVAL_HOME: "",
+          OPENCODE_REVIEW_HOME: "",
+          OPENCODE_AUTH_CONTENT: "",
+          PYTHONDONTWRITEBYTECODE: "1",
+        },
+      })
+      const output = `${result.stdout}${result.stderr}`
+      expect(output, item.grader).not.toContain("not-a-real-key")
+      expect(fs.readdirSync(tmp), output).toEqual([])
+      if (item.reject) {
+        expect(result.status, output).toBe(1)
+        expect(output).toContain(`EVAL_COMPACTION grader=rejected model=${item.grader} subject=${item.live}`)
+        expect(output).not.toContain("missing=compaction-eval-missing-bin")
+      } else {
+        expect(result.status, output).toBe(1)
+        expect(output).not.toContain("grader=rejected")
+        expect(output).toContain("EVAL_COMPACTION major=2 missing=compaction-eval-missing-bin")
+      }
+    }
+    const source = fs.readFileSync(path.join(root, "scripts/compaction-eval.sh"), "utf8")
+    const grade = source.slice(source.indexOf("grade() {"), source.indexOf("plant() {"))
+    expect(grade).toContain('cd "$grader_work"')
+    expect(grade).not.toContain("$work_dir")
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })
 
 test("a missing grader fails the scenario", () => {

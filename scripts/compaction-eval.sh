@@ -58,14 +58,31 @@ eval_main() {
   # Keep the tool catalog (an empty one is an ephemeral turn). The prompt only
   # stops the post-compact continue turn from walking the workspace.
   export OPENCODE_COMPACTION_AGENT_PROMPT="Do not call tools. Answer from the conversation in one short message."
-  # The grader is not the Cursor model under test. A cursor/ id is rejected
-  # even when OPENCODE_COMPACTION_GRADER_MODEL sets it. Check before any home
-  # is created.
+  # The grader may be a cursor/ model. It must not be the model under test.
+  # Provider prefix and a # or @ variant are spelling, not a different model.
+  # Check before any home is created. OPENCODE_COMPACTION_GRADER_MODEL overrides
+  # the default; the default itself stays opencode/big-pickle.
   local grader_model="${OPENCODE_COMPACTION_GRADER_MODEL:-opencode/big-pickle}"
-  if [[ "$grader_model" == cursor/* ]]; then
+  local grader_relation
+  grader_relation="$(python3 - "$MODEL" "$grader_model" <<'PY'
+import sys
+
+def model_key(value):
+    text = value.strip().lower()
+    head = text.split("#", 1)[0].split("@", 1)[0].strip()
+    if "/" in head:
+        head = head.split("/", 1)[1].strip()
+    return head
+
+subject, grader = sys.argv[1], sys.argv[2]
+subject_key, grader_key = model_key(subject), model_key(grader)
+print("same" if not subject_key or not grader_key or subject_key == grader_key else "different")
+PY
+)"
+  if [[ "$grader_relation" == same ]]; then
     echo "EVAL_COMPACTION=failed"
-    echo "EVAL_COMPACTION grader=rejected model=$grader_model"
-    echo "The compaction grader must not start with cursor/. Set OPENCODE_COMPACTION_GRADER_MODEL to a non-cursor id."
+    echo "EVAL_COMPACTION grader=rejected model=$grader_model subject=$MODEL"
+    echo "The compaction grader must be a different model from the one under test. Set OPENCODE_COMPACTION_GRADER_MODEL to another id."
     return 1
   fi
   unset COMPACTION_OWNED_HOME
@@ -102,9 +119,10 @@ eval_main() {
     fi
     local session_home="$home/session-$major"
     local grader_home="$home/grader-$major"
+    local grader_work="$grader_home/work"
     local major_dir="$home/logs-$major"
     local work_dir="$session_home/tmp/work"
-    mkdir -p "$session_home" "$grader_home" "$major_dir" "$work_dir"
+    mkdir -p "$session_home" "$grader_home" "$grader_work" "$major_dir" "$work_dir"
     local debug_file="$major_dir/provider-debug.log"
     : >"$debug_file"
     export CURSOR_PROVIDER_DEBUG=1 CURSOR_PROVIDER_DEBUG_FILE="$debug_file"
@@ -345,12 +363,14 @@ Reply with the JSON object only."
       local attempt text
       # Temperature 0 lives only in the grader home. A free-limit retry must
       # load that home again; use_session points XDG back at the session.
+      # The grader's data root and working directory are its own. It does not
+      # continue the conversation under test.
       for attempt in 1 2; do
         export OPENCODE_REVIEW_HOME="$grader_home"
         # shellcheck disable=SC1091
         if [[ "$major" == "2" ]]; then source "$grader_home/env"; else source "$grader_home/env-opencode1"; fi
         set +e
-        (cd "$work_dir" && run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr")
+        (cd "$grader_work" && run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr")
         set -e
         record_call grader "$grader_model" "grader-$attempt" "$stdout"
         text="$(mktemp)"
