@@ -501,14 +501,15 @@ test("the live plugin check matches configure-opencode.sh's marker", () => {
     const classic = fs.readFileSync(path.join(home, "config/opencode1/cursor-review.mjs"), "utf8")
     const modern = fs.readFileSync(path.join(home, "config/opencode2/plugins/cursor/index.js"), "utf8")
     const prefixFor = (major: string) => {
-      const result = spawnSync(
-        "bash",
-        ["-c", 'source "$1"; plugin_marker_prefix "$2" "$3"', "bash", path.join(root, "scripts/live-compaction.sh"), root, major],
-        {
-          encoding: "utf8",
-          env: { ...process.env, CURSOR_PROVIDER_DEBUG: "", PYTHONDONTWRITEBYTECODE: "1" },
+      const result = spawnSync(path.join(root, "scripts/live-compaction.sh"), ["marker-prefix", root, major], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          CURSOR_API_KEY: "",
+          CURSOR_PROVIDER_DEBUG: "",
+          PYTHONDONTWRITEBYTECODE: "1",
         },
-      )
+      })
       expect(result.status, result.stderr).toBe(0)
       return result.stdout.trim()
     }

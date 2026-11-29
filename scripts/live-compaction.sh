@@ -493,5 +493,10 @@ live_compaction_main() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  # Prints the marker prefix and exits. No host, network, or credential.
+  if [[ "${1:-}" == "marker-prefix" ]]; then
+    plugin_marker_prefix "${2:-}" "${3:-}"
+    exit 0
+  fi
   live_compaction_main "$@"
 fi
