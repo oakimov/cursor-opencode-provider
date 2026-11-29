@@ -33,7 +33,7 @@ test("compaction contracts accept this tree", () => {
 test("live compaction follows the live trust rule and a compaction diff", () => {
   const base = "b".repeat(40)
   const head = "a".repeat(40)
-  const invoke = (diff: string, trust: boolean) => spawnSync("bash", ["-c", `
+  const invoke = (diff: string | null, trust: boolean) => spawnSync("bash", ["-c", `
     set -euo pipefail
     source scripts/isolated-check.sh
     git() {
@@ -41,7 +41,7 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
         *fetch*|*archive*) return 0 ;;
         *rev-parse*) printf '%s\\n' "$CURSOR_REVIEW_TRUST_SHA" ;;
         *merge-base*) printf '%s\\n' "$BASE_SHA" ;;
-        *diff*) printf '%s\\n' "$DIFF_NAMES" ;;
+        *diff*) [[ "$DIFF_NAMES" != unavailable ]] && printf '%s\\n' "$DIFF_NAMES" ;;
         *) return 1 ;;
       esac
     }
@@ -60,7 +60,7 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
     env: {
       ...process.env,
       BASE_SHA: base,
-      DIFF_NAMES: diff,
+      DIFF_NAMES: diff ?? "unavailable",
       CURSOR_REVIEW_TRUST: trust ? "1" : "",
       CURSOR_REVIEW_TRUST_SHA: head,
       CURSOR_API_KEY: "test-only-no-credential",
@@ -85,6 +85,11 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
   expect(touched.stdout).toContain("COMPACTION_INVOKED")
   expect(touched.stdout).toContain("KEY_PRESENT=1")
   expect(touched.stdout).not.toContain("test-only-no-credential")
+
+  const unavailable = invoke(null, true)
+  expect(unavailable.status, unavailable.stdout + unavailable.stderr).toBe(1)
+  expect(unavailable.stdout).toContain("LIVE_COMPACTION_DIFF=unavailable")
+  expect(unavailable.stdout).not.toContain("COMPACTION_INVOKED")
 })
 
 test("compaction contracts fail when the prepend cap or the summarize action changes", () => {
@@ -104,6 +109,17 @@ test("compaction contracts fail when the prepend cap or the summarize action cha
     expect(action.status, action.stderr).toBe(1)
     expect(action.stderr).toContain("COMPACTION_CONTRACT=summarize-action:failed")
     expect(action.stdout).toContain("COMPACTION_CONTRACT=prepend-cap:passed")
+
+    fs.writeFileSync(request, source)
+    const messages = path.join(directory, "src/protocol/messages.ts")
+    const descriptor = fs.readFileSync(messages, "utf8")
+    const mutated = descriptor.replace('id: 4, name: "summarize_action"', 'id: 6, name: "summarize_action"')
+    expect(mutated).not.toBe(descriptor)
+    fs.writeFileSync(messages, mutated)
+    const wrongTag = run(directory)
+    expect(wrongTag.status, wrongTag.stderr).toBe(1)
+    expect(wrongTag.stderr).toContain("COMPACTION_CONTRACT=summarize-action:failed")
+    expect(wrongTag.stdout).toContain("COMPACTION_CONTRACT=prepend-cap:passed")
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }

@@ -306,7 +306,10 @@ check_compaction_touching() {
   fi
   # A here-doc, not a process substitution: the review sandbox has no /dev/fd.
   local found=0 diff_names path
-  diff_names="$(git -C "$ROOT" diff --name-only "$merge" "$head" || true)"
+  if ! diff_names="$(git -C "$ROOT" diff --name-only "$merge" "$head")"; then
+    echo "LIVE_COMPACTION_DIFF=unavailable"
+    return 2
+  fi
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
     case "$path" in
@@ -795,7 +798,8 @@ check_main() {
         echo "The diff does not touch compaction, so the live compaction test did not run and did not receive CURSOR_API_KEY."
       else
         echo "LIVE_COMPACTION=skipped"
-        echo "The merge base could not be read, so the live compaction test did not run and did not receive CURSOR_API_KEY."
+        echo "The diff could not be verified, so the live compaction test did not run and did not receive CURSOR_API_KEY."
+        compaction_code=2
       fi
       ;;
     *)

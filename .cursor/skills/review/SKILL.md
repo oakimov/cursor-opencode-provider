@@ -447,7 +447,11 @@ Passing the checks is not permission to pass `CURSOR_API_KEY`. Set `CURSOR_REVIE
 CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<commit> scripts/isolated-check.sh <pr-number-or-url> --live
 ```
 
-On your own checkout, `bun run live-test` does the same against the current build. It prints `LIVE_TEST=skipped` and exits 0 when `CURSOR_API_KEY` is unset. The live model is `cursor/composer-2.5` unless `OPENCODE_LIVE_MODEL` is set. The assistant reply must be exactly `pong`.
+On your own checkout, `bun run live-test` does the same against the current build. It prints `LIVE_TEST=skipped` and exits 0 when `CURSOR_API_KEY` is unset. The live model is `cursor/default` unless `OPENCODE_LIVE_MODEL` is set. The assistant reply must be exactly `pong`.
+
+For a diff that touches compaction, pass `--live-compaction` with the same
+trust variables. Record it separately from the credential-free compaction
+contract. See `docs/review-harness.md` for local runs and result retention.
 
 `CURSOR_API_KEY` is a Cursor user API key from https://cursor.com/settings. It is the only secret the live test reads.
 

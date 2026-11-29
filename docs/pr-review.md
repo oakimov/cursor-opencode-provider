@@ -558,9 +558,14 @@ bun run live-test
 
 OpenCode keeps the last matching permission rule. The broad read and edit allows come before the env denies, and `.env.example` is the last exception. External directories allow only this checkout and those private roots, by lexical path and by canonical path when those differ. Other temp directories are denied.
 
-`bun run live-test` refuses to prompt unless `opencode plugin list` logs that import once, then runs `opencode run --standalone` against `cursor/composer-2.5` (`OPENCODE_LIVE_MODEL` overrides it) and requires `setup` once. The assistant text must be exactly `pong`. The plugin-list files, transcripts and native runtime scratch files share a per-run temporary directory that is removed on exit, including cancellation. Pre-existing files in the configured temp root are preserved. The deadline is GNU `timeout` or `gtimeout`. `LIVE_TEST_TIMEOUT` can name another executable that accepts `SECONDS COMMAND...`. When it is unset, the script exits 1 and says the deadline command is required. When `CURSOR_API_KEY` is unset the script prints `LIVE_TEST=skipped` and exits 0.
+`bun run live-test` refuses to prompt unless `opencode plugin list` logs that import once, then runs `opencode run --standalone` against `cursor/default` (`OPENCODE_LIVE_MODEL` overrides it) and requires `setup` once. The assistant text must be exactly `pong`. The plugin-list files, transcripts and native runtime scratch files share a per-run temporary directory that is removed on exit, including cancellation. Pre-existing files in the configured temp root are preserved. The deadline is GNU `timeout` or `gtimeout`. `LIVE_TEST_TIMEOUT` can name another executable that accepts `SECONDS COMMAND...`. When it is unset, the script exits 1 and says the deadline command is required. When `CURSOR_API_KEY` is unset the script prints `LIVE_TEST=skipped` and exits 0.
 
 Run that live test when a change affects plugin behavior: the provider, protocol, transport, session, entrypoints, tools, auth, or anything the unit tests do not execute against a real OpenCode process. Skip it for docs, rules, or a refactor the unit tests already cover, and say why. Record the OpenCode version and the plugin path in the private log. They do not go in the public review.
+
+When a diff touches compaction, `--live-compaction` uses the same trust gate
+to verify two summaries and recall on the original Cursor conversation on both
+OpenCode majors. Record its exit and live results separately from the
+credential-free `COMPACTION_CONTRACTS` probe.
 
 ## Isolated checks
 

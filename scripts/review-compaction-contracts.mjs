@@ -2,12 +2,14 @@
 // the subject; no host or Cursor credential. Expected shapes live here, not
 // in the subject's own tests.
 import { mkdtemp, rm } from "node:fs/promises"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
 const subject = resolve(process.argv[2] ?? process.cwd())
 const load = (name) => import(pathToFileURL(resolve(subject, name)).href)
+const { Reader } = createRequire(join(subject, "package.json"))("protobufjs")
 let failed = false
 
 async function check(name, fn) {
@@ -21,8 +23,28 @@ async function check(name, fn) {
   }
 }
 
+function wireFields(bytes) {
+  const reader = Reader.create(bytes)
+  const fields = []
+  while (reader.pos < reader.len) {
+    const tag = reader.uint32()
+    const wireType = tag & 7
+    if (wireType === 2) fields.push({ id: tag >>> 3, bytes: reader.bytes() })
+    else {
+      fields.push({ id: tag >>> 3 })
+      reader.skipType(wireType)
+    }
+  }
+  return fields
+}
+
+function wireBytes(fields, id) {
+  const matches = fields.filter((field) => field.id === id)
+  if (matches.length !== 1 || !matches[0].bytes) throw new Error(`expected one bytes field ${id}`)
+  return matches[0].bytes
+}
+
 const request = await load("src/protocol/request.ts")
-const messages = await load("src/protocol/messages.ts")
 const language = await load("src/language-model.ts")
 const persistence = await load("src/protocol/conversation-persistence.ts")
 const shared = await load("src/shared.ts")
@@ -36,19 +58,19 @@ await check("summarize-action", async () => {
     conversationState: checkpoint,
     action: "summarize",
   })
-  const decoded = messages.decodeMessage("AgentClientMessage", bytes)
-  const run = decoded?.run_request
-  const action = run?.action
-  if (!action?.summarize_action || Object.keys(action.summarize_action).length !== 0) {
-    throw new Error("summarize_action was not empty")
+  // Cursor CLI's wire IDs, also exercised by the independent wire fixture in
+  // test/compaction-run.test.ts. The subject's descriptor can drift together
+  // with its encoder and still decode its own request.
+  const run = wireFields(wireBytes(wireFields(bytes), 1))
+  const action = wireFields(wireBytes(run, 2))
+  if (action.length !== 1 || wireBytes(action, 4).length !== 0) {
+    throw new Error("expected only an empty summarize_action at field 4")
   }
-  if (action.user_message_action) throw new Error("summarize request carried a user message")
-  if (action.summarize_action.request_context) throw new Error("summarize request carried a request context")
-  const sent = action.user_message_action?.user_message?.text
-  if (sent) throw new Error(`summarize request text was ${sent}`)
-  const state = run.conversation_state
-  const actual = Buffer.from(state ?? []).toString("hex")
-  if (actual !== "01020304") throw new Error(`checkpoint was ${actual || "missing"}`)
+  const actual = Buffer.from(wireBytes(run, 1))
+  if (!actual.equals(checkpoint)) throw new Error(`checkpoint was ${actual.toString("hex")}`)
+  if (Buffer.from(wireBytes(run, 5)).toString() !== "conv-contract") {
+    throw new Error("conversation id was not preserved")
+  }
 })
 
 await check("prepend-cap", async () => {

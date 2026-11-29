@@ -6,8 +6,9 @@ import path from "node:path"
 
 const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/lib/model-stats.py")
-const fixture1 = path.join(root, "test/fixtures/model-stats/opencode-1.19.6.jsonl")
-const fixture2 = path.join(root, "test/fixtures/model-stats/opencode-2.4.2.jsonl")
+// Sanitized sample events for each supported OpenCode major.
+const fixture1 = path.join(root, "test/fixtures/model-stats/opencode-1.x.jsonl")
+const fixture2 = path.join(root, "test/fixtures/model-stats/opencode-2.x.jsonl")
 
 type ModelStatsRecord = {
   call: string
@@ -269,6 +270,7 @@ con = sqlite3.connect(sys.argv[1])
 con.execute("create table session_message (session_id text, type text, data text, seq integer)")
 con.execute("insert into session_message values ('s','assistant',?,1)", (sys.argv[2],))
 con.execute("insert into session_message values ('s','compaction',?,2)", (sys.argv[3],))
+con.execute("insert into session_message values ('other','compaction',?,3)", (sys.argv[2],))
 con.commit()`,
         db,
         JSON.stringify({ tokens: { input: 99, output: 9, reasoning: 9, cache: { read: 9, write: 9 } } }),
@@ -280,13 +282,21 @@ con.commit()`,
     const empty = path.join(dir, "empty.out")
     fs.writeFileSync(empty, "")
     const recovered = path.join(dir, "recovered.jsonl")
-    record(recovered, empty, ["--script", "compaction-eval", "--role", "compact", "--model", "cursor/default", "--call", "compact", "--label", "major=2", "--scenario", "s1", "--run", "1", "--session-db", db, "--host-major", "2"])
+    const labels = ["--script", "compaction-eval", "--role", "compact", "--model", "cursor/default", "--call", "compact", "--label", "major=2", "--scenario", "s1", "--run", "1"]
+    const sessionUsage = (database: string, before: number | null = null) => [
+      ...labels, "--session-db", database, "--host-major", "2", "--session-marker", JSON.stringify(["s", before]),
+    ]
+    record(recovered, empty, sessionUsage(db, 1))
     const call = readRecords(recovered)[0]
     expect(call.usage).toBe("present")
     expect(call.source).toBe("session")
     expect(call.session_usage).toBe("used")
     expect(call.categories).toEqual({ cache_read: 4, cache_write: 0, input: 10, output: 2, reasoning: 1 })
     expect(call.categories.input).not.toBe(99)
+
+    const stale = path.join(dir, "stale.jsonl")
+    record(stale, empty, sessionUsage(db, 2))
+    expect(readRecords(stale)[0]).toMatchObject({ usage: "missing", session_usage: "no-compaction-row" })
 
     const bare = path.join(dir, "bare.db")
     const bareCreated = spawnSync(
@@ -306,7 +316,7 @@ con.commit()`,
     )
     expect(bareCreated.status, bareCreated.stderr).toBe(0)
     const untouched = path.join(dir, "untouched.jsonl")
-    record(untouched, empty, ["--script", "compaction-eval", "--role", "compact", "--model", "cursor/default", "--call", "compact", "--scenario", "s1", "--run", "1", "--session-db", bare, "--host-major", "2"])
+    record(untouched, empty, sessionUsage(bare))
     const missed = readRecords(untouched)[0]
     expect(missed.usage).toBe("missing")
     expect(missed.categories).toEqual({})
@@ -329,14 +339,14 @@ con.commit()`,
     )
     expect(zerosCreated.status, zerosCreated.stderr).toBe(0)
     const zeroJsonl = path.join(dir, "zeros.jsonl")
-    record(zeroJsonl, empty, ["--script", "compaction-eval", "--role", "compact", "--model", "cursor/default", "--call", "compact", "--scenario", "s1", "--run", "1", "--session-db", zeros, "--host-major", "2"])
+    record(zeroJsonl, empty, sessionUsage(zeros))
     const zeroCall = readRecords(zeroJsonl)[0]
     expect(zeroCall.usage).toBe("present")
     expect(zeroCall.categories.input).toBe(0)
     expect(zeroCall.categories.cache_read).toBe(0)
 
     const kept = path.join(dir, "kept.jsonl")
-    record(kept, fixture2, ["--script", "compaction-eval", "--role", "compact", "--model", "cursor/default", "--call", "compact", "--scenario", "s1", "--run", "1", "--session-db", db, "--host-major", "2"])
+    record(kept, fixture2, sessionUsage(db))
     expect(readRecords(kept)[0].source).toBe("stdout")
     expect(readRecords(kept)[0].categories.input).toBe(2754)
   } finally {
@@ -352,25 +362,20 @@ test("the bounded wait returns when a later step_finish is written", () => {
     const waited = spawnSync(
       "bash",
       [
-        "-c",
-        `source "$1"
-         model_stats_wait_finish "$2" 0 3 "" &
-         pid=$!
-         sleep 0.3
-         cat "$3" >> "$2"
-         wait "$pid"`,
-        "bash",
-        path.join(root, "scripts/lib/model-stats.sh"),
+        "test/fixtures/model-stats-wait.sh",
         stdout,
+        "3",
         fixture2,
       ],
-      { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } },
+      { cwd: root, encoding: "utf8" },
     )
     expect(waited.status, waited.stderr).toBe(0)
+    const textOnly = path.join(dir, "text-only.out")
+    fs.writeFileSync(textOnly, JSON.stringify({ type: "text", part: { type: "text", text: "step_finish" } }) + "\n")
     const timed = spawnSync(
       "bash",
-      ["-c", 'source "$1"; model_stats_wait_finish "$2" 0 0.4 ""', "bash", path.join(root, "scripts/lib/model-stats.sh"), path.join(dir, "absent.out")],
-      { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } },
+      ["test/fixtures/model-stats-wait.sh", textOnly, "0.4"],
+      { cwd: root, encoding: "utf8" },
     )
     expect(timed.status).toBe(1)
   } finally {
@@ -387,7 +392,7 @@ test("every OpenCode harness script records through the generic module", () => {
   expect(evalSource).toContain('one_run_work "$scenario" "$run_dir" "$plant_model" || status=$?')
   expect(evalSource).toContain("token_report || status=$?")
   expect(evalSource).toContain('model_stats_report --root "$out"')
-  expect(evalSource).toContain("model_stats_wait_finish")
+  expect(evalSource).toContain("run_until_compaction")
   expect(evalSource).toContain("--script compaction-eval")
   expect(evalSource).not.toContain("eval-tokens.py")
   expect(evalSource).not.toContain("--scopes scenario,major,grader,total")
@@ -396,6 +401,7 @@ test("every OpenCode harness script records through the generic module", () => {
   expect(live).toContain("print_live_stats")
   const compaction = fs.readFileSync(path.join(root, "scripts/live-compaction.sh"), "utf8")
   expect(compaction).toContain("--script live-compaction")
-  expect(compaction).toContain('model_stats_report --jsonl "$home/model-stats.jsonl"')
+  expect(compaction).toContain("model_stats_wait_finish")
+  expect(compaction).toContain('model_stats_report --jsonl "$run_home/model-stats.jsonl"')
   expect(fs.existsSync(path.join(root, "scripts/eval-tokens.py"))).toBe(false)
 })

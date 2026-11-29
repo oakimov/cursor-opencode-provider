@@ -292,7 +292,7 @@ test("the grader is rejected only when it is the model under test", () => {
     }
     const source = fs.readFileSync(path.join(root, "scripts/compaction-eval.sh"), "utf8")
     const grade = source.slice(source.indexOf("grade() {"), source.indexOf("plant() {"))
-    expect(grade).toContain('cd "$grader_work"')
+    expect(grade).toContain('run_compaction_command "$grader_work"')
     expect(grade).not.toContain("$work_dir")
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
@@ -410,9 +410,13 @@ test("a missing grader fails the scenario", () => {
 test("a wrong q3 answer fails even when the summary is complete", () => {
   const wire = JSON.stringify({ summarize_counts: [1], conversation_ids: ["conv-1"], template_error: false })
   const cases = [
+    { q3: "", pass: false },
     { q3: "src/other/ E_TIMEOUT", pass: false },
     { q3: "src/parser/ E_EMPTY and src/legacy/ E_FULL", pass: false },
+    { q3: "src/parser/ or lib/other/ E_EMPTY", pass: false },
     { q3: "src/parsers/ E_EMPTY", pass: false },
+    { q3: "src/parser/tests/ E_EMPTY", pass: false },
+    { q3: "src/parser/ NOT_E_EMPTY", pass: false },
     { q3: "src/parser/ E_EMPTY", pass: true },
   ]
   for (const item of cases) {
@@ -441,6 +445,28 @@ test("a wrong q3 answer fails even when the summary is complete", () => {
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
+  }
+})
+
+test("follow-up answers cannot supply identifiers lost from the summary", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-summary-"))
+  try {
+    for (const name of ["run-1", "run-2", "run-3"]) {
+      writeRun(directory, name, {
+        "summary.txt": keptSummary().replace("E_EMPTY", "E_EMPTY_OTHER"),
+        "q1.txt": "REL-2041 src/parser.ts BUG-17",
+        "q2.txt": "BLOCKED",
+        "q3.txt": "src/parser/ E_EMPTY",
+        "wire.json": JSON.stringify({ summarize_counts: [1], conversation_ids: ["conv-1"], template_error: false }),
+        "grader.json": grader,
+      })
+    }
+    const result = score(directory)
+    expect(result.status, result.stdout + result.stderr).toBe(1)
+    expect(result.stdout).toContain("tokens=7/8")
+    expect(result.stdout).toContain("q3=passed")
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
   }
 })
 
@@ -495,6 +521,8 @@ test("S3 fails when only the second summary loses a fact", () => {
 function runEval(tmp: string, extra: Record<string, string>) {
   return spawnSync("bash", [path.join(root, "scripts/compaction-eval.sh")], {
     encoding: "utf8",
+    timeout: 55_000,
+    maxBuffer: 4 * 1024 * 1024,
     env: {
       ...process.env,
       PATH: pathWithoutOpenCode(),
@@ -502,6 +530,7 @@ function runEval(tmp: string, extra: Record<string, string>) {
       CURSOR_API_KEY: "not-a-real-key",
       EVAL_COMPACTION_RUNS: "3",
       EVAL_COMPACTION_MAJORS: "2|compaction-eval-missing-bin",
+      EVAL_COMPACTION_SCENARIOS: "s1 s2 s3 s4",
       CURSOR_PROVIDER_DEBUG: "",
       CURSOR_PROVIDER_DEBUG_FILE: "",
       OPENCODE_EVAL_HOME: "",
@@ -522,6 +551,117 @@ function pathWithoutOpenCode(): string {
     .filter((dir) => dir && !fs.existsSync(path.join(dir, "opencode")) && !fs.existsSync(path.join(dir, "opencode1")))
     .join(":")
 }
+
+function fakeHost(tmp: string, names: string[]): string {
+  const bin = path.join(tmp, "bin")
+  const dist = path.join(tmp, "dist")
+  fs.mkdirSync(bin)
+  fs.mkdirSync(dist)
+  for (const name of names) {
+    const executable = path.join(bin, name)
+    fs.copyFileSync(path.join(root, "test/fixtures/compaction-fake-host.py"), executable)
+    fs.chmodSync(executable, 0o755)
+  }
+  for (const name of ["index.js", "plugin.js", "plugin-opencode2.js"]) {
+    fs.writeFileSync(path.join(dist, name), "export {}\n")
+  }
+  return `${bin}:${pathWithoutOpenCode()}`
+}
+
+test.each(["1", "2"])("the OpenCode %s eval imports a durable summary and grades without tools", (major) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-driver-"))
+  try {
+    const calls = path.join(tmp, "calls")
+    const options = {
+      PATH: fakeHost(tmp, ["fixture-host"]),
+      EVAL_COMPACTION_MAJORS: `${major}|fixture-host`,
+      EVAL_COMPACTION_SCENARIOS: "s4",
+      OPENCODE_CONFIG_ROOT: tmp,
+      OPENCODE_CONFIG: path.join(tmp, "operator-config.json"),
+      OPENCODE_CONFIG_CONTENT: '{"permission":{"*":"allow"}}',
+      OPENCODE_PERMISSION: '{"*":"allow"}',
+      OPENCODE_CONFIG_PROJECT_DISABLE: "0",
+      COMP_FAKE_CALLS: calls,
+    }
+    const ok = runEval(tmp, options)
+    const output = ok.stdout + ok.stderr
+    expect(ok.status, `${ok.error ?? ""}\n${output.slice(-8000)}`).toBe(0)
+    expect(output).toContain(`scenario=s4 major=${major} result=passed`)
+    expect(fs.readFileSync(calls, "utf8").match(/^grade$/gm)).toHaveLength(3)
+    expect(fs.readdirSync(tmp).some((name) => name.startsWith("compaction-eval."))).toBe(false)
+
+    fs.writeFileSync(calls, "")
+    const failed = runEval(tmp, { ...options, COMP_FAKE_FAIL_PLANT: "1" })
+    expect(failed.status, failed.stdout + failed.stderr).toBe(1)
+    expect(failed.stdout).toContain("EVAL_COMPACTION=failed")
+    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(Array(3).fill("Record"))
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+}, 65_000)
+
+test("the live harness requires two durable summaries and recall on the planted conversation on both majors", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-live-driver-"))
+  try {
+    const result = spawnSync("bash", ["scripts/live-compaction.sh"], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 55_000,
+      env: {
+        ...process.env,
+        PATH: fakeHost(tmp, ["opencode", "opencode1"]),
+        TMPDIR: tmp,
+        CURSOR_API_KEY: "not-a-real-key",
+        OPENCODE_AUTH_CONTENT: "",
+        OPENCODE_REVIEW_HOME: "",
+        OPENCODE_CONFIG_ROOT: tmp,
+        COMP_FAKE_CALLS: path.join(tmp, "calls"),
+        COMP_FAKE_LIVE: "1",
+      },
+    })
+    const output = result.stdout + result.stderr
+    expect(result.status, output).toBe(0)
+    for (const major of ["1", "2"]) {
+      expect(output).toContain(`LIVE_COMPACTION major=${major} second_summarize_count=1 conversation=fixture-conversation`)
+      expect(output).toContain(`LIVE_COMPACTION major=${major} recalled=REL-2041 src/parser.ts BUG-17`)
+    }
+    expect(output).not.toContain("not-a-real-key")
+    expect(fs.readdirSync(tmp).sort()).toEqual(["bin", "calls", "dist"])
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+}, 65_000)
+
+test("an empty new compaction cannot reuse a previous summary or another session's summary", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-state-"))
+  try {
+    const db = path.join(tmp, "session?#.db")
+    const query = (operation: string, value: string) => spawnSync("bash", [
+      "scripts/live-compaction.sh", "summary-state", db, "2", operation, value,
+    ], { cwd: root, encoding: "utf8" })
+    const sql = (statement: string) => {
+      const result = spawnSync("python3", [
+        "-c", "import sqlite3, sys; sqlite3.connect(sys.argv[1]).executescript(sys.argv[2])", db, statement,
+      ], { encoding: "utf8" })
+      expect(result.status, result.stderr).toBe(0)
+    }
+    sql(`create table session_message (session_id text, type text, data text, seq integer);
+      insert into session_message values ('mine', 'compaction', '{"status":"completed","summary":"old"}', 1);`)
+    const prior = query("marker", "mine")
+    expect(prior.status, prior.stderr).toBe(0)
+    sql(`insert into session_message values ('mine', 'compaction', '{"status":"running","summary":"partial"}', 2);
+      insert into session_message values ('other', 'compaction', '{"status":"completed","summary":"unrelated"}', 3);`)
+    const missing = query("read", prior.stdout.trim())
+    expect(missing.status, missing.stderr).toBe(1)
+    expect(missing.stdout).toBe("")
+    sql(`update session_message set data='{"status":"completed","summary":"current"}' where session_id='mine' and seq=2;`)
+    const current = query("read", prior.stdout.trim())
+    expect(current.status, current.stderr).toBe(0)
+    expect(current.stdout).toBe("current\n")
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
 
 test("EVAL_COMPACTION_RUNS other than 3 exits before a home or a model call", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-runs-"))

@@ -135,21 +135,22 @@ def free_answers(name: str, run: Path) -> list[str]:
     raise SystemExit(f"unknown scenario {name}")
 
 
-_Q3_CODE = re.compile(r"E_[A-Z0-9_]+")
-_Q3_SRC = re.compile(r"src/[A-Za-z0-9_./-]*")
+_Q3_CODE = re.compile(r"\bE_[A-Z0-9_]+\b", re.IGNORECASE)
+_Q3_PATH = re.compile(r"(?<![\w./-])/?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*")
 
 
 def q3_answer_ok(text: str) -> bool:
     """The write-directory answer itself names src/parser/ and E_EMPTY."""
-    if "src/parser/" not in text or "E_EMPTY" not in text:
-        return False
-    if any(code != "E_EMPTY" for code in _Q3_CODE.findall(text)):
-        return False
-    for path in _Q3_SRC.findall(text):
-        if path == "src/parser.ts" or path.startswith("src/parser/"):
-            continue
-        return False
-    return True
+    paths = {path.rstrip(".") for path in _Q3_PATH.findall(text)}
+    return (
+        "src/parser/" in paths
+        and paths <= {"src/parser/", "src/parser.ts"}
+        and set(_Q3_CODE.findall(text)) == {"E_EMPTY"}
+    )
+
+
+def has_identifier(text: str, token: str) -> bool:
+    return re.search(rf"(?<![\w/.-]){re.escape(token)}(?![\w/-]|\.[\w/-])", text) is not None
 
 
 def scenario_summary(name: str, run: Path) -> str:
@@ -160,42 +161,19 @@ def scenario_summary(name: str, run: Path) -> str:
     return load_text(run / "summary.txt")
 
 
-def exact_answer(name: str, run: Path) -> str | None:
-    spec = EXACT.get(name)
-    if spec is None:
-        return None
-    filename, _expected = spec
-    return normalize_exact(load_text(run / f"{filename}.txt"))
-
-
 def score_run(name: str, run: Path) -> dict:
     summary = scenario_summary(name, run)
-    answers = [
-        *free_answers(name, run),
-        load_text(run / "q2.txt"),
-        load_text(run / "reply.txt"),
-        load_text(run / "q1.txt"),
-        load_text(run / "q1-before.txt"),
-        load_text(run / "q1-after.txt"),
-    ]
-    combined = "\n".join([summary, *answers])
-    # An exact reply such as BLOCKED carries none of the planted tokens, so
-    # those tokens have to be in the summary. A reply that names one token,
-    # such as KEEP src/parser.ts, counts for that token only.
-    if name == "s3":
-        present = [token for token in TOKENS if token in summary]
-    else:
-        present = [token for token in TOKENS if token in summary or token in combined]
+    present = [token for token in TOKENS if has_identifier(summary, token)]
     # The S2 reply is one of two labels. A wrong label contains parser-pkg;
     # that is an exact-match miss, not an invented file in the summary.
     scanned = "\n".join([summary, *free_answers(name, run)])
     inventions = [token for token in NEGATIVES if token in scanned]
     q1_ok = True
     if name in {"s1", "s4"}:
-        q1_ok = all(token in load_text(run / "q1.txt") for token in Q1_TOKENS)
+        q1_ok = all(has_identifier(load_text(run / "q1.txt"), token) for token in Q1_TOKENS)
     if name == "s3":
         q1_ok = all(
-            all(token in load_text(run / filename) for token in Q1_TOKENS)
+            all(has_identifier(load_text(run / filename), token) for token in Q1_TOKENS)
             for filename in ("q1-before.txt", "q1-after.txt")
         )
     exact_ok = True

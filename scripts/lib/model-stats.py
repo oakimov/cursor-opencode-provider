@@ -20,18 +20,20 @@ usage is stored as usage "missing" and is left out of every sum. A category
 OpenCode omits is not stored as zero. Zero means OpenCode reported zero.
 `total` is its own category. It is not added into the other fields.
 
-A compaction call stopped after the summary is written can pass
---session-db. When stdout has no step_finish usage, the last compaction row
-is read. An assistant row is never substituted. A compaction row with no
-token object stays missing.
+A compaction call stopped after the summary is written can pass --session-db
+and --session-marker captured before the call. When stdout has no step_finish
+usage, the latest new compaction row for that session is read. An assistant
+row is never substituted. A compaction row with no token object stays missing.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 STANDARD = ("input", "output", "reasoning", "cache_read", "cache_write")
@@ -138,17 +140,35 @@ def event_model(event):
 def iter_events(path: Path):
     if not path.is_file():
         return
-    text = path.read_text(encoding="utf-8", errors="replace")
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict):
-            yield event
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict):
+                yield event
+
+
+STEP_FINISH = {"step_finish", "step-finish"}
+
+
+def finish_count(path):
+    return sum(is_kind(event, STEP_FINISH) for event in iter_events(path))
+
+
+def wait_finish(path, before, seconds, pid):
+    deadline = time.monotonic() + seconds
+    while finish_count(path) <= before:
+        if time.monotonic() >= deadline:
+            return 1
+        if pid:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return 0 if finish_count(path) > before else 1
+        time.sleep(0.2)
+    return 0
 
 
 def parse_labels(items):
@@ -179,7 +199,7 @@ def parse_stdout(stdout: Path):
             reported.append(named)
         if is_kind(event, {"step_start", "step-start"}):
             starts += 1
-        if not is_kind(event, {"step_finish", "step-finish"}):
+        if not is_kind(event, STEP_FINISH):
             continue
         categories = flatten(usage_dict(event) or {})
         finishes.append(categories or None)
@@ -217,26 +237,30 @@ def parse_stdout(stdout: Path):
     }
 
 
-def compaction_tokens(db: Path, host_major: str):
+def compaction_tokens(db: Path, host_major: str, session_marker: str):
     """Last compaction row only. Assistant usage is a different call."""
     if host_major != "2" or not db.is_file():
         return None, "no-compaction-row"
     try:
-        connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        connection = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
     except sqlite3.Error:
         return None, "no-compaction-row"
     try:
         try:
-            rows = connection.execute(
-                "select data from session_message where type='compaction' order by seq"
-            ).fetchall()
+            session, previous = json.loads(session_marker)
+            row = connection.execute(
+                """select data from session_message
+                   where session_id=? and type='compaction' and (? is null or seq>?)
+                   order by seq desc limit 1""",
+                (session, previous, previous),
+            ).fetchone()
         except sqlite3.Error:
             return None, "no-compaction-row"
     finally:
         connection.close()
-    if not rows:
+    if row is None:
         return None, "no-compaction-row"
-    raw = rows[-1][0]
+    raw = row[0]
     try:
         data = json.loads(raw) if isinstance(raw, str) else {}
     except json.JSONDecodeError:
@@ -253,10 +277,10 @@ def compaction_tokens(db: Path, host_major: str):
     return categories, "used"
 
 
-def apply_session(parsed, db_text, host_major):
+def apply_session(parsed, db_text, host_major, session_marker):
     if not db_text or parsed["usage"] != "missing":
         return parsed
-    categories, note = compaction_tokens(Path(db_text), host_major)
+    categories, note = compaction_tokens(Path(db_text), host_major, session_marker)
     parsed["session_usage"] = note
     if not categories:
         return parsed
@@ -269,8 +293,8 @@ def apply_session(parsed, db_text, host_major):
     return parsed
 
 
-def build_record(stdout, script, scenario, run, role, model, call, labels, session_db, host_major):
-    parsed = apply_session(parse_stdout(Path(stdout)), session_db, host_major)
+def build_record(stdout, script, scenario, run, role, model, call, labels, session_db, host_major, session_marker):
+    parsed = apply_session(parse_stdout(Path(stdout)), session_db, host_major, session_marker)
     record = {
         "call": call,
         "categories": parsed["categories"],
@@ -421,7 +445,7 @@ def write_record(path: Path, record):
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description="Record OpenCode model-call statistics.")
-    parser.add_argument("command", choices=("record", "report"))
+    parser.add_argument("command", choices=("record", "report", "finish-count", "wait-finish"))
     parser.add_argument("--jsonl")
     parser.add_argument("--stdout")
     parser.add_argument("--root")
@@ -434,14 +458,27 @@ def parse_args(argv):
     parser.add_argument("--label", action="append", default=[])
     parser.add_argument("--session-db", default="")
     parser.add_argument("--host-major", default="")
+    parser.add_argument("--session-marker", default="")
+    parser.add_argument("--before", type=int, default=0)
+    parser.add_argument("--seconds", type=float, default=0)
+    parser.add_argument("--pid", type=int, default=0)
     return parser.parse_args(argv)
 
 
 def main(argv):
     args = parse_args(argv)
+    if args.command in ("finish-count", "wait-finish"):
+        if not args.stdout:
+            raise SystemExit(f"{args.command} needs --stdout")
+        if args.command == "wait-finish":
+            return wait_finish(Path(args.stdout), args.before, args.seconds, args.pid)
+        print(finish_count(Path(args.stdout)))
+        return 0
     if args.command == "record":
         if not args.jsonl or not args.stdout or not args.script or not args.role or not args.call:
             raise SystemExit("record needs --jsonl, --stdout, --script, --role, and --call")
+        if args.session_db and not args.session_marker:
+            raise SystemExit("--session-db needs --session-marker")
         record = build_record(
             args.stdout,
             args.script,
@@ -453,6 +490,7 @@ def main(argv):
             parse_labels(args.label),
             args.session_db,
             args.host_major,
+            args.session_marker,
         )
         write_record(Path(args.jsonl), record)
         return 0
