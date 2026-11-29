@@ -6,10 +6,12 @@
 # The prefix is CURSOR_REVIEW_PLUGIN=<path> version=
 # A second import, a second setup, or a different path counts as a failure.
 
+# The same line on stdout and stderr is one load. Two prints in one stream
+# are two loads. Take the busiest stream, not the sum of the copies.
 plugin_proof_sum() {
   local raw
   raw="$(grep -c "$@" || true)"
-  printf '%s\n' "$raw" | awk -F: '{ s += $NF } END { print s + 0 }'
+  printf '%s\n' "$raw" | awk -F: '{ if ($NF > m) m = $NF } END { print m + 0 }'
 }
 
 plugin_proof_counts() {
