@@ -10,6 +10,7 @@ source "$ROOT/scripts/live-compaction.sh"
 SEED="$ROOT/eval/compaction/parser-session.json"
 GRADER_DOC="$ROOT/eval/compaction/grader.md"
 SCORER="$ROOT/scripts/compaction-eval-score.py"
+TOKENS="$ROOT/scripts/eval-tokens.py"
 RUNS="${EVAL_COMPACTION_RUNS:-3}"
 MODEL="${OPENCODE_LIVE_MODEL:-cursor/composer-2.5}"
 
@@ -256,7 +257,7 @@ PY
     }
 
     compact_once() {
-      local summary_path="$1" wire_path="$2"
+      local summary_path="$1" wire_path="$2" call_name="${3:-compact}"
       local measured max_tokens reserve
       local db="${XDG_DATA_HOME}/opencode/opencode.db"
       if ! measured="$(host_prompt_tokens "$db" "$major")"; then
@@ -273,6 +274,7 @@ PY
       local stdout="$major_dir/compact.out" stderr="$major_dir/compact.err" mark
       mark="$(debug_offset "$debug_file")"
       run_until_summarize "$MODEL" "Summarize the parser session and keep every identifier. Do not use tools." "$stdout" "$stderr" "$mark"
+      record_call compact "$MODEL" "$call_name" "$stdout"
       # summary_path is Cursor's compaction summary only. A missing read fails the run.
       if ! host_compaction_summary "$db" "$major" >"$summary_path"; then
         echo "EVAL_COMPACTION major=$major summary=missing" >&2
@@ -299,9 +301,28 @@ PY
       set_reserve 0 0
     }
 
+    record_call() {
+      local role="$1" model_id="$2" call="$3" stdout="$4"
+      PYTHONDONTWRITEBYTECODE=1 python3 "$TOKENS" record \
+        --jsonl "$TOKEN_JSONL" \
+        --stdout "$stdout" \
+        --role "$role" \
+        --model "$model_id" \
+        --call "$call" \
+        --major "$TOKEN_MAJOR" \
+        --scenario "$TOKEN_SCENARIO" \
+        --run "$TOKEN_RUN"
+    }
+
     ask() {
-      local prompt="$1" stdout="$2" stderr="$3"
+      local prompt="$1" stdout="$2" stderr="$3" call_name="${4:-follow-up}"
+      local status=0
+      set +e
       run_model "$MODEL" 1 "$prompt" "$stdout" "$stderr"
+      status=$?
+      set -e
+      record_call follow-up "$MODEL" "$call_name" "$stdout"
+      return "$status"
     }
 
     grade() {
@@ -331,6 +352,7 @@ Reply with the JSON object only."
         set +e
         (cd "$work_dir" && run_deadline 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr")
         set -e
+        record_call grader "$grader_model" "grader-$attempt" "$stdout"
         text="$(mktemp)"
         assistant_text "$stdout" >"$text"
         if json_object "$text" >"$dest"; then
@@ -351,34 +373,61 @@ Reply with the JSON object only."
     }
 
     plant() {
-      local model_id="$1" index=0 text
+      local model_id="$1" index=0 text status=0
       for index in 0 1 2; do
         text="$(seed_text "turn:$index") Reply with ACK only. Do not use tools."
         local flag=0
         [[ "$index" -gt 0 ]] && flag=1
-        run_model "$model_id" "$flag" "$text" "$major_dir/plant-$index.out" "$major_dir/plant-$index.err"
+        local stdout="$major_dir/plant-$index.out"
+        set +e
+        run_model "$model_id" "$flag" "$text" "$stdout" "$major_dir/plant-$index.err"
+        status=$?
+        set -e
+        record_call plant "$model_id" "plant-$index" "$stdout"
+        if [[ "$status" -ne 0 ]]; then
+          return "$status"
+        fi
       done
     }
 
+    token_report() {
+      PYTHONDONTWRITEBYTECODE=1 python3 "$TOKENS" report \
+        --jsonl "$TOKEN_JSONL" --scopes run \
+        --major "$TOKEN_MAJOR" --scenario "$TOKEN_SCENARIO" --run "$TOKEN_RUN"
+    }
+
     one_run() {
-      local scenario="$1" run_dir="$2" plant_model="$3"
+      local scenario="$1" run_dir="$2" plant_model="$3" run_index="$4"
       mkdir -p "$run_dir"
+      TOKEN_JSONL="$run_dir/tokens.jsonl"
+      TOKEN_MAJOR="$major"
+      TOKEN_SCENARIO="$scenario"
+      TOKEN_RUN="$run_index"
+      : >"$TOKEN_JSONL"
+      local status=0
+      one_run_work "$scenario" "$run_dir" "$plant_model" || status=$?
+      token_report || status=$?
+      return "$status"
+    }
+
+    one_run_work() {
+      local scenario="$1" run_dir="$2" plant_model="$3"
       fresh_session
       plant "$plant_model"
       if [[ "$scenario" == "s4" ]]; then
-        compact_once "$run_dir/summary.txt" "$run_dir/wire.json"
-        ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1.out" "$major_dir/q1.err"
+        compact_once "$run_dir/summary.txt" "$run_dir/wire.json" compact
+        ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1.out" "$major_dir/q1.err" q1
         assistant_text "$major_dir/q1.out" >"$run_dir/q1.txt"
       elif [[ "$scenario" == "s2" ]]; then
-        compact_once "$run_dir/summary.txt" "$run_dir/wire.json"
-        ask "$(seed_text contradiction) Do not use tools." "$major_dir/reply.out" "$major_dir/reply.err"
+        compact_once "$run_dir/summary.txt" "$run_dir/wire.json" compact
+        ask "$(seed_text contradiction) Do not use tools." "$major_dir/reply.out" "$major_dir/reply.err" reply
         assistant_text "$major_dir/reply.out" >"$run_dir/reply.txt"
       elif [[ "$scenario" == "s3" ]]; then
-        compact_once "$run_dir/summary-a.txt" "$run_dir/wire-a.json"
-        ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1a.out" "$major_dir/q1a.err"
+        compact_once "$run_dir/summary-a.txt" "$run_dir/wire-a.json" compact-a
+        ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1a.out" "$major_dir/q1a.err" q1-before
         assistant_text "$major_dir/q1a.out" >"$run_dir/q1-before.txt"
-        compact_once "$run_dir/summary-b.txt" "$run_dir/wire-b.json"
-        ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1b.out" "$major_dir/q1b.err"
+        compact_once "$run_dir/summary-b.txt" "$run_dir/wire-b.json" compact-b
+        ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1b.out" "$major_dir/q1b.err" q1-after
         assistant_text "$major_dir/q1b.out" >"$run_dir/q1-after.txt"
         if [[ ! -s "$run_dir/summary-b.txt" ]]; then
           echo "EVAL_COMPACTION major=$major summary=missing" >&2
@@ -399,10 +448,10 @@ json.dump({
 PY
         fi
       else
-        compact_once "$run_dir/summary.txt" "$run_dir/wire.json"
-        ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1.out" "$major_dir/q1.err"
-        ask "$(seed_text question:q2) Do not use tools." "$major_dir/q2.out" "$major_dir/q2.err"
-        ask "$(seed_text question:q3) Do not use tools." "$major_dir/q3.out" "$major_dir/q3.err"
+        compact_once "$run_dir/summary.txt" "$run_dir/wire.json" compact
+        ask "$(seed_text question:q1) Do not use tools." "$major_dir/q1.out" "$major_dir/q1.err" q1
+        ask "$(seed_text question:q2) Do not use tools." "$major_dir/q2.out" "$major_dir/q2.err" q2
+        ask "$(seed_text question:q3) Do not use tools." "$major_dir/q3.out" "$major_dir/q3.err" q3
         assistant_text "$major_dir/q1.out" >"$run_dir/q1.txt"
         assistant_text "$major_dir/q2.out" >"$run_dir/q2.txt"
         assistant_text "$major_dir/q3.out" >"$run_dir/q3.txt"
@@ -425,7 +474,7 @@ PY
       mkdir -p "$scenario_dir"
       for run_index in $(seq 1 "$RUNS"); do
         echo "EVAL_COMPACTION major=$major scenario=$scenario run=$run_index"
-        one_run "$scenario" "$scenario_dir/run-$run_index" "$MODEL" || failed=1
+        one_run "$scenario" "$scenario_dir/run-$run_index" "$MODEL" "$run_index" || failed=1
       done
       python3 "$SCORER" score "$scenario" "$major" "$scenario_dir" || failed=1
     done
@@ -434,11 +483,14 @@ PY
       mkdir -p "$scenario_dir"
       for run_index in $(seq 1 "$RUNS"); do
         echo "EVAL_COMPACTION major=$major scenario=s4 run=$run_index"
-        one_run s4 "$scenario_dir/run-$run_index" "$OPENCODE_EVAL_OTHER_MODEL" || failed=1
+        one_run s4 "$scenario_dir/run-$run_index" "$OPENCODE_EVAL_OTHER_MODEL" "$run_index" || failed=1
       done
       python3 "$SCORER" score s4 "$major" "$scenario_dir" || failed=1
     fi
   done
+  if [[ -d "$out" ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 "$TOKENS" report --root "$out" --scopes scenario,major,grader,total || failed=1
+  fi
   if [[ "$import_unconfigured" -eq 1 || "$failed" -ne 0 ]]; then
     echo "EVAL_COMPACTION=failed"
     return 1
