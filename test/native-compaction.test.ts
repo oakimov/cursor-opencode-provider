@@ -1,0 +1,557 @@
+/**
+ * Native compaction through the real provider against a local HTTP/2 server
+ * that plays Cursor's Run endpoint (no network). A host compaction never sends
+ * its transcript as a prompt: Cursor summarizes the session's conversation with
+ * `summarize_action` (Cursor CLI `/summarize`), answering as it did live
+ * 2026-11-28: summary updates, a checkpoint, an empty `turn_ended`.
+ */
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test"
+import fs from "node:fs"
+import http2 from "node:http2"
+import net from "node:net"
+import os from "node:os"
+import path from "node:path"
+import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { createCursor } from "../src/index.js"
+import { decodeFramePayload } from "../src/protocol/framing.js"
+import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
+import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { sessionManager } from "../src/session.js"
+import {
+  COMPACTION_CONTINUE_TEXT,
+  COMPACTION_PENDING_CANCEL_REASON,
+  compactionCallHistory,
+  HISTORY_IMPORT_ACK,
+  resetTurnStateForTests,
+  settleRunSavesForTests,
+} from "../src/language-model.js"
+import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
+import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
+import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
+import { resetConversationPersistenceForTests, setConversationPersistenceHookForTests } from "../src/protocol/conversation-persistence.js"
+import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
+import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
+import {
+  CURSOR_COMPACTION_HOOK_OPTION,
+  CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
+  CURSOR_COMPACTION_OPTION,
+  CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
+} from "../src/shared.js"
+import { getCheckpoint } from "../src/protocol/checkpoint.js"
+import { notifyHostInterrupt } from "../src/host-interrupt.js"
+import { seedText } from "./seed-text.js"
+
+const ORIGIN = "https://agentn.native-compaction-test.cursor.sh"
+const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
+
+type Run = {
+  request: Record<string, any>
+  received: Array<Record<string, any>>
+  send: (message: Record<string, unknown>) => void
+  end: () => void
+}
+let server: http2.Http2Server
+let client: http2.ClientHttp2Session
+let runs: Run[] = []
+let script: (run: Run, message: Record<string, any>) => void = () => {}
+const savedProxy: Record<string, string | undefined> = {}
+
+function frame(payload: Uint8Array): Buffer {
+  const header = Buffer.alloc(5)
+  header.writeUInt32BE(payload.length, 1)
+  return Buffer.concat([header, Buffer.from(payload)])
+}
+
+beforeAll(async () => {
+  for (const key of PROXY_KEYS) {
+    savedProxy[key] = process.env[key]
+    delete process.env[key]
+  }
+  server = http2.createServer()
+  server.on("stream", (stream) => {
+    stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
+    stream.on("error", () => {})
+    let pending = Buffer.alloc(0)
+    let run: Run | undefined
+    stream.on("data", (chunk: Buffer) => {
+      pending = Buffer.concat([pending, chunk])
+      while (pending.length >= 5) {
+        const length = pending.readUInt32BE(1)
+        if (pending.length < 5 + length) break
+        const message = decodeMessage<Record<string, any>>("AgentClientMessage", decodeFramePayload({ flags: pending[0]!, payload: pending.subarray(5, 5 + length) }))
+        pending = pending.subarray(5 + length)
+        if (message.run_request) {
+          run = {
+            request: message.run_request,
+            received: [],
+            send: (value) => { if (!stream.closed) stream.write(frame(encodeMessage("AgentServerMessage", value))) },
+            end: () => { if (!stream.closed) stream.end() },
+          }
+          runs.push(run)
+        } else {
+          run?.received.push(message)
+        }
+        if (run) script(run, message)
+      }
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", resolve)
+  })
+  const address = server.address() as net.AddressInfo
+  client = http2.connect(`http://127.0.0.1:${address.port}`)
+  await new Promise<void>((resolve, reject) => {
+    client.once("connect", () => resolve())
+    client.once("error", reject)
+  })
+})
+
+afterAll(async () => {
+  closeCachedHttp2SessionsForTests()
+  client?.destroy()
+  await new Promise<void>((resolve) => server.close(() => resolve()))
+  for (const key of PROXY_KEYS) {
+    if (savedProxy[key] === undefined) delete process.env[key]
+    else process.env[key] = savedProxy[key]
+  }
+})
+
+let previousCache: string | undefined
+let root = ""
+beforeEach(() => {
+  previousCache = getHostCacheDirOverride()
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-native-compaction-"))
+  cacheHttp2SessionForTests(ORIGIN, client)
+})
+
+afterEach(async () => {
+  sessionManager.dispose()
+  await settleRunSavesForTests()
+  setHostCacheDirOverride(previousCache)
+  resetTurnStateForTests()
+  resetConversationPersistenceForTests()
+  resetConversationBindingsForTests()
+  resetCheckpointsForTests()
+  resetToolRequestsListedSeenForTests()
+  fs.rmSync(root, { recursive: true, force: true })
+  runs = []
+  script = () => {}
+})
+
+const checkpoint = (n: number) => Uint8Array.from([0x2a, 5, 8, 42, 16, 0x80, n])
+const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+const assistant = (text: string): LanguageModelV3Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
+const tools = [{ type: "function" as const, name: "bash", description: "Run a shell command", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+const SESSION = "ses_native_compaction"
+
+function model() {
+  return createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root })
+    .languageModel("composer-2.5")
+}
+
+async function read(options: Partial<LanguageModelV3CallOptions>): Promise<LanguageModelV3StreamPart[]> {
+  const { stream } = await model().doStream({ headers: { "x-opencode-session-id": SESSION }, ...options } as LanguageModelV3CallOptions)
+  const parts: LanguageModelV3StreamPart[] = []
+  const reader = stream.getReader()
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return parts
+    parts.push(value)
+  }
+}
+const textOf = (parts: LanguageModelV3StreamPart[]) => parts.map((part) => part.type === "text-delta" ? part.delta : "").join("")
+const compaction = (prompt: LanguageModelV3Prompt, extra: Record<string, unknown> = {}) =>
+  read({ prompt, tools: [], providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, ...extra } } })
+
+/** Cursor's answer: an ordinary turn, or a summary for `summarize_action`. */
+function answer(run: Run, message: Record<string, any>, summaryText = "CURSOR SUMMARY"): void {
+  if (!message.run_request) return
+  if (message.run_request.action.summarize_action) {
+    run.send({ interaction_update: { summary_started: {} } })
+    run.send({ interaction_update: { summary: { summary: summaryText } } })
+    run.send({ interaction_update: { summary_completed: {} } })
+    run.send({ conversation_checkpoint_update: checkpoint(90 + runs.length) })
+    run.send({ interaction_update: { turn_ended: {} } })
+    run.end()
+    return
+  }
+  run.send({ interaction_update: { text_delta: { text: "Cursor answer" } } })
+  run.send({ conversation_checkpoint_update: checkpoint(runs.length) })
+  run.send({ interaction_update: { turn_ended: {} } })
+  run.end()
+}
+
+/** The first Run waits on a shell call; once it gets a result it ends its turn (or just closes). */
+const heldFirst = (opts: { endsWithoutTurnEnded?: boolean } = {}) => (run: Run, message: Record<string, any>) => {
+  if (runs.indexOf(run) === 0) {
+    if (message.run_request) {
+      run.send({ conversation_checkpoint_update: checkpoint(1) })
+      run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+    } else if (message.exec_client_message) {
+      if (!opts.endsWithoutTurnEnded) {
+        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ interaction_update: { turn_ended: {} } })
+      }
+      run.end()
+    }
+    return
+  }
+  answer(run, message)
+}
+
+describe("native compaction", () => {
+  it("summarizes the idle conversation in place, and the next turn continues on the summary's checkpoint", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const parts = await compaction([user("<conversation>\n[User]: Hello\n</conversation>\n\nSummarize.")])
+    expect(textOf(parts)).toBe("CURSOR SUMMARY")
+    const finish = parts.find((part) => part.type === "finish")
+    expect(finish?.type === "finish" && finish.providerMetadata?.cursor?.compactionMode).toBe("live")
+
+    const summarize = runs[1]!.request
+    expect(summarize.action.summarize_action).toEqual({})
+    expect(summarize.action.user_message_action).toBeUndefined()
+    expect(summarize.conversation_id).toBe(runs[0]!.request.conversation_id)
+    expect(Array.from(summarize.conversation_state)).toEqual(Array.from(checkpoint(1)))
+    // Cursor asks for the request context; the Run carries none of its own.
+    expect(summarize.action.user_message_action?.request_context).toBeUndefined()
+
+    // OpenCode 1.x after a compaction: tail, compaction request, summary, next message.
+    await read({ prompt: [user("Hello"), assistant("Cursor answer"), user("Summarize."), assistant("CURSOR SUMMARY"), user("Next")], tools })
+    const next = runs[2]!.request
+    expect(next.conversation_id).toBe(runs[0]!.request.conversation_id)
+    expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(92)))
+    expect(next.action.user_message_action.prepend_user_messages ?? []).toEqual([])
+    expect(next.action.user_message_action.user_message.text).toContain("Next")
+  })
+
+  it("answers Cursor's request_context_args exec on the summarize Run with the conversation's RequestContext", async () => {
+    script = (run, message) => {
+      if (message.run_request?.action.summarize_action) {
+        run.send({ exec_server_message: { id: 3, request_context_args: {} } })
+        return
+      }
+      if (message.exec_client_message?.request_context_result) {
+        answer(run, { run_request: { action: { summarize_action: {} } } })
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    expect(textOf(await compaction([user("Summarize.")]))).toBe("CURSOR SUMMARY")
+    const reply = runs[1]!.received.find((message) => message.exec_client_message)!.exec_client_message
+    expect(reply.id).toBe(3)
+    expect(reply.request_context_result.success.request_context).toEqual(runs[0]!.request.action.user_message_action.request_context)
+  })
+
+  it("fails a host model call after the 2.x hook declined, without opening a Run", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const failure = await read({
+      prompt: [user("Summarize.")], tools: [],
+      providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "declined" } },
+    }).then(() => undefined, (error: unknown) => error)
+    expect(APICallError.isInstance(failure)).toBe(true)
+    const error = failure as APICallError
+    // Final, not payload-too-large and not an overflow: OpenCode neither shrinks nor retries.
+    expect(error.statusCode).toBe(400)
+    expect(error.responseHeaders?.["x-should-retry"]).toBe("false")
+    expect(error.message).not.toMatch(/too long|too large|context/i)
+    expect(runs).toHaveLength(1)
+  })
+
+  it("imports history Cursor does not hold as earlier turns, then summarizes that conversation", async () => {
+    script = (run, message) => answer(run, message, "IMPORTED SUMMARY")
+    const prompt = [user(
+      "Here is the conversation so far:\n\n<conversation>\n[User]: Build the parser\n[Assistant]: Done: parser.ts\n\n" +
+      "[User]: Add tests\n[Assistant]: Added parser.test.ts\n</conversation>\n\n" +
+      "Create a new anchored summary from the conversation history in the <conversation> tags above.\n## Objective",
+    )]
+    expect(textOf(await compaction(prompt))).toBe("IMPORTED SUMMARY")
+    expect(runs).toHaveLength(2)
+    const imported = runs[0]!.request.action.user_message_action
+    expect(imported.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    const parts = (imported.prepend_user_messages as Array<{ text: string }>).map((part) => part.text)
+    expect(parts).toHaveLength(2)
+    expect(parts[0]).toContain("[User]: Build the parser")
+    expect(parts[1]).toContain("[User]: Add tests")
+    // The host's own summary instructions stay out of the import.
+    expect(seedText(imported)).not.toContain("anchored summary")
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    expect(runs[1]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
+  })
+
+  it("ends a held turn with OpenCode 1.x's step results, then summarizes the conversation in place once", async () => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    expect(call?.type).toBe("tool-call")
+    const liveId = runs[0]!.request.conversation_id
+
+    // OpenCode 1.x compacts mid-turn; its plugin read the step's result from the session.
+    const results = [{ toolCallId: call!.type === "tool-call" ? call!.toolCallId : "", toolName: "bash",
+      output: { type: "text", value: "make: all targets built" } }]
+    const summary = await compaction([user("<conversation>\n[User]: Run make\n</conversation>\n\nSummarize.")],
+      { [CURSOR_COMPACTION_TOOL_RESULTS_OPTION]: results })
+    expect(textOf(summary)).toBe("CURSOR SUMMARY")
+    expect(JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))).toContain("make: all targets built")
+    // One summary, in place, on the checkpoint of the ended turn.
+    expect(runs).toHaveLength(2)
+    const summarize = runs[1]!.request
+    expect(summarize.action.summarize_action).toEqual({})
+    expect(summarize.conversation_id).toBe(liveId)
+    expect(Array.from(summarize.conversation_state)).toEqual(Array.from(checkpoint(2)))
+
+    // OpenCode 1.x continues with a synthetic user message, on the summary's checkpoint.
+    await read({ prompt: [user("Summarize."), assistant("CURSOR SUMMARY"), user("Continue if you have next steps.")], tools })
+    const next = runs[2]!.request
+    expect(next.conversation_id).toBe(liveId)
+    expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(92)))
+    expect(next.action.user_message_action.user_message.text).toContain("Continue if you have next steps.")
+  })
+
+  it("cancels a pending exec without a result, saying the tool may have run", async () => {
+    script = heldFirst()
+    await read({ prompt: [user("Run make")], tools })
+    expect(textOf(await compaction([user("Summarize.")]))).toBe("CURSOR SUMMARY")
+    const delivered = JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))
+    expect(delivered).toContain(COMPACTION_PENDING_CANCEL_REASON.slice(0, 40))
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+  })
+
+  it("ends a held turn with the 2.x hook's results; the next Run leaves out OpenCode's copy of the summary", async () => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const liveId = runs[0]!.request.conversation_id
+    const hookPrompt: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built by 2.x" } }] },
+    ]
+    expect(textOf(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    expect(JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))).toContain("built by 2.x")
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+
+    // OpenCode 2.4 opens its next request with the summary as a user message
+    // (upstream `session/runner/to-llm-message.ts`), and nothing after it mid-turn.
+    const carrier = user("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n" +
+      "<summary>\nCURSOR SUMMARY\n</summary>\n\n<recent-context>\n[User]: Run make\n</recent-context>\n</conversation-checkpoint>")
+    await read({ prompt: [carrier], tools })
+    const next = runs[2]!.request
+    expect(next.conversation_id).toBe(liveId)
+    expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(92)))
+    expect(next.action.user_message_action.user_message.text).toContain(COMPACTION_CONTINUE_TEXT)
+    expect(next.action.user_message_action.user_message.text).not.toContain("CURSOR SUMMARY")
+
+    // Only that first Run: a later request carries the summary as history again.
+    await read({ prompt: [carrier, assistant("Cursor answer"), user("Next")], tools })
+    expect(runs[3]!.request.action.user_message_action.user_message.text).toContain("Next")
+  })
+
+  it("keeps a new message after OpenCode 2's summary copy on an idle compaction", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+      .toBe("CURSOR SUMMARY")
+    await read({ prompt: [user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>"), user("Next")], tools })
+    const text = runs[2]!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain("Next")
+    expect(text).not.toContain("CURSOR SUMMARY")
+  })
+})
+
+describe("native compaction guards", () => {
+  it("imports the 1.x transcript when another model gave the latest answer after Cursor's checkpoint", async () => {
+    script = (run, message) => answer(run, message, "IMPORTED SUMMARY")
+    await read({ prompt: [user("Hello")], tools })
+    const transcript = [user("<conversation>\n[User]: Hello\n[Assistant]: Cursor answer\n\n[User]: Other model, go\n" +
+      "[Assistant]: OTHER MODEL WORK\n</conversation>\n\nSummarize.")]
+    expect(textOf(await compaction(transcript, { [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "other" }))).toBe("IMPORTED SUMMARY")
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(imported.conversation_id).not.toBe(runs[0]!.request.conversation_id)
+    expect(seedText(imported.action.user_message_action)).toContain("OTHER MODEL WORK")
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
+  })
+
+  it("a host Stop cancels the summary Run and keeps the conversation's checkpoint", async () => {
+    let started: () => void = () => {}
+    const summaryOpened = new Promise<void>((resolve) => { started = resolve })
+    script = (run, message) => {
+      // Ask for the request context first: its answer proves the summary Run's
+      // pump is reading, so the Stop lands after the upload, not during it.
+      if (message.run_request?.action.summarize_action) {
+        run.send({ exec_server_message: { id: 9, request_context_args: {} } })
+        return
+      }
+      if (message.exec_client_message?.request_context_result) {
+        run.send({ interaction_update: { summary_started: {} } })
+        started()
+        return
+      }
+      if (message.conversation_action?.cancel_action) {
+        run.send({ conversation_checkpoint_update: checkpoint(77) })
+        run.end()
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const conversationId = runs[0]!.request.conversation_id
+    const pending = compaction([user("Summarize.")]).then(() => undefined, (error: unknown) => error)
+    await summaryOpened
+    await notifyHostInterrupt(SESSION, "user")
+    const failure = await pending
+    expect(failure).toBeInstanceOf(Error)
+    expect(runs[1]!.received.some((message) => message.conversation_action?.cancel_action)).toBe(true)
+    expect(Array.from(getCheckpoint(conversationId) ?? [])).toEqual(Array.from(checkpoint(1)))
+  })
+})
+
+describe("native compaction edge cases", () => {
+  it("imports the host history when the held turn ends without turn_ended", async () => {
+    script = heldFirst({ endsWithoutTurnEnded: true })
+    await read({ prompt: [user("Run make")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    expect(textOf(await compaction([user("Build it"), assistant("Running make"), user("Summarize.")]))).toBe("CURSOR SUMMARY")
+    const imported = runs[1]!.request
+    expect(imported.conversation_id).not.toBe(liveId)
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
+  })
+
+  it("opens no summary Run for a request that is already aborted", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const abort = new AbortController()
+    abort.abort()
+    const failure = await read({ prompt: [user("Summarize.")], tools: [], abortSignal: abort.signal,
+      providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true } } }).then(() => undefined, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(Error)
+    expect(runs).toHaveLength(1)
+  })
+
+  it("still answers with the summary when its snapshot save fails", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await settleRunSavesForTests()
+    setConversationPersistenceHookForTests((phase) => {
+      if (phase === "before-write") throw new Error("disk full")
+    })
+    try {
+      expect(textOf(await compaction([user("Summarize.")]))).toBe("CURSOR SUMMARY")
+    } finally {
+      setConversationPersistenceHookForTests(undefined)
+    }
+  })
+
+  it("fails a compaction with nothing to summarize, without a Run", async () => {
+    const failure = await compaction([]).then(() => undefined, (error: unknown) => error)
+    expect(APICallError.isInstance(failure)).toBe(true)
+    expect((failure as APICallError).message).toContain("Nothing to compact yet")
+    expect(runs).toHaveLength(0)
+  })
+})
+
+describe("native compaction import baseline", () => {
+  const system = (text: string): LanguageModelV3Prompt[number] => ({ role: "system", content: text })
+  const ruleOf = (run: Run) => JSON.stringify(run.request.action.user_message_action.request_context.rules ?? [])
+  const COMPACTION_AGENT = "COMPACTION AGENT PROMPT: summarize the conversation."
+  const BUILD_AGENT = "BUILD AGENT PROMPT: you are the coding agent."
+
+  /** Another model answered, then OpenCode 2 compacts on Cursor: the hook's prompt carries the compaction agent's system. */
+  async function importThenSummarize() {
+    script = (run, message) => answer(run, message, "IMPORTED SUMMARY")
+    const hookPrompt = [system(COMPACTION_AGENT), user("Build it"), assistant("OTHER MODEL WORK")]
+    expect(textOf(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("IMPORTED SUMMARY")
+    const imported = runs[0]!
+    expect(imported.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(ruleOf(imported)).toContain(COMPACTION_AGENT)
+    return imported.request.conversation_id as string
+  }
+  const nextTurn = (text = "Next") => read({
+    prompt: [system(BUILD_AGENT), user("<conversation-checkpoint>\n<summary>\nIMPORTED SUMMARY\n</summary>\n</conversation-checkpoint>"), user(text)],
+    tools,
+  })
+
+  it("replaces an import's baseline with the agent's on the first ordinary Run, sending no update", async () => {
+    const conversationId = await importThenSummarize()
+    await nextTurn()
+    const next = runs[2]!
+    expect(next.request.conversation_id).toBe(conversationId)
+    expect(ruleOf(next)).toContain(BUILD_AGENT)
+    expect(ruleOf(next)).not.toContain(COMPACTION_AGENT)
+    const text = next.request.action.user_message_action.user_message.text as string
+    expect(text).toContain("Next")
+    expect(text).not.toContain("Host system instructions were updated")
+    expect(text).not.toContain("Host primary agent is now")
+    expect(text).not.toContain(BUILD_AGENT)
+
+    // The replacement is one-time: a later change rides an update as before.
+    await read({ prompt: [system(BUILD_AGENT + " Also run the linter."), user("More")], tools })
+    expect(ruleOf(runs[3]!)).toContain(BUILD_AGENT)
+    expect(ruleOf(runs[3]!)).not.toContain("Also run the linter.")
+    expect(runs[3]!.request.action.user_message_action.user_message.text).toContain("Host system instructions were updated")
+  })
+
+  it("replaces it after a restart too", async () => {
+    await importThenSummarize()
+    await settleRunSavesForTests()
+    // A host restart: in-memory state is gone; the snapshot on disk holds the provisional mark.
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    await nextTurn()
+    const next = runs[2]!
+    expect(Array.from(next.request.conversation_state ?? [])).toEqual(Array.from(checkpoint(92)))
+    expect(ruleOf(next)).toContain(BUILD_AGENT)
+    expect(ruleOf(next)).not.toContain(COMPACTION_AGENT)
+    expect(next.request.action.user_message_action.user_message.text).not.toContain("Host system instructions")
+  })
+})
+
+describe("native compaction across OpenCode Locations", () => {
+  it("refuses to summarize a conversation whose Run another module copy holds", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const shared = (globalThis as unknown as Record<symbol, Map<string, Set<string>>>)[
+      Symbol.for("cursor-opencode-provider.open-runs-by-session.v1")]!
+    shared.set(SESSION, new Set(["run-in-another-location"]))
+    try {
+      const failure = await compaction([user("Summarize.")]).then(() => undefined, (error: unknown) => error)
+      expect(APICallError.isInstance(failure)).toBe(true)
+      expect((failure as APICallError).message).toContain("another OpenCode location")
+      expect(runs).toHaveLength(1)
+    } finally {
+      shared.delete(SESSION)
+    }
+  })
+})
+
+describe("compactionCallHistory", () => {
+  it("takes OpenCode 1.x's transcript, split at each user entry, with its prior summary and without the template", () => {
+    const history = compactionCallHistory([user(
+      "Here is the conversation so far:\n\n<conversation>\n[User]: a\n[Assistant]: b\n\n[Tool result]: c\n\n[User]: d\n</conversation>\n\n" +
+      "Here is the summary of the conversation before the <conversation> above:\n\n<prior-summary>\nOLD\n</prior-summary>\n\n## Objective",
+    )])
+    expect(history.map((message) => (message.content as Array<{ text: string }>)[0]!.text)).toEqual([
+      "[Summary of the conversation before these turns]\nOLD",
+      "[User]: a\n[Assistant]: b\n\n[Tool result]: c",
+      "[User]: d",
+    ])
+  })
+
+  it("keeps a message-shaped history without its final request, and imports any other single message whole", () => {
+    expect(compactionCallHistory([user("a"), assistant("b"), user("Summarize.")])).toEqual([user("a"), assistant("b")])
+    expect(compactionCallHistory([user("custom prompt")])).toEqual([user("custom prompt")])
+    expect(compactionCallHistory([])).toEqual([])
+  })
+})

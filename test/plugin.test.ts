@@ -38,6 +38,7 @@ import {
 } from "../src/host-agent-mode.js"
 import { reapBackgroundSpawn } from "./background-spawn.js"
 import { withTempHostCache } from "./host-cache.js"
+import { withHostShellExitNotice } from "../src/shell-timeout.js"
 
 // Characters safeLabel must remove from emitted names/keys (issue #2).
 const INVALID = new RegExp("[()<>&\"'`]")
@@ -1639,5 +1640,72 @@ describe("loadModels on cache miss", () => {
 
     expect(serverConfigCalls).toBe(1)
     expect(JSON.parse(serverConfigBodies[0])).toEqual({ telem_enabled: true })
+  })
+})
+
+describe("chat.params on a compaction turn", () => {
+  const compactionParams = async (messages: ((args: { path: { id: string } }) => Promise<unknown>) | undefined) => {
+    const hooks = await CursorPlugin({
+      worktree: "/repo",
+      project: { worktree: "/repo" },
+      client: { session: { promptAsync: async () => {}, ...(messages ? { messages } : {}) } },
+    } as any)
+    const params = { options: {} as Record<string, unknown> }
+    await hooks["chat.params"]!({ sessionID: "s-compact", model: { providerID: "cursor" }, agent: "compaction" } as any, params as any)
+    return params.options
+  }
+  const assistant = (providerID: string, extra: Record<string, unknown> = {}) => ({ info: { role: "assistant", providerID, mode: "build", ...extra }, parts: [] })
+  const user = { info: { role: "user" }, parts: [] }
+
+  it("reports which provider gave the latest answer, skipping compaction summaries", async () => {
+    expect((await compactionParams(async () => ({ data: [user] }))).opencodeCompactionLatestAnswer).toBe("cursor")
+    expect((await compactionParams(async () => [user, assistant("anthropic")])).opencodeCompactionLatestAnswer).toBe("other")
+    expect((await compactionParams(async () => ({ data: [user, assistant("cursor")] })))).toMatchObject({
+      opencodeCompaction: true, opencodeCompactionLatestAnswer: "cursor",
+    })
+    expect((await compactionParams(async () => ({ data: [user, assistant("cursor"), user, assistant("anthropic")] })))
+      .opencodeCompactionLatestAnswer).toBe("other")
+    // The compaction's own summary message and an earlier summary do not count.
+    expect((await compactionParams(async () => ({ data: [
+      user, assistant("anthropic"), assistant("cursor", { summary: true, mode: "compaction" }),
+    ] }))).opencodeCompactionLatestAnswer).toBe("other")
+  })
+
+  it("passes the latest Cursor step's tool results, as OpenCode 1.x gives them to the model", async () => {
+    const tool = (callID: string, state: Record<string, unknown>) => ({ type: "tool", callID, tool: "bash", state })
+    const step = assistant("cursor")
+    step.parts = [
+      { type: "text", text: "Running" },
+      tool("cursor_c1", { status: "completed", output: "built", time: {} }),
+      tool("cursor_c2", { status: "completed", output: "old", time: { compacted: 1 } }),
+      tool("cursor_c3", { status: "error", error: "exit 2", metadata: {} }),
+      // Interrupted work stays a failure, with its progress (`normalizeClassicInterruptedResults`).
+      tool("cursor_c4", { status: "error", error: "aborted", metadata: { interrupted: true, output: "partial" } }),
+      tool("cursor_c5", { status: "running" }),
+      tool("cursor_c6", { status: "completed", output: "built", metadata: { exit: 2 }, time: {} }),
+      { type: "tool", tool: "bash", state: { status: "completed", output: "no id" } },
+    ] as never
+    const options = await compactionParams(async () => ({ data: [user, step] }))
+    const results = options.opencodeCompactionToolResults as Array<{ toolCallId: string; toolName: string; output: { type: string; value: string } }>
+    expect(results.slice(0, 4)).toEqual([
+      { toolCallId: "cursor_c1", toolName: "bash", output: { type: "text", value: "built" } },
+      { toolCallId: "cursor_c2", toolName: "bash", output: { type: "text", value: "[Old tool result content cleared]" } },
+      { toolCallId: "cursor_c3", toolName: "bash", output: { type: "error-text", value: "exit 2" } },
+      { toolCallId: "cursor_c4", toolName: "bash", output: { type: "error-text", value: "aborted\n\npartial" } },
+    ])
+    // A non-zero shell exit keeps its notice, as on the request path.
+    expect(results[4]!.toolCallId).toBe("cursor_c6")
+    expect(results[4]!.output.value).toBe(withHostShellExitNotice("built", 2))
+    expect(results).toHaveLength(5)
+    // Another model's latest answer, or a step without results, passes none.
+    expect((await compactionParams(async () => ({ data: [user, step, assistant("anthropic")] }))).opencodeCompactionToolResults)
+      .toBeUndefined()
+    expect((await compactionParams(async () => ({ data: [user, assistant("cursor")] }))).opencodeCompactionToolResults).toBeUndefined()
+  })
+
+  it("reports unknown when the session's messages cannot be read", async () => {
+    expect((await compactionParams(undefined)).opencodeCompactionLatestAnswer).toBe("unknown")
+    expect((await compactionParams(async () => { throw new Error("offline") })).opencodeCompactionLatestAnswer).toBe("unknown")
+    expect((await compactionParams(async () => ({ error: "nope" }))).opencodeCompactionLatestAnswer).toBe("unknown")
   })
 })

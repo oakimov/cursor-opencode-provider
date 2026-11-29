@@ -121,6 +121,32 @@ and its quarantine copies without allocating a directory or inode. After a
 restart, the next turn builds from host history until a successful save lands.
 See [conversation persistence](../README.md#known-limitations).
 
+## Compaction
+
+OpenCode's compaction on a Cursor model is Cursor's own summary
+(`summarize_action`, as Cursor CLI's `/summarize`). The provider ignores the
+compaction prompt's template and streams Cursor's summary as the reply, so its
+sections follow Cursor's layout. The conversation id stays the same and the next
+turn continues on the summarized checkpoint. When the compaction comes while
+Cursor waits on tool results, the provider first ends that turn, as a new user
+turn would: the plugin reads the step's tool results from the session's
+messages, the provider delivers them, cancels any call without one (saying the
+tool may have run) and waits for Cursor to end the turn. Then the conversation
+is summarized in place, once. OpenCode then continues with its synthetic
+"Continue" message on the summarized checkpoint. Cursor CLI never compacts a busy
+conversation from the client, and OpenCode does not resume the waiting Run after
+a compaction. If Cursor does not end the turn cleanly, the transcript is
+imported instead. When Cursor does not hold the session's history (another
+model answered, no checkpoint, a restart with unanswered tool calls), the
+provider imports OpenCode's transcript as earlier turns first, without the
+template's instructions, then summarizes it. The next turn gives that
+conversation the session agent's system rule once, instead of resending the
+agent's prompt as a context update. The plugin reads the session's
+messages to see whether another model gave the latest answer; if it cannot
+read them, the provider imports too. A Stop cancels a summary in progress and
+the conversation keeps its checkpoint. A failed summary fails the compaction;
+nothing is reseeded.
+
 ## Planning and session edit rules
 
 Cursor tools use the route advertised for the current turn. Call a supplied
@@ -237,8 +263,10 @@ background, or an AwaitShell Cursor ran that slept its whole length or timed
 out with the shell still running.
 A host note Cursor took into that Run does not block the rebuild while its
 text is still in host history.
-A rebuild too large for the model's context is reported as a context overflow
-(413) so the host can compact. Recovery retains the latest eligible checkpoint across token renewal, including
+The rebuilt history goes in as earlier user turns, so Cursor summarizes what
+does not fit and keeps the request. A model with a measured silent cutoff
+([effective context](effective-context.md)) reports a rebuild over 80% of that
+limit as a context overflow (413) so the host can compact. Recovery retains the latest eligible checkpoint across token renewal, including
 a rejected credential on an untouched resumed attempt. Checkpoints received
 while a completed tool result drains remain eligible only after Cursor acknowledges
 the matching tool completion. A late pre-result checkpoint cannot authorize replay.
