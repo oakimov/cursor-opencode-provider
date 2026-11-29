@@ -9,6 +9,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/lib/model-stats.sh
 source "$ROOT/scripts/lib/model-stats.sh"
+# shellcheck source=scripts/lib/plugin-proof.sh
+source "$ROOT/scripts/lib/plugin-proof.sh"
 export CURSOR_PROVIDER_DEBUG="${CURSOR_PROVIDER_DEBUG:-1}"
 
 redact() {
@@ -157,17 +159,36 @@ raise SystemExit(1)
 PY
 }
 
+# OpenCode subtracts the reserve from the limit of the model that runs the
+# turn. A debug log's last context= line can belong to a different model.
 context_window() {
-  python3 - "$1" <<'PY'
-import re, sys
-window = None
-with open(sys.argv[1], errors="replace") as handle:
-    for line in handle:
-        match = re.search(r"context=\d+/(\d+)", line)
-        if match:
-            window = int(match.group(1))
-print(window or 200000)
-PY
+  local model_id="$1"
+  local cache="${XDG_CACHE_HOME:-${HOME:-}/.cache}/opencode/cursor-models.json"
+  python3 "$ROOT/scripts/lib/context-window.py" "$model_id" "$cache"
+}
+
+# Prove this run loaded the worktree plugin once. Fail on a missing, wrong,
+# or second plugin. The lines come from the run, not from plugin list.
+require_worktree_plugin() {
+  local major="$1"
+  shift
+  local root="${OPENCODE_CONFIG_ROOT:-$ROOT}"
+  local prefix counts marker_count init_count init_any line
+  PLUGIN_PROOF_FAILED=
+  prefix="$(plugin_marker_prefix "$root" "$major")"
+  counts="$(plugin_proof_counts "$prefix" "$@")"
+  read -r marker_count init_count init_any <<<"$counts"
+  if [[ "$marker_count" -ne 1 || "$init_count" -ne 1 || "$init_any" -ne 1 ]]; then
+    PLUGIN_PROOF_FAILED=1
+    echo "PLUGIN_LOADED major=$major missing marker_count=${marker_count} init_count=${init_count} init_any=${init_any}"
+    return 1
+  fi
+  if [[ "${WORKTREE_PLUGIN_MAJOR:-}" != "$major" ]]; then
+    line="$(grep -F -h -- "$prefix" "$@" | head -n 1 || true)"
+    echo "PLUGIN_LOADED major=$major $(redact "$line")"
+    echo "PLUGIN_INIT_COUNT major=$major count=1"
+    WORKTREE_PLUGIN_MAJOR="$major"
+  fi
 }
 
 # OpenCode's overflow count, not Cursor's usageEstimateIn. 2.x adds the last
@@ -392,12 +413,6 @@ live_compaction_main() {
     run_compaction_command "$work_dir" 30 "$bin" --version >"$major_dir/version.out" 2>/dev/null || failed=1
     host_version="$(cat "$major_dir/version.out")"
     echo "LIVE_COMPACTION major=$major version=$(redact "$host_version")"
-    if [[ "$major" == "2" ]]; then
-      local listed
-      run_compaction_command "$work_dir" 60 "$bin" plugin list --standalone >"$major_dir/plugins.out" 2>&1 || failed=1
-      listed="$(cat "$major_dir/plugins.out")"
-      echo "PLUGIN_LOADED major=2 $(redact "$listed" | tr '\n' ' ')"
-    fi
 
     run_turn() {
       local role="$1"
@@ -439,11 +454,8 @@ live_compaction_main() {
         --call "$call" \
         --label "major=$major" ${usage_args[@]+"${usage_args[@]}"} || return
       cat "$stderr" >>"$debug_file"
-      local inits
-      inits="$(grep -c 'CURSOR_REVIEW_PLUGIN_INIT count=' "$stderr" || true)"
-      echo "PLUGIN_INIT_COUNT major=$major count=${inits:-0}"
-      if [[ "${inits:-0}" -ne 1 ]] || ! grep -q 'CURSOR_REVIEW_PLUGIN_INIT count=1 path=' "$stderr"; then
-        echo "LIVE_COMPACTION major=$major init-count=${inits:-0}"
+      if ! require_worktree_plugin "$major" "$stdout" "$stderr"; then
+        echo "LIVE_COMPACTION major=$major plugin=failed"
         return 1
       fi
       if grep -q 'did not match the required template' "$stderr"; then
@@ -487,7 +499,11 @@ live_compaction_main() {
       failed=1
       continue
     fi
-    max_tokens="$(context_window "$debug_file")"
+    if ! max_tokens="$(context_window "$model")"; then
+      echo "LIVE_COMPACTION major=$major window=unavailable model=$model"
+      failed=1
+      continue
+    fi
     if ! reserve="$(compaction_reserve "$measured" "$max_tokens" "$major")"; then
       echo "LIVE_COMPACTION major=$major reserve=unusable measured=$measured window=$max_tokens"
       failed=1
@@ -559,7 +575,11 @@ live_compaction_main() {
       failed=1
       continue
     fi
-    max_tokens="$(context_window "$debug_file")"
+    if ! max_tokens="$(context_window "$model")"; then
+      echo "LIVE_COMPACTION major=$major window=unavailable model=$model"
+      failed=1
+      continue
+    fi
     if ! reserve="$(compaction_reserve "$measured" "$max_tokens" "$major")"; then
       echo "LIVE_COMPACTION major=$major reserve=unusable measured=$measured window=$max_tokens"
       failed=1
@@ -587,15 +607,6 @@ live_compaction_main() {
     echo "LIVE_COMPACTION major=$major second_summarize_count=$second_count conversation=$second_conversation"
     if [[ "$second_count" -ne 1 || "$second_conversation" != "$conversation" ]]; then
       echo "LIVE_COMPACTION major=$major conversation-changed"
-      failed=1
-    fi
-    local marker="" prefix
-    prefix="$(plugin_marker_prefix "$plugin_root" "$major")"
-    marker="$(grep -F -h "$prefix" "$major_dir"/plant-1.err | head -n 1 || true)"
-    if [[ -n "$marker" ]]; then
-      echo "PLUGIN_LOADED major=$major $(redact "$marker")"
-    else
-      echo "PLUGIN_LOADED major=$major missing"
       failed=1
     fi
   done

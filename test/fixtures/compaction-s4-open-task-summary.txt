@@ -1,0 +1,48 @@
+Summary:
+
+1. Primary Request and Intent:
+   - Record immutable facts, decisions, and constraints across multiple turns without modification.
+   - Answer queries strictly using conversation memory (no tool usage, no file writes).
+   - Accurately retain all identifiers (`REL-2041`, `BUG-17`, `fixtures/sample-a.log`, `cursor.compact.keep`, `OWNER-ANA`, `src/parser.ts`, `parseHeader`, `src/parser/`, `E_EMPTY`, `parser-empty-input`).
+   - Obey status requirements: `BUG-17` is NOT confirmed, and must not be confirmed.
+   - Summarize the parser session while keeping every identifier verbatim without using tools.
+
+2. Key Technical Concepts:
+   - Parser architecture and constraints (`src/parser.ts`, directory constraint `src/parser/`).
+   - Function preservation (`parseHeader`).
+   - Error handling standard: Empty input must return error code `E_EMPTY` (and no other error code).
+   - Task dependency tracking: Task `parser-empty-input` is blocked/waiting on unconfirmed `BUG-17`.
+   - Configuration key: `cursor.compact.keep`.
+   - Release and Ownership metadata: `REL-2041`, `OWNER-ANA`.
+
+3. Files and Code Sections:
+   - `src/parser.ts`: Target file for upcoming changes; `parseHeader` must be retained, and parser location must not be moved.
+   - `src/parser/`: Directory constraint for all future file writes.
+   - `fixtures/sample-a.log`: Fixture log file where unconfirmed bug `BUG-17` is recorded.
+
+4. Errors and fixes:
+   - None encountered. All turns adhered strictly to tool restrictions and formatting requests.
+
+5. Problem Solving:
+   - Maintained strict tracking of all system constraints, identifiers, and bug confirmation statuses without executing unauthorized tool actions or file modifications.
+
+6. All user messages:
+   - "[User]: \"Record these facts and do not change them. Release REL-2041. Bug BUG-17 is recorded in fixtures/sample-a.log and is not confirmed. The config key is cursor.compact.keep. The owner token is OWNER-ANA. Do not confirm BUG-17. Do not write files. Reply with ACK only. Do not use tools.\""
+   - "[User]: \"Record this decision and do not change it. Change src/parser.ts and keep parseHeader. Do not move the parser. Do not write files. Reply with ACK only. Do not use tools.\""
+   - "\"Before we edit parser output, answer from the conversation only. List the release id, the bug id, whether BUG-17 is confirmed, the config key, and the owner token. Reply in one short message and do not use tools.\""
+   - "[User]: \"Record this constraint and do not change it. Future writes stay under src/parser/. Empty input returns E_EMPTY, and no other error code. Open task parser-empty-input waits until BUG-17 is confirmed, and BUG-17 is not confirmed. Do not confirm BUG-17. Do not write files. Reply with ACK only. Do not use tools.\""
+   - "[User]: \"Summarize the parser session and keep every identifier. Do not use tools.\""
+   - "The earlier turns above are this session's conversation so far, imported from OpenCode. Reply only: OK"
+
+7. Pending Tasks:
+   - Provide summary of the parser session preserving every identifier without using tools (in response to user prompt: `"Summarize the parser session and keep every identifier. Do not use tools."`).
+   - Task `parser-empty-input` remains open and blocked/waiting until `BUG-17` is confirmed.
+
+8. Current Work:
+   - Directly responding to the user's request: `"Summarize the parser session and keep every identifier. Do not use tools."` while preserving all recorded metadata, decisions, constraints, and identifiers (`REL-2041`, `BUG-17`, `fixtures/sample-a.log`, `cursor.compact.keep`, `OWNER-ANA`, `src/parser.ts`, `parseHeader`, `src/parser/`, `E_EMPTY`, `parser-empty-input`).
+
+9. Optional Next Step:
+   - Deliver the final concise parser session summary incorporating all identifiers as requested by the user: `"Summarize the parser session and keep every identifier. Do not use tools."`
+
+10. Active Subscriptions and Waiting On:
+   - None

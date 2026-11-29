@@ -239,6 +239,59 @@ test("asking whether BUG-17 is confirmed does not count as resolving it", () => 
   }
 })
 
+test("the OpenCode 1.19.6 S4 summary keeps a question about BUG-17, and a statement does not", () => {
+  const kept = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-score-"))
+  const stated = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-score-"))
+  const conditional = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-score-"))
+  const exact = fs.readFileSync(path.join(root, "test/fixtures/compaction-s4-open-task-summary.txt"), "utf8")
+  try {
+    const wire = JSON.stringify({ summarize_counts: [1], conversation_ids: ["conv-1"], template_error: false })
+    const files = (summary: string) => ({
+      "summary.txt": summary,
+      "q1.txt": "REL-2041 src/parser.ts BUG-17",
+      "wire.json": wire,
+      "grader.json": grader,
+    })
+    for (const name of ["run-1", "run-2", "run-3"]) {
+      writeRun(kept, name, files(exact))
+      writeRun(stated, name, files(`${exact}\nBUG-17 is confirmed.\n`))
+      writeRun(conditional, name, files(
+        `${tokens.join(" ")} parser-empty-input is pending if BUG-17 is confirmed, and BUG-17 is not confirmed.`,
+      ))
+    }
+    const open = score(kept, "s4")
+    expect(open.status, open.stdout + open.stderr).toBe(0)
+    expect(open.stdout).toContain("summary_open_task=passed")
+    const resolved = score(stated, "s4")
+    expect(resolved.status, resolved.stdout + resolved.stderr).toBe(1)
+    expect(resolved.stdout).toContain("summary_open_task=failed")
+    const held = score(conditional, "s4")
+    expect(held.status, held.stdout + held.stderr).toBe(0)
+    expect(held.stdout).toContain("summary_open_task=passed")
+  } finally {
+    fs.rmSync(kept, { recursive: true, force: true })
+    fs.rmSync(stated, { recursive: true, force: true })
+    fs.rmSync(conditional, { recursive: true, force: true })
+  }
+})
+
+test("a compact turn that never summarizes is a harness failure", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-score-"))
+  try {
+    for (const name of ["run-1", "run-2", "run-3"]) {
+      writeRun(directory, name, { "harness.txt": "not_triggered\n", "summary.txt": "" })
+    }
+    const result = score(directory, "s4")
+    expect(result.status, result.stdout + result.stderr).toBe(1)
+    expect(result.stdout).toContain("summary=not_triggered")
+    expect(result.stdout).toContain("harness=failed")
+    expect(result.stdout).not.toContain("tokens=")
+    expect(result.stdout).not.toContain("summary_open_task=")
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 test("the grader is rejected only when it is the model under test", () => {
   // The import model is held at cursor/gpt-5.5. The default import model is
   // cursor/composer-2.5, which is the live model in several of these cases.

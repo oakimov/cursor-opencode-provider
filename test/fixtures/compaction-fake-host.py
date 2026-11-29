@@ -31,12 +31,11 @@ prompt = args[-1]
 model = args[args.index("--model") + 1]
 config = json.loads((Path(os.environ["OPENCODE_CONFIG_DIR"]) / "opencode.json").read_text())
 debug = Path(os.environ["CURSOR_PROVIDER_DEBUG_FILE"])
-if os.environ.get("COMP_FAKE_LIVE") == "1":
-    plugin = Path(os.environ["OPENCODE_CONFIG_ROOT"]).resolve() / "dist" / (
-        "plugin-opencode2.js" if major == "2" else "plugin.js"
-    )
-    print(f"CURSOR_REVIEW_PLUGIN={plugin} version=fixture", file=sys.stderr)
-    print(f"CURSOR_REVIEW_PLUGIN_INIT count=1 path={plugin}", file=sys.stderr)
+plugin = Path(os.environ["OPENCODE_CONFIG_ROOT"]).resolve() / "dist" / (
+    "plugin-opencode2.js" if major == "2" else "plugin.js"
+)
+print(f"CURSOR_REVIEW_PLUGIN={plugin} version=fixture", file=sys.stderr)
+print(f"CURSOR_REVIEW_PLUGIN_INIT count=1 path={plugin}", file=sys.stderr)
 call_log = Path(os.environ["COMP_FAKE_CALLS"])
 with call_log.open("a") as log:
     print("grade" if model == "cursor/grok-4.7" else prompt.split()[0], file=log)

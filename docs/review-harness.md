@@ -117,8 +117,10 @@ must reply exactly `pong`.
   `LIVE_TEST=skipped` and exits 0 — it does not call Cursor.
 - Uses `scripts/configure-opencode.sh` as the only config writer (default
   `.opencode-local/`; `OPENCODE_REVIEW_HOME` relocates the private roots).
-- Refuses to prompt until `opencode plugin list` shows the plugin import once,
-  then requires `setup` once. Default model is `cursor/default`
+- Proves the worktree plugin from the run itself. The run must log
+  `CURSOR_REVIEW_PLUGIN=<path> version=` once and
+  `CURSOR_REVIEW_PLUGIN_INIT count=1 path=<path>` once. A missing, wrong, or
+  duplicate plugin fails that major. Default model is `cursor/default`
   (`OPENCODE_LIVE_MODEL` overrides it).
 - Needs a deadline command: GNU `timeout` / `gtimeout`, or `LIVE_TEST_TIMEOUT`
   naming an executable that accepts `SECONDS COMMAND...`.

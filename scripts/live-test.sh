@@ -223,8 +223,8 @@ major_failed=0
 
 run_major() {
   local major="$1" bin="$2" env_file="$3"
-  local version version_out marker init_line list_out list_err marker_count list_init list_code
-  local model prompt stdout_file stderr_file code init_count init_any status
+  local version version_out marker init_line marker_count init_count init_any proof
+  local model prompt stdout_file stderr_file code status
   unset OPENCODE_CONFIG_DIR CURSOR_OPENCODE2_DEV_ENTRY OPENCODE_AUTH_CONTENT
   unset OPENCODE_DISABLE_PROJECT_CONFIG OPENCODE_DISABLE_LSP_DOWNLOAD
   unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME
@@ -262,47 +262,6 @@ run_major() {
 
   marker="CURSOR_REVIEW_PLUGIN=${CURSOR_REVIEW_PLUGIN_PATH} version=${CURSOR_REVIEW_PLUGIN_VERSION}"
   init_line="CURSOR_REVIEW_PLUGIN_INIT count=1 path=${CURSOR_REVIEW_PLUGIN_PATH}"
-  if [[ "$major" == "2" ]]; then
-    list_out="$(mktemp)"
-    list_err="$(mktemp)"
-    owned_files+=("$list_out" "$list_err")
-    marker_count=0
-    list_init=0
-    list_code=0
-    # Plugin discovery can exit before the import log is flushed. Retry only
-    # while that log is absent. More than one import or setup fails immediately.
-    for _attempt in 1 2 3 4 5; do
-      set +e
-      run_deadline 60 opencode plugin list --standalone --print-logs --log-level info >"$list_out" 2>"$list_err"
-      list_code=$?
-      set -e
-      marker_count=$(grep -c -F "$marker" "$list_err" || true)
-      list_init=$(grep -c -F "CURSOR_REVIEW_PLUGIN_INIT " "$list_err" || true)
-      if [[ "$list_code" -ne 0 || "$marker_count" -gt 1 || "$list_init" -gt 1 || "$marker_count" -eq 1 ]]; then
-        break
-      fi
-      sleep 0.2
-    done
-    if [[ "$list_code" -ne 0 || "$marker_count" -ne 1 || "$list_init" -gt 1 ]]; then
-      echo "LIVE_TEST=failed"
-      echo "OpenCode did not load the worktree plugin once."
-      echo "expected=$marker"
-      echo "marker_count=$marker_count list_init=$list_init"
-      "$(live_python)" - "$list_err" "$list_code" <<'PY'
-import os, sys
-path, code = sys.argv[1], sys.argv[2]
-key = os.environ.get("CURSOR_API_KEY", "")
-text = open(path, encoding="utf-8", errors="replace").read()
-if key:
-    text = text.replace(key, "[REDACTED]")
-print(f"plugin_list_exit={code}")
-print(text[-2000:])
-PY
-      major_failed=1
-      return 0
-    fi
-    echo "PLUGIN_LOADED=$marker"
-  fi
 
   echo "OPENCODE_CONFIG_BEGIN"
   cat "$OPENCODE_CONFIG_DIR/opencode.json"
@@ -330,42 +289,21 @@ PY
   set -e
   record_live_stats reply "reply-$major" "$stdout_file"
 
-  if [[ "$major" == "1" ]]; then
-    marker_count=$(grep -c -F "$marker" "$stdout_file" "$stderr_file" || true)
-    marker_count=$(printf '%s\n' "$marker_count" | awk -F: '{ s += $NF } END { print s + 0 }')
-    if [[ "$marker_count" -ne 1 ]]; then
-      echo "LIVE_TEST=failed"
+  # The proof is this run's own import and setup lines. plugin list on
+  # OpenCode 2.x loads the plugin without emitting them.
+  proof="$(plugin_proof_counts "$marker" "$stdout_file" "$stderr_file")"
+  read -r marker_count init_count init_any <<<"$proof"
+  if [[ "$marker_count" -ne 1 || "$init_count" -ne 1 || "$init_any" -ne 1 ]]; then
+    echo "LIVE_TEST=failed"
+    if [[ "$init_any" -ne 1 ]]; then
+      echo "OpenCode initialized the provider ${init_any} times."
+      echo "expected=$init_line"
+    fi
+    if [[ "$marker_count" -ne 1 || "$init_count" -ne 1 ]]; then
       echo "OpenCode did not load the worktree plugin once."
       echo "expected=$marker"
-      echo "marker_count=$marker_count"
-      "$(live_python)" - "$stderr_file" "$code" <<'PY'
-import os, sys
-path, code = sys.argv[1], sys.argv[2]
-key = os.environ.get("CURSOR_API_KEY", "")
-auth = os.environ.get("OPENCODE_AUTH_CONTENT", "")
-text = open(path, encoding="utf-8", errors="replace").read()
-if key:
-    text = text.replace(key, "[REDACTED]")
-if auth:
-    text = text.replace(auth, "[REDACTED]")
-print(f"opencode_exit={code}")
-print(text[-2000:])
-PY
-      major_failed=1
-      return 0
+      echo "marker_count=$marker_count init_count=$init_count"
     fi
-    echo "PLUGIN_LOADED=$marker"
-  fi
-
-  init_count=$(grep -c -F "$init_line" "$stdout_file" "$stderr_file" || true)
-  init_any=$(grep -c -F "CURSOR_REVIEW_PLUGIN_INIT " "$stdout_file" "$stderr_file" || true)
-  # grep -c with two files prints "file:count" lines. Sum them.
-  init_count=$(printf '%s\n' "$init_count" | awk -F: '{ s += $NF } END { print s + 0 }')
-  init_any=$(printf '%s\n' "$init_any" | awk -F: '{ s += $NF } END { print s + 0 }')
-  if [[ "$init_count" -ne 1 || "$init_any" -ne 1 ]]; then
-    echo "LIVE_TEST=failed"
-    echo "OpenCode initialized the provider ${init_any} times."
-    echo "expected=$init_line"
     "$(live_python)" - "$stderr_file" "$code" <<'PY'
 import os, sys
 path, code = sys.argv[1], sys.argv[2]
@@ -382,6 +320,7 @@ PY
     major_failed=1
     return 0
   fi
+  echo "PLUGIN_LOADED=$marker"
   echo "PLUGIN_INIT_COUNT=1"
 
   set +e
@@ -424,6 +363,8 @@ print_live_stats() {
   model_stats_report --jsonl "$owned_tmp/model-stats.jsonl"
 }
 
+# shellcheck source=scripts/lib/plugin-proof.sh
+source "$SCRIPT_ROOT/scripts/lib/plugin-proof.sh"
 run_major 2 opencode "$env_opencode2"
 run_major 1 opencode1 "$env_opencode1"
 print_live_stats

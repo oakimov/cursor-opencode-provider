@@ -736,10 +736,8 @@ if [ "$1" = "--version" ]; then
 fi
 mkdir -p "$TMPDIR/runtime-created"
 printf native-library > "$TMPDIR/runtime-created/library.bin"
-if [ "$1" = plugin ]; then
-  exec ${JSON.stringify(python)} ${JSON.stringify(path.join(bin, "read-marker.py"))}
-fi
 if [ "$1" = run ]; then
+  ${JSON.stringify(python)} ${JSON.stringify(path.join(bin, "read-marker.py"))}
   printf '%s\\n' "CURSOR_REVIEW_PLUGIN_INIT count=1 path=$CURSOR_REVIEW_PLUGIN_PATH" >&2
   printf '%s\\n' '{"type":"text","part":{"type":"text","text":"pong"}}'
   exit 0
@@ -816,8 +814,9 @@ exit 1
       expect(passed.stdout.match(/PLUGIN_INIT_COUNT=1/g)).toEqual(["PLUGIN_INIT_COUNT=1", "PLUGIN_INIT_COUNT=1"])
       expect(fs.existsSync(path.join(tree, ".opencode-local"))).toBe(false)
       const deadlines = fs.readFileSync(timeoutLog, "utf8")
-      expect(deadlines).toContain("60 ")
+      expect(deadlines).toContain("30 ")
       expect(deadlines).toContain("180 ")
+      expect(deadlines).not.toContain("plugin")
 
       fs.writeFileSync(
         path.join(bin, "opencode"),
@@ -853,7 +852,7 @@ exit 0
       expect(failed.stdout).toContain("LIVE_TEST=failed")
       expect(failed.stdout).toContain("did not load")
       expect(fs.readdirSync(tempRoot)).toEqual(["preexisting"])
-      expect(fs.existsSync(path.join(tree, "ran-model"))).toBe(false)
+      expect(fs.existsSync(path.join(tree, "ran-model"))).toBe(true)
     } finally {
       if (aliasParent) fs.rmSync(aliasParent, { recursive: true, force: true })
       fs.rmSync(tree, { recursive: true, force: true })
@@ -1788,7 +1787,7 @@ describe("live test deadlines and cleanup", () => {
     const pause = () => new Promise((resolve) => setTimeout(resolve, 50))
     try {
       while (!fs.existsSync(pidFile)) {
-        if (Date.now() - started > 8000) throw new Error("plugin list did not start")
+        if (Date.now() - started > 8000) throw new Error("OpenCode did not start")
         await pause()
       }
       child.kill(signal)
@@ -1838,7 +1837,7 @@ describe("live test deadlines and cleanup", () => {
       const discovery = run("bash", ["scripts/live-test.sh"], { env })
       expect(discovery.status, `${discovery.stdout}\n${discovery.stderr}`).toBe(1)
       expect(discovery.stdout).toContain("LIVE_TEST=failed")
-      expect(discovery.stdout).toContain("plugin_list_exit=23")
+      expect(discovery.stdout).toContain("opencode_exit=23")
       expect(discovery.stdout).toContain("deliberate-failure")
       expect(fs.readdirSync(path.join(reviewHome, "tmp")).filter((name) => name.startsWith("tmp."))).toEqual([])
 
@@ -1865,7 +1864,7 @@ exit 23
       const expired = run("bash", ["scripts/live-test.sh"], { env })
       expect(expired.status, `${expired.stdout}\n${expired.stderr}`).toBe(1)
       expect(expired.stdout).toContain("LIVE_TEST=failed")
-      expect(expired.stdout).toContain("plugin_list_exit=124")
+      expect(expired.stdout).toContain("opencode_exit=124")
       expect(expired.stdout).toContain("deadline-fired")
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })

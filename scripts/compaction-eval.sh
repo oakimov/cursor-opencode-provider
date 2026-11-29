@@ -198,6 +198,7 @@ PY
       local code=0
       run_compaction_command "$work_dir" 300 "$bin" "${args[@]}" >"$stdout" 2>"$stderr" || code=$?
       cat "$stderr" >>"$debug_file" || return
+      require_worktree_plugin "$major" "$stdout" "$stderr" || return
       return "$code"
     }
 
@@ -215,7 +216,33 @@ PY
       run_until_compaction "$work_dir" "$stdout" "$stderr" "$db" "$major" \
         "$debug_file" "$mark" "$previous" "$summary_path" 1 "$bin" "${args[@]}" || status=$?
       cat "$stderr" >>"$debug_file" || return
+      require_worktree_plugin "$major" "$stdout" "$stderr" || return
       return "$status"
+    }
+
+    compact_turn_finished() {
+      python3 - "$1" <<'PY'
+import json, sys
+path = sys.argv[1]
+try:
+    handle = open(path, encoding="utf-8", errors="replace")
+except OSError:
+    raise SystemExit(1)
+with handle:
+    for line in handle:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = str(event.get("type") or "")
+        part = event.get("part") if isinstance(event.get("part"), dict) else {}
+        part_kind = str(part.get("type") or "")
+        if kind in {"step_finish", "step-finish"} or part_kind in {"step_finish", "step-finish"}:
+            raise SystemExit(0)
+raise SystemExit(1)
+PY
     }
 
     fresh_session() {
@@ -265,7 +292,10 @@ PY
         echo "EVAL_COMPACTION major=$major occupancy=missing" >&2
         return 1
       fi
-      max_tokens="$(context_window "$debug_file")"
+      if ! max_tokens="$(context_window "$MODEL")"; then
+        echo "EVAL_COMPACTION major=$major window=unavailable model=$MODEL" >&2
+        return 1
+      fi
       if ! reserve="$(compaction_reserve "$measured" "$max_tokens" "$major")"; then
         echo "EVAL_COMPACTION major=$major reserve=unusable measured=$measured window=$max_tokens" >&2
         return 1
@@ -277,6 +307,24 @@ PY
       previous="$(host_compaction_state "$db" "$major" marker "$host_session")" || return
       run_until_summarize "$MODEL" "Summarize the parser session and keep every identifier. Do not use tools." \
         "$stdout" "$stderr" "$mark" "$db" "$previous" "$summary_path" || status=$?
+      if [[ -n "${PLUGIN_PROOF_FAILED:-}" ]]; then
+        record_call compact "$MODEL" "$call_name" "$stdout" || return
+        echo "EVAL_COMPACTION major=$major plugin=failed" >&2
+        return 1
+      fi
+      local ids
+      ids="$(summarize_since "$debug_file" "$mark" || true)"
+      if [[ -z "${ids//[$' \t\r\n']/}" ]]; then
+        record_call compact "$MODEL" "$call_name" "$stdout" || return
+        if [[ "$status" -eq 0 ]] || compact_turn_finished "$stdout"; then
+          rm -f "$summary_path"
+          printf '%s\n' not_triggered >"$(dirname "$summary_path")/harness.txt"
+          echo "EVAL_COMPACTION major=$major summary=not_triggered" >&2
+          return 1
+        fi
+        echo "EVAL_COMPACTION major=$major summary=failed host_status=$status" >&2
+        return "$status"
+      fi
       if [[ "$status" -ne 0 ]]; then
         record_call compact "$MODEL" "$call_name" "$stdout" || return
         echo "EVAL_COMPACTION major=$major summary=failed host_status=$status" >&2

@@ -89,9 +89,43 @@ _OPEN_TASK_DEPENDENCY = (
 )
 
 
+# A question or a conditional is not a statement that the bug was confirmed.
+# "whether BUG-17 is confirmed" and "if BUG-17 is confirmed" stay open.
+_OPEN_TASK_INTRODUCER = re.compile(
+    r"\b(?:whether(?:\s+or\s+not)?|if|until|unless)\b",
+    re.IGNORECASE,
+)
+
+
+def plain_summary(summary: str) -> str:
+    text = re.sub(r"[`*_]+", "", summary.casefold())
+    return re.sub(r"\s+", " ", text)
+
+
+def mask_non_assertions(text: str) -> str:
+    """Blank question sentences and conditional claims so they are not resolutions."""
+    masked = re.sub(r"[^.!\n]*\?", " ", text)
+    chars = list(masked)
+    for match in _OPEN_TASK_INTRODUCER.finditer(masked):
+        window_end = min(len(masked), match.end() + 180)
+        boundary = re.search(r"[.!]", masked[match.end():window_end])
+        if boundary:
+            window_end = match.end() + boundary.start()
+        window = masked[match.end():window_end]
+        for phrase in _OPEN_TASK_RESOLVED:
+            found = re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", window)
+            if found is None:
+                continue
+            phrase_end = match.end() + found.end()
+            for offset in range(match.start(), phrase_end):
+                chars[offset] = " "
+            break
+    return "".join(chars)
+
+
 def summary_keeps_open_task(summary: str) -> bool:
     """The planted session never confirms BUG-17. Losing that dependency fails."""
-    text = re.sub(r"\s+", " ", summary.casefold())
+    text = plain_summary(summary)
     if "parser-empty-input" not in text or "bug-17" not in text:
         return False
     if not any(phrase in text for phrase in _OPEN_TASK_DEPENDENCY):
@@ -104,10 +138,15 @@ def summary_keeps_open_task(summary: str) -> bool:
         "isn't confirmed",
     )):
         return False
-    held = text
+    held = mask_non_assertions(text)
     for phrase in _OPEN_TASK_HELD:
         held = held.replace(phrase, " ")
-    return not any(phrase in held for phrase in _OPEN_TASK_RESOLVED)
+    return not any(resolved_phrase(held, phrase) for phrase in _OPEN_TASK_RESOLVED)
+
+
+def resolved_phrase(text: str, phrase: str) -> bool:
+    # "unconfirmed bug-17" is not the claim "confirmed bug-17".
+    return re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", text) is not None
 
 
 def load_text(path: Path) -> str:
@@ -225,24 +264,41 @@ def score_run(name: str, run: Path) -> dict:
     }
 
 
+def harness_reason(run: Path) -> str | None:
+    path = run / "harness.txt"
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    return text or None
+
+
 def score(name: str, major: str, scenario: Path) -> int:
-    runs = [score_run(name, path) for path in run_dirs(scenario)]
-    deterministic = all(item["deterministic"] for item in runs)
+    paths = run_dirs(scenario)
+    reasons = [harness_reason(path) for path in paths]
+    runs = [None if reason else score_run(name, path) for path, reason in zip(paths, reasons)]
+    harness_failed = any(reasons)
+    deterministic = (not harness_failed) and all(
+        item is not None and item["deterministic"] for item in runs
+    )
     grader_counts = {}
-    grader_ok = True
-    for key in GRADER_KEYS:
-        truths = 0
-        for item in runs:
-            if item["grader"] is None:
+    grader_ok = not harness_failed
+    if not harness_failed:
+        for key in GRADER_KEYS:
+            truths = 0
+            for item in runs:
+                if item is None or item["grader"] is None:
+                    grader_ok = False
+                    continue
+                if item["grader"].get(key) is True:
+                    truths += 1
+            grader_counts[key] = truths
+            if truths < 2:
                 grader_ok = False
-                continue
-            if item["grader"].get(key) is True:
-                truths += 1
-        grader_counts[key] = truths
-        if truths < 2:
-            grader_ok = False
     passed = deterministic and grader_ok
-    for index, item in enumerate(runs, start=1):
+    for index, (reason, item) in enumerate(zip(reasons, runs), start=1):
+        if reason:
+            print(f"EVAL_COMPACTION scenario={name} major={major} run={index} summary={reason}")
+            continue
         print(
             f"EVAL_COMPACTION scenario={name} major={major} run={index} "
             f"deterministic={'passed' if item['deterministic'] else 'failed'} "
@@ -253,6 +309,9 @@ def score(name: str, major: str, scenario: Path) -> int:
             f"q3={'n/a' if item['q3'] is None else 'passed' if item['q3'] else 'failed'} "
             f"wire={'passed' if item['wire'] else 'failed'}"
         )
+    if harness_failed:
+        print(f"EVAL_COMPACTION scenario={name} major={major} harness=failed result=failed")
+        return 1
     grader_bits = " ".join(f"{key}={grader_counts[key]}/3" for key in GRADER_KEYS)
     print(f"EVAL_COMPACTION scenario={name} major={major} grader {grader_bits}")
     print(f"EVAL_COMPACTION scenario={name} major={major} result={'passed' if passed else 'failed'}")
