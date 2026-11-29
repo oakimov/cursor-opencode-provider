@@ -240,7 +240,9 @@ def scenario(name, mode, cancel, ignore, then=None, filler=0, after="leader.read
     runner = subprocess.Popen(argv, cwd=checkout, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         if cancel:
-            wait_for(state / after)
+            # cleanup stages thousands of filler files before the leader starts;
+            # a 10s ready wait loses the race to that copy on a loaded machine.
+            wait_for(state / after, seconds=max(10, 20 + filler // 100))
             runner.send_signal(cancel)
         if then:
             # A second signal while cleanup waits on a leader that acknowledged TERM and still runs.

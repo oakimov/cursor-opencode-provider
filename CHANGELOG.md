@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-29
+
 ### Breaking Changes
 
 - Saved OpenCode variant picks that use the old full-name keys (for example `grok-4.7#Grok 4.7 High 500k`) no longer match a variant until it is picked again under its new key. OpenCode 1.x sends the model's default variant meanwhile; OpenCode 2.x rejects the prompt with a variant-unavailable error. A variant whose delta is empty is keyed `Standard`, because OpenCode reserves `default` for "no variant".
@@ -34,6 +36,7 @@
 
 ### Fixed
 
+- Compaction harness `context-window.py` still finds bun when PATH dropped a directory that also holds `opencode` (for example MacPorts `/opt/local/bin`).
 - The compaction reserve uses the OpenCode catalog limit for the model that runs the compact turn, including a generated long-context id.
 - Isolated `--live-compaction` mounts this checkout's source and installed packages beside its scripts so the context helper can load the catalog.
 - A Cursor compaction summary that ends in a Connect error, or whose Run sends no frames, fails that compaction once. OpenCode does not retry it and does not treat it as a context overflow.

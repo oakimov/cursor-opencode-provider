@@ -605,6 +605,16 @@ function pathWithoutOpenCode(): string {
     .join(":")
 }
 
+/** Absolute bun path from the unfiltered PATH (before opencode dirs are dropped). */
+function resolveBun(): string | undefined {
+  for (const dir of (process.env.PATH ?? "").split(":")) {
+    if (!dir) continue
+    const candidate = path.join(dir, "bun")
+    if (fs.existsSync(candidate)) return candidate
+  }
+  return undefined
+}
+
 function fakeHost(tmp: string, names: string[]): string {
   const bin = path.join(tmp, "bin")
   const dist = path.join(tmp, "dist")
@@ -615,6 +625,10 @@ function fakeHost(tmp: string, names: string[]): string {
     fs.copyFileSync(path.join(root, "test/fixtures/compaction-fake-host.py"), executable)
     fs.chmodSync(executable, 0o755)
   }
+  // pathWithoutOpenCode drops a directory that also holds bun when opencode
+  // shares that bin (e.g. MacPorts /opt/local/bin). Keep bun for harness helpers.
+  const bun = resolveBun()
+  if (bun && !fs.existsSync(path.join(bin, "bun"))) fs.symlinkSync(bun, path.join(bin, "bun"))
   for (const name of ["index.js", "plugin.js", "plugin-opencode2.js"]) {
     fs.writeFileSync(path.join(dist, name), "export {}\n")
   }
