@@ -199,7 +199,7 @@ analyze:
 | Field | Meaning |
 |---|---|
 | `sessionKey` | Stable OpenCode session id. Use this to select the user's chat. |
-| `conversationId` | Cursor conversation carrying the checkpoint. It should stay stable across ordinary turns and provider restarts. It rotates for compaction/rebase. |
+| `conversationId` | Cursor conversation carrying the checkpoint. It stays stable across ordinary turns, provider restarts, and an in-place summary (`summarize: done` on that same id). It rotates for a history import, a foreign-history reseed, a history rewrite, and a restored post-compaction rebase. |
 | `conversationGroupId` | Stable group derived from the OpenCode session. It should survive Cursor conversation-id rotation. |
 | `model` | Cursor wire model used for this Run. Compare cache ratios only within the same model/tier. |
 | `continuity=warm` | A checkpoint with prior token details was supplied to this Run. This is the normal cacheable continuation case. |
@@ -224,8 +224,10 @@ Also inspect the outbound flags:
   subagents) is probably missing from the model's prompt. Compare the Run's
   `checkpoint: stored … categories=` with the conversation's earlier ones and
   check that nothing wrote `root_prompt_messages_json`.
-- `compaction=true` and the subsequent `post-compaction-rebase` intentionally
-  rotate Cursor conversation ids.
+- In-place summarization keeps the Cursor conversation id and logs
+  `summarize: done conversationId=`. A history import, a foreign-history
+  reseed, a history rewrite, and a restored `post-compaction-rebase` still
+  rotate that id.
 - `conversation reset: reason=foreign-history:foreign-assistant` means the
   host's latest assistant turn was not produced by this provider (another
   provider or a local model answered), so the Run reseeds the full history with
@@ -503,12 +505,14 @@ per-call ratio.
 
 - `continuity=cold` and `systemPromptSent=true`;
 - first chat turn, missing/expired restart snapshot, explicit reset, recovery
-  rebase, compaction, post-compaction rebase, foreign-history reseed, or
+  rebase, history import, post-compaction rebase, foreign-history reseed, or
   checkpoint-unusable reseed.
 
-Low or zero cache read does not diagnose a regression here. For compaction,
-verify that `conversationGroupId` remains stable and that unchanged
-RequestContext hashes survive the rotations where applicable.
+Low or zero cache read does not diagnose a regression here. An in-place
+summary is not one of these cold turns: the next Run continues on the summary
+checkpoint and the same conversation id (`summarize: done`). Where a Run does
+rotate, verify that `conversationGroupId` remains stable and that unchanged
+RequestContext hashes survive.
 
 ### Slow first turn
 
@@ -565,9 +569,10 @@ awk '
 '
 ```
 
-Do not mix cold/compaction Runs into a warm-cache comparison without labeling
-them. Do not compare different models or context tiers as if they shared one
-cache policy.
+Do not mix cold Runs, or a Run that rotated its conversation, into a warm-cache
+comparison without labeling them. An in-place summary stays on the same id.
+Do not compare different models or context tiers as if they shared one cache
+policy.
 
 ## Handoff checklist
 
