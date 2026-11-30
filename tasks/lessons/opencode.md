@@ -816,7 +816,9 @@ These are failure lessons shared by both hosts, not a replacement for
   (`test/run-interruption.test.ts`).
   A new `grok_` key format was silently passed through as a Bearer token and
   left model discovery empty; keep every raw-key path on `isExchangeableApiKey`
-  and cover both prefixes through each host's credential flow
+  and cover both prefixes through each host's credential flow. Cover the
+  rejected-key error in `resolveApiKeyToken` as well; a changed error line was
+  missing from the patch coverage
   ([#212](https://github.com/oakimov/cursor-opencode-provider/issues/212)).
 - **Keep secrets out of serializable SDK options.** OpenCode exposes provider
   options. Resolve credentials on demand, persist only unchanged credentials,

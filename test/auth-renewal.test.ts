@@ -222,6 +222,12 @@ describe("renewSessionIfDue", () => {
 })
 
 describe("resolveApiKeyToken", () => {
+  it("rejects an unsupported raw API key before exchange", async () => {
+    await expect(resolveApiKeyToken("other_key")).rejects.toThrow(
+      "Cursor API key must start with crsr_ or grok_",
+    )
+  })
+
   it.each(["crsr_ca", "grok_ca"])("exchanges %s once, caches, and never calls a refresh endpoint", async (apiKey) => {
     const stub = cursorStub(() => Response.json({ accessToken: keyJwt(3600), refreshToken: "unused" }))
     using _ = stub.server
