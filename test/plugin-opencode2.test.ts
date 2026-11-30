@@ -691,12 +691,12 @@ describe("opencode2 integration", () => {
   })
 
   test("an already-exchanged key credential is passed through unchanged", async () => {
-    // Non-`crsr_` keys are treated as JWTs, so no network exchange is attempted.
+    // Values without a raw Cursor key prefix are treated as JWTs, so no network exchange is attempted.
     const token = await accessTokenFromCredential({ type: "key", key: "example-already-token" })
     expect(token).toBe("example-already-token")
   })
 
-  test("a raw key credential is exchanged once and cached", async () => {
+  test.each(["crsr_o2", "grok_o2"])("raw key credential %s is exchanged once and cached", async (apiKey) => {
     let exchanges = 0
     const exchanged = jwtExpiringIn(3600)
     const fetchStub = (url: string) => {
@@ -704,8 +704,8 @@ describe("opencode2 integration", () => {
       exchanges++
       return Response.json({ accessToken: exchanged, refreshToken: "unused" })
     }
-    const first = await withFetch(fetchStub, () => accessTokenFromCredential({ type: "key", key: "crsr_o2" }))
-    const second = await withFetch(fetchStub, () => accessTokenFromCredential({ type: "key", key: "crsr_o2" }))
+    const first = await withFetch(fetchStub, () => accessTokenFromCredential({ type: "key", key: apiKey }))
+    const second = await withFetch(fetchStub, () => accessTokenFromCredential({ type: "key", key: apiKey }))
     expect([first, second]).toEqual([exchanged, exchanged])
     expect(exchanges).toBe(1)
   })

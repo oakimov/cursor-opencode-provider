@@ -1459,11 +1459,11 @@ describe("loadModels on cache miss", () => {
     expect((await readCache(cacheDir))?.models[0]?.id).toBe("fetched-model")
   })
 
-  it("re-exchanges the stored api key for an expired JWT and drops the unused refresh token", async () => {
+  it.each(["crsr_s", "grok_s"])("re-exchanges stored api key %s for an expired JWT and drops the unused refresh token", async (apiKey) => {
     await writeAuth({
       type: "api",
       key: fakeJwt(-60),
-      metadata: { apiKey: "crsr_s", refreshToken: "example-refresh-token", note: "keep-me" },
+      metadata: { apiKey, refreshToken: "example-refresh-token", note: "keep-me" },
     })
 
     const plugin = await CursorPlugin(pluginInput())
@@ -1471,27 +1471,27 @@ describe("loadModels on cache miss", () => {
     await plugin.config?.(config as never)
 
     expect(config.provider?.cursor?.models).toHaveProperty("fetched-model")
-    expect(exchangeKeys).toEqual(["crsr_s"])
+    expect(exchangeKeys).toEqual([apiKey])
     expect(persisted).toHaveLength(1)
     const saved = persisted[0] as { type: string; key: string; metadata: Record<string, string> }
     expect(saved.type).toBe("api")
     expect(isExpiringSoon(saved.key)).toBe(false)
-    expect(saved.metadata).toEqual({ apiKey: "crsr_s", note: "keep-me" })
+    expect(saved.metadata).toEqual({ apiKey, note: "keep-me" })
   })
 
-  it("exchanges a raw api key the host stored as `key`", async () => {
-    await writeAuth({ type: "api", key: "crsr_i" })
+  it.each(["crsr_i", "grok_i"])("exchanges raw api key %s the host stored as `key`", async (apiKey) => {
+    await writeAuth({ type: "api", key: apiKey })
 
     const plugin = await CursorPlugin(pluginInput())
     const config: { provider?: Record<string, { models?: Record<string, unknown> }> } = {}
     await plugin.config?.(config as never)
 
     expect(config.provider?.cursor?.models).toHaveProperty("fetched-model")
-    expect(exchangeKeys).toEqual(["crsr_i"])
+    expect(exchangeKeys).toEqual([apiKey])
     expect(persisted).toHaveLength(1)
     const saved = persisted[0] as { key: string; metadata: Record<string, string> }
-    expect(saved.key.startsWith("crsr_")).toBe(false)
-    expect(saved.metadata).toEqual({ apiKey: "crsr_i" })
+    expect(saved.key.startsWith(apiKey.slice(0, 5))).toBe(false)
+    expect(saved.metadata).toEqual({ apiKey })
   })
 
   it("explains that an expired API-key login saved without the key needs a new sign-in", async () => {
@@ -1597,17 +1597,29 @@ describe("loadModels on cache miss", () => {
     }
   })
 
-  it("api key login stores only the raw key next to the exchanged JWT", async () => {
+  it.each(["crsr_g", "grok_g"])("api key login stores only raw key %s next to the exchanged JWT", async (apiKey) => {
     const plugin = await CursorPlugin(pluginInput())
     const method = plugin.auth?.methods.find((m) => m.type === "api")
     if (!method || method.type !== "api" || !method.authorize) throw new Error("missing api method")
 
-    const result = await method.authorize({ apiKey: "crsr_g" })
+    const result = await method.authorize({ apiKey })
 
     expect(result.type).toBe("success")
     if (result.type !== "success") return
     expect(isExpiringSoon(result.key)).toBe(false)
-    expect(result.metadata).toEqual({ apiKey: "crsr_g" })
+    expect(result.metadata).toEqual({ apiKey })
+  })
+
+  it("accepts both key formats in the API-key login prompt", async () => {
+    const plugin = await CursorPlugin(pluginInput())
+    const method = plugin.auth?.methods.find((candidate) => candidate.type === "api")
+    if (!method || method.type !== "api") throw new Error("missing api method")
+    const prompt = method.prompts?.[0]
+    if (!prompt || prompt.type !== "text") throw new Error("missing API-key prompt")
+
+    expect(prompt.validate?.("crsr_legacy")).toBeUndefined()
+    expect(prompt.validate?.("grok_fine_grained")).toBeUndefined()
+    expect(prompt.validate?.("other_key")).toBe("API key should start with crsr_ or grok_")
   })
 
   it("loader skips discoverModels when config already wrote a fresh cache", async () => {

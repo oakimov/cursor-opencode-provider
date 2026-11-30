@@ -145,7 +145,7 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   after assuming an expired session can be recovered. Inspect `shouldLogout`
   even on HTTP 200; latch final rejection, back off transient errors while the
   credential is valid, and persist only if the stored credential is unchanged.
-- Plugins pass `getAccessToken`, not serializable tokens/keys. A raw `crsr_`
+- Plugins pass `getAccessToken`, not serializable tokens/keys. A raw `crsr_` or `grok_`
   key is never a Bearer token. Preserve stable OS-derived device identity.
 - `apiBaseURL` owns auth/models/GetServerConfig; `agentBaseURL` owns Run.
   Legacy `baseURL` aliases only the latter. Resolve `agentUrlConfig.agentnUrl`
