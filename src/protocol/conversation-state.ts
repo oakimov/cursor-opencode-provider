@@ -39,6 +39,7 @@ import {
   deletePersistedConversation,
   discardPersistedConversation,
   forgetCachedConversation,
+  getPersistedConversation,
   getPersistedTurnProvenance,
   loadPersistedConversation,
   persistConversation,
@@ -343,31 +344,62 @@ type ConversationStateSave = {
  * the latest checkpoint and still recognizes the step in progress.
  */
 export async function persistConversationState(cacheDir: string, input: ConversationStateSave): Promise<void> {
-  await trackedSnapshotWrite(cacheDir, input.sessionKey, () => queueConversationStateWrite(cacheDir, input.sessionKey, async () => {
+  await writeActiveConversationState(cacheDir, input.sessionKey, input.conversationId, async () => {
+    await saveConversationState(cacheDir, input)
+    return true
+  })
+}
+
+/** Save host-only changes after Cursor has already finished the turn. */
+export async function persistSettledToolReplay(
+  cacheDir: string, sessionKey: string, conversationId: string, hostNote: string | undefined,
+): Promise<void> {
+  await writeActiveConversationState(cacheDir, sessionKey, conversationId, async () => {
+    // A different package copy may have finished a newer turn since the
+    // replay loaded this session. This copy cannot update that snapshot.
+    if (!holdsLatestSnapshot(snapshotKey(cacheDir, sessionKey))) return false
+    // A replay may refer to an older tool step. Keep the current snapshot's
+    // checkpoint, context and other fields instead of saving from that Run.
+    const snapshot = await getPersistedConversation(cacheDir, sessionKey)
+    const provenance = getTurnProvenance(sessionKey)
+    if (snapshot?.conversationId !== conversationId || provenance?.conversationId !== conversationId
+      || !isActiveConversationBinding(sessionKey, conversationId)) return false
+    await persistConversation(cacheDir, {
+      ...snapshot,
+      hostNote,
+      turnProvenance: serializeTurnProvenance(provenance),
+    })
+    return true
+  })
+}
+
+async function writeActiveConversationState(
+  cacheDir: string, sessionKey: string, conversationId: string, write: () => Promise<boolean>,
+): Promise<void> {
+  await trackedSnapshotWrite(cacheDir, sessionKey, () => queueConversationStateWrite(cacheDir, sessionKey, async () => {
     // A newer Run may have reset/superseded this conversation while its final
     // frame was still in flight. Never let that late TurnEnded resurrect it.
-    if (!isActiveConversationBinding(input.sessionKey, input.conversationId)) {
+    if (!isActiveConversationBinding(sessionKey, conversationId)) {
       trace(
         `conversation persistence: skipped superseded TurnEnded ` +
-          `sessionKey=${input.sessionKey} conversationId=${input.conversationId}`,
+          `sessionKey=${sessionKey} conversationId=${conversationId}`,
       )
       return false
     }
     try {
-      await saveConversationState(cacheDir, input)
+      return await write()
     } catch (error) {
       // The snapshot left on disk lacks what this save carried: a restart, or a copy that lost track of this failure,
       // must start from host history instead of resuming it. Still in the write lane, so no newer save is invalidated.
-      await discardPersistedConversation(cacheDir, input.sessionKey).then(
-        () => trace(`conversation persistence: invalidated older snapshot after failed save sessionKey=${input.sessionKey}`),
+      await discardPersistedConversation(cacheDir, sessionKey).then(
+        () => trace(`conversation persistence: invalidated older snapshot after failed save sessionKey=${sessionKey}`),
         (discardError) => trace(
-          `conversation persistence: older snapshot kept after failed save sessionKey=${input.sessionKey}: ` +
+          `conversation persistence: older snapshot kept after failed save sessionKey=${sessionKey}: ` +
             String(discardError),
         ),
       )
       throw error
     }
-    return true
   }))
 }
 

@@ -277,6 +277,7 @@ import {
   detectForeignHistory,
   finishEmittedStep,
   recordEmittedPart,
+  recordSettledToolNotice,
   resumeEmittedStep,
   getTurnProvenance,
   trackTurnProvenance,
@@ -288,6 +289,7 @@ import {
   onCopyStateReplaced,
   hydrateTurnProvenance,
   persistConversationState,
+  persistSettledToolReplay,
 } from "./protocol/conversation-state.js"
 import {
   confirmHistoryImagesAtTurnEnd,
@@ -1752,11 +1754,36 @@ async function doStreamImpl(
   }
   if (!session && trailingToolResults.length > 0) {
     const sessionKey = opencodeSessionKey(callOptions)
-    const notices = trailingToolResults.map(result => sessionManager.settledResultNotice(sessionKey, result))
-    const lastNotice = notices.at(-1)
-    if (lastNotice && notices.every(Boolean)) {
+    const settled = trailingToolResults.map(result => sessionManager.settledResult(sessionKey, result))
+    const last = settled.at(-1)
+    if (sessionKey && last && settled.every(turn => turn !== undefined)) {
+      if (isActiveConversationBinding(sessionKey, last.conversationId)) {
+        const seen = new Set(undeliveredHostNotes(sessionKey).map(hostNoteHash))
+        for (const turn of new Set(settled)) {
+          for (const hash of turn.noteHashes) seen.add(hash)
+        }
+        const notes: string[] = []
+        for (const note of collectHostNoteBodies(trailingToolResults.flatMap(result => result.notes ?? []))) {
+          const hash = hostNoteHash(note)
+          last.noteHashes.add(hash)
+          if (seen.has(hash)) continue
+          seen.add(hash)
+          notes.push(note)
+        }
+        if (notes.length) {
+          appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
+        }
+        const recorded = recordSettledToolNotice(sessionKey, last.conversationId, last.notice)
+        if (recorded || notes.length) {
+          await persistSettledToolReplay(opencodeGlobalCacheDir(), sessionKey, last.conversationId,
+            encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
+          ).catch(error => {
+            trace(`conversation persistence: settled tool replay save failed sessionKey=${sessionKey}: ${String(error)}`)
+          })
+        }
+      }
       trace("continuation: host repeated settled tool results — ending without opening a Run")
-      return { stream: finishedHostStepStream(lastNotice) }
+      return { stream: finishedHostStepStream(last.notice) }
     }
   }
   // A restarted process cannot resume a CreatePlan interaction from its old
@@ -4876,6 +4903,10 @@ async function deliverContinuationResultsNow(
         `frames=${outcome.framesWritten} outLen=${r.output.length}`,
     )
   }
+  if (deliveredResults > 0 && stepNotes.length > 0) {
+    const noteHashes = session.continuationNoteHashes ??= new Set()
+    for (const note of stepNotes) noteHashes.add(hostNoteHash(note))
+  }
   // A declined review ends this turn. Do not inject another instruction that
   // could cause Cursor to start a subsequent step before its cancellation;
   // this step's host notes ride with the next user turn instead.
@@ -5197,6 +5228,10 @@ function appendUndeliveredHostNotes(sessionKey: string, notes: readonly HostNote
 
 function collectHostNoteBodies(notes: ReadonlyArray<string | undefined>): string[] {
   return notes.filter((note): note is string => typeof note === "string" && note.length > 0)
+}
+
+function hostNoteHash(note: string): string {
+  return createHash("sha256").update(note).digest("hex")
 }
 
 /** At turn_ended, keep this Run's unacknowledged host notes for the next user turn. */

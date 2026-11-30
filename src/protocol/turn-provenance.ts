@@ -41,6 +41,8 @@ export type TurnProvenance = EmittedStep & {
   unfinished?: boolean
   /** The step before an unfinished one, which the host's history may still end on. */
   previous?: EmittedStep
+  /** Exact text of a local tool acknowledgment the host may keep or drop. */
+  settledToolNotice?: string
 }
 
 export type ForeignHistoryReason = "foreign-assistant"
@@ -94,6 +96,7 @@ function contentEntry(sessionKey: string, conversationId: string): Entry {
     entry.toolCallIds = []
     entry.text = ""
     entry.textWithReasoning = ""
+    delete entry.settledToolNotice
   }
   return entry
 }
@@ -151,6 +154,14 @@ export function trackTurnProvenance(sessionKey: string, conversationId: string):
   entryFor(sessionKey, conversationId)
 }
 
+export function recordSettledToolNotice(sessionKey: string, conversationId: string, notice: string): boolean {
+  const entry = entryFor(sessionKey, conversationId)
+  const text = normalizeText(notice)
+  if (entry.settledToolNotice === text) return false
+  entry.settledToolNotice = text
+  return true
+}
+
 export function getTurnProvenance(sessionKey: string): TurnProvenance | undefined {
   const entry = provenanceBySession.get(sessionKey)
   if (!entry) return undefined
@@ -159,6 +170,7 @@ export function getTurnProvenance(sessionKey: string): TurnProvenance | undefine
     ...copyStep(entry),
     ...(entry.unfinished ? { unfinished: true } : {}),
     ...(entry.unfinished && entry.previous ? { previous: copyStep(entry.previous) } : {}),
+    ...(entry.settledToolNotice ? { settledToolNotice: entry.settledToolNotice } : {}),
   }
 }
 
@@ -168,6 +180,7 @@ export function restoreTurnProvenance(sessionKey: string, value: TurnProvenance)
     ...copyStep(value),
     ...(value.unfinished ? { unfinished: true } : {}),
     ...(value.unfinished && value.previous ? { previous: copyStep(value.previous) } : {}),
+    ...(value.settledToolNotice ? { settledToolNotice: value.settledToolNotice } : {}),
     stepPending: false,
   })
 }
@@ -209,6 +222,9 @@ export function parseTurnProvenance(raw: string): TurnProvenance | undefined {
       ...parseStep(value),
       ...(unfinished ? { unfinished } : {}),
       ...(previous ? { previous } : {}),
+      ...(typeof value.settledToolNotice === "string"
+        ? { settledToolNotice: value.settledToolNotice.slice(0, MAX_TEXT_CHARS) }
+        : {}),
     }
   } catch {
     return undefined
@@ -256,6 +272,7 @@ export function detectForeignHistory(input: {
   // Compare against the latest step only: a foreign "Done." must not match an
   // older Cursor turn that happened to contain the same words.
   if (sameStep(entry, host)) return undefined
+  if (entry.settledToolNotice === textWithReasoning && toolCallIds.length === 0) return undefined
   if (entry.unfinished) {
     // A stopped step: the host drops it when it holds nothing, so its history
     // still ends on the step before. Otherwise it keeps what it had read,

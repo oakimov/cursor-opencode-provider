@@ -702,6 +702,10 @@ These are failure lessons shared by both hosts, not a replacement for
 - **A restart snapshot is more than a checkpoint.** Bindings, reachable blobs,
   context, provenance, deferred notes and steer receipts must agree. Preserve
   all blobs if reachability is uncertain (`test/conversation-persistence.test.ts`).
+  A local acknowledgment of settled tool results can become the latest
+  assistant message. Keep it as provenance alongside the last real step and
+  save any new host notes from the replay with the existing checkpoint
+  (`test/host-notes-run.test.ts`).
 - **Atomic replacement does not prevent lost writers.** Partition by host
   session; gzip protobuf bytes rather than base64 JSON. Revalidate cleanup
   candidates, expire loaded sessions too, and avoid decoded snapshot duplicates
