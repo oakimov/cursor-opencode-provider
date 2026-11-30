@@ -1037,6 +1037,61 @@ describe("CreatePlan full-pump host write and patch matrix", () => {
     }
   })
 
+  it("finishes a quiet plan write and acknowledges a repeated result without a new Run", async () => {
+    const previousCache = getHostCacheDirOverride()
+    const { session, writes, parts } = await runCreatePlan([
+      createPlanPayload({ name: "Quiet plan", plan: "Verify the sample." }),
+      encodeMessage("AgentServerMessage", { interaction_update: { turn_ended: {} } }),
+    ], ["write"])
+    const call = parts.find(part => part.type === "tool-call")
+    const firstStepEnd = parts.length
+    try {
+      await completePlanWrite(session, writes, parts, call)
+      expect(parts.slice(firstStepEnd)).toContainEqual(expect.objectContaining({
+        type: "text-delta", delta: "Plan saved.",
+      }))
+      expect(session.closed).toBe(true)
+      expect(writes).toHaveLength(1)
+
+      let credentialLookups = 0
+      const model = createCursor({ name: "cursor", cacheDir: workspace, getAccessToken: async () => {
+        credentialLookups++
+        throw new Error("A settled continuation must not open a Run")
+      } }).languageModel("gpt-5")
+      const callOptions = {
+        headers: { "x-opencode-session-id": session.openCodeSessionId! },
+        tools: [{ type: "function" as const, name: "write", inputSchema: { type: "object" as const } }],
+        prompt: [
+          { role: "user" as const, content: [{ type: "text" as const, text: "Make a plan." }] },
+          { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: call.toolCallId, toolName: "write", input: JSON.parse(call.input) }] },
+          { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: call.toolCallId, toolName: "write",
+            output: { type: "text" as const, value: "Saved" } }] },
+        ],
+      }
+      const { stream } = await model.doStream(callOptions)
+      const replay: LanguageModelV3StreamPart[] = []
+      const reader = stream.getReader()
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        replay.push(value)
+      }
+      expect(replay).toContainEqual(expect.objectContaining({ type: "text-delta", delta: "Plan saved." }))
+      expect(replay.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+      expect(credentialLookups).toBe(0)
+      expect(writes).toHaveLength(1)
+
+      const other = model.doStream({ ...callOptions, headers: { "x-opencode-session-id": "another-session" } })
+      await expect(other).rejects.toThrow()
+      expect(credentialLookups).toBe(1)
+    } finally {
+      sessionManager.close(session, "ordinary-cleanup")
+      resetPlanOperationsForTests()
+      setHostCacheDirOverride(previousCache)
+      await waitForConversationMaintenanceForTests(workspace)
+    }
+  })
+
   it.each(["write", "review"] as const)("fails closed when the %s continuation loses its interaction identity", async phase => {
     resetPlanOperationsForTests()
     setActiveCursorMode("create-plan-opencode-session", "plan")
@@ -1821,7 +1876,9 @@ describe("CreatePlan execution approval over a held-open Run", () => {
             .create_plan_request_response.result.error).toBeDefined()
           expect(decodeMessage<any>("AgentClientMessage", writes[1]!).conversation_action
             .cancel_action.reason).toBe("plan_execution_declined")
-          expect(parts.some(part => part.type === "tool-call" || part.type === "text-delta")).toBe(false)
+          expect(parts.some(part => part.type === "tool-call")).toBe(false)
+          expect(parts.filter(part => part.type === "text-delta").map(part => part.delta))
+            .toEqual(["Plan execution was not approved."])
           expect(parts.at(-1)?.finishReason?.unified).toBe("stop")
           expect(session.closed).toBe(true)
           expect(isCursorPlanModeActive("create-plan-opencode-session")).toBe(true)

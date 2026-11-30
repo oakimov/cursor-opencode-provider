@@ -615,6 +615,11 @@ These are failure lessons shared by both hosts, not a replacement for
   do not reinject results already delivered or notes already in seeded history.
   Reserve hook context for notices about one result
   (`test/host-notes-run.test.ts`, `test/host-notes.test.ts`).
+- **Do not rebase an acknowledged terminal tool result.** A host can retry an
+  empty assistant step with the same tool result after Cursor accepted it and
+  ended the Run. Give quiet plan completions their terminal outcome, and
+  distinguish a settled result from a transport write that never reached
+  terminal completion (`SessionManager.settleTurn`, `test/create-plan.test.ts`).
 - **Empty tools are not compaction evidence.** Waiting for a sibling catalog
   stalled standalone titles. Tool-less Runs advertise empty tools; explicit
   compaction metadata controls reset (`resolveTurnToolState`).
