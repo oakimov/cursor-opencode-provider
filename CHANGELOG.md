@@ -5,6 +5,7 @@
 ### Fixed
 
 - Accept fine-grained Cursor API keys (`grok_…`) for exchange and renewal in OpenCode 1.x and 2.x, including model discovery after sign-in ([#212](https://github.com/oakimov/cursor-opencode-provider/issues/212), [@asomers](https://github.com/asomers)).
+- A compaction no longer replaces the conversation with an unusable summary from Cursor. Cursor once answered a summary with `[toxicity=0]<bos>`; the provider accepted it and the agent lost its context mid-turn. A summary Cursor reports as failed, or that is empty, model marker tokens or under 100 characters without them, in its text or in the checkpoint the conversation resumes from, is now asked for once more; a second one fails the compaction and the conversation keeps its checkpoint ([#208](https://github.com/oakimov/cursor-opencode-provider/issues/208), [@nkoynov](https://github.com/nkoynov)).
 
 ## [0.9.0] - 2026-11-29
 

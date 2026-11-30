@@ -1,6 +1,14 @@
-import { afterEach, describe, expect, it } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it } from "bun:test"
 import protobuf from "protobufjs"
-import { checkpointSummaryText, CursorSummarizeError, pumpSummarizeRun } from "../src/compaction-run.js"
+import {
+  checkpointSummaryText,
+  CursorSummarizeError,
+  CursorUnusableSummaryError,
+  isDegenerateSummary,
+  MIN_SUMMARY_CHARS,
+  pumpSummarizeRun,
+  setMinSummaryCharsForTests,
+} from "../src/compaction-run.js"
 import { CursorLocalCancellationError, CursorProviderError } from "../src/errors.js"
 import { buildRunRequest, MAX_PREPENDED_HISTORY_PARTS, seedHistoryParts } from "../src/protocol/request.js"
 import { getConversationBlob, resetConversationBlobsForTests, setConversationBlob } from "../src/protocol/blob-store.js"
@@ -10,7 +18,7 @@ import type { BidiStream } from "../src/transport/connect.js"
 // not with the provider's encoder: AgentServerMessage{interaction_update=1,
 // exec_server_message=2, conversation_checkpoint_update=3, kv_server_message=4};
 // InteractionUpdate{summary=9{summary=1}, summary_started=10,
-// summary_completed=11{hook_message=1}, turn_ended=14}; KvServerMessage{id=1,
+// summary_completed=11{hook_message=1, failed=2, fallback=3}, turn_ended=14}; KvServerMessage{id=1,
 // get_blob_args=2{blob_id=1}, set_blob_args=3{blob_id=1, blob_data=2}};
 // ExecServerMessage{id=1, request_context_args=10};
 // ConversationStateStructure{summary=6 (blob id)}; ConversationSummary{summary=1}.
@@ -64,7 +72,58 @@ const deps = {
   }),
 }
 
-afterEach(() => resetConversationBlobsForTests())
+// Most fixtures use short placeholder summaries; "unusable summaries" restores the floor.
+beforeEach(() => setMinSummaryCharsForTests(1))
+afterEach(() => {
+  setMinSummaryCharsForTests()
+  resetConversationBlobsForTests()
+})
+
+describe("unusable summaries", () => {
+  beforeEach(() => setMinSummaryCharsForTests())
+  const REAL = "## Objective\n- Build the parser and its tests.\n\n## Progress\n- parser.ts handles numbers, strings and lists; " +
+    "`make test` passes.\n\n## Next\n- Report error positions."
+  const run = (frames: Array<{ flags: number; payload: Uint8Array }>) => pumpSummarizeRun(fakeStream(frames).stream, {
+    conversationId: "c", blobs: { conversationId: "c" }, requestContext: {}, heartbeatMs: 60_000,
+  }, deps)
+  const text = (value: string) => frame(update(9, message([{ no: 1, value }])))
+
+  it("treats marker tokens and text too short to carry a conversation as degenerate", () => {
+    for (const each of ["", "  \n", "[toxicity=0]<bos>", "<|endoftext|>", "<s></s><eos>", "OK.", "x".repeat(MIN_SUMMARY_CHARS - 1)]) {
+      expect(isDegenerateSummary(each)).toBe(true)
+    }
+    expect(isDegenerateSummary(`[toxicity=0]<bos>${"x".repeat(MIN_SUMMARY_CHARS - 1)}<eos>`)).toBe(true)
+    expect(REAL.length).toBeGreaterThanOrEqual(MIN_SUMMARY_CHARS)
+    expect(isDegenerateSummary(REAL)).toBe(false)
+    expect(isDegenerateSummary(`<bos>${REAL}<eos>`)).toBe(false)
+  })
+
+  it("rejects the summary text Cursor sent in issue #208 as unusable", async () => {
+    const failure = await run([frame(update(10)), frame(update(11)), text("[toxicity=0]<bos>"), frame(update(14))]).catch((e: unknown) => e)
+    expect(failure).toBeInstanceOf(CursorUnusableSummaryError)
+    expect((failure as Error).message).toContain("[toxicity=0]<bos>")
+  })
+
+  it("rejects a summary Cursor reports as failed, whatever its text", async () => {
+    // summary_completed=11{failed=2: true}
+    await expect(run([text(REAL), frame(update(11, message([{ no: 2, value: 1 }]))), frame(update(14))]))
+      .rejects.toBeInstanceOf(CursorUnusableSummaryError)
+    // fallback=3 alone is not a failure.
+    expect((await run([text(REAL), frame(update(11, message([{ no: 3, value: 1 }]))), frame(update(14))])).summary).toBe(REAL)
+  })
+
+  it("rejects a degenerate checkpoint summary even when the update text is usable", async () => {
+    const blobId = Uint8Array.from({ length: 32 }, (_, i) => 200 - i)
+    setConversationBlob("c", blobId, message([{ no: 1, value: "<bos>" }]))
+    const checkpoint = message([{ no: 6, value: blobId }])
+    await expect(run([text(REAL), frame(message([{ no: 3, value: checkpoint }])), frame(update(14))]))
+      .rejects.toThrow("checkpoint summary is not usable")
+  })
+
+  it("an empty summary is unusable too", async () => {
+    await expect(run([frame(update(14))])).rejects.toBeInstanceOf(CursorUnusableSummaryError)
+  })
+})
 
 describe("summarize_action Run", () => {
   it("returns the SummaryUpdate text, stores the checkpoint and answers request_context_args", async () => {
@@ -178,6 +237,30 @@ describe("summarize_action Run edges", () => {
     expect(checkpointSummaryText(Uint8Array.of(0x0a, 0xff), () => undefined)).toBeUndefined()
     expect(checkpointSummaryText(undefined, () => undefined)).toBeUndefined()
   })
+
+  it("tells a blank stored summary from a checkpoint without one", () => {
+    const blobId = Uint8Array.from({ length: 32 }, (_, i) => 50 + i)
+    const checkpoint = message([{ no: 6, value: blobId }])
+    // An empty ConversationSummary encodes to zero bytes.
+    expect(checkpointSummaryText(checkpoint, () => new Uint8Array(0))).toBe("")
+    expect(checkpointSummaryText(checkpoint, () => message([{ no: 1, value: " \n" }]))).toBe(" \n")
+    expect(checkpointSummaryText(checkpoint, () => undefined)).toBeUndefined()
+    expect(checkpointSummaryText(message([{ no: 5, value: message([{ no: 1, value: 3 }]) }]), () => new Uint8Array(0))).toBeUndefined()
+  })
+
+  for (const [label, stored] of [["empty", new Uint8Array(0)], ["whitespace", message([{ no: 1, value: " \n" }])]] as const) {
+    it(`rejects a checkpoint whose stored summary is ${label}, even with usable update text`, async () => {
+      const blobId = Uint8Array.from({ length: 32 }, (_, i) => 150 + i)
+      setConversationBlob("c", blobId, stored)
+      const checkpoint = message([{ no: 6, value: blobId }])
+      const { stream } = fakeStream([
+        frame(update(9, message([{ no: 1, value: "Summary:\n1. Primary Request" }]))),
+        frame(message([{ no: 3, value: checkpoint }])),
+        frame(update(14)),
+      ])
+      await expect(pumpSummarizeRun(stream, input(), deps)).rejects.toThrow("checkpoint summary is not usable")
+    })
+  }
 
   it("sends client heartbeats while the Run is open", async () => {
     const writes: Uint8Array[] = []

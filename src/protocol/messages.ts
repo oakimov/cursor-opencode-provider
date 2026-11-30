@@ -525,6 +525,10 @@ export function createMessageTypes(): protobuf.Root {
   addType(root, "SummaryCompletedUpdate", [
     // PreCompact hook text; the provider configures no such hook.
     { id: 1, name: "hook_message", type: "string" },
+    // Cursor CLI 2026.09.28's schema (`failed` 2, `fallback` 3, both optional
+    // bool); Cursor IDE reads `failed` to tell a failed summary from a finished one.
+    { id: 2, name: "failed", type: "bool" },
+    { id: 3, name: "fallback", type: "bool" },
   ])
 
   // InteractionUpdate — the core streaming update message

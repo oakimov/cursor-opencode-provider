@@ -42,6 +42,7 @@ import { getCheckpoint } from "../src/protocol/checkpoint.js"
 import { decodeConversationTokenDetails } from "../src/protocol/token-details.js"
 import { emptyLanguageModelV3Usage } from "../src/usage.js"
 import { setSummarizeReadIdleMsForTests } from "../src/language-model.js"
+import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { seedText } from "./seed-text.js"
 
@@ -143,10 +144,13 @@ async function ensureClient(): Promise<void> {
 beforeEach(async () => {
   previousCache = getHostCacheDirOverride()
   root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-native-compaction-"))
+  // Fixtures use short placeholder summaries; the degenerate-summary tests restore the floor.
+  setMinSummaryCharsForTests(1)
   await ensureClient()
 })
 
 afterEach(async () => {
+  setMinSummaryCharsForTests()
   sessionManager.dispose()
   await settleRunSavesForTests()
   setHostCacheDirOverride(previousCache)
@@ -539,6 +543,97 @@ describe("native compaction occupancy and a second summary", () => {
     runs = []
     const hookOpened = await fail((run, message) => answer(run, message), { [CURSOR_COMPACTION_HOOK_OPTION]: "failed" })
     expect(runs.length).toBe(hookOpened)
+  })
+})
+
+describe("native compaction with an unusable summary", () => {
+  beforeEach(() => setMinSummaryCharsForTests())
+  const REAL_SUMMARY = "## Objective\n- Build the parser and its tests.\n\n## Progress\n- parser.ts handles numbers, strings and lists; " +
+    "`make test` passes.\n\n## Next\n- Report error positions."
+  /** Summarize attempt n answers `replies[n]`; `failed` marks Cursor's summary_completed as failed. */
+  const summaries = (...replies: Array<string | { text: string; failed: true }>) => (run: Run, message: Record<string, any>) => {
+    if (!message.run_request?.action?.summarize_action) return answer(run, message)
+    const reply = replies[runs.filter((each) => each.request?.action?.summarize_action).indexOf(run)] ?? "UNEXPECTED"
+    const text = typeof reply === "string" ? reply : reply.text
+    run.send({ interaction_update: { summary_started: {} } })
+    run.send({ interaction_update: { summary_completed: typeof reply === "string" ? {} : { failed: true } } })
+    run.send({ interaction_update: { summary: { summary: text } } })
+    run.send({ conversation_checkpoint_update: checkpoint(90 + runs.length) })
+    run.send({ interaction_update: { turn_ended: {} } })
+    run.end()
+  }
+  const failureOf = (prompt: LanguageModelV3Prompt) =>
+    compaction(prompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error)
+
+  it("asks again after the summary Cursor sent in issue #208, and keeps the second summary and its checkpoint", async () => {
+    script = summaries("[toxicity=0]<bos>", REAL_SUMMARY)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+      .toBe(REAL_SUMMARY)
+    expect(runs).toHaveLength(3)
+    const [first, second] = [runs[1]!.request, runs[2]!.request]
+    expect(first.action.summarize_action).toEqual({})
+    expect(second.action.summarize_action).toEqual({})
+    expect(second.run_id).not.toBe(first.run_id)
+    expect(second.conversation_id).toBe(liveId)
+    // Both attempts summarize the conversation's own checkpoint, not the first attempt's.
+    expect(Array.from(first.conversation_state)).toEqual(Array.from(checkpoint(1)))
+    expect(Array.from(second.conversation_state)).toEqual(Array.from(checkpoint(1)))
+    expect(Array.from(getCheckpoint(liveId)!)).toEqual(Array.from(checkpoint(93)))
+  })
+
+  it("asks again on OpenCode 1.x's compaction call too", async () => {
+    script = summaries("<|endoftext|>", REAL_SUMMARY)
+    await read({ prompt: [user("Hello")], tools })
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer"), user("Summarize.")]))).toBe(REAL_SUMMARY)
+    expect(runs.filter((run) => run.request.action?.summarize_action)).toHaveLength(2)
+  })
+
+  it("asks again when Cursor reports the summary failed", async () => {
+    script = summaries({ text: REAL_SUMMARY, failed: true }, REAL_SUMMARY)
+    await read({ prompt: [user("Hello")], tools })
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+      .toBe(REAL_SUMMARY)
+    expect(runs).toHaveLength(3)
+  })
+
+  it("fails the compaction after a second unusable summary, and the next turn resumes the old checkpoint", async () => {
+    script = summaries("[toxicity=0]<bos>", "OK.")
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const before = Array.from(getCheckpoint(liveId)!)
+    const failure = await failureOf([user("Hello"), assistant("Cursor answer")])
+    expect(APICallError.isInstance(failure)).toBe(true)
+    const error = failure as APICallError
+    // Final, not payload-too-large and not an overflow: OpenCode neither shrinks nor retries.
+    expect(error.statusCode).toBe(400)
+    expect(error.responseHeaders?.["x-should-retry"]).toBe("false")
+    expect(error.message).toContain("not usable")
+    expect(error.message).not.toMatch(/too long|too large|context/i)
+    expect(runs).toHaveLength(3)
+    expect(Array.from(getCheckpoint(liveId)!)).toEqual(before)
+    await read({ prompt: [user("Hello"), assistant("Cursor answer"), user("Next")], tools })
+    expect(runs[3]!.request.conversation_id).toBe(liveId)
+    expect(Array.from(runs[3]!.request.conversation_state)).toEqual(before)
+  })
+
+  it("keeps a usable summary that carries a marker token, without asking again", async () => {
+    script = summaries(`${REAL_SUMMARY}<eos>`)
+    await read({ prompt: [user("Hello")], tools })
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+      .toBe(`${REAL_SUMMARY}<eos>`)
+    expect(runs).toHaveLength(2)
+  })
+
+  it("does not ask again after a final Cursor error", async () => {
+    script = (run, message) => {
+      if (!message.run_request?.action?.summarize_action) return answer(run, message)
+      run.fail(new Error("summary stream failed"))
+    }
+    await read({ prompt: [user("Hello")], tools })
+    expect(APICallError.isInstance(await failureOf([user("Hello"), assistant("Cursor answer")]))).toBe(true)
+    expect(runs).toHaveLength(2)
   })
 })
 
