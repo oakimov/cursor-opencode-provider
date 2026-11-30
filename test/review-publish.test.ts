@@ -1349,6 +1349,7 @@ describe("review publication", () => {
       { body: "The private checkout is ~/work/repo.", status: 3, problem: "absolute local path" },
       { body: "The private checkout is /srv/checkouts/private.", status: 3, problem: "absolute local path" },
       { body: "The value is crsr_secret.", status: 3, problem: "secret" },
+      { body: "The value is grok_secret.", status: 3, problem: "secret" },
     ]
     try {
       for (const sample of samples) {

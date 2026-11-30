@@ -1,6 +1,7 @@
 import { describe, it, expect } from "bun:test"
 import {
   isExpiringSoon,
+  isExchangeableApiKey,
   decodeJwtPayload,
   decodeJwtExpiryMs,
   exchangeApiKey,
@@ -109,6 +110,16 @@ describe("decodeJwtExpiryMs", () => {
 })
 
 // ── API key exchange (mocked) ──
+
+describe("isExchangeableApiKey", () => {
+  it.each(["crsr_legacy", "grok_fine_grained"])("recognizes raw Cursor key %s", (key) => {
+    expect(isExchangeableApiKey(key)).toBe(true)
+  })
+
+  it.each(["", "crsr", "grok", "example.jwt.token", "other_key"])("rejects non-key value %s", (value) => {
+    expect(isExchangeableApiKey(value)).toBe(false)
+  })
+})
 
 describe("exchangeApiKey", () => {
   it("throws AuthExchangeError on non-200", async () => {

@@ -86,7 +86,7 @@ Follow [OpenCode 1.x](docs/opencode-1.md) or [OpenCode 2.x](docs/opencode-2.md) 
 | **1.x** | `opencode auth login` → **cursor** |
 | **2.x** | `/connect` → **Cursor** (`CURSOR_API_KEY` is also picked up) |
 
-Then use **browser login** (PKCE) or paste an API key (`crsr_…`) from [cursor.com/settings](https://cursor.com/settings).
+Then use **browser login** (PKCE) or paste a legacy (`crsr_…`) or fine-grained (`grok_…`) API key from the [Cursor API Keys page](https://cursor.com/dashboard/api). For a fine-grained key, select the [Sign in to the Cursor CLI and SDK permission](https://cursor.com/docs/security/api-keys#permissions).
 
 After login, models land in `<host-cache>/cursor-models.json`. Conversation snapshots live under `<host-cache>/cursor-conversations/` (gzip protobuf, one file per host session). Retention defaults to 24 h via [`CURSOR_PROVIDER_CACHE_TTL_MS`](#environment-variables). OpenCode 2.x also rechecks the model catalog after expiry on host activity; a failed refresh keeps the last good catalog.
 
@@ -145,7 +145,7 @@ const cursor = createCursor({
 const model = cursor.languageModel("composer-2.5")
 ```
 
-One credential source, first wins: `getAccessToken` (renewable), then `accessToken` (JWT as-is), then `apiKey` (`crsr_…`, exchanged near expiry). Legacy `baseURL` aliases `agentBaseURL`. Without an explicit agent host, `GetServerConfig` resolves an HTTPS `*.cursor.sh` Run host once per process (in memory only).
+One credential source, first wins: `getAccessToken` (renewable), then `accessToken` (JWT as-is), then `apiKey` (`crsr_…` or `grok_…`, exchanged near expiry). Legacy `baseURL` aliases `agentBaseURL`. Without an explicit agent host, `GetServerConfig` resolves an HTTPS `*.cursor.sh` Run host once per process (in memory only).
 
 Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCode 1.x](docs/opencode-1.md#shell-failures-and-interruption) and [OpenCode 2.x](docs/opencode-2.md#feature-parity-vs-the-classic-plugin). Retry budgets and `CURSOR_ENDLESS_RETRIES` match Cursor CLI's Run loop with the same safety cutoffs (two stream-without-checkpoint resumes; 180 s stall window).
 

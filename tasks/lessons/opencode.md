@@ -814,6 +814,12 @@ These are failure lessons shared by both hosts, not a replacement for
   Cursor's final error details precede the Connect login code; reading
   `unauthenticated` first reopened final usage refusals with a renewed token
   (`test/run-interruption.test.ts`).
+  A new `grok_` key format was silently passed through as a Bearer token and
+  left model discovery empty; keep every raw-key path on `isExchangeableApiKey`
+  and cover both prefixes through each host's credential flow. Cover the
+  rejected-key error in `resolveApiKeyToken` as well; a changed error line was
+  missing from the patch coverage
+  ([#212](https://github.com/oakimov/cursor-opencode-provider/issues/212)).
 - **Keep secrets out of serializable SDK options.** OpenCode exposes provider
   options. Resolve credentials on demand, persist only unchanged credentials,
   and hash secrets only for private lookup keys (`test/plugin.test.ts`).

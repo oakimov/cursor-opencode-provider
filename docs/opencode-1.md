@@ -84,7 +84,7 @@ OpenCode 1.18 prefers `package.json` `exports["./server"]` when resolving a pack
 opencode auth login
 ```
 
-Choose the **cursor** provider, then browser login (PKCE) or an API key (`crsr_...` from [cursor.com/settings](https://cursor.com/settings)). After login, the plugin fetches available models into `<host-cache>/cursor-models.json`.
+Choose the **cursor** provider, then browser login (PKCE) or a legacy (`crsr_...`) or fine-grained (`grok_...`) API key from the [Cursor API Keys page](https://cursor.com/dashboard/api). A fine-grained key needs the [Sign in to the Cursor CLI and SDK permission](https://cursor.com/docs/security/api-keys#permissions). After login, the plugin fetches available models into `<host-cache>/cursor-models.json`.
 
 ## Select a model
 

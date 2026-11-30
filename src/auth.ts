@@ -84,7 +84,7 @@ function base64url(bytes: Uint8Array): string {
 
 /** A raw Cursor API key (as opposed to a JWT already exchanged from one). */
 export function isExchangeableApiKey(value: string): boolean {
-  return value.startsWith("crsr_")
+  return value.startsWith("crsr_") || value.startsWith("grok_")
 }
 
 // ── Mode A: pass-through auth token ──
@@ -101,7 +101,7 @@ export type TokenPair = {
 }
 
 /**
- * Exchange a raw `crsr_` API key for a short-lived JWT. This is also how an
+ * Exchange a raw `crsr_` or `grok_` API key for a short-lived JWT. This is also how an
  * API-key login is renewed: Cursor CLI re-runs the exchange and never uses the
  * returned refresh token (`auth-refresh.ts` → `loginWithApiKey`).
  */

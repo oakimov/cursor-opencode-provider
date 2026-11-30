@@ -85,7 +85,7 @@ function stepToolResults(message: unknown): StepToolResult[] {
 }
 
 /**
- * Raw `crsr_` key behind an API-key login: under `metadata.apiKey` (saved at
+ * Raw `crsr_` or `grok_` key behind an API-key login: under `metadata.apiKey` (saved at
  * login, and merged there from the prompt inputs by OpenCode's CLI), or as
  * `key` itself when OpenCode stored the typed key without our exchange.
  */
@@ -586,9 +586,9 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
               type: "text",
               key: "apiKey",
               message: "Cursor API key",
-              placeholder: "crsr_...",
+              placeholder: "crsr_... or grok_...",
               validate(value: string) {
-                if (!value.startsWith("crsr_")) return "API key should start with crsr_"
+                if (!isExchangeableApiKey(value)) return "API key should start with crsr_ or grok_"
                 return undefined
               },
             },

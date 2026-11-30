@@ -59,7 +59,7 @@ OPERATOR_HEADING = "GitHub actions after approval (replies remain proposals):"
 # Values, not the public names of settings. A sentence that names
 # CURSOR_API_KEY or copilot.totalNanoAiu is a review comment, not a secret.
 SECRET = re.compile(
-    r"crsr_[A-Za-z0-9]|gh[pousr]_[A-Za-z0-9]|github_pat_[A-Za-z0-9]|x-access-token|"
+    r"(?:crsr|grok)_[A-Za-z0-9]|gh[pousr]_[A-Za-z0-9]|github_pat_[A-Za-z0-9]|x-access-token|"
     r"AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|"
     r"sk-[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]+",
     re.IGNORECASE,

@@ -222,14 +222,20 @@ describe("renewSessionIfDue", () => {
 })
 
 describe("resolveApiKeyToken", () => {
-  it("exchanges once, caches, and never calls a refresh endpoint", async () => {
+  it("rejects an unsupported raw API key before exchange", async () => {
+    await expect(resolveApiKeyToken("other_key")).rejects.toThrow(
+      "Cursor API key must start with crsr_ or grok_",
+    )
+  })
+
+  it.each(["crsr_ca", "grok_ca"])("exchanges %s once, caches, and never calls a refresh endpoint", async (apiKey) => {
     const stub = cursorStub(() => Response.json({ accessToken: keyJwt(3600), refreshToken: "unused" }))
     using _ = stub.server
-    const a = await resolveApiKeyToken("crsr_ca", { baseUrl: stub.base })
-    const b = await resolveApiKeyToken("crsr_ca", { baseUrl: stub.base })
+    const a = await resolveApiKeyToken(apiKey, { baseUrl: stub.base })
+    const b = await resolveApiKeyToken(apiKey, { baseUrl: stub.base })
     expect(b.accessToken).toBe(a.accessToken)
     expect(stub.requests.map((r) => r.path)).toEqual(["/auth/exchange_user_api_key"])
-    expect(stub.requests[0]!.authorization).toBe("Bearer crsr_ca")
+    expect(stub.requests[0]!.authorization).toBe(`Bearer ${apiKey}`)
   })
 
   it("re-exchanges the key when the cached JWT nears expiry", async () => {
@@ -264,14 +270,14 @@ describe("resolveApiKeyToken", () => {
     expect(two.requests).toHaveLength(1)
   })
 
-  it("uses a stored JWT seed while it is valid, and ignores a raw key as seed", async () => {
+  it.each(["crsr", "grok"])("uses a stored JWT seed while it is valid, and ignores a raw %s key as seed", async (prefix) => {
     const stub = cursorStub(() => Response.json({ accessToken: keyJwt(3600), refreshToken: "x" }))
     using _ = stub.server
     const seed = keyJwt(3000)
-    expect(await resolveApiKeyToken("crsr_sd", { baseUrl: stub.base, seed })).toEqual({ accessToken: seed, renewed: false })
+    expect(await resolveApiKeyToken(`${prefix}_sd`, { baseUrl: stub.base, seed })).toEqual({ accessToken: seed, renewed: false })
     expect(stub.requests).toHaveLength(0)
-    const fromRaw = await resolveApiKeyToken("crsr_s2", { baseUrl: stub.base, seed: "crsr_s2" })
-    expect(fromRaw.accessToken.startsWith("crsr_")).toBe(false)
+    const fromRaw = await resolveApiKeyToken(`${prefix}_s2`, { baseUrl: stub.base, seed: `${prefix}_s2` })
+    expect(fromRaw.accessToken.startsWith(`${prefix}_`)).toBe(false)
     expect(fromRaw.renewed).toBe(true)
   })
 
@@ -313,7 +319,7 @@ describe("resolveApiKeyToken", () => {
     expect(stub.requests).toHaveLength(1)
   })
 
-  it.each(["", "not-a-jwt", "crsr_rk", keyJwt(-60)])(
+  it.each(["", "not-a-jwt", "crsr_rk", "grok_rk", keyJwt(-60)])(
     "rejects an unusable exchanged access token and backs off: %s", async (accessToken) => {
       const stub = cursorStub(() => Response.json({ accessToken, refreshToken: "unused" }))
       using _ = stub.server
@@ -363,18 +369,18 @@ describe("resolveBearerToken", () => {
     expect(stub.requests).toHaveLength(0)
   })
 
-  it("exchanges a raw apiKey and passes any other apiKey through", async () => {
+  it.each(["crsr_y", "grok_y"])("exchanges raw apiKey %s and passes any other apiKey through", async (apiKey) => {
     const stub = cursorStub(() => Response.json({ accessToken: keyJwt(3600), refreshToken: "x" }))
     using _ = stub.server
-    const exchanged = await resolveBearerToken({ apiKey: "crsr_y", baseUrl: stub.base })
-    expect(exchanged.startsWith("crsr_")).toBe(false)
+    const exchanged = await resolveBearerToken({ apiKey, baseUrl: stub.base })
+    expect(exchanged.startsWith(apiKey.slice(0, 5))).toBe(false)
     expect(await resolveBearerToken({ apiKey: "example-already-token", baseUrl: stub.base })).toBe("example-already-token")
     expect(stub.requests).toHaveLength(1)
   })
 
-  it("never sends a raw key as a Bearer token", async () => {
-    const asAccessToken = await resolveBearerToken({ accessToken: "crsr_r" }).catch((e: unknown) => e)
-    const fromHost = await resolveBearerToken({ getAccessToken: async () => "crsr_r" }).catch((e: unknown) => e)
+  it.each(["crsr_r", "grok_r"])("never sends raw key %s as a Bearer token", async (key) => {
+    const asAccessToken = await resolveBearerToken({ accessToken: key }).catch((e: unknown) => e)
+    const fromHost = await resolveBearerToken({ getAccessToken: async () => key }).catch((e: unknown) => e)
     expect(asAccessToken).toBeInstanceOf(CursorAuthError)
     expect(fromHost).toBeInstanceOf(CursorAuthError)
   })
