@@ -250,6 +250,12 @@ export type CursorSession = {
   injections?: RunInjection[]
   /** A delivered plan result refused execution; terminate this Run without continuing. */
   planReviewDeclined?: boolean
+  /** The host completed the CreatePlan write during this turn. */
+  planSaved?: boolean
+  /** Execs delivered by the host, promoted only on a terminal finish. */
+  deliveredExecIds?: Set<number>
+  /** Fingerprints of host notes already handled beside this Run's tool results. */
+  continuationNoteHashes?: Set<string>
   /**
    * CreatePlan follow-up after a successful host plan write: emit the review
    * tool, or acknowledge without asking, before reading further Cursor frames.
@@ -459,6 +465,14 @@ export function stoppedWith(session: CursorSession): string | undefined {
 type Tombstone = {
   reason: ContinuationTerminalReason | "delivered"
   expiresAt: number
+  settled?: SettledToolTurn
+}
+
+type SettledToolTurn = {
+  hostSessionId: string
+  conversationId: string
+  notice: string
+  noteHashes: Set<string>
 }
 
 type SessionManagerOptions = {
@@ -625,6 +639,7 @@ export class SessionManager {
       this.putTombstone(key, "host-interrupted")
     }
     session.pending.clear()
+    session.deliveredExecIds = undefined
     this.scheduleHardDeadline(session)
     return dropped
   }
@@ -881,11 +896,39 @@ export class SessionManager {
     pending.state = "delivered"
     if (pending.answered) session.answeredContinuation = true
     this.putTombstone(key, "delivered")
+    ;(session.deliveredExecIds ??= new Set()).add(execId)
     session.pending.delete(execId)
     this.byExecId.delete(key)
     if (session.pending.size === 0) this.recordSemanticProgress(session)
     this.scheduleHardDeadline(session)
     return { kind: "delivered", framesWritten }
+  }
+
+  /** Only a terminal Cursor finish proves a locally delivered result is settled. */
+  settleTurn(session: CursorSession, notice: string): void {
+    const hostSessionId = session.openCodeSessionId
+    if (!hostSessionId || session.pending.size !== 0 || !session.deliveredExecIds?.size) return
+    const settled = {
+      hostSessionId,
+      conversationId: session.conversationId,
+      notice,
+      noteHashes: session.continuationNoteHashes ?? new Set<string>(),
+    }
+    for (const execId of session.deliveredExecIds) {
+      const key = this.key(session.sessionId, execId)
+      if (this.getTombstone(key)?.reason === "delivered") {
+        this.putTombstone(key, "delivered", settled)
+      }
+    }
+    session.deliveredExecIds = undefined
+  }
+
+  settledResult(
+    hostSessionId: string | undefined,
+    result: { sessionId: string; execId: number },
+  ): SettledToolTurn | undefined {
+    const settled = this.getTombstone(this.key(result.sessionId, result.execId))?.settled
+    return settled && settled.hostSessionId === hostSessionId ? settled : undefined
   }
 
   /** Find the live session awaiting one of the given exec ids. */
@@ -1038,6 +1081,7 @@ export class SessionManager {
       if (this.isTerminalReason(reason)) this.putTombstone(key, reason)
     }
     session.pending.clear()
+    session.deliveredExecIds = undefined
     session.pendingFrameRead = undefined
     session.pushbackFrame = undefined
     session.heldFrames = undefined
@@ -1209,10 +1253,12 @@ export class SessionManager {
   private putTombstone(
     key: string,
     reason: ContinuationTerminalReason | "delivered",
+    settled?: Tombstone["settled"],
   ): void {
     this.tombstones.delete(key)
     this.tombstones.set(key, {
       reason,
+      settled,
       expiresAt: this.now() + this.tombstoneTtlMs,
     })
     while (this.tombstones.size > this.tombstoneLimit) {

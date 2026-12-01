@@ -277,6 +277,7 @@ import {
   detectForeignHistory,
   finishEmittedStep,
   recordEmittedPart,
+  recordSettledToolNotice,
   resumeEmittedStep,
   getTurnProvenance,
   trackTurnProvenance,
@@ -288,6 +289,7 @@ import {
   onCopyStateReplaced,
   hydrateTurnProvenance,
   persistConversationState,
+  persistSettledToolReplay,
 } from "./protocol/conversation-state.js"
 import {
   confirmHistoryImagesAtTurnEnd,
@@ -1705,7 +1707,7 @@ async function doStreamImpl(
     }
   }
   const withoutAnswered = await leaveOutAnsweredEarlySteers(callOptions.prompt, opencodeSessionKey(callOptions))
-  if (withoutAnswered === "all") return { stream: answeredSteerStream() }
+  if (withoutAnswered === "all") return { stream: finishedHostStepStream() }
   if (withoutAnswered) callOptions = { ...callOptions, prompt: withoutAnswered }
   const prompt = callOptions.prompt
   // The Bearer token is resolved for every Run this call opens, including
@@ -1750,12 +1752,44 @@ async function doStreamImpl(
     const steered = continuationAfterEarlySteers(prompt, opencodeSessionKey(callOptions))
     if (steered) ({ results: trailingToolResults, session } = steered)
   }
+  if (!session && trailingToolResults.length > 0) {
+    const sessionKey = opencodeSessionKey(callOptions)
+    const settled = trailingToolResults.map(result => sessionManager.settledResult(sessionKey, result))
+    const last = settled.at(-1)
+    if (sessionKey && last && settled.every(turn => turn !== undefined)) {
+      const replayNotes = collectHostNoteBodies(trailingToolResults.flatMap(result => result.notes ?? []))
+      await saveSettledToolReplay(sessionKey, last.conversationId, callOptions.abortSignal, () => {
+        const seen = new Set(undeliveredHostNotes(sessionKey).map(hostNoteHash))
+        for (const turn of new Set(settled)) {
+          for (const hash of turn.noteHashes) seen.add(hash)
+        }
+        const notes: string[] = []
+        for (const note of replayNotes) {
+          const hash = hostNoteHash(note)
+          last.noteHashes.add(hash)
+          if (seen.has(hash)) continue
+          seen.add(hash)
+          notes.push(note)
+        }
+        if (notes.length) {
+          appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
+        }
+        const recorded = recordSettledToolNotice(sessionKey, last.conversationId, last.notice)
+        if (recorded || notes.length) {
+          return { hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)) }
+        }
+        return undefined
+      })
+      trace("continuation: host repeated settled tool results — ending without opening a Run")
+      return { stream: finishedHostStepStream(last.notice) }
+    }
+  }
   // A restarted process cannot resume a CreatePlan interaction from its old
   // checkpoint: it predates persistence/review and could request the write again.
   const mayStartPlanTurn = !isCompactionCall(callOptions, opencodeSessionKey(callOptions))
     && computeAllowTools(extractTools(callOptions).length, callOptions.toolChoice)
   if (!session && interruptedPlanContinuation(prompt, opencodeSessionKey(callOptions), mayStartPlanTurn)) {
-    return { stream: answeredSteerStream(PLAN_INTERRUPTED_NOTICE) }
+    return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
   }
   // A call that must open a Run gets its credential before it changes any
   // session state (plan mode, finishing the prior held Run), so a login that
@@ -1819,7 +1853,7 @@ async function doStreamImpl(
     // Delivery itself may have lost the held Run. Do not rebase that failed
     // plan continuation onto a checkpoint from before the host mutation.
     if (interruptedPlanContinuation(prompt, sessionKey, mayStartPlanTurn)) {
-      return { stream: answeredSteerStream(PLAN_INTERRUPTED_NOTICE) }
+      return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
     }
     if (!session && trailingToolResults.length > 0) {
       // True continuation (prompt ends with tool results) but the held-open Run
@@ -2521,6 +2555,25 @@ onCopyStateReplaced((sessionKey) => {
   toolCatalogBySession.delete(sessionKey)
   mirroredTodosBySession.delete(sessionKey)
 })
+
+async function saveSettledToolReplay(
+  sessionKey: string, conversationId: string, signal: AbortSignal | undefined,
+  applyReplay: Parameters<typeof persistSettledToolReplay>[3],
+): Promise<void> {
+  const cacheDir = opencodeGlobalCacheDir()
+  for (let attempt = 0; attempt < 3; attempt++) {
+    signal?.throwIfAborted()
+    if (attempt > 0) await restoreSessionState(sessionKey, cacheDir)
+    const handled = await persistSettledToolReplay(cacheDir, sessionKey, conversationId, applyReplay).catch(error => {
+      // The write lane invalidates the stale disk snapshot on failure.
+      // The notes and notice remain on this copy for the next turn.
+      trace(`conversation persistence: settled tool replay save failed sessionKey=${sessionKey}: ${String(error)}`)
+      return true
+    })
+    if (handled) return
+  }
+  throw new CursorTransportError("Cursor session is still updating the tool continuation")
+}
 
 /** Restore receipts before matching a promoted copy, which may need no Run at all. */
 async function restoreSessionState(sessionKey: string | undefined, cacheDir: string): Promise<void> {
@@ -4772,6 +4825,10 @@ async function deliverContinuationResultsNow(
       return undefined
     }
     deliveredResults++
+    const planWrite = pending.resultField === CREATE_PLAN_RESULT_FIELD && pending.resultMetadata?.createPlanPhase === "write"
+    if (planWrite && reviewResult.error === undefined && !reviewResult.interrupted && !reviewResult.refusal) {
+      session.planSaved = true
+    }
     if (noteExecResult(session.stepOrder, r.execId, r.refusal || r.interrupted ? "refused" : "done")) {
       trace(`step-order: result execId=${r.execId} refused=${!!(r.refusal || r.interrupted)} held=${session.stepOrder?.held.length ?? 0}`)
     }
@@ -4812,7 +4869,7 @@ async function deliverContinuationResultsNow(
     if (deliveredCreatePlan && !deliveredCreatePlan.approved && deliveredCreatePlan.endTurn) {
       session.planReviewDeclined = true
       trace("create_plan: execution not approved; ending the owning turn")
-    } else if (deliveredCreatePlan && !deliveredCreatePlan.approved) {
+    } else if (deliveredCreatePlan && !deliveredCreatePlan.approved && !planWrite) {
       trace("create_plan: freeform refine; continuing the owning turn in plan mode")
     }
     if (deliveredCreatePlan?.approved) {
@@ -4862,6 +4919,10 @@ async function deliverContinuationResultsNow(
       `continuation: wrote ${resultKind} execId=${r.execId} field=${pending.resultField} ` +
         `frames=${outcome.framesWritten} outLen=${r.output.length}`,
     )
+  }
+  if (deliveredResults > 0 && stepNotes.length > 0) {
+    const noteHashes = session.continuationNoteHashes ??= new Set()
+    for (const note of stepNotes) noteHashes.add(hostNoteHash(note))
   }
   // A declined review ends this turn. Do not inject another instruction that
   // could cause Cursor to start a subsequent step before its cancellation;
@@ -5186,6 +5247,10 @@ function collectHostNoteBodies(notes: ReadonlyArray<string | undefined>): string
   return notes.filter((note): note is string => typeof note === "string" && note.length > 0)
 }
 
+function hostNoteHash(note: string): string {
+  return createHash("sha256").update(note).digest("hex")
+}
+
 /** At turn_ended, keep this Run's unacknowledged host notes for the next user turn. */
 function keepUndeliveredHostNotes(session: CursorSession): void {
   if (session.openCodeSessionId) releaseHostNoteInjections(session.openCodeSessionId, "turn-ended", session)
@@ -5369,14 +5434,14 @@ function interruptedPlanContinuation(prompt: LanguageModelV3CallOptions["prompt"
   return priorCall >= 0 || extractToolResults(prompt).some(result => calls.has(result.toolCallId))
 }
 
-function answeredSteerStream(notice?: string): ReadableStream<V3Part> {
+function finishedHostStepStream(notice?: string): ReadableStream<V3Part> {
   return new ReadableStream<V3Part>({
     start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] } as V3Part)
       if (notice) {
-        controller.enqueue({ type: "text-start", id: "plan-interrupted" })
-        controller.enqueue({ type: "text-delta", id: "plan-interrupted", delta: notice })
-        controller.enqueue({ type: "text-end", id: "plan-interrupted" })
+        controller.enqueue({ type: "text-start", id: "finished-host-step" })
+        controller.enqueue({ type: "text-delta", id: "finished-host-step", delta: notice })
+        controller.enqueue({ type: "text-end", id: "finished-host-step" })
       }
       controller.enqueue({
         type: "finish",
@@ -5743,12 +5808,14 @@ export async function pump(
   /** Model output this step streamed to the host: its output estimate until `TurnEnded`. */
   let stepOutputChars = 0
   let stepReasoningChars = 0
-  const safeEnqueue = (part: V3Part): boolean => {
+  const safeEnqueue = (part: V3Part, modelOutput = true): boolean => {
     if (streamClosed) return false
     try {
       controller.enqueue(part)
-      stepOutputChars += streamedOutputChars(part)
-      if (part.type === "reasoning-delta") stepReasoningChars += part.delta.length
+      if (modelOutput) {
+        stepOutputChars += streamedOutputChars(part)
+        if (part.type === "reasoning-delta") stepReasoningChars += part.delta.length
+      }
       if (session.openCodeSessionId) {
         recordEmittedPart(
           session.openCodeSessionId,
@@ -6111,7 +6178,7 @@ export async function pump(
     }
     emitVisibleText(text)
   }
-  const emitVisibleText = (input: string) => {
+  const emitVisibleText = (input: string, modelOutput = true) => {
     const text = withParagraphBreak(assistantText, input)
     assistantText += text
     replaySafety.markBarrier("visible-text")
@@ -6124,8 +6191,8 @@ export async function pump(
       safeEnqueue({ type: "text-start", id: textId } as V3Part)
       textStarted = true
     }
-    session.usageEstimate.outputTokens += estimateTokens(text.length)
-    safeEnqueue({ type: "text-delta", id: textId, delta: text } as V3Part)
+    if (modelOutput) session.usageEstimate.outputTokens += estimateTokens(text.length)
+    safeEnqueue({ type: "text-delta", id: textId, delta: text } as V3Part, modelOutput)
   }
   /**
    * The plan body arrives on the interaction query, after the model may already
@@ -6200,6 +6267,17 @@ export async function pump(
     safeEnqueue({ type: "tool-input-start", id: row.toolCallId, toolName } as V3Part)
     closeEarlyRow(row, { kind: "outcome", text, isError: true })
   }
+  const planOutcomeNotice = () => session.planReviewDeclined ? "Plan execution was not approved."
+    : session.planSaved ? "Plan saved." : undefined
+
+  const reportQuietPlanOutcome = (): boolean => {
+    const notice = planOutcomeNotice()
+    if (!notice || assistantText.trim()) return false
+    // This is the host-visible final step. Record it before saving provenance,
+    // or a resumed process will mistake the notice for a different provider.
+    emitVisibleText(notice, false)
+    return true
+  }
   const emitFinish = (
     te: Record<string, unknown> | undefined,
     reason: LanguageModelV3FinishReason,
@@ -6209,6 +6287,9 @@ export async function pump(
   ) => {
     settleOpenEarlyRows(reason.unified === "tool-calls" && emittedHostTools > 0)
     flushToollessText()
+    if (reason.unified === "stop") {
+      sessionManager.settleTurn(session, planOutcomeNotice() ?? "The previous tool step is already complete.")
+    }
     closeOpenSpans()
     if (options?.unbilled && !te) {
       // Calls released from a hold belong to a Cursor step already booked with
@@ -6643,6 +6724,8 @@ export async function pump(
           || (session.pending.size === 0 && isHostAgentHandoffPending(session.openCodeSessionId, session.sessionId)))) {
         // Cancellation is an explicit terminal acknowledgment, not TurnEnded.
         // Preserve its final checkpoint without inventing aggregate billing.
+        reportQuietPlanOutcome()
+        if (session.openCodeSessionId) finishEmittedStep(session.openCodeSessionId, session.conversationId)
         await persistTerminalCheckpoint(session)
         trace(session.planReviewDeclined
           ? "create_plan: Run cancellation acknowledged after execution was declined"
@@ -6852,6 +6935,7 @@ export async function pump(
       // TurnEnded counts what this Run streamed; a reopened Run estimates only its own output.
       stepOutputChars = 0
       stepReasoningChars = 0
+      const reportedPlanOutcome = reportQuietPlanOutcome()
       if (session.openCodeSessionId) finishEmittedStep(session.openCodeSessionId, session.conversationId)
       confirmRunImagesAtTurnEnd(session)
       await persistTerminalCheckpoint(session)
@@ -6879,6 +6963,7 @@ export async function pump(
       if (
         typeof session.reopenWithUserMessage === "function"
         && !session.planReviewDeclined
+        && !reportedPlanOutcome
         && !isHostAgentHandoffPending(session.openCodeSessionId, session.sessionId)
         // A steer Cursor did not take runs as OpenCode's next step; a nudge would delay it.
         && steers.leftToHost === 0

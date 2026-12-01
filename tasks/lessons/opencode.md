@@ -615,6 +615,11 @@ These are failure lessons shared by both hosts, not a replacement for
   do not reinject results already delivered or notes already in seeded history.
   Reserve hook context for notices about one result
   (`test/host-notes-run.test.ts`, `test/host-notes.test.ts`).
+- **Do not rebase an acknowledged terminal tool result.** A host can retry an
+  empty assistant step with the same tool result after Cursor accepted it and
+  ended the Run. Give quiet plan completions their terminal outcome, and
+  distinguish a settled result from a transport write that never reached
+  terminal completion (`SessionManager.settleTurn`, `test/create-plan.test.ts`).
 - **Empty tools are not compaction evidence.** Waiting for a sibling catalog
   stalled standalone titles. Tool-less Runs advertise empty tools; explicit
   compaction metadata controls reset (`resolveTurnToolState`).
@@ -697,6 +702,15 @@ These are failure lessons shared by both hosts, not a replacement for
 - **A restart snapshot is more than a checkpoint.** Bindings, reachable blobs,
   context, provenance, deferred notes and steer receipts must agree. Preserve
   all blobs if reachability is uncertain (`test/conversation-persistence.test.ts`).
+  A local acknowledgment of settled tool results can become the latest
+  assistant message. Keep it as provenance alongside the last real step and
+  save any new host notes from the replay with the existing checkpoint.
+  Keep the acknowledgment in the prior step's provenance until the following
+  step finishes. The host can stop that step before reading any of its output
+  (`test/turn-provenance.test.ts`).
+  If another package copy advanced the snapshot, restore it before merging
+  the replay so the acknowledgment cannot leave the new note behind
+  (`test/host-notes-run.test.ts`).
 - **Atomic replacement does not prevent lost writers.** Partition by host
   session; gzip protobuf bytes rather than base64 JSON. Revalidate cleanup
   candidates, expire loaded sessions too, and avoid decoded snapshot duplicates

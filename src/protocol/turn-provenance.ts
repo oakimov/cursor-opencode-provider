@@ -29,6 +29,8 @@ type EmittedStep = {
    * OpenCode 2 does the same for an assistant message that ended in error.
    */
   textWithReasoning: string
+  /** Exact text of a local tool acknowledgment the host may keep or drop. */
+  settledToolNotice?: string
 }
 
 /** The latest non-empty step, as fields of the record itself. */
@@ -78,11 +80,16 @@ function appendCapped(value: string, delta: string): string {
 }
 
 function hasContent(step: EmittedStep): boolean {
-  return step.toolCallIds.length > 0 || !!step.text || !!step.textWithReasoning
+  return step.toolCallIds.length > 0 || !!step.text || !!step.textWithReasoning || !!step.settledToolNotice
 }
 
 function copyStep(step: EmittedStep): EmittedStep {
-  return { toolCallIds: [...step.toolCallIds], text: step.text, textWithReasoning: step.textWithReasoning }
+  return {
+    toolCallIds: [...step.toolCallIds],
+    text: step.text,
+    textWithReasoning: step.textWithReasoning,
+    ...(step.settledToolNotice ? { settledToolNotice: step.settledToolNotice } : {}),
+  }
 }
 
 function contentEntry(sessionKey: string, conversationId: string): Entry {
@@ -94,6 +101,7 @@ function contentEntry(sessionKey: string, conversationId: string): Entry {
     entry.toolCallIds = []
     entry.text = ""
     entry.textWithReasoning = ""
+    delete entry.settledToolNotice
   }
   return entry
 }
@@ -151,6 +159,14 @@ export function trackTurnProvenance(sessionKey: string, conversationId: string):
   entryFor(sessionKey, conversationId)
 }
 
+export function recordSettledToolNotice(sessionKey: string, conversationId: string, notice: string): boolean {
+  const entry = entryFor(sessionKey, conversationId)
+  const text = normalizeText(notice)
+  if (entry.settledToolNotice === text) return false
+  entry.settledToolNotice = text
+  return true
+}
+
 export function getTurnProvenance(sessionKey: string): TurnProvenance | undefined {
   const entry = provenanceBySession.get(sessionKey)
   if (!entry) return undefined
@@ -193,6 +209,9 @@ function parseStep(value: Partial<EmittedStep>): EmittedStep {
     textWithReasoning: typeof value.textWithReasoning === "string"
       ? value.textWithReasoning.slice(0, MAX_TEXT_CHARS)
       : "",
+    ...(typeof value.settledToolNotice === "string"
+      ? { settledToolNotice: value.settledToolNotice.slice(0, MAX_TEXT_CHARS) }
+      : {}),
   }
 }
 
@@ -253,14 +272,16 @@ export function detectForeignHistory(input: {
   // A turn carrying only typed reasoning gives no evidence either way.
   if (toolCallIds.length === 0 && !text) return undefined
   const host = { toolCallIds, text: text.slice(0, MAX_TEXT_CHARS), textWithReasoning: textWithReasoning.slice(0, MAX_TEXT_CHARS) }
+  const matchesStep = (step: EmittedStep) =>
+    (toolCallIds.length === 0 && step.settledToolNotice === textWithReasoning) || sameStep(step, host)
   // Compare against the latest step only: a foreign "Done." must not match an
   // older Cursor turn that happened to contain the same words.
-  if (sameStep(entry, host)) return undefined
+  if (matchesStep(entry)) return undefined
   if (entry.unfinished) {
     // A stopped step: the host drops it when it holds nothing, so its history
     // still ends on the step before. Otherwise it keeps what it had read,
     // which can miss the last parts this provider emitted.
-    if (entry.previous && sameStep(entry.previous, host)) return undefined
+    if (entry.previous && matchesStep(entry.previous)) return undefined
     // A tool call this provider did not emit makes the turn someone else's.
     if (host.toolCallIds.length === 0) {
       if (host.text && entry.text.startsWith(host.text)) return undefined
