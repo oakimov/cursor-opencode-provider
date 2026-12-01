@@ -24,6 +24,7 @@ import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { resetTurnStateForTests, restorePersistedHostNotes, settleRunSavesForTests } from "../src/language-model.js"
 import { decodePersistedHostNotes, encodePersistedHostNotes } from "../src/protocol/host-notes.js"
 import { seedText } from "./seed-text.js"
+import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { getActiveCursorMode, resetActiveCursorModesForTests, setActiveCursorMode, takeActiveCursorModeReminder } from "../src/protocol/switch-mode.js"
 import { peekConversationId, resetConversationBindingsForTests, sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { getCheckpoint, resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
@@ -59,6 +60,8 @@ function frame(payload: Uint8Array, flags = 0): Buffer {
 }
 
 beforeAll(async () => {
+  // Compaction fixtures use short placeholder summaries.
+  setMinSummaryCharsForTests(1)
   for (const key of PROXY_KEYS) {
     savedProxy[key] = process.env[key]
     delete process.env[key]
@@ -104,6 +107,7 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
+  setMinSummaryCharsForTests()
   closeCachedHttp2SessionsForTests()
   client?.destroy()
   await new Promise<void>((resolve) => server.close(() => resolve()))

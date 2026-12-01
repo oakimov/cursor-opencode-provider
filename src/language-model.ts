@@ -264,7 +264,7 @@ import {
   inspectConversationBlobGraph,
   type ConversationBlobGraphStats,
 } from "./protocol/blob-store.js"
-import { CursorSummarizeError, pumpSummarizeRun } from "./compaction-run.js"
+import { CursorSummarizeError, CursorUnusableSummaryError, pumpSummarizeRun } from "./compaction-run.js"
 import { CURSOR_EFFECTIVE_CONTEXT, MEASURED_CONTEXT_SHARE } from "./effective-context-data.js"
 import {
   bindConversationId,
@@ -1300,6 +1300,9 @@ async function resolveCompactionTarget(
  */
 let summarizeReadIdleMsForTests: number | undefined
 
+/** Summarize Runs per compaction: the first, and one more after an unusable summary. */
+const MAX_SUMMARY_ATTEMPTS = 2
+
 export function setSummarizeReadIdleMsForTests(ms: number | undefined): void {
   summarizeReadIdleMsForTests = ms
 }
@@ -1325,7 +1328,8 @@ async function runSummarizeAction(input: {
 }): Promise<string> {
   const { target, sessionKey, conversationId } = input
   const requestContext = getLatestRequestContext(conversationId) ?? {}
-  const request = buildRunRequest({
+  // Each attempt is a new Run with its own run id, on the same checkpoint.
+  const request = () => buildRunRequest({
     text: "",
     modelId: target.cursorModelId,
     conversationId,
@@ -1352,28 +1356,38 @@ async function runSummarizeAction(input: {
     if (reason !== "shutdown" && stoppedSessionId && stoppedSessionId === sessionKey && input.requestedAt < at) stopNow()
   })
   let latestCheckpoint: Uint8Array | undefined
-  let result: Awaited<ReturnType<typeof pumpSummarizeRun>>
+  let result: Awaited<ReturnType<typeof pumpSummarizeRun>> | undefined
   try {
-    if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
-    const stream = await openRunWithRequest(target.token, {
-      baseURL: target.agentBaseUrl,
-      headers: input.options.headers,
-    }, request, "summarize", {
-      signal: stop.signal,
-      stoppedWithSessionId: sessionKey,
-      requestedAt: input.requestedAt,
-      ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
-    })
-    result = await pumpSummarizeRun(stream, {
-      conversationId,
-      blobs: { conversationId },
-      requestContext,
-      heartbeatMs: resolveContinuationPolicy(input.options.continuation).heartbeatMs,
-      signal: stop.signal,
-      cancelGraceMs: HOST_INTERRUPT_GRACE_MS,
-      onCheckpoint: (bytes) => { latestCheckpoint = bytes },
-    }, { endStreamError: connectFrameError })
-    if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+    // An unusable summary (issue #208: `[toxicity=0]<bos>`) is asked for once
+    // more; a second one fails the compaction and the checkpoint stays.
+    for (let attempt = 1; !result; attempt++) {
+      if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+      latestCheckpoint = undefined
+      const stream = await openRunWithRequest(target.token, {
+        baseURL: target.agentBaseUrl,
+        headers: input.options.headers,
+      }, request(), "summarize", {
+        signal: stop.signal,
+        stoppedWithSessionId: sessionKey,
+        requestedAt: input.requestedAt,
+        ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
+      })
+      try {
+        result = await pumpSummarizeRun(stream, {
+          conversationId,
+          blobs: { conversationId },
+          requestContext,
+          heartbeatMs: resolveContinuationPolicy(input.options.continuation).heartbeatMs,
+          signal: stop.signal,
+          cancelGraceMs: HOST_INTERRUPT_GRACE_MS,
+          onCheckpoint: (bytes) => { latestCheckpoint = bytes },
+        }, { endStreamError: connectFrameError })
+      } catch (error) {
+        if (!(error instanceof CursorUnusableSummaryError) || attempt >= MAX_SUMMARY_ATTEMPTS || stop.signal.aborted) throw error
+        trace(`summarize: unusable summary conversationId=${conversationId} attempt=${attempt}: ${error.message}; asking again`)
+      }
+      if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+    }
   } catch (error) {
     // A failed summary ends the compaction. Replay-safe offline failures still
     // wait in doStream; every other failure, including a Connect end-stream and

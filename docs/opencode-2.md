@@ -71,8 +71,11 @@ same and the next turn continues on the summarized checkpoint.
   declined without a Run: Cursor summarizes in the background itself. OpenCode
   stops asking after two declines until the next compaction; set
   `compaction.background: false` to skip them.
+- A summary Cursor reports as failed, or that is empty, model marker tokens
+  or under 100 characters, is asked for once more.
 - A failed summary fails the compaction (`compaction.failed`) without a 413 or
-  an overflow message, so OpenCode neither shrinks nor retries it.
+  an overflow message, so OpenCode neither shrinks nor retries it. The
+  conversation keeps its checkpoint.
 - A Stop cancels a summary in progress; the conversation keeps its checkpoint.
 
 ## Compaction with another provider

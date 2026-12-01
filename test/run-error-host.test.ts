@@ -23,6 +23,7 @@ import { resetConversationPersistenceForTests } from "../src/protocol/conversati
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { CURSOR_COMPACTION_OPTION } from "../src/shared.js"
 import { seedText } from "./seed-text.js"
+import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 
 const ORIGIN = "https://agentn.run-error-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -46,6 +47,8 @@ function frame(payload: Uint8Array, flags = 0): Buffer {
 }
 
 beforeAll(async () => {
+  // Compaction fixtures use short placeholder summaries.
+  setMinSummaryCharsForTests(1)
   for (const key of PROXY_KEYS) {
     savedProxy[key] = process.env[key]
     delete process.env[key]
@@ -88,6 +91,7 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
+  setMinSummaryCharsForTests()
   closeCachedHttp2SessionsForTests()
   client?.destroy()
   await new Promise<void>((resolve) => server.close(() => resolve()))
