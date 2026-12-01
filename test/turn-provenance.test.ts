@@ -11,6 +11,7 @@ import {
   MAX_PROVENANCE_SESSIONS,
   parseTurnProvenance,
   recordEmittedPart,
+  recordSettledToolNotice,
   resetTurnProvenanceForTests,
   restoreTurnProvenance,
   resumeEmittedStep,
@@ -292,6 +293,37 @@ describe("detectForeignHistory", () => {
     expect(detect(promptEndingWith(assistantToolCall("call_ours")))).toBeUndefined()
     expect(detect(promptEndingWith(assistantText("Part")))).toBeUndefined()
   })
+
+  it.each(["with an earlier answer", "with only the notice"])(
+    "keeps a settled tool notice when the next step stops before the host reads it (%s)",
+    previous => {
+      const notice = "The previous tool step is already complete."
+      const earlierAnswer = "Read complete."
+      if (previous === "with an earlier answer") {
+        beginEmittedStep(SESSION, CONVERSATION)
+        recordEmittedPart(SESSION, CONVERSATION, { type: "text-delta", delta: earlierAnswer })
+        finishEmittedStep(SESSION, CONVERSATION)
+      }
+      recordSettledToolNotice(SESSION, CONVERSATION, notice)
+      const prompt = promptEndingWith(assistantText(notice))
+      expect(detect(prompt)).toBeUndefined()
+
+      beginEmittedStep(SESSION, CONVERSATION)
+      recordEmittedPart(SESSION, CONVERSATION, { type: "text-delta", delta: "Unread next answer." })
+      expect(detect(prompt)).toBeUndefined()
+
+      const saved = serializeTurnProvenance(getTurnProvenance(SESSION)!)
+      resetTurnProvenanceForTests()
+      restoreTurnProvenance(SESSION, parseTurnProvenance(saved)!)
+      expect(detect(prompt)).toBeUndefined()
+      if (previous === "with an earlier answer") {
+        expect(detect(promptEndingWith(assistantText(earlierAnswer)))).toBeUndefined()
+      }
+      expect(detect(promptEndingWith(assistantToolCall("call_theirs", notice)))).toBe("foreign-assistant")
+      finishEmittedStep(SESSION, CONVERSATION)
+      expect(detect(prompt)).toBe("foreign-assistant")
+    },
+  )
 })
 
 describe("foreign-history rebase", () => {

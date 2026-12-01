@@ -1757,13 +1757,14 @@ async function doStreamImpl(
     const settled = trailingToolResults.map(result => sessionManager.settledResult(sessionKey, result))
     const last = settled.at(-1)
     if (sessionKey && last && settled.every(turn => turn !== undefined)) {
-      if (isActiveConversationBinding(sessionKey, last.conversationId)) {
+      const replayNotes = collectHostNoteBodies(trailingToolResults.flatMap(result => result.notes ?? []))
+      await saveSettledToolReplay(sessionKey, last.conversationId, callOptions.abortSignal, () => {
         const seen = new Set(undeliveredHostNotes(sessionKey).map(hostNoteHash))
         for (const turn of new Set(settled)) {
           for (const hash of turn.noteHashes) seen.add(hash)
         }
         const notes: string[] = []
-        for (const note of collectHostNoteBodies(trailingToolResults.flatMap(result => result.notes ?? []))) {
+        for (const note of replayNotes) {
           const hash = hostNoteHash(note)
           last.noteHashes.add(hash)
           if (seen.has(hash)) continue
@@ -1775,13 +1776,10 @@ async function doStreamImpl(
         }
         const recorded = recordSettledToolNotice(sessionKey, last.conversationId, last.notice)
         if (recorded || notes.length) {
-          await persistSettledToolReplay(opencodeGlobalCacheDir(), sessionKey, last.conversationId,
-            encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
-          ).catch(error => {
-            trace(`conversation persistence: settled tool replay save failed sessionKey=${sessionKey}: ${String(error)}`)
-          })
+          return { hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)) }
         }
-      }
+        return undefined
+      })
       trace("continuation: host repeated settled tool results — ending without opening a Run")
       return { stream: finishedHostStepStream(last.notice) }
     }
@@ -2557,6 +2555,25 @@ onCopyStateReplaced((sessionKey) => {
   toolCatalogBySession.delete(sessionKey)
   mirroredTodosBySession.delete(sessionKey)
 })
+
+async function saveSettledToolReplay(
+  sessionKey: string, conversationId: string, signal: AbortSignal | undefined,
+  applyReplay: Parameters<typeof persistSettledToolReplay>[3],
+): Promise<void> {
+  const cacheDir = opencodeGlobalCacheDir()
+  for (let attempt = 0; attempt < 3; attempt++) {
+    signal?.throwIfAborted()
+    if (attempt > 0) await restoreSessionState(sessionKey, cacheDir)
+    const handled = await persistSettledToolReplay(cacheDir, sessionKey, conversationId, applyReplay).catch(error => {
+      // The write lane invalidates the stale disk snapshot on failure.
+      // The notes and notice remain on this copy for the next turn.
+      trace(`conversation persistence: settled tool replay save failed sessionKey=${sessionKey}: ${String(error)}`)
+      return true
+    })
+    if (handled) return
+  }
+  throw new CursorTransportError("Cursor session is still updating the tool continuation")
+}
 
 /** Restore receipts before matching a promoted copy, which may need no Run at all. */
 async function restoreSessionState(sessionKey: string | undefined, cacheDir: string): Promise<void> {

@@ -704,7 +704,12 @@ These are failure lessons shared by both hosts, not a replacement for
   all blobs if reachability is uncertain (`test/conversation-persistence.test.ts`).
   A local acknowledgment of settled tool results can become the latest
   assistant message. Keep it as provenance alongside the last real step and
-  save any new host notes from the replay with the existing checkpoint
+  save any new host notes from the replay with the existing checkpoint.
+  Keep the acknowledgment in the prior step's provenance until the following
+  step finishes. The host can stop that step before reading any of its output
+  (`test/turn-provenance.test.ts`).
+  If another package copy advanced the snapshot, restore it before merging
+  the replay so the acknowledgment cannot leave the new note behind
   (`test/host-notes-run.test.ts`).
 - **Atomic replacement does not prevent lost writers.** Partition by host
   session; gzip protobuf bytes rather than base64 JSON. Revalidate cleanup

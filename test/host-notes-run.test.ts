@@ -9,6 +9,7 @@ import http2 from "node:http2"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { createCursor } from "../src/index.js"
 import { CURSOR_COMPACTION_OPTION, CURSOR_HOST_AGENT_OPTION, CURSOR_SESSION_EDITS_DENIED_OPTION, MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
@@ -28,7 +29,11 @@ import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { getActiveCursorMode, resetActiveCursorModesForTests, setActiveCursorMode, takeActiveCursorModeReminder } from "../src/protocol/switch-mode.js"
 import { peekConversationId, resetConversationBindingsForTests, sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { getCheckpoint, resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
-import { getPersistedConversation, resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
+import {
+  getPersistedConversation,
+  resetConversationPersistenceForTests,
+  setConversationPersistenceHookForTests,
+} from "../src/protocol/conversation-persistence.js"
 import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
@@ -1014,8 +1019,15 @@ describe("host notes through a full provider Run", () => {
     } finally { fs.rmSync(root, { recursive: true, force: true }) }
   }, 30_000)
 
-  it.each([true, false])("preserves the checkpoint and late notes on settled tool replay (keeps notice=%s)", async keepsNotice => {
+  it.each([
+    { scenario: "the host keeps the notice", keepsNotice: true, failsSave: false, anotherCopy: false },
+    { scenario: "the host drops the notice", keepsNotice: false, failsSave: false, anotherCopy: false },
+    { scenario: "the snapshot write fails", keepsNotice: true, failsSave: true, anotherCopy: false },
+    { scenario: "another copy saves first", keepsNotice: true, failsSave: false, anotherCopy: true },
+  ])("preserves the checkpoint and late notes on settled tool replay when $scenario", async ({ keepsNotice, failsSave, anotherCopy }) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-settled-tool-replay-"))
+    let otherPersistence: typeof import("../src/protocol/conversation-persistence.js") | undefined
+    let competingWrite: Promise<void> | undefined
     cacheHttp2SessionForTests(ORIGIN, client)
     try {
       const file = path.join(root, "probe.txt")
@@ -1050,18 +1062,65 @@ describe("host notes through a full provider Run", () => {
         user(instructions),
       ]
       expect(textOf(await collect(model, step, sessionKey))).toBe("Read complete.")
+      const original = runs[0]!.received
+      const conversationId = original[0]!.run_request.conversation_id as string
       const replay = [...step, user(delayed)]
       const notice = "The previous tool step is already complete."
       expect(textOf(await collect(model, step, sessionKey))).toBe(notice)
-      expect(textOf(await collect(model, replay, sessionKey))).toBe(notice)
+      const competingNote = "An independent host note from the newer checkpoint."
+      const newerCheckpoint = Uint8Array.from([0x98, 0x06, 0x03])
+      let replayOptions: LanguageModelV3CallOptions["providerOptions"]
+      if (anotherCopy) {
+        const graph = path.join(root, "copy")
+        fs.cpSync(path.resolve(import.meta.dir, "../src"), path.join(graph, "src"), { recursive: true })
+        fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), "dir")
+        const load = (file: string) => import(pathToFileURL(path.join(graph, "src/protocol", file)).href)
+        const otherState: typeof import("../src/protocol/conversation-state.js") = await load("conversation-state.ts")
+        const otherCheckpoint: typeof import("../src/protocol/checkpoint.js") = await load("checkpoint.ts")
+        const otherProvenance: typeof import("../src/protocol/turn-provenance.js") = await load("turn-provenance.ts")
+        otherPersistence = await load("conversation-persistence.ts")
+        expect(otherCheckpoint.getCheckpoint).not.toBe(getCheckpoint)
+        expect(await otherState.hydrateConversationState(root, sessionKey)).toBeDefined()
+        otherCheckpoint.setCheckpoint(conversationId, newerCheckpoint)
+        otherProvenance.restoreTurnProvenance(sessionKey, {
+          conversationId, toolCallIds: [], text: "Neweranswer.", textWithReasoning: "Neweranswer.",
+        })
+        replayOptions = {
+          // The model reads its compaction option after restoring this copy
+          // and before the settled result queues its own snapshot write.
+          get cursor() {
+            competingWrite ??= otherState.persistConversationState(root, {
+              sessionKey, conversationId, requestContext: {}, hostNote: encodePersistedHostNotes([competingNote]),
+            })
+            return {}
+          },
+        }
+      }
+      if (failsSave) {
+        expect(await getPersistedConversation(root, sessionKey)).toBeDefined()
+        setConversationPersistenceHookForTests(stage => {
+          if (stage === "before-write") throw new Error("Replay snapshot write failed")
+        })
+      }
+      expect(textOf(await collect(model, replay, sessionKey, undefined, replayOptions))).toBe(notice)
+      if (anotherCopy) {
+        expect(competingWrite).toBeDefined()
+        await competingWrite
+        const snapshot = await getPersistedConversation(root, sessionKey)
+        expect(decodePersistedHostNotes(snapshot?.hostNote)).toEqual([competingNote, delayed])
+        expect(snapshot?.turnProvenance).toContain("Neweranswer.")
+      }
+      if (failsSave) {
+        setConversationPersistenceHookForTests()
+        expect(await getPersistedConversation(root, sessionKey)).toBeUndefined()
+      }
       expect(textOf(await collect(model, replay, sessionKey))).toBe(notice)
       expect(runs).toHaveLength(1)
-      const original = runs[0]!.received
       expect(original.filter(message => message.exec_client_message?.read_result)).toHaveLength(1)
       expect(original.filter(message => message.conversation_action?.inject_context_action)
         .map(message => message.conversation_action.inject_context_action.user_context.user_message.text)).toEqual([instructions])
       await settleRunSavesForTests()
-      restartProcess()
+      if (!failsSave) restartProcess()
 
       const followup: Prompt = [
         ...replay, assistant(keepsNotice ? notice : "Read complete."), user("What happened?"),
@@ -1069,16 +1128,20 @@ describe("host notes through a full provider Run", () => {
       expect(textOf(await collect(model, followup, sessionKey))).toBe("Ready.")
       expect(runs).toHaveLength(2)
       const request = runs[1]!.received[0]!.run_request
-      expect(request.conversation_id).toBe(original[0]!.run_request.conversation_id)
-      expect(Array.from(request.conversation_state ?? [])).toEqual([0x0a, 0x00])
+      expect(request.conversation_id).toBe(conversationId)
+      expect(Array.from(request.conversation_state ?? [])).toEqual(anotherCopy ? [...newerCheckpoint] : [0x0a, 0x00])
       const text = request.action.user_message_action.user_message.text as string
       expect(text.split(delayed)).toHaveLength(2)
+      if (anotherCopy) expect(text.split(competingNote)).toHaveLength(2)
       expect(text).not.toContain(instructions)
       await collect(model, [...followup, assistant("Ready."), user("Thanks.")], sessionKey)
       const nextRequest = runs[2]!.received[0]!.run_request
       expect(nextRequest.conversation_id).toBe(request.conversation_id)
       expect(nextRequest.action.user_message_action.user_message.text).not.toContain(delayed)
     } finally {
+      await competingWrite?.catch(() => {})
+      otherPersistence?.resetConversationPersistenceForTests()
+      setConversationPersistenceHookForTests()
       sessionManager.dispose()
       await settleRunSavesForTests()
       fs.rmSync(root, { recursive: true, force: true })

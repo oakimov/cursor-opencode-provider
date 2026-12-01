@@ -350,14 +350,21 @@ export async function persistConversationState(cacheDir: string, input: Conversa
   })
 }
 
-/** Save host-only changes after Cursor has already finished the turn. */
+/** Apply host-only changes in the write lane. False asks the caller to restore and retry. */
 export async function persistSettledToolReplay(
-  cacheDir: string, sessionKey: string, conversationId: string, hostNote: string | undefined,
-): Promise<void> {
+  cacheDir: string, sessionKey: string, conversationId: string,
+  applyReplay: () => { hostNote: string | undefined } | undefined,
+): Promise<boolean> {
+  let needsRestore = false
   await writeActiveConversationState(cacheDir, sessionKey, conversationId, async () => {
     // A different package copy may have finished a newer turn since the
-    // replay loaded this session. This copy cannot update that snapshot.
-    if (!holdsLatestSnapshot(snapshotKey(cacheDir, sessionKey))) return false
+    // replay loaded this session. Check before changing notes or provenance.
+    if (!holdsLatestSnapshot(snapshotKey(cacheDir, sessionKey))) {
+      needsRestore = true
+      return false
+    }
+    const update = applyReplay()
+    if (!update) return false
     // A replay may refer to an older tool step. Keep the current snapshot's
     // checkpoint, context and other fields instead of saving from that Run.
     const snapshot = await getPersistedConversation(cacheDir, sessionKey)
@@ -366,11 +373,12 @@ export async function persistSettledToolReplay(
       || !isActiveConversationBinding(sessionKey, conversationId)) return false
     await persistConversation(cacheDir, {
       ...snapshot,
-      hostNote,
+      hostNote: update.hostNote,
       turnProvenance: serializeTurnProvenance(provenance),
     })
     return true
   })
+  return !needsRestore
 }
 
 async function writeActiveConversationState(
