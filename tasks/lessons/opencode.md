@@ -363,7 +363,17 @@ These are failure lessons shared by both hosts, not a replacement for
   2's identical interruption note ten times. Deduplicating any carried part
   then swallowed a deliberate repeat (red, blue, red); only a repeat of the
   previous attempt's own text is a retry (`carryLostRequest`,
-  `test/lost-request-run.test.ts`).
+  `test/lost-request-run.test.ts`). A compaction that sees that same record
+  imports the host transcript, and appends the text when the transcript omitted
+  it at the end of the user history. An older quote cannot stand in for the
+  latest request. A Run can reach `turn_ended` on its starting checkpoint,
+  which still lacks the request. Adopt the imported conversation only when
+  its turn produces a checkpoint, so a failed import keeps the prior
+  checkpoint and recovery record. A pending, restored, or explicitly marked
+  history rewrite closes a Run still waiting on tools, then imports the
+  rewritten history. OpenCode 1.x counts completed summaries and skips earlier
+  tool results after a Cursor failure without tools (`summarizeForHostCompaction`,
+  `compactionFacts`, `test/native-compaction.test.ts`, `test/plugin.test.ts`).
 - **Predict the tool the remap will produce.** An announced edit on a new file
   becomes `write`; predicting `edit` showed a failed row beside every created
   file. An empty file has no text to replace, so it stays `write` too. A

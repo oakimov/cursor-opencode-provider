@@ -29,7 +29,12 @@ export function settleConversationStateWrites(cacheDir: string, sessionKey: stri
 }
 
 export function hasHostHistoryRewrite(cacheDir: string, sessionKey: string): boolean {
-  return state.rewrites.get(keyFor(cacheDir, sessionKey))?.pending === true
+  return pendingHostHistoryRewrite(cacheDir, sessionKey) !== undefined
+}
+
+export function pendingHostHistoryRewrite(cacheDir: string, sessionKey: string): string | undefined {
+  const rewrite = state.rewrites.get(keyFor(cacheDir, sessionKey))
+  return rewrite?.pending ? rewrite.eventID : undefined
 }
 
 function saveRewrite(cacheDir: string, sessionKey: string, rewrite: Rewrite): Promise<void> {

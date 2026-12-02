@@ -92,6 +92,10 @@ export function noteCheckpoint(sessionKey: string | undefined, bytes: Uint8Array
   if (checkpointKey(bytes) !== record.checkpointKey) map.delete(sessionKey)
 }
 
+export function peekLostRequest(sessionKey: string): Readonly<LostRequest> | undefined {
+  return records().get(sessionKey)
+}
+
 export function hasLostRequest(sessionKey: string | undefined): boolean {
   return !!sessionKey && records().has(sessionKey)
 }

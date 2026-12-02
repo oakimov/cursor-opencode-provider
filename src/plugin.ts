@@ -186,7 +186,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
   /**
    * What a compaction needs from the session (OpenCode 1.x `session.messages`):
    * which provider gave the latest real answer (assistant `providerID`,
-   * compaction summaries skipped; `unknown` when the messages cannot be read,
+   * only completed compaction summaries count; `unknown` when messages cannot be read,
    * so the provider imports the transcript rather than summarize a checkpoint
    * that may miss turns), and the tool results of the latest Cursor step, which
    * end the held turn before the summary. 1.19.6 `message-v2.ts` gives those to
@@ -205,12 +205,25 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
         : Array.isArray((response as { data?: unknown } | undefined)?.data) ? (response as { data: unknown[] }).data
           : undefined
       if (!list) return unknown
+      let sawCursor = false
       for (let index = list.length - 1; index >= 0; index--) {
         const entry = list[index] as { info?: Record<string, unknown>; parts?: unknown } | undefined
         const info = entry?.info
-        if (info?.role !== "assistant" || info.summary === true || info.mode === "compaction") continue
+        if (info?.role !== "assistant") continue
+        if (info.summary === true || info.mode === "compaction") {
+          // OpenCode creates the summary message before it calls this hook.
+          if (!info.finish || info.error) continue
+          return { latestAnswer: info.providerID === CURSOR_PROVIDER_ID ? "cursor" : "other", toolResults: [] }
+        }
         if (info.providerID !== CURSOR_PROVIDER_ID) return { latestAnswer: "other", toolResults: [] }
-        return { latestAnswer: "cursor", toolResults: stepToolResults(entry) }
+        const toolResults = stepToolResults(entry)
+        // A Cursor turn that failed without running tools may have left the checkpoint where it was.
+        // Its older step's results already reached Cursor; replaying them would invent a call.
+        if (info.error && toolResults.length === 0) {
+          sawCursor = true
+          continue
+        }
+        return { latestAnswer: "cursor", toolResults: sawCursor ? [] : toolResults }
       }
       return { latestAnswer: "cursor", toolResults: [] }
     } catch {

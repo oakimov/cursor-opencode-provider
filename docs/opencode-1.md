@@ -137,13 +137,15 @@ is summarized in place, once. OpenCode then continues with its synthetic
 conversation from the client, and OpenCode does not resume the waiting Run after
 a compaction. If Cursor does not end the turn cleanly, the transcript is
 imported instead. When Cursor does not hold the session's history (another
-model answered, no checkpoint, a restart with unanswered tool calls), the
-provider imports OpenCode's transcript as earlier turns first, without the
-template's instructions, then summarizes it. The next turn gives that
+model answered, no checkpoint, an uncheckpointed request, or a restart with
+unanswered tool calls), the provider imports OpenCode's transcript as earlier
+turns, then summarizes it. The next turn gives that
 conversation the session agent's system rule once, instead of resending the
 agent's prompt as a context update. The plugin reads the session's
 messages to see whether another model gave the latest answer; if it cannot
-read them, the provider imports too. A Stop cancels a summary in progress and
+read them, the provider imports too. Only completed compaction summaries count.
+A failed history import leaves the prior checkpoint eligible for a retry.
+A Stop cancels a summary in progress and
 the conversation keeps its checkpoint. A summary Cursor reports as failed, or
 that is empty, model marker tokens or under 100 characters, is asked for once
 more. A failed summary fails the compaction; nothing is reseeded.

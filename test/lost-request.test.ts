@@ -10,6 +10,8 @@ import {
   rememberLostRequest,
   resetLostRequestsForTests,
   restoreLostRequest,
+  serializeLostRequest,
+  peekLostRequest,
 } from "../src/lost-request.js"
 import {
   hydrateConversationState,
@@ -137,6 +139,22 @@ describe("lost requests", () => {
     // A new message equal to the last paragraph of a longer one is new too.
     expect(carry("Plan it.\n\nShip it.")).toBe("Use red\n\nUse blue\n\nUse red\n\nPlan it.\n\nShip it.")
     expect(carry("Ship it.")).toBe("Use red\n\nUse blue\n\nUse red\n\nPlan it.\n\nShip it.\n\nShip it.")
+  })
+
+  it("restores a request from a snapshot with the former settled marker", () => {
+    const checkpoint = Uint8Array.from([4])
+    remember("ses-settled", "conv", checkpoint, "finished")
+    const raw = JSON.stringify({ ...JSON.parse(serializeLostRequest("ses-settled")!), settled: true })
+    dropLostRequest("ses-settled")
+    restoreLostRequest("ses-settled", raw)
+    expect(peekLostRequest("ses-settled")?.text).toBe("finished")
+    expect(carryLostRequest({
+      sessionKey: "ses-settled",
+      conversationId: "conv",
+      checkpoint,
+      text: "next",
+      rebuildFromHistory: false,
+    })).toBe("finished\n\nnext")
   })
 
   it("keeps at most 1,024 sessions, dropping the least recently written", () => {
