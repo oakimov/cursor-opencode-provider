@@ -1419,6 +1419,653 @@
     ]
   },
   {
+    "id": "gpt-5-mini",
+    "displayName": "GPT-5 Mini",
+    "supportsThinking": true,
+    "supportsAgent": true,
+    "maxContext": 272000,
+    "maxContextForMaxMode": 272000,
+    "supportsMaxMode": true,
+    "supportsNonMaxMode": true,
+    "variants": [
+      {
+        "key": "gpt-5-mini 0",
+        "displayName": "gpt-5-mini 0",
+        "isDefaultNonMax": true,
+        "isDefaultMax": true,
+        "parameterValues": []
+      }
+    ]
+  },
+  {
+    "id": "gpt-5.1",
+    "displayName": "GPT-5.1",
+    "supportsThinking": true,
+    "supportsAgent": true,
+    "maxContext": 272000,
+    "maxContextForMaxMode": 272000,
+    "supportsMaxMode": true,
+    "supportsNonMaxMode": true,
+    "variants": [
+      {
+        "key": "gpt-5.1 low 0",
+        "displayName": "gpt-5.1 low 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "reasoning",
+            "value": "low"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "gpt-5.2",
+    "displayName": "GPT-5.2",
+    "supportsThinking": true,
+    "supportsAgent": true,
+    "maxContext": 272000,
+    "maxContextForMaxMode": 272000,
+    "supportsMaxMode": true,
+    "supportsNonMaxMode": true,
+    "variants": [
+      {
+        "key": "gpt-5.2 false low 0",
+        "displayName": "gpt-5.2 false low 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "reasoning",
+            "value": "low"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.2 true low 0",
+        "displayName": "gpt-5.2 true low 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "reasoning",
+            "value": "low"
+          },
+          {
+            "id": "fast",
+            "value": "true"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "gpt-5.3-codex",
+    "displayName": "Codex 5.3",
+    "supportsThinking": true,
+    "supportsAgent": true,
+    "maxContext": 272000,
+    "maxContextForMaxMode": 272000,
+    "supportsMaxMode": true,
+    "supportsNonMaxMode": true,
+    "variants": [
+      {
+        "key": "gpt-5.3-codex false low 0",
+        "displayName": "gpt-5.3-codex false low 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "reasoning",
+            "value": "low"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.3-codex true low 0",
+        "displayName": "gpt-5.3-codex true low 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "reasoning",
+            "value": "low"
+          },
+          {
+            "id": "fast",
+            "value": "true"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "gpt-5.4",
+    "displayName": "GPT-5.4",
+    "supportsThinking": true,
+    "supportsAgent": true,
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000,
+    "supportsMaxMode": true,
+    "supportsNonMaxMode": true,
+    "variants": [
+      {
+        "key": "gpt-5.4 272k false none 0",
+        "displayName": "gpt-5.4 272k false none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "272k"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.4 272k false low 1",
+        "displayName": "gpt-5.4 272k false low 1",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "272k"
+          },
+          {
+            "id": "reasoning",
+            "value": "low"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.4 272k true none 0",
+        "displayName": "gpt-5.4 272k true none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "272k"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.4 272k true low 1",
+        "displayName": "gpt-5.4 272k true low 1",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "272k"
+          },
+          {
+            "id": "reasoning",
+            "value": "low"
+          },
+          {
+            "id": "fast",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.4 1m false none 0",
+        "displayName": "gpt-5.4 1m false none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "isMaxMode": true,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "1m"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "gpt-5.4-mini",
+    "displayName": "GPT-5.4 Mini",
+    "supportsThinking": true,
+    "supportsAgent": true,
+    "maxContext": 272000,
+    "maxContextForMaxMode": 272000,
+    "supportsMaxMode": true,
+    "supportsNonMaxMode": true,
+    "variants": [
+      {
+        "key": "gpt-5.4-mini none 0",
+        "displayName": "gpt-5.4-mini none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "reasoning",
+            "value": "none"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "gpt-5.4-nano",
+    "displayName": "GPT-5.4 Nano",
+    "supportsThinking": true,
+    "supportsAgent": true,
+    "maxContext": 272000,
+    "maxContextForMaxMode": 272000,
+    "supportsMaxMode": true,
+    "supportsNonMaxMode": true,
+    "variants": [
+      {
+        "key": "gpt-5.4-nano none 0",
+        "displayName": "gpt-5.4-nano none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "reasoning",
+            "value": "none"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "gpt-5.5",
+    "displayName": "GPT-5.5",
+    "supportsThinking": true,
+    "supportsAgent": true,
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000,
+    "supportsMaxMode": true,
+    "supportsNonMaxMode": true,
+    "variants": [
+      {
+        "key": "gpt-5.5 272k false none 0",
+        "displayName": "gpt-5.5 272k false none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "272k"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.5 272k true none 0",
+        "displayName": "gpt-5.5 272k true none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "272k"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.5 1m false none 0",
+        "displayName": "gpt-5.5 1m false none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "isMaxMode": true,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "1m"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "gpt-5.6-luna",
+    "displayName": "GPT-5.6 Luna",
+    "supportsThinking": true,
+    "supportsAgent": true,
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000,
+    "supportsMaxMode": true,
+    "supportsNonMaxMode": true,
+    "variants": [
+      {
+        "key": "gpt-5.6-luna 272k false none 0",
+        "displayName": "gpt-5.6-luna 272k false none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "272k"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.6-luna 272k true none 0",
+        "displayName": "gpt-5.6-luna 272k true none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "272k"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.6-luna 1m false none 0",
+        "displayName": "gpt-5.6-luna 1m false none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "isMaxMode": true,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "1m"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.6-luna 1m true none 0",
+        "displayName": "gpt-5.6-luna 1m true none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "isMaxMode": true,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "1m"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "true"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "gpt-5.6-sol",
+    "displayName": "GPT-5.6 Sol",
+    "supportsThinking": true,
+    "supportsAgent": true,
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000,
+    "supportsMaxMode": true,
+    "supportsNonMaxMode": true,
+    "variants": [
+      {
+        "key": "gpt-5.6-sol 272k false none 0",
+        "displayName": "gpt-5.6-sol 272k false none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "272k"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.6-sol 272k true none 0",
+        "displayName": "gpt-5.6-sol 272k true none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "272k"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.6-sol 1m false none 0",
+        "displayName": "gpt-5.6-sol 1m false none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "isMaxMode": true,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "1m"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.6-sol 1m true none 0",
+        "displayName": "gpt-5.6-sol 1m true none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "isMaxMode": true,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "1m"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "true"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "gpt-5.6-terra",
+    "displayName": "GPT-5.6 Terra",
+    "supportsThinking": true,
+    "supportsAgent": true,
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000,
+    "supportsMaxMode": true,
+    "supportsNonMaxMode": true,
+    "variants": [
+      {
+        "key": "gpt-5.6-terra 272k false none 0",
+        "displayName": "gpt-5.6-terra 272k false none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "272k"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.6-terra 272k true none 0",
+        "displayName": "gpt-5.6-terra 272k true none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "272k"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "true"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.6-terra 1m false none 0",
+        "displayName": "gpt-5.6-terra 1m false none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "isMaxMode": true,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "1m"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "false"
+          }
+        ]
+      },
+      {
+        "key": "gpt-5.6-terra 1m true none 0",
+        "displayName": "gpt-5.6-terra 1m true none 0",
+        "isDefaultNonMax": false,
+        "isDefaultMax": false,
+        "isMaxMode": true,
+        "parameterValues": [
+          {
+            "id": "context",
+            "value": "1m"
+          },
+          {
+            "id": "reasoning",
+            "value": "none"
+          },
+          {
+            "id": "fast",
+            "value": "true"
+          }
+        ]
+      }
+    ]
+  },
+  {
     "id": "grok-4.5",
     "displayName": "Grok 4.5",
     "supportsThinking": true,

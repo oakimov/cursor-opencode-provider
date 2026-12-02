@@ -1011,7 +1011,9 @@ describe("pricing", () => {
     expect(priced.contexts).toEqual(CURSOR_MODEL_CONTEXTS as unknown as typeof priced.contexts)
     expect(priced.pageIds).not.toContain("grok-4.7")
     expect(priced.pageIds).toContain("claude-haiku-5-5")
-    expect(priced.pageIds).not.toContain("gpt-5.5")
+    // The markdown omits GPT-5.5, so the refresh still reads its saved page.
+    // A 404 page keeps the retained price; a page that states a rate uses that rate.
+    expect(priced.pageIds).toContain("gpt-5.5")
     expect(Object.keys(priced.costs).sort()).toEqual(
       Object.keys(CURSOR_MODEL_COSTS).sort(),
     )

@@ -21,6 +21,9 @@ The generator is `scripts/generate-cursor-pricing.ts`. Guards are
      long-context tiers, and every context window the docs move dropped).
      A price or window the docs publish replaces the retained value. Do not
      delete that table to match the docs; the next refresh reads it.
+     `test/fixtures/selectable-catalog.json` keeps those GPT models. The
+     selectable-pricing test still checks their Fast variants and long-context
+     rates on both hosts. Do not drop the catalog entries to make a refresh pass.
   A markdown row wins when the page disagrees. A note alone supplies no rate.
   Auto remains unpriced. The provider page exists
   because Cursor bills third-party models at API list price and sometimes

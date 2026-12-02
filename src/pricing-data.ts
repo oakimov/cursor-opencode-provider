@@ -6,9 +6,7 @@
  * Context source: model-page markdown listed in https://docs.grok.com/sitemap.xml
  * Retained fallback: scripts/retained-cursor-pricing.ts
  * (last-known Cursor values from main ca3ea45cda97feca9338ce049434da1a58c734f1).
- * Used only when the current docs omit the id. A docs price or window wins.
- * This run kept prices: gpt-5-mini, gpt-5.1, gpt-5.2, gpt-5.2-fast, gpt-5.3-codex, gpt-5.3-codex-fast, gpt-5.4, gpt-5.4-fast, gpt-5.4-mini, gpt-5.4-nano, gpt-5.5, gpt-5.5-fast, gpt-5.6-luna, gpt-5.6-luna-fast, gpt-5.6-sol, gpt-5.6-sol-fast, gpt-5.6-terra, gpt-5.6-terra-fast
- * This run kept context windows: claude-opus-4-5, claude-opus-4-6, claude-opus-4-7, claude-sonnet-4, claude-sonnet-4-5, claude-sonnet-4-6, deepseek-v41-flash-1017, gemini-2.5-flash, gemini-3.5-flash, gemini-3.6-flash, gemini-3.7-flash, glm-5.2, gpt-5-mini, gpt-5.1, gpt-5.2, gpt-5.3-codex, gpt-5.4, gpt-5.4-mini, gpt-5.4-nano, gpt-5.5, gpt-5.6-luna, gpt-5.6-sol, gpt-5.6-terra, kimi-k2.7-code, kimi-k3
+ * Copied only when this refresh omits the id. A docs price or window wins.
  * Regenerate: bun run generate:pricing
  */
 
