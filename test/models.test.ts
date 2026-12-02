@@ -358,10 +358,12 @@ describe("modelInfoToConfig family", () => {
   })
 
   it("maps pricing-fixture ids onto OpenCode small-model families", async () => {
-    // OpenCode 2.0 Model.small: gemini-flash-lite, gemini-flash, claude-haiku;
-    // OpenCode 1.x getSmallModel: gemini-flash, claude-haiku. GPT ids are in
-    // the fixture for their retained prices; these are the families this check requires.
-    const required = ["gemini-flash", "claude-haiku"] as const
+    // OpenCode 2.0 Model.small: gpt-luna, gemini-flash-lite, gemini-flash, claude-haiku;
+    // OpenCode 1.x getSmallModel: gemini-flash, gpt-nano, claude-haiku. Titles fall
+    // back to the session model when none of these appear. gemini-flash-lite is
+    // only required when the fixture includes a matching id. The retained GPT
+    // ids keep gpt-luna and gpt-nano in the fixture.
+    const required = ["gpt-luna", "gpt-nano", "gemini-flash", "claude-haiku"] as const
     const fixturePath = path.join(import.meta.dir, "fixtures/cursor-pricing-models.txt")
     const ids = (await fs.readFile(fixturePath, "utf8"))
       .split("\n")

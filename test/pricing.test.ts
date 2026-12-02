@@ -107,12 +107,67 @@ describe("pricing", () => {
       },
     })
     // The current docs omit these. The committed table keeps the last-known rates.
-    expect(getCursorModelCost("gpt-5.4")?.input).toBe(2.5)
-    expect(getCursorModelCost("gpt-5.4")?.tiers?.[0]?.input).toBe(5)
-    expect(getCursorModelCost("gpt-5.5")?.tiers?.[0]?.output).toBe(45)
-    expect(getCursorModelCost("gpt-5.6-luna")?.cache_write).toBe(0.25)
-    expect(getCursorModelCost("gpt-5.6-sol")?.tiers?.[0]?.cache_write).toBe(10)
-    expect(getCursorModelCost("gpt-5.6-terra")?.tiers?.[0]?.output).toBe(18)
+    expect(getCursorModelCost("gpt-5.4")).toEqual({
+      input: 2.5,
+      output: 15,
+      cache_read: 0.25,
+      tiers: [{ tier: { type: "context", size: 272_000 }, input: 5, output: 22.5, cache_read: 0.25 }],
+    })
+    expect(getCursorModelCost("gpt-5.5")).toEqual({
+      input: 5,
+      output: 30,
+      cache_read: 0.5,
+      tiers: [{ tier: { type: "context", size: 272_000 }, input: 10, output: 45, cache_read: 1 }],
+    })
+    expect(getCursorModelCost("gpt-5.6-luna")).toEqual({
+      input: 0.2,
+      output: 1.2,
+      cache_read: 0.02,
+      cache_write: 0.25,
+      tiers: [{
+        tier: { type: "context", size: 272_000 },
+        input: 0.4,
+        output: 1.8,
+        cache_read: 0.04,
+        cache_write: 0.5,
+      }],
+    })
+    expect(getCursorModelCost("gpt-5.6-sol")).toEqual({
+      input: 4,
+      output: 20,
+      cache_read: 0.4,
+      cache_write: 5,
+      tiers: [{
+        tier: { type: "context", size: 272_000 },
+        input: 8,
+        output: 30,
+        cache_read: 0.8,
+        cache_write: 10,
+      }],
+    })
+    expect(getCursorModelCost("gpt-5.6-terra")).toEqual({
+      input: 2,
+      output: 12,
+      cache_read: 0.2,
+      cache_write: 2.5,
+      tiers: [{
+        tier: { type: "context", size: 272_000 },
+        input: 4,
+        output: 18,
+        cache_read: 0.4,
+        cache_write: 5,
+      }],
+    })
+    expect(getCursorModelCost("gpt-5.4-mini")?.tiers).toBeUndefined()
+    expect(getCursorModelCost("gpt-5.4-mini")?.context_over_200k).toBeUndefined()
+    // A prompt of exactly 272k stays on the standard rate. The next token
+    // uses the retained long-context rate (input 2x, output 1.5x, cache unchanged).
+    expect(costForPrompt(getCursorModelCost("gpt-5.4")!, 272_000).input).toBe(2.5)
+    expect(costForPrompt(getCursorModelCost("gpt-5.4")!, 272_001)).toEqual({
+      input: 5,
+      output: 22.5,
+      cache_read: 0.25,
+    })
     expect(costForPrompt(getCursorModelCost("claude-haiku-5-5")!, 100_000).input).toBe(0.1)
     expect(costForPrompt(getCursorModelCost("claude-haiku-5-5")!, 100_001)).toEqual({
       input: 0.5,
@@ -261,8 +316,12 @@ describe("pricing", () => {
       cache_write: 12.5,
     })
     expect(getCursorModelCost("gpt-5.4-fast")).toEqual({ input: 5, output: 30, cache_read: 0.5 })
-    expect(getCursorModelCost("gpt-5.6-sol-fast")?.input).toBe(8)
-    expect(getCursorModelCost("gpt-5.6-sol-fast")?.tiers?.[0]?.output).toBe(60)
+    expect(costForPrompt(getCursorModelCost("gpt-5.6-sol-fast")!, 272_001)).toEqual({
+      input: 16,
+      output: 60,
+      cache_read: 1.6,
+      cache_write: 20,
+    })
     expect(getCursorModelCost("gpt-5.5-fast")).toEqual({ input: 12.5, output: 75, cache_read: 1.25 })
     expect(getCursorModelCost("claude-opus-5-fast")).toEqual({
       input: 10,
@@ -493,6 +552,15 @@ describe("pricing", () => {
   })
 
   it("converts classic cost into OpenCode 2.0 cost tiers", () => {
+    expect(toOpenCode2Costs(getCursorModelCost("gpt-5.4"))).toEqual([
+      { input: 2.5, output: 15, cache: { read: 0.25, write: 0 } },
+      {
+        tier: { type: "context", size: 272_000 },
+        input: 5,
+        output: 22.5,
+        cache: { read: 0.25, write: 0 },
+      },
+    ])
     expect(toOpenCode2Costs(getCursorModelCost("claude-sonnet-4"))).toEqual([
       {
         input: 3,
@@ -523,6 +591,7 @@ describe("pricing", () => {
   })
 
   it("validates OpenCode cost shapes", () => {
+    expect(isOpenCodeModelCost(getCursorModelCost("gpt-5.5"))).toBe(true)
     expect(isOpenCodeModelCost(getCursorModelCost("claude-sonnet-4"))).toBe(true)
     expect(
       validateOpenCodeModelCost({
@@ -1038,13 +1107,40 @@ describe("pricing", () => {
     }
     expect(flatOf(priced.costs["claude-opus-4-6"]!)).toEqual(flatOf(CURSOR_MODEL_COSTS["claude-opus-4-6"]))
     const formula = (id: string) => priced.derived.find((price) => price.id === id)?.formula ?? ""
+    // The same-rate long-context rule now lives in the pricing-page note, so
+    // these models are not page gaps and have no derived formula.
+    expect(formula("claude-opus-4-6")).toBe("")
+    expect(formula("claude-opus-4-7")).toBe("")
+    expect(formula("claude-opus-4-7-fast")).toBe("")
+    expect(formula("muse-spark-1.3")).toBe("")
+    expect(notes.get("Claude 4.6 Opus")).toContain("same per-token rates")
+    expect(notes.get("Claude 4.6 Opus")).toContain("no long-context surcharge")
+    expect(notes.get("Claude 4.7 Opus")).toContain("no long-context surcharge")
+    expect(notes.get("Claude Opus 4.7 (fast mode)")).toContain("same per-token rates as shorter context")
+    expect(notes.get("Muse Spark 1.3")).toContain("no long-context surcharge")
+    expect(notes.get("Muse Spark 1.3")).toContain("no separate cache-write charge")
+    expect(priced.costs["claude-opus-4-6"]).toEqual({
+      input: 5, output: 25, cache_read: 0.5, cache_write: 6.25,
+    })
+    expect(priced.costs["claude-opus-4-6"]?.tiers).toBeUndefined()
+    expect(priced.costs["claude-opus-4-7-fast"]).toEqual({
+      input: 30, output: 150, cache_read: 3, cache_write: 37.5,
+    })
+    expect(priced.costs["muse-spark-1.3"]).toEqual({ input: 1.25, output: 4.25, cache_read: 0.15 })
+    expect(priced.costs["muse-spark-1.3"]?.cache_write).toBeUndefined()
     expect(formula("claude-opus-4-8-fast")).toContain("The Fast row's published rate applies above that threshold")
     expect(formula("claude-fable-5")).toContain("That rate applies across the whole window")
     expect(formula("gemini-4-carbon")).toContain("Context window 200k Max context 1M")
     expect(formula("gemini-4-carbon")).not.toContain("December 1, 2026")
+    expect(formula("gpt-5.2-fast")).toContain("Fast tier gpt-5.2")
+    expect(formula("gpt-5.2-fast")).toContain(PROVIDER_PRICING_URL.openai)
+    expect(formula("gpt-5.3-codex-fast")).toContain("marks gpt-5.3-codex deprecated")
     expect(formula("claude-fable-5-2-fast")).toContain("Claude Fable 5.2 $16 USD / MTok $80 USD / MTok")
     expect(formula("claude-fable-5-2-fast")).toContain("cache read 0.025x")
     expect(formula("claude-fable-5-2-fast")).toContain("5-minute cache write 1.25x")
+    expect(priced.costs["gpt-5.2-fast"]).toEqual({ input: 3.5, output: 28, cache_read: 0.35 })
+    expect(priced.costs["gpt-5.3-codex-fast"]).toEqual({ input: 3.5, output: 28, cache_read: 0.35 })
+    expect(priced.costs["gpt-5.2"]).toEqual({ input: 1.75, output: 14, cache_read: 0.175 })
     expect(priced.costs["claude-fable-5-2-fast"]).toEqual({
       input: 16, output: 80, cache_read: 0.4, cache_write: 20,
     })

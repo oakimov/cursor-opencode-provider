@@ -79,6 +79,10 @@ describe("pricing a Run", () => {
     expect(hostStepPrices(GROK, 200_000)).toEqual({ input: 2e-6, output: 6e-6, cacheRead: 5e-7, cacheWrite: 0 })
     expect(hostStepPrices(GROK, 200_001)).toEqual({ input: 4e-6, output: 12e-6, cacheRead: 1e-6, cacheWrite: 0 })
     expect(hostStepPrices(undefined, 10)).toBeUndefined()
+    const gpt = getCursorModelCost("gpt-5.4")!
+    expect(hostStepPrices(gpt, 200_001)).toEqual(hostStepPrices(gpt, 272_000))
+    expect(hostStepPrices(gpt, 272_000)).toEqual({ input: 2.5e-6, output: 15e-6, cacheRead: 0.25e-6, cacheWrite: 0 })
+    expect(hostStepPrices(gpt, 272_001)).toEqual({ input: 5e-6, output: 22.5e-6, cacheRead: 0.25e-6, cacheWrite: 0 })
     const haiku = getCursorModelCost("claude-haiku-5-5")!
     expect(hostStepPrices(haiku, 100_001)?.input).toBe(0.5e-6)
     const grok = getCursorModelCost("grok-4.7")!
