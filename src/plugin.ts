@@ -205,12 +205,22 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
         : Array.isArray((response as { data?: unknown } | undefined)?.data) ? (response as { data: unknown[] }).data
           : undefined
       if (!list) return unknown
+      let sawCursor = false
       for (let index = list.length - 1; index >= 0; index--) {
         const entry = list[index] as { info?: Record<string, unknown>; parts?: unknown } | undefined
         const info = entry?.info
-        if (info?.role !== "assistant" || info.summary === true || info.mode === "compaction") continue
+        if (info?.role !== "assistant") continue
+        // Another model's summary replaced the history Cursor's checkpoint holds.
         if (info.providerID !== CURSOR_PROVIDER_ID) return { latestAnswer: "other", toolResults: [] }
-        return { latestAnswer: "cursor", toolResults: stepToolResults(entry) }
+        if (info.summary === true || info.mode === "compaction") continue
+        const toolResults = stepToolResults(entry)
+        // A Cursor turn that failed without running tools may have left the checkpoint where it was.
+        // Its older step's results already reached Cursor; replaying them would invent a call.
+        if (info.error && toolResults.length === 0) {
+          sawCursor = true
+          continue
+        }
+        return { latestAnswer: "cursor", toolResults: sawCursor ? [] : toolResults }
       }
       return { latestAnswer: "cursor", toolResults: [] }
     } catch {

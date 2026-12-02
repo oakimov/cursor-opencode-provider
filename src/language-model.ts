@@ -247,10 +247,13 @@ import {
 } from "./early-tool-rows.js"
 import {
   carryLostRequest,
+  checkpointKey,
   dropLostRequest,
   hasLostRequest,
   noteCheckpoint,
+  peekLostRequest,
   rememberLostRequest,
+  settleLostRequest,
 } from "./lost-request.js"
 import {
   currentCursorTokenBreakdown,
@@ -1460,6 +1463,7 @@ export async function summarizeForHostCompaction(input: {
   const cacheDir = opencodeGlobalCacheDir()
   const target = await resolveCompactionTarget(modelId, options, callOptions)
   const signal = callOptions.abortSignal
+  let omittedLostText: string | undefined
 
   if (sessionKey) {
     const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
@@ -1469,14 +1473,31 @@ export async function summarizeForHostCompaction(input: {
       // that Run.
       throw new CursorSummarizeError("Cursor compaction: this session's Run is open in another OpenCode location")
     }
-    const rewrite = await awaitHostHistoryRewrite(cacheDir, sessionKey)
-    // Cursor is inside a turn (the held Run waits on tool results). Neither host
-    // continues that Run after compacting, and Cursor CLI never compacts a busy
-    // conversation from the client, so end the turn the way a fresh turn would:
-    // deliver the results the host has, cancel the rest and drain to
-    // `turn_ended`. Then the conversation is idle and summarizes in place.
+    // A rewrite the turn path would reset for: still pending, restored from a
+    // snapshot, or announced on this call. The host replaced the history, so a
+    // Run still waiting on tools belongs to the discarded conversation.
+    const cursorOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
+    const historyReplaced = await awaitHostHistoryRewrite(cacheDir, sessionKey)
+      || postCompactionRebaseBySession.has(sessionKey)
+      || cursorOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
     let unfinished = false
-    if (held && !held.closed && !rewrite) {
+    if (held && !held.closed && historyReplaced) {
+      if (signal?.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+      for (const open of sessionManager.openSessionsStoppedWith(sessionKey)) {
+        if (open.openCodeSessionId) {
+          appendUndeliveredHostNotes(open.openCodeSessionId, [
+            ...(open.userTurnHostNotes ?? []),
+            ...takeHostNoteInjections(open),
+          ])
+        }
+        sessionManager.close(open, "superseded-by-new-run")
+      }
+    } else if (held && !held.closed) {
+      // Cursor is inside a turn (the held Run waits on tool results). Neither host
+      // continues that Run after compacting, and Cursor CLI never compacts a busy
+      // conversation from the client, so end the turn the way a fresh turn would:
+      // deliver the results the host has, cancel the rest and drain to
+      // `turn_ended`. Then the conversation is idle and summarizes in place.
       const prepared = await preparePriorSessionForFreshTurn(sessionKey, {
         toolResults: compactionToolResults(callOptions, input.history),
         cancelReason: COMPACTION_PENDING_CANCEL_REASON,
@@ -1493,20 +1514,27 @@ export async function summarizeForHostCompaction(input: {
     const liveId = peekConversationId(sessionKey)
     const checkpoint = getCheckpoint(liveId)
     // A turn that was held here was Cursor's own: its history is not foreign.
-    const foreign = checkpoint?.length && !rewrite && !held
+    const foreign = checkpoint?.length && !historyReplaced && !held
       ? detectForeignHistory({ sessionKey, conversationId: liveId, prompt: input.history })
       : undefined
     // The provider's last step ended in tool calls but no Run holds them (a
     // restart or a lost Run): the checkpoint predates results the host has.
     const step = getTurnProvenance(sessionKey)
     const owesResults = !held && step?.conversationId === liveId && step.toolCallIds.length > 0
+    // A request whose Run failed before Cursor checkpointed it is in the host
+    // history only. A Run that reached turn_ended kept the record for the next
+    // turn's carry; that checkpoint is what the summary should use.
+    const lost = peekLostRequest(sessionKey)
+    const lostRequest = !!lost && lost.settled !== true
+      && lost.conversationId === liveId && lost.checkpointKey === checkpointKey(checkpoint)
+    if (lostRequest && lost && !promptContainsText(input.history, lost.text)) omittedLostText = lost.text
     // OpenCode 1.x sends a serialized transcript with no assistant messages, so
     // its plugin reports whether the latest answer was Cursor's. Another model's
     // answer, or not knowing, means the checkpoint may miss turns: import.
     const latestAnswer = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
-    if (checkpoint?.length && !rewrite && !unfinished && !foreign && !owesResults && !hostSaysForeign) {
+    if (checkpoint?.length && !historyReplaced && !unfinished && !foreign && !owesResults && !hostSaysForeign && !lostRequest) {
       const summary = await runSummarizeAction({
         target, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         ...(input.recordStep ? { recordStepFor: liveId } : {}),
@@ -1515,8 +1543,9 @@ export async function summarizeForHostCompaction(input: {
       return { summary, mode: "live", conversationId: liveId }
     }
     trace(`summarize: importing host history first sessionKey=${sessionKey} ` +
-      `reason=${rewrite ? "host-history-rewrite" : unfinished ? "unfinished-held-turn" : foreign ? `foreign-history:${foreign}`
-        : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}` : "no-checkpoint"}`)
+      `reason=${historyReplaced ? "host-history-rewrite" : unfinished ? "unfinished-held-turn" : foreign ? `foreign-history:${foreign}`
+        : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}`
+        : lostRequest ? "lost-request" : "no-checkpoint"}`)
   }
 
   const history = input.history.filter((message) => message.role !== "system")
@@ -1528,6 +1557,9 @@ export async function summarizeForHostCompaction(input: {
     ...callOptions,
     prompt: [
       ...input.history,
+      ...(omittedLostText
+        ? [{ role: "user" as const, content: [{ type: "text" as const, text: omittedLostText }] }]
+        : []),
       { role: "user", content: [{ type: "text", text: HISTORY_IMPORT_ACK }] },
     ],
     tools: callOptions.tools ?? [],
@@ -1558,6 +1590,14 @@ export async function summarizeForHostCompaction(input: {
   })
   if (sessionKey) rememberAnsweredSummary(sessionKey, conversationId, summary)
   return { summary, mode: "import", conversationId }
+}
+
+function promptContainsText(history: LanguageModelV3CallOptions["prompt"], text: string): boolean {
+  if (!text) return true
+  for (const message of history) {
+    if (extractUserText(message as unknown as Record<string, unknown>).includes(text)) return true
+  }
+  return false
 }
 
 /**
@@ -4144,6 +4184,7 @@ export async function drainSessionUntilTurnEnded(
           break
         }
         trace(`fresh turn drain: turn_ended raw wire fields: ${debugWalkTurnEnded(payload)}`)
+        settleLostRequest(session.openCodeSessionId)
         keepUndeliveredHostNotes(session)
         settleEarlySteers(session.openCodeSessionId, session.sessionId)
         confirmRunImagesAtTurnEnd(session)
@@ -6918,6 +6959,7 @@ export async function pump(
         return
       }
       trace(`turn_ended raw wire fields: ${debugWalkTurnEnded(payload)}`)
+      settleLostRequest(session.openCodeSessionId)
       endingTurns.add(session)
       keepUndeliveredHostNotes(session)
       // A declined turn ends like a host Stop: its steers stay unanswered, so the

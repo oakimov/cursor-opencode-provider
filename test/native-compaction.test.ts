@@ -37,6 +37,7 @@ import {
   CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
+  CURSOR_HISTORY_REWRITE_OPTION,
 } from "../src/shared.js"
 import { getCheckpoint } from "../src/protocol/checkpoint.js"
 import { decodeConversationTokenDetails } from "../src/protocol/token-details.js"
@@ -44,6 +45,9 @@ import { emptyLanguageModelV3Usage } from "../src/usage.js"
 import { setSummarizeReadIdleMsForTests } from "../src/language-model.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
+import { noteHostHistoryRewrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
+import { hasLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
+import { sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { seedText } from "./seed-text.js"
 
 const ORIGIN = "https://agentn.native-compaction-test.cursor.sh"
@@ -159,6 +163,8 @@ afterEach(async () => {
   resetConversationBindingsForTests()
   resetCheckpointsForTests()
   resetToolRequestsListedSeenForTests()
+  resetLostRequestsForTests()
+  resetHostHistoryRewritesForTests()
   fs.rmSync(root, { recursive: true, force: true })
   runs = []
   script = () => {}
@@ -175,8 +181,11 @@ function model() {
     .languageModel("composer-2.5")
 }
 
-async function read(options: Partial<LanguageModelV3CallOptions>): Promise<LanguageModelV3StreamPart[]> {
-  const { stream } = await model().doStream({ headers: { "x-opencode-session-id": SESSION }, ...options } as LanguageModelV3CallOptions)
+async function read(options: Partial<LanguageModelV3CallOptions>, sessionId = SESSION): Promise<LanguageModelV3StreamPart[]> {
+  const { stream } = await model().doStream({
+    headers: { "x-opencode-session-id": sessionId },
+    ...options,
+  } as LanguageModelV3CallOptions)
   const parts: LanguageModelV3StreamPart[] = []
   const reader = stream.getReader()
   for (;;) {
@@ -186,8 +195,8 @@ async function read(options: Partial<LanguageModelV3CallOptions>): Promise<Langu
   }
 }
 const textOf = (parts: LanguageModelV3StreamPart[]) => parts.map((part) => part.type === "text-delta" ? part.delta : "").join("")
-const compaction = (prompt: LanguageModelV3Prompt, extra: Record<string, unknown> = {}) =>
-  read({ prompt, tools: [], providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, ...extra } } })
+const compaction = (prompt: LanguageModelV3Prompt, extra: Record<string, unknown> = {}, sessionId = SESSION) =>
+  read({ prompt, tools: [], providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, ...extra } } }, sessionId)
 
 /** Cursor's answer: an ordinary turn, or a summary for `summarize_action`. */
 function answer(run: Run, message: Record<string, any>, summaryText = "CURSOR SUMMARY"): void {
@@ -385,6 +394,316 @@ describe("native compaction", () => {
     const text = runs[2]!.request.action.user_message_action.user_message.text as string
     expect(text).toContain("Next")
     expect(text).not.toContain("CURSOR SUMMARY")
+  })
+})
+
+describe("compaction when the checkpoint is missing host history", () => {
+  const hook = { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" as const }
+  const transcript = (lines: string[]) => [user(lines.join("\n\n"))]
+  const summaries = (...replies: Array<string | { text: string; failed: true }>) => (run: Run, message: Record<string, any>) => {
+    if (!message.run_request) return
+    if (!message.run_request.action?.summarize_action) return answer(run, message)
+    const reply = replies[runs.filter((each) => each.request?.action?.summarize_action).indexOf(run)] ?? "UNEXPECTED"
+    const text = typeof reply === "string" ? reply : reply.text
+    run.send({ interaction_update: { summary_started: {} } })
+    run.send({ interaction_update: { summary_completed: typeof reply === "string" ? {} : { failed: true } } })
+    run.send({ interaction_update: { summary: { summary: text } } })
+    run.send({ conversation_checkpoint_update: checkpoint(90 + runs.length) })
+    run.send({ interaction_update: { turn_ended: {} } })
+    run.end()
+  }
+  async function restart(): Promise<void> {
+    await settleRunSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetHostHistoryRewritesForTests()
+  }
+
+  it("imports a lost request on the current checkpoint, then summarizes the next compaction in place", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const group = sessionIdToUuid(SESSION)
+    expect(runs[0]!.request.conversation_group_id).toBe(group)
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Old request", latest: "Old request" })
+    await compaction([user("Hello"), assistant("Cursor answer"), user("Old request")], hook)
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action)).toContain("Old request")
+    expect(imported.conversation_id).not.toBe(liveId)
+    expect(imported.conversation_group_id).toBe(group)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
+    expect(hasLostRequest(SESSION)).toBe(false)
+
+    await compaction([user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")], hook)
+    const again = runs[3]!.request
+    expect(again.action.summarize_action).toEqual({})
+    expect(again.conversation_id).toBe(imported.conversation_id)
+    expect(again.conversation_group_id).toBe(group)
+    expect(again.action.user_message_action).toBeUndefined()
+  })
+
+  it("imports a lost request the host transcript omitted, on the 2.x hook and the 1.x transcript", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Old request", latest: "Old request" })
+    await compaction([user("Hello"), assistant("Cursor answer")], hook)
+    expect(seedText(runs[1]!.request.action.user_message_action)).toContain("Old request")
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+
+    await restart()
+    runs = []
+    await read({ prompt: [user("Hello")], tools })
+    const again = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: again, checkpoint: getCheckpoint(again), text: "Old request", latest: "Old request" })
+    await compaction([user("<conversation>\n[User]: Hello\n</conversation>\n\nSummarize.")])
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(runs[1]!.request.action.user_message_action)).toContain("Old request")
+  })
+
+  it("still summarizes in place over a lost request of another checkpoint or another conversation", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const before = Array.from(getCheckpoint(liveId)!)
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: Uint8Array.of(1), text: "Stale", latest: "Stale" })
+    await compaction([user("Hello"), assistant("Cursor answer")], hook)
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    expect(runs[1]!.request.conversation_id).toBe(liveId)
+    expect(Array.from(runs[1]!.request.conversation_state)).toEqual(before)
+
+    rememberLostRequest({ sessionKey: SESSION, conversationId: "00000000-0000-4000-8000-000000000099", checkpoint: getCheckpoint(liveId), text: "Other conversation", latest: "Other conversation" })
+    await compaction([user("Hello"), assistant("Cursor answer")], hook)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(liveId)
+    expect(hasLostRequest(SESSION)).toBe(true)
+    await read({ prompt: [user("Hello"), assistant("CURSOR SUMMARY"), user("Next")], tools })
+    expect(runs[3]!.request.action.user_message_action.user_message.text).toContain("Next")
+    expect(runs[3]!.request.action.user_message_action.user_message.text).not.toContain("Other conversation")
+    expect(hasLostRequest(SESSION)).toBe(false)
+  })
+
+  it("keeps another session's lost request, and a task session's compaction off the parent's checkpoint", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const parentId = runs[0]!.request.conversation_id
+    const parentGroup = runs[0]!.request.conversation_group_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: parentId, checkpoint: getCheckpoint(parentId), text: "Old request", latest: "Old request" })
+    const parentCheckpoint = Array.from(getCheckpoint(parentId)!)
+    await read({ prompt: [user("Child task")], tools }, "ses_task_child")
+    const childId = runs[1]!.request.conversation_id
+    expect(runs[1]!.request.conversation_group_id).toBe(sessionIdToUuid("ses_task_child"))
+    expect(runs[1]!.request.conversation_group_id).not.toBe(parentGroup)
+    await compaction([user("Child task"), assistant("Cursor answer")], hook, "ses_task_child")
+    const childCheckpoint = Array.from(getCheckpoint(childId)!)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(childId)
+    expect(Array.from(getCheckpoint(parentId)!)).toEqual(parentCheckpoint)
+    expect(hasLostRequest(SESSION)).toBe(true)
+    expect(hasLostRequest("ses_task_child")).toBe(false)
+    await compaction([user("Hello"), assistant("Cursor answer"), user("Old request")], hook)
+    expect(runs[3]!.request.conversation_id).not.toBe(parentId)
+    expect(runs[3]!.request.conversation_group_id).toBe(parentGroup)
+    expect(Array.from(getCheckpoint(childId)!)).toEqual(childCheckpoint)
+  })
+
+  it("imports a host history rewrite restored after a restart, once, with or without the option", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    await noteHostHistoryRewrite(root, SESSION, "evt_other_provider_compacted")
+    await restart()
+    await compaction(transcript(["<conversation-checkpoint>\n<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n</conversation-checkpoint>"]), hook)
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action)).toContain("OTHER PROVIDER SUMMARY")
+    expect(imported.conversation_id).not.toBe(liveId)
+    await compaction(transcript(["OTHER PROVIDER SUMMARY"]), hook)
+    expect(runs[3]!.request.action.summarize_action).toEqual({})
+    expect(runs[3]!.request.conversation_id).toBe(imported.conversation_id)
+    expect(runs.filter((run) => run.request.action?.user_message_action?.user_message?.text === HISTORY_IMPORT_ACK)).toHaveLength(1)
+
+    await restart()
+    runs = []
+    await read({ prompt: [user("Hello")], tools })
+    await noteHostHistoryRewrite(root, SESSION, "evt_option_and_snapshot")
+    await restart()
+    await compaction(transcript(["<conversation-checkpoint>\n<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n</conversation-checkpoint>"]),
+      { ...hook, [CURSOR_HISTORY_REWRITE_OPTION]: true })
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(runs.filter((run) => run.request.action?.user_message_action?.user_message?.text === HISTORY_IMPORT_ACK)).toHaveLength(1)
+  })
+
+  it("lets the next ordinary turn consume a restored rewrite, so a later compaction stays on that checkpoint", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await noteHostHistoryRewrite(root, SESSION, "evt_then_turn")
+    await restart()
+    await read({ prompt: [user("<conversation-checkpoint>\n<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n</conversation-checkpoint>")], tools })
+    await settleRunSavesForTests()
+    const turned = runs[1]!.request.conversation_id
+    expect(turned).not.toBe(runs[0]!.request.conversation_id)
+    expect(runs[1]!.request.conversation_state?.length ?? 0).toBe(0)
+    await compaction([user("OTHER PROVIDER SUMMARY"), user("Next")], hook)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(turned)
+  })
+
+  it("imports when the call carries opencodeHistoryRewrite, and again only while the call still carries it", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    await compaction([user("<conversation-checkpoint>\n<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n</conversation-checkpoint>")],
+      { ...hook, [CURSOR_HISTORY_REWRITE_OPTION]: true })
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(imported.conversation_id).not.toBe(liveId)
+    await compaction([user("OTHER PROVIDER SUMMARY")], hook)
+    expect(runs[3]!.request.action.summarize_action).toEqual({})
+    expect(runs[3]!.request.conversation_id).toBe(imported.conversation_id)
+    await compaction([user("OTHER PROVIDER SUMMARY")], { ...hook, [CURSOR_HISTORY_REWRITE_OPTION]: true })
+    expect(runs[4]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(runs[4]!.request.conversation_id).not.toBe(imported.conversation_id)
+    expect(runs[4]!.request.conversation_group_id).toBe(sessionIdToUuid(SESSION))
+  })
+
+  it("drains a pending tool turn before summarizing, and a lost request for that pre-drain checkpoint stays in place", async () => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Run make", latest: "Run make" })
+    const call = first.find((part) => part.type === "tool-call")
+    expect(call?.type).toBe("tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    await compaction([
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ], hook)
+    expect(JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))).toContain("built")
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    expect(runs[1]!.request.conversation_id).toBe(liveId)
+    expect(Array.from(runs[1]!.request.conversation_state)).toEqual(Array.from(checkpoint(2)))
+  })
+
+  it("closes a pending Run when history was replaced, instead of leaving its exec open", async () => {
+    script = heldFirst()
+    await read({ prompt: [user("Run make")], tools })
+    const prior = sessionManager.findOpenByOpenCodeSessionId(SESSION)
+    expect(prior?.pending.size).toBeGreaterThan(0)
+    await compaction([user("Run make"), assistant("working")], { ...hook, [CURSOR_HISTORY_REWRITE_OPTION]: true })
+    expect(prior!.closed).toBe(true)
+    expect(runs[0]!.received.some((message) => message.exec_client_message)).toBe(false)
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(runs[1]!.request.conversation_id)
+  })
+
+  it("leaves a pending Run open when a compaction that would replace history is already aborted", async () => {
+    script = heldFirst()
+    await read({ prompt: [user("Run make")], tools })
+    const prior = sessionManager.findOpenByOpenCodeSessionId(SESSION)
+    const liveId = runs[0]!.request.conversation_id
+    const before = Array.from(getCheckpoint(liveId)!)
+    const abort = new AbortController()
+    abort.abort()
+    const failure = await read({
+      prompt: [user("Run make")],
+      tools: [],
+      abortSignal: abort.signal,
+      providerOptions: {
+        cursor: {
+          [CURSOR_COMPACTION_OPTION]: true,
+          [CURSOR_COMPACTION_HOOK_OPTION]: "hook",
+          [CURSOR_HISTORY_REWRITE_OPTION]: true,
+        },
+      },
+    }).then(() => undefined, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(Error)
+    expect(prior!.closed).toBe(false)
+    expect(runs).toHaveLength(1)
+    expect(Array.from(getCheckpoint(liveId)!)).toEqual(before)
+  })
+
+  it("does not remint when a compaction that would import is already aborted", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const before = Array.from(getCheckpoint(liveId)!)
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Old request", latest: "Old request" })
+    const abort = new AbortController()
+    abort.abort()
+    const failure = await read({
+      prompt: [user("Hello"), assistant("Cursor answer"), user("Old request")],
+      tools: [],
+      abortSignal: abort.signal,
+      providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, ...hook } },
+    }).then(() => undefined, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(Error)
+    expect(runs).toHaveLength(1)
+    expect(Array.from(getCheckpoint(liveId) ?? [])).toEqual(before)
+    expect(hasLostRequest(SESSION)).toBe(true)
+  })
+
+  it("retries an unusable summary after the import, on the imported checkpoint", async () => {
+    script = summaries("[toxicity=0]<bos>", "CURSOR SUMMARY")
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Old request", latest: "Old request" })
+    expect(textOf(await compaction([user("Hello"), user("Old request")], hook))).toBe("CURSOR SUMMARY")
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    const [first, second] = [runs[2]!.request, runs[3]!.request]
+    expect(first.action.summarize_action).toEqual({})
+    expect(second.action.summarize_action).toEqual({})
+    expect(first.conversation_id).toBe(imported.conversation_id)
+    expect(second.conversation_id).toBe(imported.conversation_id)
+    expect(Array.from(first.conversation_state)).toEqual(Array.from(checkpoint(2)))
+    expect(Array.from(second.conversation_state)).toEqual(Array.from(checkpoint(2)))
+  })
+
+  it("keeps the imported checkpoint when both summaries are unusable, and the next turn resumes it", async () => {
+    script = summaries("[toxicity=0]<bos>", "[toxicity=0]<bos>")
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Old request", latest: "Old request" })
+    const failure = await compaction([user("Hello"), user("Old request")], hook).then(() => undefined, (error: unknown) => error)
+    expect(APICallError.isInstance(failure)).toBe(true)
+    const error = failure as APICallError
+    expect(error.statusCode).toBe(400)
+    expect(error.responseHeaders?.["x-should-retry"]).toBe("false")
+    const imported = runs[1]!.request
+    const importedCheckpoint = Array.from(getCheckpoint(imported.conversation_id)!)
+    expect(imported.conversation_id).not.toBe(liveId)
+    expect(getCheckpoint(liveId)).toBeUndefined()
+    expect(runs.filter((run) => run.request.action?.summarize_action)).toHaveLength(2)
+    await read({ prompt: [user("Hello"), user("Old request"), user("Next")], tools })
+    const next = runs.at(-1)!.request
+    expect(next.conversation_id).toBe(imported.conversation_id)
+    expect(Array.from(next.conversation_state)).toEqual(importedCheckpoint)
+  })
+
+  it("summarizes in place after a summary replaces the checkpoint a lost request was bound to", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const original = getCheckpoint(liveId)
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: original, text: "Old request", latest: "Old request" })
+    // The record matches, so this compaction imports. A later lost request bound to the
+    // pre-summary checkpoint must not import again once the summary has replaced it.
+    await compaction([user("Hello"), user("Old request")], hook)
+    const importedId = runs[1]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: importedId, checkpoint: original, text: "Stale after summary", latest: "Stale after summary" })
+    const current = Array.from(getCheckpoint(importedId)!)
+    await compaction([user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")], hook)
+    expect(runs[3]!.request.action.summarize_action).toEqual({})
+    expect(runs[3]!.request.conversation_id).toBe(importedId)
+    expect(Array.from(runs[3]!.request.conversation_state)).toEqual(current)
   })
 })
 

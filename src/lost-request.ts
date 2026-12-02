@@ -8,6 +8,11 @@ export type LostRequest = {
   text: string
   /** That attempt's own live text, before anything was prepended. */
   latest: string
+  /**
+   * The Run reached `turn_ended` without a newer checkpoint. The next turn
+   * still carries the text; compaction must not remint for it.
+   */
+  settled?: boolean
 }
 
 const MAX_RECORDS = 1_024
@@ -83,6 +88,16 @@ function setRecord(sessionKey: string, record: LostRequest): void {
   }
 }
 
+/**
+ * The Run ended on the checkpoint it was sent on. Keep the record so the next
+ * turn can carry the text, but a later compaction summarizes that checkpoint
+ * in place: the turn finished, it did not die before a checkpoint.
+ */
+export function settleLostRequest(sessionKey: string | undefined): void {
+  const record = sessionKey ? records().get(sessionKey) : undefined
+  if (record) record.settled = true
+}
+
 /** A checkpoint other than the one this turn was sent on means Cursor kept the turn. */
 export function noteCheckpoint(sessionKey: string | undefined, bytes: Uint8Array): void {
   if (!sessionKey) return
@@ -90,6 +105,10 @@ export function noteCheckpoint(sessionKey: string | undefined, bytes: Uint8Array
   const record = map.get(sessionKey)
   if (!record) return
   if (checkpointKey(bytes) !== record.checkpointKey) map.delete(sessionKey)
+}
+
+export function peekLostRequest(sessionKey: string): Readonly<LostRequest> | undefined {
+  return records().get(sessionKey)
 }
 
 export function hasLostRequest(sessionKey: string | undefined): boolean {
@@ -120,12 +139,14 @@ export function restoreLostRequest(sessionKey: string, raw: string | undefined):
     || typeof parsed.text !== "string"
     || parsed.text.length === 0
     || (parsed.latest !== undefined && typeof parsed.latest !== "string")
+    || (parsed.settled !== undefined && typeof parsed.settled !== "boolean")
   ) return
   setRecord(sessionKey, {
     conversationId: parsed.conversationId,
     checkpointKey: parsed.checkpointKey,
     text: parsed.text,
     latest: parsed.latest ?? parsed.text,
+    ...(parsed.settled === true ? { settled: true } : {}),
   })
 }
 
