@@ -2130,15 +2130,26 @@ function preparePricing(
   return { pricing, defaultContexts, gaps, catalog, contexts: buildContextTable(contextMarkdown) }
 }
 
+/** An empty body is a model page the docs do not publish (HTTP 404). */
+function unpublishedModelIds(pages: readonly ModelPageInput[]): Set<string> {
+  return new Set(pages.filter((page) => page.html.trim() === "").map((page) => page.modelId))
+}
+
 function applyModelPages(prepared: ReturnType<typeof preparePricing>, pages: readonly ModelPageInput[]) {
   const { pricing, defaultContexts, gaps, catalog } = prepared
   const derived = priceFromModelPages(pricing, pages, defaultContexts)
   assertRequiredPageRows(gaps, pages, pricing)
-  const fastIds = catalog ? fastModelIdsMissingPrice(catalog, pricing.costs) : []
+  // Drop unpublished models before any provider page is chosen. A later filter
+  // cannot undo a throw from providersForFastModels, or a fetch of Anthropic
+  // or the Gemini long-context page, for a model the docs no longer list.
+  const unpublished = unpublishedModelIds(pages)
+  const fastIds = catalog
+    ? fastModelIdsMissingPrice(catalog, pricing.costs).filter((id) => !unpublished.has(id))
+    : []
   const providers = providersForFastModels(fastIds)
-  const geminiGap = geminiLongRateMissing(gaps, pricing)
+  const geminiGap = !unpublished.has(GEMINI_PRO_ID) && geminiLongRateMissing(gaps, pricing)
   if (geminiGap) providers.push("google")
-  return { derived, fastIds, providers, geminiGap }
+  return { derived, fastIds, providers, geminiGap, unpublished }
 }
 
 function completePricing(
@@ -2148,7 +2159,7 @@ function completePricing(
   providerPages: readonly ProviderPageInput[],
 ): PricingAssembly {
   const { pricing, catalog, contexts } = prepared
-  const { derived, fastIds, geminiGap } = supplied
+  const { derived, fastIds, geminiGap, unpublished } = supplied
   delete pricing.costs.default
   pricing.unpriced.default = AUTO_UNPRICED_REASON
   if (geminiGap) {
@@ -2157,12 +2168,7 @@ function completePricing(
     derived.push(applyGeminiLongRate(pricing, google.html))
   }
   if (catalog) {
-    const unpublished = new Set(
-      pages.filter((page) => page.html.trim() === "").map((page) => page.modelId),
-    )
-    // A 404 model page is not a Cursor price. Do not fill it from the provider.
-    const publishedFastIds = fastIds.filter((id) => !unpublished.has(id))
-    derived.push(...priceFromProviderPages(pricing, publishedFastIds, providerPages))
+    derived.push(...priceFromProviderPages(pricing, fastIds, providerPages))
     if (unpublished.size > 0) {
       console.log(
         `Docs publish no model page for: ${[...unpublished].sort().join(", ")}. ` +

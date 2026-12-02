@@ -1266,6 +1266,43 @@ describe("pricing", () => {
     expect(takeNetworkAttempts()).toEqual([])
   })
 
+  it("leaves a model with no docs page unpriced before choosing a provider page", () => {
+    const markdown = `
+| Model | Provider | Input | Cache write | Cache read | Output | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Composer 2.5 | Cursor | $0.5 | - | $0.2 | $2.5 | |
+`
+    const context = `
+| Model | Provider | Default context | Max context | Capabilities | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Composer 2.5 | Cursor | 200k | - | Agent | |
+`
+    const fast = { parameterValues: [{ id: "fast", value: "true" }] }
+    const catalog: SelectableCatalogModel[] = [
+      { id: "grok-4.7", variants: [fast] },
+      { id: "claude-opus-4-8", variants: [fast] },
+      { id: "gemini-3.1-pro", maxContext: 1_000_000, variants: [] },
+    ]
+    const missing = catalog.map((model) => ({ modelId: model.id, html: "" }))
+    const priced = assemblePricing(markdown, context, missing, catalog)
+    expect(priced.costs["composer-2.5"]).toEqual({ input: 0.5, output: 2.5, cache_read: 0.2 })
+    expect(priced.costs["grok-4.7"]).toBeUndefined()
+    expect(priced.costs["grok-4.7-fast"]).toBeUndefined()
+    expect(priced.costs["claude-opus-4-8"]).toBeUndefined()
+    expect(priced.costs["claude-opus-4-8-fast"]).toBeUndefined()
+    expect(priced.costs["gemini-3.1-pro"]).toBeUndefined()
+    expect(takeNetworkAttempts()).toEqual([])
+
+    const published = `
+<table>
+<tr><th>Name</th><th>Input</th><th>Cache write</th><th>Cache read</th><th>Output</th></tr>
+<tr><td>Grok 4.7</td><td>$2</td><td>-</td><td>$0.5</td><td>$6</td></tr>
+</table>`
+    expect(() => assemblePricing(markdown, context, [{ modelId: "grok-4.7", html: published }], [catalog[0]!]))
+      .toThrow(/grok-4\.7-fast has no Cursor Fast price and no provider pricing page/)
+    expect(takeNetworkAttempts()).toEqual([])
+  })
+
   it("reads the current bullet prices and model-page context windows", () => {
     const notes = pricingNotesFromHtml(
       `<li><span class="text-primary font-medium">Claude 4 Sonnet 1M<!-- -->:</span> <!-- -->The cost is 2x when the input exceeds 200k tokens</li>`,
