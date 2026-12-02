@@ -421,8 +421,8 @@ describe("modelInfoToConfig (context window selection)", () => {
     const gpt = modelInfoToConfig({ ...base, id: "gpt-5.2" } as any)
     expect(grok.limit.context).toBe(256000)
     expect(grok46.limit.context).toBe(256000)
-    // The current docs do not publish a GPT-5.2 window, so the generic fallback applies.
-    expect(gpt.limit.context).toBe(200000)
+    // The current docs omit this window. The retained last-known window is 272k.
+    expect(gpt.limit.context).toBe(272000)
   })
 
   it("prefers AvailableModels context over generated docs metadata", () => {

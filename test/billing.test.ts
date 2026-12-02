@@ -70,9 +70,8 @@ describe("pricing a Run", () => {
     expect(cursorPricingId("grok-4.7", [])).toBe("grok-4.7")
     expect(cursorPricingId("no-such-model", [{ id: "fast", value: "true" }])).toBe("no-such-model")
     expect(getCursorModelCost(cursorPricingId("grok-4.7", [{ id: "fast", value: "true" }]))?.input).toBe(4)
-    // The current docs publish no GPT-5.5 Fast rate, so the wire id stays.
-    expect(cursorPricingId("gpt-5.5", [{ id: "fast", value: "true" }])).toBe("gpt-5.5")
-    expect(getCursorModelCost("gpt-5.5-fast")).toBeUndefined()
+    expect(cursorPricingId("gpt-5.5", [{ id: "fast", value: "true" }])).toBe("gpt-5.5-fast")
+    expect(getCursorModelCost("gpt-5.5-fast")?.input).toBe(12.5)
     expect(getCursorModelCost(cursorPricingId("claude-opus-4-8", [{ id: "fast", value: "true" }]))?.input).toBe(10)
   })
 

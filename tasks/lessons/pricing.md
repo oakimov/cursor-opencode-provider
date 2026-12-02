@@ -15,6 +15,12 @@ The generator is `scripts/generate-cursor-pricing.ts`. Guards are
   3. the provider's official pricing page, and only for a model or variant that
      still has no price on Cursor. A model with no pricing bullet and no model
      page is unpublished and stays unpriced; do not fill it from the provider page.
+  4. `scripts/retained-cursor-pricing.ts`, and only for an id the current docs
+     still omit. Those are the last-known Cursor prices and context windows
+     from main `ca3ea45` (the 18 GPT-5.x prices, including Fast and
+     long-context tiers, and every context window the docs move dropped).
+     A price or window the docs publish replaces the retained value. Do not
+     delete that table to match the docs; the next refresh reads it.
   A markdown row wins when the page disagrees. A note alone supplies no rate.
   Auto remains unpriced. The provider page exists
   because Cursor bills third-party models at API list price and sometimes

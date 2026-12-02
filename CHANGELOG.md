@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Pricing and context windows are read from the current Grok Build docs. Models those docs no longer list, including the GPT-5 family, no longer have a published token price or context window. Context windows are kept only for models that still have a model page.
+- Pricing and context windows are read from the current Grok Build docs. GPT-5 family prices the docs no longer list stay at the last rates Cursor published, including Fast and long-context tiers, and a refresh keeps them. Context windows the docs no longer list are kept the same way. A price or window the docs publish replaces that retained value.
 
 ### Fixed
 
