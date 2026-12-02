@@ -11,7 +11,6 @@ import {
   resetLostRequestsForTests,
   restoreLostRequest,
   serializeLostRequest,
-  settleLostRequest,
   peekLostRequest,
 } from "../src/lost-request.js"
 import {
@@ -142,15 +141,13 @@ describe("lost requests", () => {
     expect(carry("Ship it.")).toBe("Use red\n\nUse blue\n\nUse red\n\nPlan it.\n\nShip it.\n\nShip it.")
   })
 
-  it("keeps a finished turn's record for the next carry, and marks it settled", () => {
+  it("restores a request from a snapshot with the former settled marker", () => {
     const checkpoint = Uint8Array.from([4])
     remember("ses-settled", "conv", checkpoint, "finished")
-    settleLostRequest("ses-settled")
-    const raw = serializeLostRequest("ses-settled")
-    expect(raw).toContain('"settled":true')
+    const raw = JSON.stringify({ ...JSON.parse(serializeLostRequest("ses-settled")!), settled: true })
     dropLostRequest("ses-settled")
     restoreLostRequest("ses-settled", raw)
-    expect(peekLostRequest("ses-settled")?.settled).toBe(true)
+    expect(peekLostRequest("ses-settled")?.text).toBe("finished")
     expect(carryLostRequest({
       sessionKey: "ses-settled",
       conversationId: "conv",

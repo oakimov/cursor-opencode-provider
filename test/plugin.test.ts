@@ -1688,7 +1688,7 @@ describe("chat.params on a compaction turn", () => {
 
   it("counts another model's summary as its answer, and looks past a Cursor turn that failed without tools", async () => {
     expect((await compactionParams(async () => ({ data: [
-      user, assistant("cursor"), assistant("anthropic", { summary: true, mode: "compaction" }), user,
+      user, assistant("cursor"), assistant("anthropic", { summary: true, mode: "compaction", finish: "stop" }), user,
       assistant("cursor", { summary: true, mode: "compaction" }),
     ] }))).opencodeCompactionLatestAnswer).toBe("other")
     expect((await compactionParams(async () => ({ data: [
@@ -1708,7 +1708,7 @@ describe("chat.params on a compaction turn", () => {
       assistant("cursor", { summary: true, mode: "compaction" }),
     ] }))).opencodeCompactionLatestAnswer).toBe("cursor")
     expect((await compactionParams(async () => ({ data: [
-      assistant("anthropic", { summary: true, mode: "compaction" }),
+      assistant("anthropic", { summary: true, mode: "compaction", finish: "stop" }),
     ] }))).opencodeCompactionLatestAnswer).toBe("other")
     expect((await compactionParams(async () => ({ data: [
       assistant("anthropic", { summary: true }), assistant("openai"), assistant("cursor", { mode: "compaction" }),
@@ -1719,6 +1719,16 @@ describe("chat.params on a compaction turn", () => {
     const lookedPast = await compactionParams(async () => ({ data: [user, older, user, failed] }))
     expect(lookedPast.opencodeCompactionLatestAnswer).toBe("cursor")
     expect(lookedPast.opencodeCompactionToolResults).toBeUndefined()
+  })
+
+  it("uses the last committed summary and skips a failed or in-progress compaction", async () => {
+    const cursor = assistant("cursor", { summary: true, mode: "compaction", finish: "stop" })
+    const failed = assistant("anthropic", { summary: true, mode: "compaction", finish: "error", error: { name: "UnknownError" } })
+    const current = assistant("cursor", { summary: true, mode: "compaction" })
+    expect((await compactionParams(async () => [user, assistant("anthropic"), cursor, failed, current])))
+      .toMatchObject({ opencodeCompactionLatestAnswer: "cursor" })
+    expect((await compactionParams(async () => [user, assistant("cursor"), failed, current])))
+      .toMatchObject({ opencodeCompactionLatestAnswer: "cursor" })
   })
 
   it("passes the latest Cursor step's tool results, as OpenCode 1.x gives them to the model", async () => {

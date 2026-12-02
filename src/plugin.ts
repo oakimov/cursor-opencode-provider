@@ -186,7 +186,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
   /**
    * What a compaction needs from the session (OpenCode 1.x `session.messages`):
    * which provider gave the latest real answer (assistant `providerID`,
-   * compaction summaries skipped; `unknown` when the messages cannot be read,
+   * only completed compaction summaries count; `unknown` when messages cannot be read,
    * so the provider imports the transcript rather than summarize a checkpoint
    * that may miss turns), and the tool results of the latest Cursor step, which
    * end the held turn before the summary. 1.19.6 `message-v2.ts` gives those to
@@ -210,9 +210,12 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
         const entry = list[index] as { info?: Record<string, unknown>; parts?: unknown } | undefined
         const info = entry?.info
         if (info?.role !== "assistant") continue
-        // Another model's summary replaced the history Cursor's checkpoint holds.
+        if (info.summary === true || info.mode === "compaction") {
+          // OpenCode creates the summary message before it calls this hook.
+          if (!info.finish || info.error) continue
+          return { latestAnswer: info.providerID === CURSOR_PROVIDER_ID ? "cursor" : "other", toolResults: [] }
+        }
         if (info.providerID !== CURSOR_PROVIDER_ID) return { latestAnswer: "other", toolResults: [] }
-        if (info.summary === true || info.mode === "compaction") continue
         const toolResults = stepToolResults(entry)
         // A Cursor turn that failed without running tools may have left the checkpoint where it was.
         // Its older step's results already reached Cursor; replaying them would invent a call.

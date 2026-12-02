@@ -93,10 +93,10 @@ export function clearOverlayHold(conversationId: string): void {
   byConversationId.delete(conversationId)
 }
 
-export function transferOverlayHold(previousConversationId: string, nextConversationId: string): void {
+export function transferOverlayHold(previousConversationId: string, nextConversationId: string, retainPrevious = false): void {
   if (!previousConversationId || !nextConversationId) return
   const hold = byConversationId.get(previousConversationId)
-  byConversationId.delete(previousConversationId)
+  if (!retainPrevious) byConversationId.delete(previousConversationId)
   byConversationId.delete(nextConversationId)
   if (!hold) return
   remember(nextConversationId, hold)

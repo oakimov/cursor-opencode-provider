@@ -152,11 +152,14 @@ export function resumeEmittedStep(sessionKey: string, conversationId: string): v
 
 /**
  * Bind provenance to the conversation a Run was opened on. A reminted
- * conversation starts with an empty record, so it never inherits the previous
- * conversation's steps.
+ * conversation can recognize the latest assistant text it actually imported.
  */
-export function trackTurnProvenance(sessionKey: string, conversationId: string): void {
-  entryFor(sessionKey, conversationId)
+export function trackTurnProvenance(sessionKey: string, conversationId: string, importedAssistant?: string): void {
+  const entry = entryFor(sessionKey, conversationId)
+  if (importedAssistant) {
+    entry.text = appendCapped("", normalizeText(importedAssistant))
+    entry.textWithReasoning = entry.text
+  }
 }
 
 export function recordSettledToolNotice(sessionKey: string, conversationId: string, notice: string): boolean {

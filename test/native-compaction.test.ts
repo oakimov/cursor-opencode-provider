@@ -1,7 +1,6 @@
 /**
  * Native compaction through the real provider against a local HTTP/2 server
- * that plays Cursor's Run endpoint (no network). A host compaction never sends
- * its transcript as a prompt: Cursor summarizes the session's conversation with
+ * that plays Cursor's Run endpoint. Cursor summarizes its conversation with
  * `summarize_action` (Cursor CLI `/summarize`), answering as it did live
  * 2026-11-28: summary updates, a checkpoint, an empty `turn_ended`.
  */
@@ -14,6 +13,7 @@ import path from "node:path"
 import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { CursorLocalCancellationError } from "../src/errors.js"
 import { createCursor } from "../src/index.js"
+import { CURSOR_WIRE_MODEL_ID_KEY } from "../src/models.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
@@ -71,6 +71,13 @@ function frame(payload: Uint8Array): Buffer {
   const header = Buffer.alloc(5)
   header.writeUInt32BE(payload.length, 1)
   return Buffer.concat([header, Buffer.from(payload)])
+}
+
+function rejectRun(run: Run, code: string): void {
+  const failure = frame(Buffer.from(JSON.stringify({ error: { code } })))
+  failure[0] = 2
+  run.raw(failure)
+  run.end()
 }
 
 beforeAll(async () => {
@@ -419,6 +426,7 @@ describe("compaction when the checkpoint is missing host history", () => {
     resetConversationPersistenceForTests()
     resetConversationBindingsForTests()
     resetCheckpointsForTests()
+    resetLostRequestsForTests()
     resetHostHistoryRewritesForTests()
   }
 
@@ -447,6 +455,21 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(again.action.user_message_action).toBeUndefined()
   })
 
+  it("recognizes the assistant answer included in the imported history after restart", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const history = [user("Hello"), assistant("Other model's answer")]
+    await compaction(history, hook)
+    const imported = runs[1]!.request
+    expect(seedText(imported.action.user_message_action)).toContain("Other model's answer")
+    const summary = runs[2]!.request
+    await restart()
+    await compaction(history, hook)
+    expect(runs).toHaveLength(4)
+    expect(runs[3]!.request.action.summarize_action).toEqual({})
+    expect(runs[3]!.request.conversation_id).toBe(summary.conversation_id)
+  })
+
   it("imports a lost request the host transcript omitted, on the 2.x hook and the 1.x transcript", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })
@@ -464,6 +487,171 @@ describe("compaction when the checkpoint is missing host history", () => {
     await compaction([user("<conversation>\n[User]: Hello\n</conversation>\n\nSummarize.")])
     expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
     expect(seedText(runs[1]!.request.action.user_message_action)).toContain("Old request")
+  })
+
+  it("imports the latest lost request even when its text occurs in older transcript content", async () => {
+    script = (run, message) => answer(run, message)
+    const request = "Use blue"
+    const cases: { prompt: LanguageModelV3Prompt; options: Record<string, unknown> }[] = [
+      { prompt: [user("Do not Use blue"), assistant("Use blue")], options: hook },
+      { prompt: [user("<conversation>\n[User]: Use blue\n\n[Assistant]: Used blue\n\n[User]: Switch to red\n</conversation>\n\nSummarize.")], options: {} },
+    ]
+    for (const { prompt, options } of cases) {
+      await read({ prompt: [user("Hello")], tools })
+      const liveId = runs.at(-1)!.request.conversation_id
+      rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: request })
+      await compaction(prompt, options)
+      const action = runs.at(-2)!.request.action.user_message_action
+      expect(action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+      expect(action.prepend_user_messages.at(-1).text).toContain("<user>\nUse blue\n</user>")
+    }
+  })
+
+  it("imports a completed request when Cursor only echoed its starting checkpoint", async () => {
+    script = (run, message) => {
+      if (message.run_request && runs.length === 2) {
+        run.send({ interaction_update: { text_delta: { text: "Blue it is" } } })
+        run.send({ conversation_checkpoint_update: checkpoint(1) })
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+      } else {
+        answer(run, message)
+      }
+    }
+    await read({ prompt: [user("Hello")], tools })
+    await read({ prompt: [user("Hello"), assistant("Cursor answer"), user("Use blue")], tools })
+    expect(hasLostRequest(SESSION)).toBe(true)
+    await restart()
+    await compaction([user("Hello"), assistant("Cursor answer"), user("Use blue"), assistant("Blue it is")], hook)
+    const imported = runs[2]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action).match(/Use blue/g)).toHaveLength(1)
+  })
+
+  it("retains the last checkpoint and omitted request when the history import fails before checkpointing", async () => {
+    script = (run, message) => {
+      if (message.run_request && runs.length === 2) {
+        rejectRun(run, "permission_denied")
+      } else {
+        answer(run, message)
+      }
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Use blue" })
+    await expect(compaction([user("Hello")], hook)).rejects.toBeInstanceOf(Error)
+    expect(Array.from(getCheckpoint(liveId) ?? [])).toEqual(Array.from(checkpoint(1)))
+    expect(hasLostRequest(SESSION)).toBe(true)
+    await compaction([user("Hello")], hook)
+    expect(seedText(runs[2]!.request.action.user_message_action)).toContain("Use blue")
+  })
+
+  it("keeps a failed history rewrite available after restart and consumes it on retry", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const before = Array.from(getCheckpoint(liveId)!)
+    await noteHostHistoryRewrite(root, SESSION, "evt_rewrite_import_retry")
+    await restart()
+    script = (run, message) => { if (message.run_request) rejectRun(run, "permission_denied") }
+    const history = [user("Rewritten host history")]
+    await expect(compaction(history, hook)).rejects.toBeInstanceOf(Error)
+    expect(Array.from(getCheckpoint(liveId) ?? [])).toEqual(before)
+    expect(getCheckpoint(runs[1]!.request.conversation_id)).toBeUndefined()
+    await restart()
+    script = (run, message) => answer(run, message)
+    await compaction(history, hook)
+    const imported = runs[2]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action)).toContain("Rewritten host history")
+    await restart()
+    await compaction(history, hook)
+    expect(runs).toHaveLength(5)
+    expect(runs[4]!.request.conversation_id).toBe(imported.conversation_id)
+  })
+
+  it("fails safely when the measured seed budget would remove the uncheckpointed request", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const request = "Use blue. ".repeat(20_000)
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: request })
+    await expect(compaction([user("Hello")], { ...hook, [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }))
+      .rejects.toThrow("would discard an uncheckpointed request")
+    expect(runs).toHaveLength(1)
+    expect(Array.from(getCheckpoint(liveId) ?? [])).toEqual(Array.from(checkpoint(1)))
+    expect(hasLostRequest(SESSION)).toBe(true)
+  })
+
+  it("cancels the staged import without replacing the prior checkpoint", async () => {
+    let acknowledgeImport: () => void = () => {}
+    const importPumping = new Promise<void>((resolve) => { acknowledgeImport = resolve })
+    script = (run, message) => {
+      if (message.run_request?.action.user_message_action?.user_message.text === HISTORY_IMPORT_ACK) {
+        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ exec_server_message: { id: 9, request_context_args: {} } })
+      } else if (message.exec_client_message?.request_context_result) {
+        acknowledgeImport()
+      } else if (message.conversation_action?.cancel_action) {
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+      } else {
+        answer(run, message)
+      }
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Use blue" })
+    const pending = compaction([user("Hello")], hook).catch((error: unknown) => error)
+    await importPumping
+    const imported = runs[1]!.request.conversation_id
+    await notifyHostInterrupt(SESSION, "user")
+    expect(await pending).toBeInstanceOf(Error)
+    expect(runs[1]!.received.some((message) => message.conversation_action?.cancel_action)).toBe(true)
+    expect(getCheckpoint(imported)).toBeUndefined()
+    expect(Array.from(getCheckpoint(liveId) ?? [])).toEqual(Array.from(checkpoint(1)))
+    expect(hasLostRequest(SESSION)).toBe(true)
+  })
+
+  it("discards an in-flight summary when a newer request failed on the same checkpoint", async () => {
+    let acknowledgeSummary: () => void = () => {}
+    const summaryPumping = new Promise<void>((resolve) => { acknowledgeSummary = resolve })
+    script = (run, message) => {
+      if (message.run_request?.action.summarize_action) {
+        run.send({ exec_server_message: { id: 9, request_context_args: {} } })
+      } else if (message.exec_client_message?.request_context_result) {
+        acknowledgeSummary()
+      } else if (message.run_request && runs.length === 3) {
+        rejectRun(run, "permission_denied")
+      } else {
+        answer(run, message)
+      }
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const pending = compaction([user("Hello"), assistant("Cursor answer")], hook).catch((error: unknown) => error)
+    await summaryPumping
+    const address = server.address() as net.AddressInfo
+    // Keep the summary and the concurrent request on separate local connections.
+    const parallelClient = http2.connect(`http://127.0.0.1:${address.port}`)
+    const summaryRun = runs[1]!
+    try {
+      await new Promise<void>((resolve, reject) => {
+        parallelClient.once("connect", () => resolve())
+        parallelClient.once("error", reject)
+      })
+      cacheHttp2SessionForTests(ORIGIN, parallelClient)
+      await expect(read({ prompt: [user("Hello"), assistant("Cursor answer"), user("Use blue")], tools }))
+        .rejects.toBeInstanceOf(Error)
+      expect(runs[2]?.request.action.user_message_action.user_message.text).toContain("Use blue")
+    } finally {
+      answer(summaryRun, { run_request: { action: { summarize_action: {} } } })
+      parallelClient.destroy()
+      await pending
+    }
+    expect(await pending).toBeInstanceOf(Error)
+    expect(Array.from(getCheckpoint(liveId) ?? [])).toEqual(Array.from(checkpoint(1)))
+    expect(hasLostRequest(SESSION)).toBe(true)
   })
 
   it("still summarizes in place over a lost request of another checkpoint or another conversation", async () => {
@@ -813,7 +1001,8 @@ describe("native compaction occupancy and a second summary", () => {
       await ensureClient()
       script = runScript
       await read({ prompt: [user("Hello")], tools })
-      const before = Array.from(getCheckpoint(runs[0]!.request.conversation_id) ?? [])
+      const liveId = runs.at(-1)!.request.conversation_id
+      const before = Array.from(getCheckpoint(liveId) ?? [])
       const opened = runs.length
       const failure = await compaction([user("Summarize.")], extra).then(() => undefined, (error: unknown) => error)
       expect(APICallError.isInstance(failure)).toBe(true)
@@ -822,7 +1011,7 @@ describe("native compaction occupancy and a second summary", () => {
       expect(error.statusCode).not.toBe(413)
       expect(error.isRetryable).toBe(false)
       expect(error.responseHeaders?.["x-should-retry"]).toBe("false")
-      expect(Array.from(getCheckpoint(runs[0]!.request.conversation_id) ?? [])).toEqual(before)
+      expect(Array.from(getCheckpoint(liveId) ?? [])).toEqual(before)
       return opened
     }
 
@@ -843,7 +1032,6 @@ describe("native compaction occupancy and a second summary", () => {
     resetConversationBindingsForTests()
     resetCheckpointsForTests()
     resetToolRequestsListedSeenForTests()
-    runs = []
     setSummarizeReadIdleMsForTests(400)
     const silentOpened = await fail((run, message) => {
       if (message.run_request?.action?.summarize_action) return
@@ -859,7 +1047,6 @@ describe("native compaction occupancy and a second summary", () => {
     resetConversationBindingsForTests()
     resetCheckpointsForTests()
     resetToolRequestsListedSeenForTests()
-    runs = []
     const hookOpened = await fail((run, message) => answer(run, message), { [CURSOR_COMPACTION_HOOK_OPTION]: "failed" })
     expect(runs.length).toBe(hookOpened)
   })

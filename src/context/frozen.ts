@@ -103,7 +103,8 @@ export function clearFrozenRequestContext(conversationId: string): void {
 }
 
 /**
- * Move a stable workspace base across a conversation-id reset.
+ * Carry a stable workspace base across a conversation-id reset. An uncommitted
+ * history import keeps the source available until the new Run has checkpointed.
  *
  * Compaction changes Cursor's state/checkpoint identity, not the OpenCode
  * workspace. Preserve the expensive base and the prior materialized bytes as a
@@ -114,6 +115,7 @@ export function clearFrozenRequestContext(conversationId: string): void {
 export function transferFrozenRequestContext(
   previousConversationId: string,
   nextConversationId: string,
+  retainPrevious = false,
 ): boolean {
   if (!previousConversationId || !nextConversationId) return false
   const base = byConversationId.get(previousConversationId)
@@ -122,10 +124,12 @@ export function transferFrozenRequestContext(
   // Overlay hold does transfer: same workspace, same advertised agent/plugin
   // bytes, so the comparison seed can still match. clearFrozenRequestContext
   // also drops epoch state for each id.
-  endContextEpoch(previousConversationId, nextConversationId)
-  transferOverlayHold(previousConversationId, nextConversationId)
-  byConversationId.delete(previousConversationId)
-  materializedByConversationId.delete(previousConversationId)
+  if (!retainPrevious) {
+    endContextEpoch(previousConversationId, nextConversationId)
+    byConversationId.delete(previousConversationId)
+    materializedByConversationId.delete(previousConversationId)
+  }
+  transferOverlayHold(previousConversationId, nextConversationId, retainPrevious)
   byConversationId.delete(nextConversationId)
   materializedByConversationId.delete(nextConversationId)
   if (!base) return false
