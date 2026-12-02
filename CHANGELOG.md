@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Pricing and context windows are read from the current Grok Build docs. Models those docs no longer list, including the GPT-5 family, no longer have a published token price or context window. Context windows are kept only for models that still have a model page.
+
 ### Fixed
 
 - Accept fine-grained Cursor API keys (`grok_…`) for exchange and renewal in OpenCode 1.x and 2.x, including model discovery after sign-in ([#212](https://github.com/oakimov/cursor-opencode-provider/issues/212), [@asomers](https://github.com/asomers)).

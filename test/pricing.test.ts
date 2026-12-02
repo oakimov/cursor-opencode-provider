@@ -22,6 +22,7 @@ import {
   buildPricingTable,
   catalogIdForPricingDisplayName,
   assemblePricing,
+  docsRedirectError,
   loadOfflinePricing,
   loadSavedModelPages,
   loadSelectableCatalog,
@@ -31,6 +32,7 @@ import {
   parseOpenAiFastPrices,
   priceFromModelPages,
   priceFromProviderPages,
+  pricingNotesFromHtml,
   PROVIDER_PRICING_URL,
   type SelectableCatalogModel,
 } from "../scripts/generate-cursor-pricing.js"
@@ -63,11 +65,7 @@ describe("pricing", () => {
       cache_read: 0.3,
       cache_write: 3.75,
     })
-    expect(getCursorModelCost("gpt-5.4-mini")).toEqual({
-      input: 0.75,
-      output: 4.5,
-      cache_read: 0.075,
-    })
+    expect(getCursorModelCost("gpt-5.4-mini")).toBeUndefined()
   })
 
   it("prices a real wire id with a context-like suffix before stripping it", () => {
@@ -103,67 +101,17 @@ describe("pricing", () => {
         cache_write: 7.5,
       },
     })
-    expect(getCursorModelCost("gpt-5.4")).toEqual({
-      input: 2.5,
-      output: 15,
-      cache_read: 0.25,
-      tiers: [{ tier: { type: "context", size: 272_000 }, input: 5, output: 22.5, cache_read: 0.25 }],
-    })
-    expect(getCursorModelCost("gpt-5.5")).toEqual({
-      input: 5,
-      output: 30,
-      cache_read: 0.5,
-      tiers: [{ tier: { type: "context", size: 272_000 }, input: 10, output: 45, cache_read: 1 }],
-    })
-    expect(getCursorModelCost("gpt-5.6-luna")).toEqual({
-      input: 0.2,
-      output: 1.2,
-      cache_read: 0.02,
-      cache_write: 0.25,
-      tiers: [{
-        tier: { type: "context", size: 272_000 },
-        input: 0.4,
-        output: 1.8,
-        cache_read: 0.04,
-        cache_write: 0.5,
-      }],
-    })
-    expect(getCursorModelCost("gpt-5.6-sol")).toEqual({
-      input: 4,
-      output: 20,
-      cache_read: 0.4,
-      cache_write: 5,
-      tiers: [{
-        tier: { type: "context", size: 272_000 },
-        input: 8,
-        output: 30,
-        cache_read: 0.8,
-        cache_write: 10,
-      }],
-    })
-    expect(getCursorModelCost("gpt-5.6-terra")).toEqual({
-      input: 2,
-      output: 12,
-      cache_read: 0.2,
-      cache_write: 2.5,
-      tiers: [{
-        tier: { type: "context", size: 272_000 },
-        input: 4,
-        output: 18,
-        cache_read: 0.4,
-        cache_write: 5,
-      }],
-    })
-    expect(getCursorModelCost("gpt-5.4-mini")?.tiers).toBeUndefined()
-    expect(getCursorModelCost("gpt-5.4-mini")?.context_over_200k).toBeUndefined()
-    // A prompt of exactly 272k stays on the standard rate. The next token
-    // uses the page's long-context rate (input 2x, output 1.5x, cache unchanged).
-    expect(costForPrompt(getCursorModelCost("gpt-5.4")!, 272_000).input).toBe(2.5)
-    expect(costForPrompt(getCursorModelCost("gpt-5.4")!, 272_001)).toEqual({
-      input: 5,
-      output: 22.5,
-      cache_read: 0.25,
-    })
+    // The current docs do not list these models or their pages.
+    for (const id of [
+      "gpt-5.4",
+      "gpt-5.4-mini",
+      "gpt-5.5",
+      "gpt-5.6-luna",
+      "gpt-5.6-sol",
+      "gpt-5.6-terra",
+    ]) {
+      expect(getCursorModelCost(id)).toBeUndefined()
+    }
     expect(costForPrompt(getCursorModelCost("claude-haiku-5-5")!, 100_000).input).toBe(0.1)
     expect(costForPrompt(getCursorModelCost("claude-haiku-5-5")!, 100_001)).toEqual({
       input: 0.5,
@@ -287,18 +235,18 @@ describe("pricing", () => {
     expect(hasCursorFastPricing("claude-opus-4-8")).toBe(true)
     expect(hasCursorFastPricing("claude-opus-5")).toBe(true)
     expect(hasCursorFastPricing("claude-opus-5-5")).toBe(true)
-    expect(hasCursorFastPricing("gpt-5.4")).toBe(true)
-    expect(hasCursorFastPricing("gpt-5.5")).toBe(true)
-    expect(hasCursorFastPricing("gpt-5.6-sol")).toBe(true)
+    expect(hasCursorFastPricing("gpt-5.4")).toBe(false)
+    expect(hasCursorFastPricing("gpt-5.5")).toBe(false)
+    expect(hasCursorFastPricing("gpt-5.6-sol")).toBe(false)
     expect(hasCursorFastPricing("claude-sonnet-4-5")).toBe(false)
     expect(hasCursorFastPricing("claude-fable-5-2")).toBe(true)
-    expect(hasCursorFastPricing("gpt-5.2")).toBe(true)
-    expect(hasCursorFastPricing("gpt-5.3-codex")).toBe(true)
+    expect(hasCursorFastPricing("gpt-5.2")).toBe(false)
+    expect(hasCursorFastPricing("gpt-5.3-codex")).toBe(false)
     expect(getCursorModelCost("claude-fable-5-2-fast")).toEqual({
       input: 16, output: 80, cache_read: 0.4, cache_write: 20,
     })
-    expect(getCursorModelCost("gpt-5.2-fast")).toEqual({ input: 3.5, output: 28, cache_read: 0.35 })
-    expect(getCursorModelCost("gpt-5.3-codex-fast")).toEqual({ input: 3.5, output: 28, cache_read: 0.35 })
+    expect(getCursorModelCost("gpt-5.2-fast")).toBeUndefined()
+    expect(getCursorModelCost("gpt-5.3-codex-fast")).toBeUndefined()
     expect(getCursorModelCost("claude-opus-4-7-fast")).toEqual({
       input: 30,
       output: 150,
@@ -311,14 +259,9 @@ describe("pricing", () => {
       cache_read: 1,
       cache_write: 12.5,
     })
-    expect(getCursorModelCost("gpt-5.4-fast")).toEqual({ input: 5, output: 30, cache_read: 0.5 })
-    expect(costForPrompt(getCursorModelCost("gpt-5.6-sol-fast")!, 272_001)).toEqual({
-      input: 16,
-      output: 60,
-      cache_read: 1.6,
-      cache_write: 20,
-    })
-    expect(getCursorModelCost("gpt-5.5-fast")).toEqual({ input: 12.5, output: 75, cache_read: 1.25 })
+    expect(getCursorModelCost("gpt-5.4-fast")).toBeUndefined()
+    expect(getCursorModelCost("gpt-5.6-sol-fast")).toBeUndefined()
+    expect(getCursorModelCost("gpt-5.5-fast")).toBeUndefined()
     expect(getCursorModelCost("claude-opus-5-fast")).toEqual({
       input: 10,
       output: 50,
@@ -548,15 +491,6 @@ describe("pricing", () => {
   })
 
   it("converts classic cost into OpenCode 2.0 cost tiers", () => {
-    expect(toOpenCode2Costs(getCursorModelCost("gpt-5.4"))).toEqual([
-      { input: 2.5, output: 15, cache: { read: 0.25, write: 0 } },
-      {
-        tier: { type: "context", size: 272_000 },
-        input: 5,
-        output: 22.5,
-        cache: { read: 0.25, write: 0 },
-      },
-    ])
     expect(toOpenCode2Costs(getCursorModelCost("claude-sonnet-4"))).toEqual([
       {
         input: 3,
@@ -587,7 +521,7 @@ describe("pricing", () => {
   })
 
   it("validates OpenCode cost shapes", () => {
-    expect(isOpenCodeModelCost(getCursorModelCost("gpt-5.5"))).toBe(true)
+    expect(isOpenCodeModelCost(getCursorModelCost("claude-sonnet-4"))).toBe(true)
     expect(
       validateOpenCodeModelCost({
         input: 1,
@@ -1054,7 +988,8 @@ describe("pricing", () => {
     const root = join(import.meta.dir, "fixtures", "pricing-offline")
     const pricingMarkdown = readFileSync(join(root, "pricing.md"), "utf8")
     const contextMarkdown = readFileSync(join(root, "context.md"), "utf8")
-    const pageIds = pageIdsForSelectableGaps(pricingMarkdown, contextMarkdown, loadSelectableCatalog())
+    const notes = pricingNotesFromHtml(readFileSync(join(root, "notes.html"), "utf8"))
+    const pageIds = pageIdsForSelectableGaps(pricingMarkdown, contextMarkdown, loadSelectableCatalog(), notes)
     const pages = loadSavedModelPages(join(root, "pages"), pageIds)
     const providerPages = [
       { provider: "anthropic" as const, html: readFileSync(join(root, "providers", "anthropic.html"), "utf8") },
@@ -1067,12 +1002,14 @@ describe("pricing", () => {
       pages,
       loadSelectableCatalog(),
       providerPages,
+      notes,
     )
     expect(takeNetworkAttempts()).toEqual([])
     expect(priced.unpriced).toEqual(CURSOR_UNPRICED_MODEL_REASONS)
     expect(priced.contexts).toEqual(CURSOR_MODEL_CONTEXTS as unknown as typeof priced.contexts)
     expect(priced.pageIds).not.toContain("grok-4.7")
-    expect(priced.pageIds).toContain("gpt-5.5")
+    expect(priced.pageIds).toContain("claude-haiku-5-5")
+    expect(priced.pageIds).not.toContain("gpt-5.5")
     expect(Object.keys(priced.costs).sort()).toEqual(
       Object.keys(CURSOR_MODEL_COSTS).sort(),
     )
@@ -1097,33 +1034,22 @@ describe("pricing", () => {
     }
     expect(flatOf(priced.costs["claude-opus-4-6"]!)).toEqual(flatOf(CURSOR_MODEL_COSTS["claude-opus-4-6"]))
     const formula = (id: string) => priced.derived.find((price) => price.id === id)?.formula ?? ""
-    expect(formula("claude-opus-4-6")).toContain(
-      "Anthropic no longer applies a separate long-context multiplier for Opus 4.6.",
-    )
-    expect(formula("claude-opus-4-7")).toContain("Context windows up to 1M tokens use the same rates.")
-    expect(formula("claude-opus-4-7-fast")).toBe("")
-    expect(formula("muse-spark-1.3")).toContain("no long-context multiplier and no cache-write charge.")
     expect(formula("claude-opus-4-8-fast")).toContain("The Fast row's published rate applies above that threshold")
     expect(formula("claude-fable-5")).toContain("That rate applies across the whole window")
-    expect(formula("gemini-4-carbon")).toContain("Context window 200k. Max context 1M")
+    expect(formula("gemini-4-carbon")).toContain("Context window 200k Max context 1M")
     expect(formula("gemini-4-carbon")).not.toContain("December 1, 2026")
-    expect(formula("gpt-5.2-fast")).toContain("Fast tier gpt-5.2")
-    expect(formula("gpt-5.2-fast")).toContain(PROVIDER_PRICING_URL.openai)
-    expect(formula("gpt-5.3-codex-fast")).toContain("marks gpt-5.3-codex deprecated")
     expect(formula("claude-fable-5-2-fast")).toContain("Claude Fable 5.2 $16 USD / MTok $80 USD / MTok")
     expect(formula("claude-fable-5-2-fast")).toContain("cache read 0.025x")
     expect(formula("claude-fable-5-2-fast")).toContain("5-minute cache write 1.25x")
-    expect(priced.costs["gpt-5.2-fast"]).toEqual({ input: 3.5, output: 28, cache_read: 0.35 })
-    expect(priced.costs["gpt-5.3-codex-fast"]).toEqual({ input: 3.5, output: 28, cache_read: 0.35 })
     expect(priced.costs["claude-fable-5-2-fast"]).toEqual({
       input: 16, output: 80, cache_read: 0.4, cache_write: 20,
     })
-    expect(priced.costs["gpt-5.2"]).toEqual({ input: 1.75, output: 14, cache_read: 0.175 })
     const offline = loadOfflinePricing({
       pricingFile: join(root, "pricing.md"),
       contextFile: join(root, "context.md"),
       pagesDir: join(root, "pages"),
       providerPagesDir: join(root, "providers"),
+      notesFile: join(root, "notes.html"),
     })
     expect(offline.costs).toEqual(priced.costs)
     expect(takeNetworkAttempts()).toEqual([])
@@ -1131,21 +1057,24 @@ describe("pricing", () => {
       pricingFile: join(root, "pricing.md"),
       contextFile: join(root, "context.md"),
       pagesDir: join(root, "pages"),
+      notesFile: join(root, "notes.html"),
     })).toThrow(/Refusing to fetch provider pricing pages[\s\S]*anthropic\.html/)
     expect(() => loadOfflinePricing({
       pricingFile: join(root, "pricing.md"),
       contextFile: join(root, "context.md"),
-    })).toThrow(/Refusing to fetch[\s\S]*gpt-5\.5/)
+      notesFile: join(root, "notes.html"),
+    })).toThrow(/Refusing to fetch[\s\S]*claude-fable-5/)
     expect(takeNetworkAttempts()).toEqual([])
     const incomplete = mkdtempSync(join(tmpdir(), "pricing-pages-"))
     try {
       cpSync(join(root, "pages"), incomplete, { recursive: true })
-      rmSync(join(incomplete, "gpt-5.5.html"))
+      rmSync(join(incomplete, "claude-haiku-5-5.html"))
       expect(() => loadOfflinePricing({
         pricingFile: join(root, "pricing.md"),
         contextFile: join(root, "context.md"),
         pagesDir: incomplete,
-      })).toThrow(/Refusing to fetch[\s\S]*gpt-5\.5\.html/)
+        notesFile: join(root, "notes.html"),
+      })).toThrow(/Refusing to fetch[\s\S]*claude-haiku-5-5\.html/)
       expect(takeNetworkAttempts()).toEqual([])
     } finally {
       rmSync(incomplete, { recursive: true, force: true })
@@ -1160,6 +1089,7 @@ describe("pricing", () => {
       "--check",
       "--from-file", join(root, "pricing.md"),
       "--context-from-file", join(root, "context.md"),
+      "--notes-from-file", join(root, "notes.html"),
       "--pages-from-dir", join(root, "pages"),
       "--provider-pages-from-dir", join(root, "providers"),
     ])
@@ -1167,9 +1097,16 @@ describe("pricing", () => {
   })
 
   it("requires separate evidence for standard and Fast long-context prices", () => {
-    const root = join(import.meta.dir, "fixtures", "pricing-offline")
-    const markdown = readFileSync(join(root, "pricing.md"), "utf8")
-    const context = readFileSync(join(root, "context.md"), "utf8")
+    const markdown = `
+| Model | Provider | Input | Cache write | Cache read | Output | US data residency | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| [GPT-5.6 Sol](https://openai.com/index/previewing-gpt-5-6-sol/) | OpenAI | $4 | $5 | $0.4 | $20 | Yes | Long context supports up to 1M tokens with 2x input pricing |
+`
+    const context = `
+| Model | Provider | Default context | Max context | Capabilities | Notes |
+| --- | --- | --- | --- | --- | --- |
+| GPT-5.6 Sol | OpenAI | 272k | 1M | Agent | - |
+`
     const html = readFileSync(join(import.meta.dir, "fixtures", "model-page-fast-long-derived.html"), "utf8")
     const catalog: SelectableCatalogModel[] = [{
       id: "gpt-5.6-sol",
@@ -1217,7 +1154,7 @@ describe("pricing", () => {
       expect(() => {
         assemblePricing(markdown, context, [{ modelId: "gpt-5.5", html: "<p>GPT-5.5</p>" }], fastCatalog)
         writeFileSync(dest, "written")
-      }).toThrow(/gpt-5\.5: https:\/\/cursor\.com\/docs\/models\/gpt-5-5 has no pricing table/)
+      }).toThrow(/gpt-5\.5: https:\/\/docs\.grok\.com\/build\/agents-window\/models\/gpt-5-5 has no pricing table/)
       expect(existsSync(dest)).toBe(false)
       expect(() => {
         assemblePricing(markdown, context, [{ modelId: "gpt-5.5", html: standardOnly }], fastCatalog)
@@ -1326,6 +1263,50 @@ describe("pricing", () => {
         .replace("All other models 0.1x", "All other models see"),
     }])).toThrow(/no single cache hit multiplier/)
     expect(pricing.costs["claude-fable-5-2-fast"]).toBeUndefined()
+    expect(takeNetworkAttempts()).toEqual([])
+  })
+
+  it("reads the current bullet prices and model-page context windows", () => {
+    const notes = pricingNotesFromHtml(
+      `<li><span class="text-primary font-medium">Claude 4 Sonnet 1M<!-- -->:</span> <!-- -->The cost is 2x when the input exceeds 200k tokens</li>`,
+    )
+    expect(notes.get("Claude 4 Sonnet 1M")).toBe("The cost is 2x when the input exceeds 200k tokens")
+    const sonnet = buildPricing(`
+* Claude 4 Sonnet (Anthropic): input $3/M, cache write $3.75/M, cache read $0.3/M, output $15/M
+* Claude 4 Sonnet 1M (Anthropic): input $6/M, cache write $7.5/M, cache read $0.6/M, output $22.5/M
+`, {}, notes)
+    expect(sonnet.costs["claude-sonnet-4"]).toEqual({
+      input: 3,
+      output: 15,
+      cache_read: 0.3,
+      cache_write: 3.75,
+      context_over_200k: { input: 6, output: 22.5, cache_read: 0.6, cache_write: 7.5 },
+    })
+    const contexts = buildContextTable(`
+# Grok 4.7
+* Context window: 256k
+* Max context: 500k
+# Composer 2.5
+#### Models
+* Context window: 200k
+* Max context: -
+`)
+    expect(contexts["grok-4.7"]).toEqual({ maxContext: 256000, maxContextForMaxMode: 500000 })
+    expect(contexts["composer-2.5"]).toEqual({ maxContext: 200000 })
+    const grok = buildPricing(`
+* Grok 4.7 (SpaceXSI): input $2/M, cache write -, cache read $0.5/M, output $6/M
+* Grok 4.7 (Fast) (SpaceXSI): input $4/M, cache write -, cache read $1/M, output $12/M
+* Grok 4.7 500k (SpaceXSI): input $4/M, cache write -, cache read $1/M, output $12/M
+`, { "Grok 4.7": 256000 })
+    expect(grok.costs["grok-4.7"]?.tiers?.[0]).toEqual({
+      tier: { type: "context", size: 256000 },
+      input: 4,
+      output: 12,
+      cache_read: 1,
+    })
+    expect(grok.costs["grok-4.7-fast"]).toEqual({ input: 4, output: 12, cache_read: 1 })
+    expect(docsRedirectError("https://docs.grok.com/old.md", 308, "https://docs.example/new.md").message)
+      .toContain("https://docs.grok.com/old.md -> https://docs.example/new.md")
     expect(takeNetworkAttempts()).toEqual([])
   })
 })

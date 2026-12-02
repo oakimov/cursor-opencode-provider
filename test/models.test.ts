@@ -358,11 +358,10 @@ describe("modelInfoToConfig family", () => {
   })
 
   it("maps pricing-fixture ids onto OpenCode small-model families", async () => {
-    // OpenCode 2.0 Model.small: gpt-luna, gemini-flash-lite, gemini-flash, claude-haiku;
-    // OpenCode 1.x getSmallModel: gemini-flash, gpt-nano, claude-haiku. Titles fall
-    // back to the session model when none of these appear. gemini-flash-lite is
-    // only required when the fixture includes a matching id.
-    const required = ["gpt-luna", "gpt-nano", "gemini-flash", "claude-haiku"] as const
+    // OpenCode 2.0 Model.small: gemini-flash-lite, gemini-flash, claude-haiku;
+    // OpenCode 1.x getSmallModel: gemini-flash, claude-haiku. The current pricing
+    // docs no longer list a GPT model, so this fixture does not require one.
+    const required = ["gemini-flash", "claude-haiku"] as const
     const fixturePath = path.join(import.meta.dir, "fixtures/cursor-pricing-models.txt")
     const ids = (await fs.readFile(fixturePath, "utf8"))
       .split("\n")
@@ -422,7 +421,8 @@ describe("modelInfoToConfig (context window selection)", () => {
     const gpt = modelInfoToConfig({ ...base, id: "gpt-5.2" } as any)
     expect(grok.limit.context).toBe(256000)
     expect(grok46.limit.context).toBe(256000)
-    expect(gpt.limit.context).toBe(272000)
+    // The current docs do not publish a GPT-5.2 window, so the generic fallback applies.
+    expect(gpt.limit.context).toBe(200000)
   })
 
   it("prefers AvailableModels context over generated docs metadata", () => {
