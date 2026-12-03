@@ -179,7 +179,7 @@ describe("pricing", () => {
 
   it("maps Gemini 4 Carbon, Hydrogen, and Neon onto served catalog ids", () => {
     const expected = [
-      { displayName: "Gemini 4 Carbon", id: "gemini-4-carbon", cost: { input: 2, output: 10, cache_read: 0.1 } },
+      { displayName: "Gemini 4 Carbon", id: "gemini-4-carbon", cost: { input: 4, output: 20, cache_read: 0.2 } },
       { displayName: "Gemini 4 Hydrogen", id: "gemini-4-hydrogen", cost: { input: 1.5, output: 7.5, cache_read: 0.075 } },
       { displayName: "Gemini 4 Neon", id: "gemini-4-neon", cost: { input: 3, output: 15, cache_read: 0.15 } },
     ] as const
@@ -1083,6 +1083,7 @@ describe("pricing", () => {
     // The markdown omits GPT-5.5, so the refresh still reads its saved page.
     // A 404 page keeps the retained price; a page that states a rate uses that rate.
     expect(priced.pageIds).toContain("gpt-5.5")
+    expect(priced.pageIds).toContain("gpt-6.2-astra")
     expect(Object.keys(priced.costs).sort()).toEqual(
       Object.keys(CURSOR_MODEL_COSTS).sort(),
     )
@@ -1194,6 +1195,37 @@ describe("pricing", () => {
       "--provider-pages-from-dir", join(root, "providers"),
     ])
     expect({ status: result.exitCode, error: result.stderr.toString() }).toEqual({ status: 0, error: "" })
+  })
+
+  it("rejects an empty indexed context page even when another page is valid", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pricing-context-"))
+    try {
+      const preload = join(dir, "docs.ts")
+      writeFileSync(preload, `
+const root = ${JSON.stringify("https://docs.grok.com/build/agents-window")}
+const first = root + "/models/grok-4-7"
+const second = root + "/models/cursor-composer-2-5"
+const replies = new Map([
+  [root + "/models-and-pricing.md", "* Grok 4.7 (SpaceXSI): input $2/M, cache write -, cache read $0.5/M, output $6/M"],
+  [root + "/models-and-pricing", ""],
+  ["https://docs.grok.com/sitemap.xml", "<urlset><url><loc>" + first + "</loc></url><url><loc>" + second + "</loc></url></urlset>"],
+  [first + ".md", "# Grok 4.7\\n* Context window: 256k\\n* Max context: 500k"],
+  [second + ".md", ""],
+])
+globalThis.fetch = async (url) => {
+  if (!replies.has(url)) throw new Error("Unexpected request " + url)
+  return new Response(replies.get(url))
+}
+`)
+      const result = Bun.spawnSync([
+        process.execPath, "--preload", preload,
+        join(import.meta.dir, "../scripts/generate-cursor-pricing.ts"), "--check",
+      ], { timeout: 10_000 })
+      expect(result.exitCode).toBe(1)
+      expect(result.stderr.toString()).toContain("Expected one model context record in https://docs.grok.com/build/agents-window/models/cursor-composer-2-5.md")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it("requires separate evidence for standard and Fast long-context prices", () => {
@@ -1383,7 +1415,9 @@ describe("pricing", () => {
       { id: "claude-opus-4-8", variants: [fast] },
       { id: "gemini-3.1-pro", maxContext: 1_000_000, variants: [] },
     ]
-    const missing = catalog.map((model) => ({ modelId: model.id, html: "" }))
+    expect(() => assemblePricing(markdown, context, [{ modelId: "grok-4.7", html: "" }], [catalog[0]!]))
+      .toThrow(/grok-4\.7: .* has no pricing table/)
+    const missing = catalog.map((model) => ({ modelId: model.id, html: null }))
     const priced = assemblePricing(markdown, context, missing, catalog)
     expect(priced.costs["composer-2.5"]).toEqual({ input: 0.5, output: 2.5, cache_read: 0.2 })
     expect(priced.costs["grok-4.7"]).toBeUndefined()
@@ -1391,6 +1425,18 @@ describe("pricing", () => {
     expect(priced.costs["claude-opus-4-8"]).toBeUndefined()
     expect(priced.costs["claude-opus-4-8-fast"]).toBeUndefined()
     expect(priced.costs["gemini-3.1-pro"]).toBeUndefined()
+    const listed = `${markdown.trimEnd()}\n| Grok 4.7 | Cursor | $2 | - | $0.5 | $6 | |\n`
+    expect(() => assemblePricing(listed, context, [missing[0]!], [catalog[0]!]))
+      .toThrow(/grok-4\.7-fast has no Cursor Fast price and no provider pricing page/)
+    const listedGpt = `${markdown.trimEnd()}\n| GPT-5.2 | OpenAI | $2 | - | $0.2 | $15 | |\n`
+    const gpt = assemblePricing(listedGpt, context, [{ modelId: "gpt-5.2", html: null }], [
+      { id: "gpt-5.2", variants: [fast] },
+    ], [{
+      provider: "openai",
+      html: readFileSync(join(import.meta.dir, "fixtures/pricing-offline/providers/openai.html"), "utf8"),
+    }])
+    expect(gpt.costs["gpt-5.2"]?.input).toBe(2)
+    expect(gpt.derived.find((price) => price.id === "gpt-5.2-fast")?.formula).toContain(PROVIDER_PRICING_URL.openai)
     expect(takeNetworkAttempts()).toEqual([])
 
     const published = `
@@ -1456,6 +1502,22 @@ describe("pricing", () => {
     expect(generated).toContain(RETAINED_PRICING_COMMIT)
     expect(generated).toContain("gpt-5.4-fast")
     expect(takeNetworkAttempts()).toEqual([])
+  })
+
+  it("uses the billing threshold from a formatted pricing note even when the context window differs", () => {
+    const notes = pricingNotesFromHtml(
+      '<li><span class="text-primary font-medium">Grok 4.7 500k<!-- -->:</span> <!-- -->Billed above <strong>250k</strong> input tokens</li>',
+    )
+    const markdown = `
+* Grok 4.7 (SpaceXSI): input $2/M, cache write -, cache read $0.5/M, output $6/M
+* Grok 4.7 500k (SpaceXSI): input $4/M, cache write -, cache read $1/M, output $12/M
+`
+    const grok = buildPricing(markdown, { "Grok 4.7": 256_000 }, notes).costs["grok-4.7"]!
+    expect(costForPrompt(grok, 250_000).input).toBe(2)
+    expect(costForPrompt(grok, 250_001).input).toBe(4)
+    expect(toOpenCode2Costs(grok)[1]?.tier).toEqual({ type: "context", size: 250_000 })
+    expect(() => buildPricing(markdown.replace("input $4/M", "input —"), { "Grok 4.7": 256_000 }, notes))
+      .toThrow(/Unrecognized pricing bullet/)
   })
 
   it("reads the current bullet prices and model-page context windows", () => {

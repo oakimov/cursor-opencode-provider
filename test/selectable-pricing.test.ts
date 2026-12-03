@@ -5,6 +5,7 @@ import { modelsToConfig } from "../src/model-config.js"
 import type { ModelInfo } from "../src/models.js"
 import { modelsToCatalogModelMap } from "../src/opencode2/catalog.js"
 import {
+  costForPrompt,
   CURSOR_UNPRICED_MODEL_IDS,
   getCursorModelCost,
   toOpenCode2Costs,
@@ -52,7 +53,7 @@ describe("selectable catalog pricing", () => {
 
   it("publishes probed image input and flat Gemini 4 and Kimi K3 rates on both hosts", () => {
     const models = [
-      { id: "gemini-4-carbon", input: 2, output: 10, cacheRead: 0.1, hasLongEntry: true },
+      { id: "gemini-4-carbon", input: 4, output: 20, cacheRead: 0.2, hasLongEntry: true },
       { id: "gemini-4-hydrogen", input: 1.5, output: 7.5, cacheRead: 0.075, hasLongEntry: true },
       { id: "gemini-4-neon", input: 3, output: 15, cacheRead: 0.15, hasLongEntry: true },
       { id: "kimi-k3", input: 3, output: 15, cacheRead: 0.3, hasLongEntry: false },
@@ -122,5 +123,39 @@ describe("selectable catalog pricing", () => {
       cache_read: 0.4,
       cache_write: 10,
     })
+  })
+
+  it("publishes the documented GPT-6.2 Astra standard and Fast tiers on both hosts", () => {
+    const id = "gpt-6.2-astra"
+    // The docs publish these context and speed choices. This catalog input is synthetic.
+    const model: ModelInfo = {
+      id,
+      displayName: "GPT-6.2 Astra",
+      variants: ["272k", "1m"].flatMap((context) => [false, true].map((fast) => ({
+        key: id,
+        displayName: `${context}${fast ? " Fast" : ""}`,
+        isDefaultNonMax: context === "272k" && !fast,
+        isDefaultMax: context === "1m" && !fast,
+        parameterValues: [{ id: "context", value: context }, { id: "fast", value: String(fast) }],
+      }))),
+    }
+    const classic = modelsToConfig([model])
+    const next = modelsToCatalogModelMap([model])
+    const entries = [
+      { entry: `${id}-1m`, lower: [8, 40, 0.4, 10], upper: [16, 60, 0.8, 20] },
+      { entry: `${id}-1m-fast`, lower: [16, 80, 0.8, 20], upper: [32, 120, 1.6, 40] },
+    ]
+    for (const { entry, lower, upper } of entries) {
+      const [input, output, cache_read, cache_write] = upper
+      expect(classic[entry].limit.context).toBe(1_000_000)
+      const below = costForPrompt(classic[entry].cost!, 272_000)
+      expect([below.input, below.output, below.cache_read, below.cache_write]).toEqual(lower)
+      expect(costForPrompt(classic[entry].cost!, 272_001)).toEqual({ input, output, cache_read, cache_write })
+      expect(next[entry]).toMatchObject({ modelID: id, limit: { context: 1_000_000 } })
+      expect(next[entry]?.cost).toEqual([
+        { input: lower[0], output: lower[1], cache: { read: lower[2], write: lower[3] } },
+        { tier: { type: "context", size: 272_000 }, input, output, cache: { read: cache_read, write: cache_write } },
+      ])
+    }
   })
 })

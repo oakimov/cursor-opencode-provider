@@ -214,14 +214,14 @@ export const CURSOR_MODEL_COSTS = {
     "cache_read": 0.075
   },
   "gemini-4-argon": {
-    "input": 2,
-    "output": 10,
-    "cache_read": 0.1
+    "input": 4,
+    "output": 20,
+    "cache_read": 0.2
   },
   "gemini-4-carbon": {
-    "input": 2,
-    "output": 10,
-    "cache_read": 0.1
+    "input": 4,
+    "output": 20,
+    "cache_read": 0.2
   },
   "gemini-4-hydrogen": {
     "input": 1.5,
@@ -434,6 +434,258 @@ export const CURSOR_MODEL_COSTS = {
         "input": 8,
         "output": 36,
         "cache_read": 0.8,
+        "cache_write": 10
+      }
+    ]
+  },
+  "gpt-6-astra": {
+    "input": 10,
+    "output": 50,
+    "cache_read": 1,
+    "cache_write": 12.5,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 20,
+        "output": 75,
+        "cache_read": 2,
+        "cache_write": 25
+      }
+    ]
+  },
+  "gpt-6-astra-fast": {
+    "input": 20,
+    "output": 100,
+    "cache_read": 2,
+    "cache_write": 25,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 40,
+        "output": 150,
+        "cache_read": 4,
+        "cache_write": 50
+      }
+    ]
+  },
+  "gpt-6-luna": {
+    "input": 0.1,
+    "output": 0.5,
+    "cache_read": 0.01,
+    "cache_write": 0.125,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 0.2,
+        "output": 0.75,
+        "cache_read": 0.02,
+        "cache_write": 0.25
+      }
+    ]
+  },
+  "gpt-6-luna-fast": {
+    "input": 0.2,
+    "output": 1,
+    "cache_read": 0.02,
+    "cache_write": 0.25,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 0.4,
+        "output": 1.5,
+        "cache_read": 0.04,
+        "cache_write": 0.5
+      }
+    ]
+  },
+  "gpt-6-sol": {
+    "input": 2,
+    "output": 10,
+    "cache_read": 0.2,
+    "cache_write": 2.5,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 4,
+        "output": 15,
+        "cache_read": 0.4,
+        "cache_write": 5
+      }
+    ]
+  },
+  "gpt-6-sol-fast": {
+    "input": 4,
+    "output": 20,
+    "cache_read": 0.4,
+    "cache_write": 5,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 8,
+        "output": 30,
+        "cache_read": 0.8,
+        "cache_write": 10
+      }
+    ]
+  },
+  "gpt-6.1-sol": {
+    "input": 2,
+    "output": 10,
+    "cache_read": 0.1,
+    "cache_write": 2.5,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 4,
+        "output": 15,
+        "cache_read": 0.2,
+        "cache_write": 5
+      }
+    ]
+  },
+  "gpt-6.1-sol-fast": {
+    "input": 4,
+    "output": 20,
+    "cache_read": 0.2,
+    "cache_write": 5,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 8,
+        "output": 30,
+        "cache_read": 0.4,
+        "cache_write": 10
+      }
+    ]
+  },
+  "gpt-6.1-terra": {
+    "input": 1,
+    "output": 5,
+    "cache_read": 0.05,
+    "cache_write": 1.25,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 2,
+        "output": 7.5,
+        "cache_read": 0.1,
+        "cache_write": 2.5
+      }
+    ]
+  },
+  "gpt-6.1-terra-fast": {
+    "input": 2,
+    "output": 10,
+    "cache_read": 0.1,
+    "cache_write": 2.5,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 4,
+        "output": 15,
+        "cache_read": 0.2,
+        "cache_write": 5
+      }
+    ]
+  },
+  "gpt-6.2-astra": {
+    "input": 8,
+    "output": 40,
+    "cache_read": 0.4,
+    "cache_write": 10,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 16,
+        "output": 60,
+        "cache_read": 0.8,
+        "cache_write": 20
+      }
+    ]
+  },
+  "gpt-6.2-astra-fast": {
+    "input": 16,
+    "output": 80,
+    "cache_read": 0.8,
+    "cache_write": 20,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 32,
+        "output": 120,
+        "cache_read": 1.6,
+        "cache_write": 40
+      }
+    ]
+  },
+  "gpt-6.2-sol": {
+    "input": 2,
+    "output": 10,
+    "cache_read": 0.1,
+    "cache_write": 2.5,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 4,
+        "output": 15,
+        "cache_read": 0.2,
+        "cache_write": 5
+      }
+    ]
+  },
+  "gpt-6.2-sol-fast": {
+    "input": 4,
+    "output": 20,
+    "cache_read": 0.2,
+    "cache_write": 5,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 8,
+        "output": 30,
+        "cache_read": 0.4,
         "cache_write": 10
       }
     ]
@@ -675,6 +927,34 @@ export const CURSOR_MODEL_CONTEXTS = {
     "maxContextForMaxMode": 1000000
   },
   "gpt-5.6-terra": {
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000
+  },
+  "gpt-6-astra": {
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000
+  },
+  "gpt-6-luna": {
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000
+  },
+  "gpt-6-sol": {
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000
+  },
+  "gpt-6.1-sol": {
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000
+  },
+  "gpt-6.1-terra": {
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000
+  },
+  "gpt-6.2-astra": {
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000
+  },
+  "gpt-6.2-sol": {
     "maxContext": 272000,
     "maxContextForMaxMode": 1000000
   },

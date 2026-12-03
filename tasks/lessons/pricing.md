@@ -24,13 +24,22 @@ The generator is `scripts/generate-cursor-pricing.ts`. Guards are
      `test/fixtures/selectable-catalog.json` keeps those GPT models. The
      selectable-pricing test still checks their Fast variants and long-context
      rates on both hosts. Do not drop the catalog entries to make a refresh pass.
-  A markdown row wins when the page disagrees. A note alone supplies no rate.
+  A markdown row wins when the page disagrees. A note can supply the billing
+  threshold for that row, which can differ from the model's default context.
+  Parse the visible text of pricing notes so inline markup preserves the threshold.
+  A note alone supplies no rate.
   Auto remains unpriced. The provider page exists
   because Cursor bills third-party models at API list price and sometimes
   publishes no number of its own for a variant. Copying the standard row into
   `<id>-fast` is not a source. An added US data residency column once hid the
   long-context surcharge: read Notes by header, and test a row whose note
   changes the rates (`test/pricing.test.ts`).
+
+- **An empty successful response is a failed pricing refresh.** Only HTTP 404
+  establishes that a model page is missing. Offline captures record this with
+  an empty `.404` marker. A successful response without a pricing table must
+  leave the previous snapshot in place. A model still listed in the pricing
+  markdown needs all applicable prices, even when its model page is missing.
 
 ## Cursor bills third-party models at the provider API list price
 

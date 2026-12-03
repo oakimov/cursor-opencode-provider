@@ -1782,3 +1782,38 @@ Prompts bill at the base per-token rates above, including in Max Mode above 300k
 ## Data retention
 
 Muse Wonder runs under Grok Build's standard provider terms. See Meta's [zero data retention policy](https://dev.meta.ai/help/policies-and-privacy/zero-data-retention) and Grok Build's [data use overview](https://cursor.com/data-use).
+
+
+# GPT-6.1 Sol
+* Context window: 272k
+* Max context: 1M
+
+
+# GPT-6.1 Terra
+* Context window: 272k
+* Max context: 1M
+
+
+# GPT-6.2 Astra
+* Context window: 272k
+* Max context: 1M
+
+
+# GPT-6.2 Sol
+* Context window: 272k
+* Max context: 1M
+
+
+# GPT-6 Astra
+* Context window: 272k
+* Max context: 1M
+
+
+# GPT-6 Luna
+* Context window: 272k
+* Max context: 1M
+
+
+# GPT-6 Sol
+* Context window: 272k
+* Max context: 1M

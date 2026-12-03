@@ -82,9 +82,16 @@ All prices are per million tokens:
 
 * Gemini 3.8 Flash (Google): input $0.75/M, cache write -, cache read $0.075/M, output $3.75/M
 
-* Gemini 4 Argon (Google): input $2/M, cache write -, cache read $0.1/M, output $10/M
+* Gemini 4 Argon (Google): input $4/M, cache write -, cache read $0.2/M, output $20/M
 
-* Gemini 4 Carbon (Google): input $2/M, cache write -, cache read $0.1/M, output $10/M
+* Gemini 4 Carbon (Google): input $4/M, cache write -, cache read $0.2/M, output $20/M
+* GPT-6 Astra (OpenAI): input $10/M, cache write $12.5/M, cache read $1/M, output $50/M
+* GPT-6 Luna (OpenAI): input $0.1/M, cache write $0.125/M, cache read $0.01/M, output $0.5/M
+* GPT-6 Sol (OpenAI): input $2/M, cache write $2.5/M, cache read $0.2/M, output $10/M
+* GPT-6.1 Sol (OpenAI): input $2/M, cache write $2.5/M, cache read $0.1/M, output $10/M
+* GPT-6.1 Terra (OpenAI): input $1/M, cache write $1.25/M, cache read $0.05/M, output $5/M
+* GPT-6.2 Astra (OpenAI): input $8/M, cache write $10/M, cache read $0.4/M, output $40/M
+* GPT-6.2 Sol (OpenAI): input $2/M, cache write $2.5/M, cache read $0.1/M, output $10/M
 
 * Gemini 4 Hydrogen (Google): input $1.5/M, cache write -, cache read $0.075/M, output $7.5/M
 
