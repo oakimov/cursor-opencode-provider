@@ -956,10 +956,12 @@ exit 0
       const result = bashHere(`
         set -euo pipefail
         source scripts/isolated-check.sh
+        check_base_commit="$OTHER"
         git() {
           printf '%s\\n' "$*" >> "$LOG"
           if [[ "$*" == *fetch* ]]; then return 0; fi
           if [[ "$*" == *rev-parse* ]]; then printf '%s\\n' "$TRUSTED"; return 0; fi
+          if [[ "$*" == *diff* ]]; then return 0; fi
           if [[ "$*" == *archive* ]]; then
             printf '%s\\n' "\${@: -1}" > "$ARCHIVE_ARG"
             return 0

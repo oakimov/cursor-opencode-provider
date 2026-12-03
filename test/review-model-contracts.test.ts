@@ -230,11 +230,13 @@ const inheritedCatalog = [
 function gateScript(body: string) {
   return `
     source scripts/isolated-check.sh
+    check_base_commit="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     git() {
       case "$*" in
         *fetch*) return 0 ;;
         *rev-parse*) printf '%s\\n' "$CURSOR_REVIEW_TRUST_SHA" ;;
         *archive*) return 0 ;;
+        *diff*) printf '%s' "\${PRICING_DIFF:-}" ;;
         *) return 1 ;;
       esac
     }
@@ -286,6 +288,7 @@ test("a contract failure that already fails on the merge base opens the live cre
     expect(result.stdout).toContain("MODEL_CONTRACTS_NEW=none")
     expect(result.stdout).not.toContain("MODEL_CONTRACTS=failed")
     expect(result.stdout).toContain("CHECK_SUMMARY pr=156 checks=0 new_contracts=0 preexisting_contracts=3 blocking=none live_exit=0")
+    expect(result.stdout).toContain("LIVE_PRICING=skipped (no pricing changes)")
     expect(result.stdout).toContain("KEY_PRESENT=1")
     expect(result.stdout).not.toContain("test-only-no-credential")
     expect(result.stdout).not.toContain("Checks failed")
@@ -299,6 +302,49 @@ test("a contract failure that already fails on the merge base opens the live cre
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
+})
+
+test("a pricing diff checks the archived generator and a failed refresh blocks the live credential", () => {
+  const result = spawnSync("bash", ["-c", gateScript(`
+    check_prepare_base() { return 1; }
+    fixture_run_isolated() {
+      if [[ "$*" == *generate-cursor-pricing.ts* ]]; then
+        echo "pricing: $CHECK_TREE $*"
+        echo "upstream pricing unavailable"
+        return 1
+      fi
+      if [[ "$*" == "bun test" ]]; then echo "unit tests ran"; fi
+      return 0
+    }
+    check_run_live() { echo UNEXPECTED_LIVE; }
+  `)], { cwd: root, encoding: "utf8", env: {
+    ...process.env, PRICING_DIFF: "src/pricing-data.ts",
+    CURSOR_REVIEW_TRUST: "1", CURSOR_REVIEW_TRUST_SHA: "a".repeat(40),
+    CURSOR_API_KEY: "test-only-no-credential",
+  } })
+  expect(result.status, result.stderr).toBe(1)
+  expect(result.stdout).toContain("pricing: head bun --no-env-file scripts/generate-cursor-pricing.ts --check")
+  expect(result.stdout).toContain("LIVE_PRICING=failed exit=1")
+  expect(result.stdout).toContain("UNIT_TESTS=passed")
+  expect(result.stdout).toContain("blocking=LIVE_PRICING")
+  expect(result.stdout).not.toContain("UNEXPECTED_LIVE")
+})
+
+test("an unavailable pricing diff is visible and withholds the live credential", () => {
+  const result = spawnSync("bash", ["-c", gateScript(`
+    check_base_commit=""
+    check_prepare_base() { return 1; }
+    fixture_run_isolated() { return 0; }
+    check_run_live() { echo UNEXPECTED_LIVE; }
+  `)], { cwd: root, encoding: "utf8", env: {
+    ...process.env, CURSOR_REVIEW_TRUST: "1", CURSOR_REVIEW_TRUST_SHA: "a".repeat(40),
+    CURSOR_API_KEY: "test-only-no-credential",
+  } })
+  expect(result.status, result.stderr).toBe(1)
+  expect(result.stdout).toContain("LIVE_PRICING=unavailable (cannot classify the pricing diff)")
+  expect(result.stdout).toContain("UNIT_TESTS=passed")
+  expect(result.stdout).toContain("blocking=LIVE_PRICING")
+  expect(result.stdout).not.toContain("UNEXPECTED_LIVE")
 })
 
 test("a contract failure the merge base does not have still blocks the live credential", () => {

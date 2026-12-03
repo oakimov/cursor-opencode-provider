@@ -28,7 +28,7 @@ Host guides: [OpenCode clones](https://github.com/oakimov/opencode-plugin-compat
 
 ## Features
 
-- Auth via browser OAuth (PKCE) or API key from [cursor.com/settings](https://cursor.com/settings)
+- Auth via browser OAuth (PKCE) or a [Grok Build API key](https://docs.grok.com/build/agents-window/security/api-keys#create-a-key)
 - Live model discovery with local cache; OpenCode 2.x refreshes an expired catalog on host activity without reloading the Location
 - Streaming Runs with HTTP/2 health checks, held-tool continuations, and checkpoint-based recovery
 - Tools from the advertised OpenCode catalog (Task → `task` / `subagent`; OCP translates other host vocabularies)

@@ -59,6 +59,7 @@ export const CURSOR_DOCS_SITEMAP_URL = "https://docs.grok.com/sitemap.xml"
 export const CURSOR_PRICING_DOC_URL = "https://docs.grok.com/build/agents-window/models-and-pricing.md"
 export const CURSOR_PRICING_DOC_HTML_URL = "https://docs.grok.com/build/agents-window/models-and-pricing"
 export const CURSOR_MODEL_PAGE_URL = "https://docs.grok.com/build/agents-window/models"
+const DOCS_FETCH_TIMEOUT_MS = 30_000
 /**
  * Context windows are the model-page markdown files the sitemap lists.
  * The recorded source is that index.
@@ -1639,6 +1640,7 @@ async function fetchDocs(
 ): Promise<string | undefined> {
   const response = await fetch(url, {
     redirect: "manual",
+    signal: AbortSignal.timeout(DOCS_FETCH_TIMEOUT_MS),
     headers: {
       accept,
       "user-agent": "cursor-opencode-provider-pricing",
@@ -2326,6 +2328,7 @@ async function loadProviderPages(providers: readonly ProviderId[]): Promise<Prov
   for (const provider of providers) {
     const url = PROVIDER_PRICING_URL[provider]
     const response = await fetch(url, {
+      signal: AbortSignal.timeout(DOCS_FETCH_TIMEOUT_MS),
       headers: {
         accept: provider === "google" ? "text/markdown" : "text/html",
         "user-agent": "Mozilla/5.0",

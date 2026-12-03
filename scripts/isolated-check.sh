@@ -9,6 +9,8 @@
 # git directory. scripts/isolate-run.sh runs the
 # commands. A URL whose owner or repository is not this checkout's origin is
 # refused before fetch.
+# Pricing changes run the archived generator in check mode in the same
+# credential-free boundary. The check reads public documentation.
 #
 # --live is a separate trust decision. Passing checks does not pass
 # CURSOR_API_KEY. Set CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA to
@@ -46,6 +48,7 @@ worktree=""
 base_tree=""
 base_ready=0
 base_attempted=0
+check_base_commit=""
 compare_dir=""
 check_fetched=""
 check_new=0
@@ -384,11 +387,12 @@ check_prepare_base() {
     echo "BASE_TREE=unavailable"
     return 1
   fi
-  merge="$(git -C "$ROOT" merge-base "$head" FETCH_HEAD 2>/dev/null || true)"
+  merge="$(git -C "$ROOT" merge-base "$head" "$base_sha" 2>/dev/null || true)"
   if [[ ! "$merge" =~ ^[0-9a-f]{40}$ ]]; then
     echo "BASE_TREE=unavailable"
     return 1
   fi
+  check_base_commit="$merge"
   echo "Base commit: $merge"
   base_tree="$(mktemp -d "${TMPDIR:-/tmp}/cursor-pr-base-${pr}.XXXXXX")"
   if ! git -C "$ROOT" archive "$merge" | tar -x -C "$base_tree"; then
@@ -641,6 +645,25 @@ check_step() {
   return 1
 }
 
+check_live_pricing() {
+  local head="$1" paths
+  if [[ ! "$check_base_commit" =~ ^[0-9a-f]{40}$ ]] ||
+    ! paths="$(git -C "$ROOT" diff --no-ext-diff --no-renames --name-only "$check_base_commit" "$head" -- \
+      scripts/generate-cursor-pricing.ts scripts/retained-cursor-pricing.ts scripts/check-cursor-pricing-coverage.ts \
+      src/pricing.ts src/pricing-data.ts src/models.ts src/model-config.ts \
+      test/pricing.test.ts test/selectable-pricing.test.ts test/fixtures/cursor-pricing-models.txt \
+      test/fixtures/selectable-catalog.json test/fixtures/pricing-offline)"; then
+    echo "LIVE_PRICING=unavailable (cannot classify the pricing diff)"
+    check_note_blocking LIVE_PRICING
+    return 1
+  fi
+  if [[ -z "$paths" ]]; then
+    echo "LIVE_PRICING=skipped (no pricing changes)"
+    return 0
+  fi
+  check_step LIVE_PRICING bun --no-env-file scripts/generate-cursor-pricing.ts --check
+}
+
 check_main() {
   cd "$ROOT"
   local live=0 live_compaction=0 target="" arg
@@ -703,8 +726,8 @@ check_main() {
       # new failure while still collecting the other contracts and unit results.
       # An unavailable boundary still stops immediately. A contract failure
       # whose diagnostics already fail on the merge base does not close the
-      # live credential gate. Install, build, typecheck, unit tests, and a
-      # new contract failure do.
+      # live credential gate. Install, build, typecheck, unit tests, live
+      # pricing, and new contract failures do.
       local phase=0
       check_step MODEL_CONTRACTS bun /opt/harness/scripts/review-model-contracts.mjs /src || phase=$?
       checks="$phase"
@@ -726,6 +749,11 @@ check_main() {
       if [[ "$checks" -ne 2 ]]; then
         phase=0
         check_step COMPACTION_CONTRACTS bun /opt/harness/scripts/review-compaction-contracts.mjs /src || phase=$?
+        if [[ "$phase" -gt "$checks" ]]; then checks="$phase"; fi
+      fi
+      if [[ "$checks" -ne 2 ]]; then
+        phase=0
+        check_live_pricing "$fetched" || phase=$?
         if [[ "$phase" -gt "$checks" ]]; then checks="$phase"; fi
       fi
       if [[ "$checks" -ne 2 ]]; then

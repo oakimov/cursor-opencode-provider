@@ -6,6 +6,7 @@
 
 - Pricing and context windows are read from the current Grok Build docs. GPT-5 family prices the docs no longer list stay at the last rates Cursor published, including Fast and long-context tiers, and a refresh keeps them. Context windows the docs no longer list are kept the same way. A price or window the docs publish replaces that retained value.
 - Added published Standard, Fast, and long-context pricing for seven GPT-6 models. Gemini 4 Argon and Carbon now use the published rates after their introductory pricing ended.
+- Pricing reviews compare the committed snapshot with the live public docs without provider credentials.
 
 ### Fixed
 
