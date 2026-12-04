@@ -28,6 +28,7 @@ import {
 } from "../src/language-model.js"
 import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
+import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { resetConversationPersistenceForTests, setConversationPersistenceHookForTests } from "../src/protocol/conversation-persistence.js"
 import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
@@ -234,14 +235,19 @@ function answer(run: Run, message: Record<string, any>, summaryText = "CURSOR SU
 }
 
 /** The first Run waits on a shell call; once it gets a result it ends its turn (or just closes). */
-const heldFirst = (opts: { endsWithoutTurnEnded?: boolean } = {}) => (run: Run, message: Record<string, any>) => {
+const heldFirst = (opts: { endsWithoutTurnEnded?: boolean; checkpointBeforeCompletion?: boolean } = {}) => (run: Run, message: Record<string, any>) => {
   if (runs.indexOf(run) === 0) {
     if (message.run_request) {
       run.send({ conversation_checkpoint_update: checkpoint(1) })
       run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
     } else if (message.exec_client_message) {
       if (!opts.endsWithoutTurnEnded) {
-        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        const checkpointUpdate = { conversation_checkpoint_update: checkpoint(2) }
+        if (opts.checkpointBeforeCompletion) run.send(checkpointUpdate)
+        run.send({ interaction_update: { tool_call_completed: {
+          call_id: "call-make", tool_call: { shell_tool_call: { args: { command: "make" } } },
+        } } })
+        if (!opts.checkpointBeforeCompletion) run.send(checkpointUpdate)
         run.send({ interaction_update: { turn_ended: {} } })
       }
       run.end()
@@ -1233,6 +1239,36 @@ describe("native compaction guards", () => {
 })
 
 describe("native compaction edge cases", () => {
+  it.each(["1.x", "2.x"])("imports OpenCode %s history when the held turn ends on a checkpoint before tool completion", async (major) => {
+    script = heldFirst({ checkpointBeforeCompletion: true })
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    const result = { type: "tool-result" as const, toolCallId: call.toolCallId, toolName: "bash",
+      output: { type: "text" as const, value: "IMPORTANT BUILD RESULT" } }
+    const original = runs[0]!.request
+    const parts = major === "1.x"
+      ? await compaction([user("<conversation>\n[User]: Run make\n[Assistant tool call]: bash({\"command\":\"make\"})\n" +
+          "[Tool result]: IMPORTANT BUILD RESULT\n</conversation>\n\nSummarize.")], {
+          [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "cursor", [CURSOR_COMPACTION_TOOL_RESULTS_OPTION]: [result],
+        })
+      : await compaction([
+          user("Run make"),
+          { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+          { role: "tool", content: [result] },
+        ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(textOf(parts)).toBe("CURSOR SUMMARY")
+    expect(JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))).toContain("IMPORTANT BUILD RESULT")
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action?.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action)).toContain("IMPORTANT BUILD RESULT")
+    expect(imported.conversation_id).not.toBe(original.conversation_id)
+    expect(imported.conversation_group_id).toBe(original.conversation_group_id)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
+    expect(runs).toHaveLength(3)
+  })
+
   it("imports the host history when the held turn ends without turn_ended", async () => {
     script = heldFirst({ endsWithoutTurnEnded: true })
     await read({ prompt: [user("Run make")], tools })
@@ -1284,7 +1320,7 @@ describe("native compaction edge cases", () => {
       return prototype.hasOpenRunElsewhere.call(sessionManager, sessionId)
     })
     try {
-      await notifyHostInterrupt(SESSION, "user")
+      await stopAfterEarlierCalls()
       if (cancel.answered === "before-compaction") {
         answerCancel()
         await settleRunSavesForTests()
@@ -1320,6 +1356,91 @@ describe("native compaction edge cases", () => {
 
   it("imports the host's tool result when the compaction waits on a Stop that Cursor acknowledges", async () => {
     await compactAfterStop({ answered: "while-compaction-waits", turnEnded: true })
+  })
+
+  it.each([
+    { checkpointed: false, name: "retries the import after Stop left a delivered tool result outside the checkpoint" },
+    { checkpointed: true, name: "summarizes in place after Stop when the checkpoint holds the delivered tool result" },
+  ])("$name", async ({ checkpointed }) => {
+    let importAttempts = 0
+    script = (run, message) => {
+      if (run !== runs[0]) {
+        if (message.run_request?.action.user_message_action?.user_message.text === HISTORY_IMPORT_ACK
+          && ++importAttempts === 1) return rejectRun(run, "permission_denied")
+        return answer(run, message)
+      }
+      if (message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(1) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      } else if (message.exec_client_message) {
+        if (checkpointed) {
+          run.send({ interaction_update: { tool_call_completed: {
+            call_id: "call-make", tool_call: { shell_tool_call: { args: { command: "make" } } },
+          } } })
+          run.send({ conversation_checkpoint_update: checkpoint(2) })
+        }
+        run.send({ interaction_update: { text_delta: { text: "The build" } } })
+      } else if (message.conversation_action?.cancel_action) {
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+      }
+    }
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    const history: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "IMPORTANT BUILD RESULT" } }] },
+    ]
+    const { stream } = await model().doStream({ prompt: history, tools, headers: { "x-opencode-session-id": SESSION } })
+    const reader = stream.getReader()
+    try {
+      for (;;) {
+        const part = await reader.read()
+        if (part.done) throw new Error("Expected partial text before Stop")
+        if (part.value.type === "text-delta") {
+          expect(part.value.delta).toBe("The build")
+          break
+        }
+      }
+      await stopAfterEarlierCalls()
+      await settleRunSavesForTests()
+    } finally {
+      await reader.cancel().catch(() => {})
+    }
+    expect(runs).toHaveLength(1)
+    expect(JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))).toContain("IMPORTANT BUILD RESULT")
+    const original = runs[0]!.request.conversation_id
+    expect(Array.from(getCheckpoint(original) ?? [])).toEqual(Array.from(checkpoint(checkpointed ? 2 : 1)))
+    const summarize = () => compaction([...history, assistant("The build")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    if (checkpointed) {
+      expect(textOf(await summarize())).toBe("CURSOR SUMMARY")
+      expect(importAttempts).toBe(0)
+      expect(runs[1]!.request.conversation_id).toBe(original)
+      expect(Array.from(runs[1]!.request.conversation_state)).toEqual(Array.from(checkpoint(2)))
+      return
+    }
+
+    await expect(summarize()).rejects.toThrow()
+    expect(importAttempts).toBe(1)
+    expect(Array.from(getCheckpoint(original) ?? [])).toEqual(Array.from(checkpoint(1)))
+    expect(getCheckpoint(runs[1]!.request.conversation_id)).toBeUndefined()
+    expect(runs).toHaveLength(2)
+
+    resetTurnStateForTests()
+    resetTurnProvenanceForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    expect(textOf(await summarize())).toBe("CURSOR SUMMARY")
+    expect(importAttempts).toBe(2)
+    for (const imported of [runs[1]!, runs[2]!]) {
+      expect(seedText(imported.request.action.user_message_action)).toContain("IMPORTANT BUILD RESULT")
+    }
+    expect(runs[3]!.request.action.summarize_action).toEqual({})
+    expect(runs[3]!.request.conversation_id).toBe(runs[2]!.request.conversation_id)
+    expect(runs).toHaveLength(4)
   })
 
   it("opens no summary Run for a request that is already aborted", async () => {

@@ -379,8 +379,13 @@ These are failure lessons shared by both hosts, not a replacement for
   cancelling that Run ended it without the host's results, so the summary came
   from a checkpoint taken before the tool ran (#216). Only a turn the compaction
   drained itself skips the checks; one that waited on a cancel decides as if it
-  had started after that cancel (`summarizeForHostCompaction`, `compactAfterStop`
-  in `test/native-compaction.test.ts`).
+  had started after that cancel. Even `turn_ended` is insufficient when a
+  delivered result revoked the checkpoint and no checkpoint followed its
+  completion. Use the same result-acknowledgement gate as Run recovery. Save an
+  incomplete terminal checkpoint in provenance: partial assistant text can
+  replace the tool-call step before Stop, and a later compaction or restart
+  still needs to import the tool result
+  (`summarizeForHostCompaction`, `test/native-compaction.test.ts`).
 - **Predict the tool the remap will produce.** An announced edit on a new file
   becomes `write`; predicting `edit` showed a failed row beside every created
   file. An empty file has no text to replace, so it stays `write` too. A

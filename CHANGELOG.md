@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Compaction on OpenCode 1.x and 2.x imports the host history when a turn ends before Cursor checkpoints its delivered tool results. The provider remembers that the checkpoint is incomplete after a Stop or restart ([#218](https://github.com/oakimov/cursor-opencode-provider/pull/218)).
 - On OpenCode 2.x, a compaction started right after a Stop, while the Stop was still cancelling a turn that waited on a tool, no longer summarizes a checkpoint taken before that tool ran. It now imports the host history, tool results included, as it already did when the Stop had finished first ([#216](https://github.com/oakimov/cursor-opencode-provider/issues/216), [@nkoynov](https://github.com/nkoynov)).
 - Accept fine-grained Cursor API keys (`grok_…`) for exchange and renewal in OpenCode 1.x and 2.x, including model discovery after sign-in ([#212](https://github.com/oakimov/cursor-opencode-provider/issues/212), [@asomers](https://github.com/asomers)).
 - A finished plan step reports its outcome even when Cursor returns no final text. When the host repeats a finished tool result, the provider acknowledges it locally, preserves the conversation checkpoint, and carries any new host notes into the next turn ([#209](https://github.com/oakimov/cursor-opencode-provider/issues/209)).
