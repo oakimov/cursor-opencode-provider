@@ -9,12 +9,25 @@ The generator is `scripts/generate-cursor-pricing.ts`. Guards are
 
 - **Read Cursor before the provider, and never invent a Fast rate from the standard row.**
   The price for a selectable model comes from, in order:
-  1. the row in [models-and-pricing.md](https://cursor.com/docs/models-and-pricing.md);
-  2. the Cursor model page, `https://cursor.com/docs/models/<slug>`, and only for a
+  1. the row in [models-and-pricing.md](https://docs.grok.com/build/agents-window/models-and-pricing.md);
+  2. the Cursor model page, `https://docs.grok.com/build/agents-window/models/<slug>`, and only for a
      selectable model or variant that has no row there;
   3. the provider's official pricing page, and only for a model or variant that
-     still has no price on Cursor.
-  A markdown row wins when the page disagrees. A note alone supplies no rate.
+     still has no price on Cursor. A model with no pricing bullet and no model
+     page is unpublished and stays unpriced; do not fill it from the provider page.
+  4. `scripts/retained-cursor-pricing.ts`, and only for an id the current docs
+     still omit. Those are the last-known Cursor prices and context windows
+     from main `ca3ea45` (the 18 GPT-5.x prices, including Fast and
+     long-context tiers, and every context window the docs move dropped).
+     A price or window the docs publish replaces the retained value. Do not
+     delete that table to match the docs; the next refresh reads it.
+     `test/fixtures/selectable-catalog.json` keeps those GPT models. The
+     selectable-pricing test still checks their Fast variants and long-context
+     rates on both hosts. Do not drop the catalog entries to make a refresh pass.
+  A markdown row wins when the page disagrees. A note can supply the billing
+  threshold for that row, which can differ from the model's default context.
+  Parse the visible text of pricing notes so inline markup preserves the threshold.
+  A note alone supplies no rate.
   Auto remains unpriced. The provider page exists
   because Cursor bills third-party models at API list price and sometimes
   publishes no number of its own for a variant. Copying the standard row into
@@ -22,10 +35,16 @@ The generator is `scripts/generate-cursor-pricing.ts`. Guards are
   long-context surcharge: read Notes by header, and test a row whose note
   changes the rates (`test/pricing.test.ts`).
 
+- **An empty successful response is a failed pricing refresh.** Only HTTP 404
+  establishes that a model page is missing. Offline captures record this with
+  an empty `.404` marker. A successful response without a pricing table must
+  leave the previous snapshot in place. A model still listed in the pricing
+  markdown needs all applicable prices, even when its model page is missing.
+
 ## Cursor bills third-party models at the provider API list price
 
 - **The list price is Cursor's stated rule, and the Fast rows Cursor does publish match it.**
-  [models-and-pricing.md](https://cursor.com/docs/models-and-pricing.md) says
+  [models-and-pricing.md](https://docs.grok.com/build/agents-window/models-and-pricing.md) says
   third-party models "aren't included; on Premium and above you can use them at
   API list price", and that Claude, GPT, and Gemini "are available in Cursor at
   the model's API list price". Every Fast row Cursor publishes matches that
@@ -114,7 +133,7 @@ The generator is `scripts/generate-cursor-pricing.ts`. Guards are
   distinguishes Cost, Balance, and Intelligence. Balance and Intelligence
   bill at the routed rate, so the historical forum rates for classic Auto
   cannot price the shared `default` entry.
-  [Cursor pricing](https://cursor.com/docs/models-and-pricing.md#auto-modes)
+  [Cursor pricing](https://docs.grok.com/build/agents-window/models-and-pricing.md#auto-modes)
 
 ## The standard-rate Fast fallback
 

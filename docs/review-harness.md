@@ -81,6 +81,12 @@ and their expected values come from upstream metadata or the retention contract,
 not another output of the same implementation. They do not measure an agent's
 ability to discover unrelated defects.
 
+Pricing changes also run `LIVE_PRICING` against the archived PR head. It
+compares the generated snapshot with public Grok Build docs inside the same
+credential-free boundary. The network must reach `docs.grok.com` and any
+official provider pricing pages the generator needs. Record the result
+separately from `check:pricing` and the authenticated OpenCode smoke test.
+
 New review evidence also records each candidate's status on the exact PR
 head. A defect declared present must remain a finding even when another
 commit fixes it; that fix appears separately in the summary. Rendering rejects
@@ -112,8 +118,7 @@ must reply exactly `pong`.
 - Loads **OpenCode 2.x** (`opencode` → `dist/plugin-opencode2.js`) and
   **OpenCode 1.x** (`opencode1` → `dist/plugin.js`). A missing binary for either
   major fails the run.
-- Requires `CURSOR_API_KEY` (Cursor user API key from
-  [cursor.com/settings](https://cursor.com/settings)). If unset, prints
+- Requires `CURSOR_API_KEY` (see the [API key setup guide](https://docs.grok.com/build/agents-window/security/api-keys#create-a-key)). If unset, prints
   `LIVE_TEST=skipped` and exits 0 — it does not call Cursor.
 - Uses `scripts/configure-opencode.sh` as the only config writer (default
   `.opencode-local/`; `OPENCODE_REVIEW_HOME` relocates the private roots).

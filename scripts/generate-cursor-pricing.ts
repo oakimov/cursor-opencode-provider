@@ -4,12 +4,17 @@
  * with published pricing and context-window metadata.
  *
  * The pricing markdown is the price for every row it publishes. Context
- * windows come from https://cursor.com/docs.md. A note is not a price.
- * A rendered model page, https://cursor.com/docs/models/<slug>, is fetched
- * only for a selectable model or variant that has no markdown row. A page
+ * windows come from the model pages listed in the docs sitemap, each read as
+ * markdown. A note is not a price.
+ * A rendered model page, https://docs.grok.com/build/agents-window/models/<slug>,
+ * is fetched only for a selectable model or variant that has no markdown row. A page
  * never replaces a markdown row. Fast rows become synthetic `<id>-fast` ids.
  * A required page with no pricing table fails the run before anything is
- * written. A Fast or long-context gap is filled from that page's row, or from
+ * written. A page the docs no longer publish (HTTP 404) is not a price, and a
+ * provider list price is not applied to a model absent from both sources. A model in
+ * scripts/retained-cursor-pricing.ts keeps its last-known Cursor price and
+ * context window when the docs omit it. A value the docs publish wins.
+ * A Fast or long-context gap is filled from that page's row, or from
  * a rule the page states. A Fast multiplier ("Nx the standard price") scales
  * the standard row. A same-rate sentence, or a page that lists Max context 1M
  * with one rate, means that rate applies across the window, so the published
@@ -23,11 +28,14 @@
  *
  * Usage:
  *   bun run generate:pricing
- *   bun run generate:pricing -- --from-file pricing.md --context-from-file docs.md --pages-from-dir pages --provider-pages-from-dir providers
+ *   bun run generate:pricing -- --from-file pricing.md --context-from-file context.md --notes-from-file notes.html --pages-from-dir pages --provider-pages-from-dir providers
  *   bun run generate:pricing -- --check   # exit 1 if committed data is stale
  *
  * `--from-file` together with `--context-from-file` makes no network request.
- * A page needed for a gap must be `<model-id>.html` in `--pages-from-dir`.
+ * `--notes-from-file` is the saved pricing HTML when the markdown prices are
+ * bullets and the long-context threshold lives in a note. A page needed for a
+ * gap must be `<model-id>.html` in `--pages-from-dir`, or an empty
+ * `<model-id>.404` marker for a recorded HTTP 404.
  * Saved provider inputs belong in `--provider-pages-from-dir` as
  * `anthropic.html`, `openai.html`, or `google.md`. Missing inputs fail the run.
  *
@@ -40,12 +48,24 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { parseCursorContextLimit } from "../src/models.js"
+import {
+  RETAINED_CURSOR_CONTEXTS,
+  RETAINED_CURSOR_COSTS,
+  RETAINED_PRICING_COMMIT,
+} from "./retained-cursor-pricing.js"
 
-export const CURSOR_PRICING_DOC_URL = "https://cursor.com/docs/models-and-pricing.md"
-export const CURSOR_PRICING_DOC_HTML_URL = "https://cursor.com/docs/models-and-pricing"
-export const CURSOR_MODEL_PAGE_URL = "https://cursor.com/docs/models"
-export const CURSOR_CONTEXT_DOC_URL = "https://cursor.com/docs.md"
-export const CURSOR_CONTEXT_DOC_HTML_URL = "https://cursor.com/docs"
+/** Index of the model pages that publish context windows. Each `<loc>.md` is fetched. */
+export const CURSOR_DOCS_SITEMAP_URL = "https://docs.grok.com/sitemap.xml"
+export const CURSOR_PRICING_DOC_URL = "https://docs.grok.com/build/agents-window/models-and-pricing.md"
+export const CURSOR_PRICING_DOC_HTML_URL = "https://docs.grok.com/build/agents-window/models-and-pricing"
+export const CURSOR_MODEL_PAGE_URL = "https://docs.grok.com/build/agents-window/models"
+const DOCS_FETCH_TIMEOUT_MS = 30_000
+/**
+ * Context windows are the model-page markdown files the sitemap lists.
+ * The recorded source is that index.
+ */
+export const CURSOR_CONTEXT_DOC_URL = CURSOR_DOCS_SITEMAP_URL
+export const CURSOR_CONTEXT_DOC_HTML_URL = CURSOR_MODEL_PAGE_URL
 
 /** Classic OpenCode / models.dev cost shape (plugin config). */
 export type OpenCodeCostTier = {
@@ -74,6 +94,19 @@ export type CursorModelContext = {
   maxContext?: number
   maxContextForMaxMode?: number
 }
+
+// Grok Build documents Standard and Fast rates at both context sizes for
+// these models, which postdate the recorded AvailableModels catalog.
+const GPT_6_DISPLAY_NAMES = {
+  "GPT-6 Astra": "gpt-6-astra",
+  "GPT-6 Luna": "gpt-6-luna",
+  "GPT-6 Sol": "gpt-6-sol",
+  "GPT-6.1 Sol": "gpt-6.1-sol",
+  "GPT-6.1 Terra": "gpt-6.1-terra",
+  "GPT-6.2 Astra": "gpt-6.2-astra",
+  "GPT-6.2 Sol": "gpt-6.2-sol",
+}
+const GPT_6_IDS = Object.values(GPT_6_DISPLAY_NAMES)
 
 /**
  * Docs display name → our Cursor wire / catalog model id.
@@ -128,6 +161,7 @@ const DISPLAY_NAME_TO_MODEL_ID: Record<string, string> = {
   "GPT-5.6 Luna": "gpt-5.6-luna",
   "GPT-5.6 Sol": "gpt-5.6-sol",
   "GPT-5.6 Terra": "gpt-5.6-terra",
+  ...GPT_6_DISPLAY_NAMES,
   "Grok 4.5": "grok-4.5",
   "Grok 4.6": "grok-4.6",
   "Grok 4.7": "grok-4.7",
@@ -208,6 +242,7 @@ const MODEL_PAGE_SLUG: Record<string, string> = {
   "gpt-5.6-luna": "gpt-5-6-luna",
   "gpt-5.6-sol": "gpt-5-6-sol",
   "gpt-5.6-terra": "gpt-5-6-terra",
+  ...Object.fromEntries(GPT_6_IDS.map((id) => [id, id.replaceAll(".", "-")])),
   "grok-4.5": "grok-4-5",
   "grok-4.6": "grok-4-6",
   "grok-4.7": "grok-4-7",
@@ -234,6 +269,7 @@ type ParsedContextRow = CursorModelContext & {
 type Options = {
   fromFile?: string
   contextFromFile?: string
+  notesFromFile?: string
   pagesFromDir?: string
   providerPagesFromDir?: string
   check: boolean
@@ -247,6 +283,8 @@ export function parseArgs(argv: string[]): Options {
       options.fromFile = argv[++i]
     } else if (arg === "--context-from-file" && argv[i + 1]) {
       options.contextFromFile = argv[++i]
+    } else if (arg === "--notes-from-file" && argv[i + 1]) {
+      options.notesFromFile = argv[++i]
     } else if (arg === "--pages-from-dir" && argv[i + 1]) {
       options.pagesFromDir = argv[++i]
     } else if (arg === "--provider-pages-from-dir" && argv[i + 1]) {
@@ -339,9 +377,58 @@ function parseContextTable(markdown: string): ParsedContextRow[] {
     })
   }
 
-  if (!inTable || rows.length === 0) {
-    throw new Error("Could not find the model context table in Cursor docs markdown")
+  if (inTable && rows.length > 0) return rows
+  const pages = parseModelPageContexts(markdown)
+  if (pages.length > 0) return pages
+  throw new Error("Could not find the model context table in Cursor docs markdown")
+}
+
+/**
+ * Current model pages publish two bullets instead of one context table:
+ * `Context window: 256k` and `Max context: 500k` under an h1 display name.
+ */
+function parseModelPageContexts(markdown: string): ParsedContextRow[] {
+  const rows: ParsedContextRow[] = []
+  let title: string | undefined
+  let windowValue: string | undefined
+  let maxValue: string | undefined
+  const flush = () => {
+    if (!title || (windowValue === undefined && maxValue === undefined)) {
+      title = undefined
+      windowValue = undefined
+      maxValue = undefined
+      return
+    }
+    if (windowValue === undefined || maxValue === undefined) {
+      throw new Error(
+        `Model page ${JSON.stringify(title)} is missing Context window or Max context`,
+      )
+    }
+    rows.push({
+      displayName: title,
+      maxContext: parseContextLimit(windowValue),
+      maxContextForMaxMode: parseContextLimit(maxValue),
+    })
+    title = undefined
+    windowValue = undefined
+    maxValue = undefined
   }
+  for (const line of markdown.split(/\r?\n/)) {
+    if (line.startsWith("# ") && !line.startsWith("##")) {
+      flush()
+      title = line.slice(2).trim()
+      continue
+    }
+    const trimmed = line.trim()
+    const windowMatch = /^\*\s+Context window:\s+(\S+)/.exec(trimmed)
+    if (windowMatch && windowValue === undefined) {
+      windowValue = windowMatch[1]
+      continue
+    }
+    const maxMatch = /^\*\s+Max context:\s+(\S+)/.exec(trimmed)
+    if (maxMatch && maxValue === undefined) maxValue = maxMatch[1]
+  }
+  flush()
   return rows
 }
 
@@ -432,7 +519,71 @@ export function catalogIdForPricingDisplayName(displayName: string): string | un
   return baseId ? `${baseId}-fast` : undefined
 }
 
-function parsePricingTables(markdown: string): ParsedRow[] {
+/**
+ * Notes the pricing markdown export dropped. The HTML of the same page still
+ * lists them as `<span>Name:</span> note`.
+ */
+export function pricingNotesFromHtml(html: string): Map<string, string> {
+  const notes = new Map<string, string[]>()
+  const pattern =
+    /<li\b[^>]*>\s*<span class="text-primary font-medium">([^<]+):\s*<\/span>([\s\S]*?)<\/li>/gi
+  for (const match of stripComments(html).matchAll(pattern)) {
+    const name = cellText(match[1]!)
+    const note = cellText(match[2]!)
+    if (name === "" || note === "") continue
+    const current = notes.get(name) ?? []
+    if (!current.includes(note)) current.push(note)
+    notes.set(name, current)
+  }
+  return new Map([...notes].map(([name, lines]) => [name, lines.join("; ")]))
+}
+
+const PRICING_BULLET =
+  /^\*\s+(.+) \(([^()]*)\):\s+input\s+(\$[\d.]+|-|—)\/M,\s+cache write\s+(\$[\d.]+\/M|-|—),\s+cache read\s+(\$[\d.]+\/M|-|—),\s+output\s+(\$[\d.]+|-|—)\/M\s*$/
+
+function moneyFromBullet(token: string): number | undefined {
+  if (token === "-" || token === "—") return undefined
+  const match = /^\$([0-9]+(?:\.[0-9]+)?)(?:\/M)?$/.exec(token)
+  if (!match) throw new Error(`Expected money cell, got ${JSON.stringify(token)}`)
+  return Number(match[1])
+}
+
+/** Current docs list each price as a bullet instead of a table row. */
+function parsePricingBullets(
+  markdown: string,
+  notesByName: ReadonlyMap<string, string>,
+): ParsedRow[] {
+  const rows: ParsedRow[] = []
+  for (const line of markdown.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!/^\*\s+.+ \([^()]*\):\s+input\b/.test(trimmed)) continue
+    const match = PRICING_BULLET.exec(trimmed)
+    if (!match) throw new Error(`Unrecognized pricing bullet: ${trimmed}`)
+    const displayName = match[1]!.trim()
+    const input = moneyFromBullet(match[3]!)
+    const cacheWrite = moneyFromBullet(match[4]!)
+    const cacheRead = moneyFromBullet(match[5]!)
+    const output = moneyFromBullet(match[6]!)
+    if (input === undefined || output === undefined) {
+      throw new Error(`Missing required input/output price for ${displayName}`)
+    }
+    rows.push({
+      displayName,
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      notes: notesByName.get(displayName) ?? "",
+      isExplicitLongContextRow: /\b1M\b/i.test(displayName) || /\b500k\b/i.test(displayName),
+    })
+  }
+  return rows
+}
+
+function parsePricingTables(
+  markdown: string,
+  notesByName: ReadonlyMap<string, string> = new Map(),
+): ParsedRow[] {
   const rows: ParsedRow[] = []
   let inTable = false
   let notesIndex = -1
@@ -485,10 +636,12 @@ function parsePricingTables(markdown: string): ParsedRow[] {
     })
   }
 
-  if (rows.length === 0) {
+  if (rows.length > 0) return rows
+  const bullets = parsePricingBullets(markdown, notesByName)
+  if (bullets.length === 0) {
     throw new Error("Could not find a Model pricing table in Cursor docs markdown")
   }
-  return rows
+  return bullets
 }
 
 export type PriceDisagreement = {
@@ -551,15 +704,21 @@ export function defaultContextByDisplayName(markdown: string): Record<string, nu
   return contexts
 }
 
-function contextWindowForRow(displayName: string, defaults: Readonly<Record<string, number>>): number {
+function contextWindowForRow(
+  displayName: string,
+  defaults: Readonly<Record<string, number>>,
+  notes = "",
+): number {
   const baseName = displayName
     .replace(/\s+\((?:fast mode|Fast)\)$/i, "")
     .replace(/\s+(?:1M|500k)$/i, "")
-  const threshold = defaults[baseName]
+  // A published billing threshold can differ from the default context window.
+  const threshold = longContextThreshold(notes) ?? defaults[baseName]
   if (!threshold) {
     throw new Error(
       `No context window for ${JSON.stringify(displayName)}. ` +
-        `An explicit long-context row uses the default window from the context table.`,
+        `An explicit long-context row uses the default window from its model page, ` +
+        `or the threshold stated in its pricing note.`,
     )
   }
   return threshold
@@ -592,6 +751,19 @@ function variantRequestsSeparateContext(model: SelectableCatalogModel, fast: boo
 type PricingGap = {
   id: string
   needs: Array<"base" | "fast" | "long" | "fast-long">
+}
+
+function pricingCatalog(
+  catalog: readonly SelectableCatalogModel[],
+  costs: Readonly<Record<string, OpenCodeModelCost>>,
+): readonly SelectableCatalogModel[] {
+  const recordedIds = new Set(catalog.map((model) => model.id))
+  const context = { id: "context", value: "1m" }
+  const fast = { id: "fast", value: "true" }
+  return [...catalog, ...GPT_6_IDS.filter((id) => !recordedIds.has(id) && Object.hasOwn(costs, id)).map((id) => ({
+    id,
+    variants: [{ parameterValues: [context] }, { parameterValues: [context, fast] }],
+  }))]
 }
 
 function missingPriceParts(
@@ -640,9 +812,10 @@ export function pageIdsForSelectableGaps(
   markdown: string,
   contextMarkdown: string,
   catalog: readonly SelectableCatalogModel[],
+  notesByName: ReadonlyMap<string, string> = new Map(),
 ): string[] {
-  return selectablePricingGaps(buildPricing(markdown, defaultContextByDisplayName(contextMarkdown)), catalog)
-    .map((gap) => gap.id)
+  const pricing = buildPricing(markdown, defaultContextByDisplayName(contextMarkdown), notesByName)
+  return selectablePricingGaps(pricing, pricingCatalog(catalog, pricing.costs)).map((gap) => gap.id)
 }
 
 /**
@@ -660,6 +833,7 @@ function assertRequiredPageRows(
   for (const gap of gaps) {
     const url = pageUrl(gap.id)
     const page = byId.get(gap.id)
+    if (page?.html === null) continue
     if (!page || parseModelPagePricing(page.html).length === 0) {
       problems.push(`${gap.id}: ${url} has no pricing table`)
       continue
@@ -680,7 +854,7 @@ function assertRequiredPageRows(
 }
 
 export function missingSavedPagesMessage(ids: readonly string[]): string {
-  const lines = ids.map((id) => `${id}: ${pageUrl(id)} (saved as ${id}.html)`)
+  const lines = ids.map((id) => `${id}: ${pageUrl(id)} (save as ${id}.html or record a 404 as ${id}.404)`)
   return `Refusing to fetch model pages. A selectable price is missing from the pricing markdown:\n${lines.join("\n")}`
 }
 
@@ -689,10 +863,12 @@ export function assertSelectablePriced(
   catalog: readonly SelectableCatalogModel[],
   costs: Readonly<Record<string, OpenCodeModelCost>>,
   coverage: { long: ReadonlySet<string> } = { long: new Set() },
+  unpublished: ReadonlySet<string> = new Set(),
 ): void {
   const missing: string[] = []
   const pricing = { costs, longCoveredByBase: coverage.long }
   for (const model of catalog) {
+    if (unpublished.has(model.id)) continue
     for (const part of missingPriceParts(model, pricing)) {
       const id = part.startsWith("fast") ? `${model.id}-fast` : model.id
       missing.push(part.endsWith("long") ? `${id} long context` : id)
@@ -708,7 +884,8 @@ export function assertSelectablePriced(
 
 export type ModelPageInput = {
   modelId: string
-  html: string
+  /** null records HTTP 404. Any successful response must contain pricing. */
+  html: string | null
 }
 
 export type DerivedModelPrice = {
@@ -1071,6 +1248,7 @@ export function priceFromModelPages(
 ): DerivedModelPrice[] {
   const derived: DerivedModelPrice[] = []
   for (const page of pages) {
+    if (page.html === null) continue
     const rows = parseModelPagePricing(page.html)
     // An unreadable page must not supply a price from leftover prose.
     if (rows.length === 0) continue
@@ -1273,9 +1451,10 @@ function sortRecord<T>(record: Record<string, T>): Record<string, T> {
 export function buildPricing(
   markdown: string,
   defaultContexts: Readonly<Record<string, number>> = {},
+  notesByName: ReadonlyMap<string, string> = new Map(),
 ): PricingBuild {
   const costs: Record<string, OpenCodeModelCost> = {}
-  const explicitLong = new Map<string, { cost: OpenCodeModelCost; displayName: string }>()
+  const explicitLong = new Map<string, { cost: OpenCodeModelCost; displayName: string; notes: string }>()
   const explicitFast = new Map<string, OpenCodeModelCost>()
   const baseRows: Array<{
     displayName: string
@@ -1284,7 +1463,7 @@ export function buildPricing(
   }> = []
   const longCoveredByBase = new Set<string>()
 
-  for (const row of parsePricingTables(markdown)) {
+  for (const row of parsePricingTables(markdown, notesByName)) {
     const fastModeId = fastModeModelId(row.displayName)
     if (fastModeId) {
       explicitFast.set(fastModeId, cost(row.input, row.output, row.cacheRead, row.cacheWrite))
@@ -1306,8 +1485,14 @@ export function buildPricing(
     const entry = cost(row.input, row.output, row.cacheRead, row.cacheWrite)
     if (modelId === "default") continue
     if (row.isExplicitLongContextRow) {
-      explicitLong.set(modelId, { cost: entry, displayName: row.displayName })
+      explicitLong.set(modelId, { cost: entry, displayName: row.displayName, notes: row.notes })
       continue
+    }
+    if (
+      /same per-token rates/i.test(row.notes)
+      && /no long-context surcharge|no long-context multiplier/i.test(row.notes)
+    ) {
+      longCoveredByBase.add(modelId)
     }
     baseRows.push({ displayName: row.displayName, modelId, entry })
   }
@@ -1317,7 +1502,7 @@ export function buildPricing(
     costs[row.modelId] = publishedLong
       ? withThreshold(
           row.entry,
-          contextWindowForRow(publishedLong.displayName, defaultContexts),
+          contextWindowForRow(publishedLong.displayName, defaultContexts, publishedLong.notes),
           publishedLong.cost,
         )
       : row.entry
@@ -1328,7 +1513,7 @@ export function buildPricing(
     if (costs[fastId]) continue
     const fastLong = explicitLong.get(fastId)
     costs[fastId] = fastLong
-      ? withThreshold(published, contextWindowForRow(fastLong.displayName, defaultContexts), fastLong.cost)
+      ? withThreshold(published, contextWindowForRow(fastLong.displayName, defaultContexts, fastLong.notes), fastLong.cost)
       : published
   }
 
@@ -1400,12 +1585,18 @@ function renderPricingDataModule(
   const unpricedBody = JSON.stringify(unpriced, null, 2)
   const contextBody = JSON.stringify(contextTable, null, 2)
   // Keep this module free of imports so it cannot cycle with pricing.ts.
+  // The retained note names the fallback table, not which ids this run used.
+  // A saved page and a live 404 can price the same id from different steps
+  // and must still write the same file.
   return `/**
  * AUTO-GENERATED by scripts/generate-cursor-pricing.ts — do not edit by hand.
  * Pricing source: markdown rows in ${CURSOR_PRICING_DOC_URL}.
  * A model page fills a selectable variant that has no markdown row.
  * Gaps may use the provider's official pricing page.
- * Context source: ${CURSOR_CONTEXT_DOC_URL}
+ * Context source: model-page markdown listed in ${CURSOR_CONTEXT_DOC_URL}
+ * Retained fallback: scripts/retained-cursor-pricing.ts
+ * (last-known Cursor values from main ${RETAINED_PRICING_COMMIT}).
+ * Copied only when this refresh omits the id. A docs price or window wins.
  * Regenerate: bun run generate:pricing
  */
 
@@ -1429,6 +1620,40 @@ function outputPath(): string {
   return path.join(repoRoot(), "src", "pricing-data.ts")
 }
 
+/**
+ * A docs move must fail here. Following the redirect would parse whatever
+ * page the old URL now points at.
+ */
+export function docsRedirectError(url: string, status: number, location: string | null): Error {
+  const target = location && location.length > 0 ? location : "(no Location header)"
+  return new Error(
+    `Cursor docs URL moved (HTTP ${status}): ${url} -> ${target}. ` +
+      `Update the canonical docs URL in scripts/generate-cursor-pricing.ts. ` +
+      `This fetch does not follow redirects.`,
+  )
+}
+
+async function fetchDocs(
+  url: string,
+  accept: string,
+  options?: { allowNotFound?: boolean },
+): Promise<string | undefined> {
+  const response = await fetch(url, {
+    redirect: "manual",
+    signal: AbortSignal.timeout(DOCS_FETCH_TIMEOUT_MS),
+    headers: {
+      accept,
+      "user-agent": "cursor-opencode-provider-pricing",
+    },
+  })
+  if ((response.status >= 300 && response.status < 400) || response.type === "opaqueredirect") {
+    throw docsRedirectError(url, response.status, response.headers.get("location"))
+  }
+  if (response.status === 404 && options?.allowNotFound) return undefined
+  if (!response.ok) throw new Error(`Failed to fetch ${url}: HTTP ${response.status}`)
+  return await response.text()
+}
+
 async function loadMarkdown(
   url: string,
   fromFile?: string,
@@ -1436,11 +1661,7 @@ async function loadMarkdown(
   if (fromFile) {
     return { text: readFileSync(fromFile, "utf8"), source: fromFile }
   }
-  const response = await fetch(url)
-  if (!response.ok) {
-    throw new Error(`Failed to fetch ${url}: HTTP ${response.status}`)
-  }
-  return { text: await response.text(), source: url }
+  return { text: await fetchDocs(url, "text/markdown, text/plain;q=0.9") ?? "", source: url }
 }
 
 /**
@@ -1458,10 +1679,14 @@ export function loadSavedModelPages(dir: string, requiredIds: readonly string[] 
   }
   const pages = new Map<string, ModelPageInput>()
   for (const name of names) {
-    if (!name.endsWith(".html")) continue
-    const modelId = name.slice(0, -".html".length)
+    const extension = path.extname(name)
+    if (extension !== ".html" && extension !== ".404") continue
+    const modelId = name.slice(0, -extension.length)
     if (!known.has(modelId)) throw new Error(`Unknown model page ${name} in ${dir}`)
-    pages.set(modelId, { modelId, html: readFileSync(path.join(dir, name), "utf8") })
+    if (pages.has(modelId)) throw new Error(`Multiple saved model pages for ${modelId} in ${dir}`)
+    const body = readFileSync(path.join(dir, name), "utf8")
+    if (extension === ".404" && body !== "") throw new Error(`Expected empty HTTP 404 marker: ${name}`)
+    pages.set(modelId, { modelId, html: extension === ".404" ? null : body })
   }
   const missing = requiredIds.filter((id) => !pages.has(id))
   if (missing.length > 0) {
@@ -1482,6 +1707,49 @@ export type PricingAssembly = {
   derived: DerivedModelPrice[]
   disagreements: PriceDisagreement[]
   pageIds: string[]
+  /** Ids copied from the retained fallback because the docs omitted them. */
+  retainedCostIds: string[]
+  retainedContextIds: string[]
+}
+
+/**
+ * Copy a last-known Cursor price or context window only when this refresh
+ * did not publish one. The retained object is copied so later edits cannot
+ * change the fallback table.
+ */
+function applyRetainedFallbacks(
+  costs: Record<string, OpenCodeModelCost>,
+  contexts: Record<string, CursorModelContext>,
+): {
+  costs: Record<string, OpenCodeModelCost>
+  contexts: Record<string, CursorModelContext>
+  retainedCostIds: string[]
+  retainedContextIds: string[]
+} {
+  const nextCosts = { ...costs }
+  const nextContexts = { ...contexts }
+  const retainedCostIds: string[] = []
+  const retainedContextIds: string[] = []
+  const retainedCosts: Readonly<Record<string, unknown>> = RETAINED_CURSOR_COSTS
+  const retainedContexts: Readonly<Record<string, CursorModelContext>> = RETAINED_CURSOR_CONTEXTS
+  for (const id of Object.keys(retainedCosts).sort()) {
+    if (Object.hasOwn(nextCosts, id)) continue
+    nextCosts[id] = JSON.parse(JSON.stringify(retainedCosts[id])) as OpenCodeModelCost
+    retainedCostIds.push(id)
+  }
+  for (const id of Object.keys(retainedContexts).sort()) {
+    if (Object.hasOwn(nextContexts, id)) continue
+    const context = retainedContexts[id]
+    if (!context) continue
+    nextContexts[id] = { ...context }
+    retainedContextIds.push(id)
+  }
+  return {
+    costs: sortRecord(nextCosts),
+    contexts: sortRecord(nextContexts),
+    retainedCostIds,
+    retainedContextIds,
+  }
 }
 
 function providerForModel(modelId: string): ProviderId | undefined {
@@ -1933,28 +2201,43 @@ export function assemblePricing(
   pages: readonly ModelPageInput[],
   catalog?: readonly SelectableCatalogModel[],
   providerPages: readonly ProviderPageInput[] = [],
+  notesByName: ReadonlyMap<string, string> = new Map(),
 ): PricingAssembly {
-  const prepared = preparePricing(pricingMarkdown, contextMarkdown, catalog)
+  const prepared = preparePricing(pricingMarkdown, contextMarkdown, catalog, notesByName)
   const supplied = applyModelPages(prepared, pages)
   return completePricing(prepared, supplied, pages, providerPages)
 }
 
-function preparePricing(pricingMarkdown: string, contextMarkdown: string, catalog?: readonly SelectableCatalogModel[]) {
+function preparePricing(
+  pricingMarkdown: string,
+  contextMarkdown: string,
+  catalog?: readonly SelectableCatalogModel[],
+  notesByName: ReadonlyMap<string, string> = new Map(),
+) {
   const defaultContexts = defaultContextByDisplayName(contextMarkdown)
-  const pricing = buildPricing(pricingMarkdown, defaultContexts)
-  const gaps = catalog ? selectablePricingGaps(pricing, catalog) : []
-  return { pricing, defaultContexts, gaps, catalog, contexts: buildContextTable(contextMarkdown) }
+  const pricing = buildPricing(pricingMarkdown, defaultContexts, notesByName)
+  const models = catalog ? pricingCatalog(catalog, pricing.costs) : undefined
+  const gaps = models ? selectablePricingGaps(pricing, models) : []
+  return { pricing, defaultContexts, gaps, catalog: models, contexts: buildContextTable(contextMarkdown) }
 }
 
 function applyModelPages(prepared: ReturnType<typeof preparePricing>, pages: readonly ModelPageInput[]) {
   const { pricing, defaultContexts, gaps, catalog } = prepared
   const derived = priceFromModelPages(pricing, pages, defaultContexts)
   assertRequiredPageRows(gaps, pages, pricing)
-  const fastIds = catalog ? fastModelIdsMissingPrice(catalog, pricing.costs) : []
+  // Drop unpublished models before any provider page is chosen. A later filter
+  // cannot undo a throw from providersForFastModels, or a fetch of Anthropic
+  // or the Gemini long-context page, for a model the docs no longer list.
+  const missingPages = new Set(pages.filter((page) => page.html === null).map((page) => page.modelId))
+  const unpublished = new Set([...missingPages].filter((id) =>
+    !Object.hasOwn(pricing.costs, id) && !Object.hasOwn(pricing.costs, `${id}-fast`)))
+  const fastIds = catalog
+    ? fastModelIdsMissingPrice(catalog, pricing.costs).filter((id) => !unpublished.has(id))
+    : []
   const providers = providersForFastModels(fastIds)
-  const geminiGap = geminiLongRateMissing(gaps, pricing)
+  const geminiGap = !unpublished.has(GEMINI_PRO_ID) && geminiLongRateMissing(gaps, pricing)
   if (geminiGap) providers.push("google")
-  return { derived, fastIds, providers, geminiGap }
+  return { derived, fastIds, providers, geminiGap, unpublished }
 }
 
 function completePricing(
@@ -1964,7 +2247,7 @@ function completePricing(
   providerPages: readonly ProviderPageInput[],
 ): PricingAssembly {
   const { pricing, catalog, contexts } = prepared
-  const { derived, fastIds, geminiGap } = supplied
+  const { derived, fastIds, geminiGap, unpublished } = supplied
   delete pricing.costs.default
   pricing.unpriced.default = AUTO_UNPRICED_REASON
   if (geminiGap) {
@@ -1974,15 +2257,22 @@ function completePricing(
   }
   if (catalog) {
     derived.push(...priceFromProviderPages(pricing, fastIds, providerPages))
-    assertSelectablePriced(catalog, pricing.costs, { long: pricing.longCoveredByBase })
   }
+  const retained = applyRetainedFallbacks(pricing.costs, contexts)
+  if (catalog) {
+    assertSelectablePriced(catalog, retained.costs, { long: pricing.longCoveredByBase }, unpublished)
+  }
+  const unpriced = [...unpublished].filter((id) => !Object.hasOwn(retained.costs, id)).sort()
+  if (unpriced.length > 0) console.log(`No published or retained pricing for: ${unpriced.join(", ")}.`)
   return {
-    costs: pricing.costs,
+    costs: retained.costs,
     unpriced: pricing.unpriced,
-    contexts,
+    contexts: retained.contexts,
     derived,
     disagreements: pricing.disagreements,
     pageIds: pages.map((page) => page.modelId).sort(),
+    retainedCostIds: retained.retainedCostIds,
+    retainedContextIds: retained.retainedContextIds,
   }
 }
 
@@ -2003,11 +2293,15 @@ export function loadOfflinePricing(paths: {
   pagesDir?: string
   providerPagesDir?: string
   catalogFile?: string
+  notesFile?: string
 }): PricingAssembly {
   const pricingMarkdown = readFileSync(paths.pricingFile, "utf8")
   const contextMarkdown = readFileSync(paths.contextFile, "utf8")
+  const notes = paths.notesFile
+    ? pricingNotesFromHtml(readFileSync(paths.notesFile, "utf8"))
+    : new Map<string, string>()
   const catalog = loadSelectableCatalog(paths.catalogFile)
-  const prepared = preparePricing(pricingMarkdown, contextMarkdown, catalog)
+  const prepared = preparePricing(pricingMarkdown, contextMarkdown, catalog, notes)
   const pageIds = prepared.gaps.map((gap) => gap.id)
   if (pageIds.length > 0 && !paths.pagesDir) {
     throw new Error(missingSavedPagesMessage(pageIds))
@@ -2034,6 +2328,7 @@ async function loadProviderPages(providers: readonly ProviderId[]): Promise<Prov
   for (const provider of providers) {
     const url = PROVIDER_PRICING_URL[provider]
     const response = await fetch(url, {
+      signal: AbortSignal.timeout(DOCS_FETCH_TIMEOUT_MS),
       headers: {
         accept: provider === "google" ? "text/markdown" : "text/html",
         "user-agent": "Mozilla/5.0",
@@ -2055,22 +2350,57 @@ async function loadModelPages(modelIds: readonly string[]): Promise<ModelPageInp
       if (!next) return
       const [modelId, slug] = next
       const url = `${CURSOR_MODEL_PAGE_URL}/${slug}`
-      const response = await fetch(url, { headers: { accept: "text/html" } })
-      if (!response.ok) throw new Error(`Failed to fetch ${url}: HTTP ${response.status}`)
-      pages.push({ modelId, html: await response.text() })
+      const html = await fetchDocs(url, "text/html", { allowNotFound: true })
+      pages.push({ modelId, html: html ?? null })
     }
   }
   await Promise.all(Array.from({ length: 8 }, () => worker()))
   return pages
 }
 
+const MODEL_SITEMAP_LOC =
+  /<loc>(https:\/\/docs\.grok\.com\/build\/agents-window\/models\/[a-z0-9-]+)<\/loc>/g
+
+/** Context windows live on the model pages the sitemap lists, one markdown file each. */
+async function loadModelContextMarkdown(): Promise<string> {
+  const sitemap = await fetchDocs(CURSOR_DOCS_SITEMAP_URL, "application/xml, text/xml;q=0.9")
+  if (!sitemap) throw new Error(`Failed to fetch ${CURSOR_DOCS_SITEMAP_URL}`)
+  const locs = [...sitemap.matchAll(MODEL_SITEMAP_LOC)].map((match) => match[1]!)
+  if (locs.length === 0) {
+    throw new Error(`No model pages listed in ${CURSOR_DOCS_SITEMAP_URL}`)
+  }
+  const pages = new Array<string>(locs.length)
+  const pending = locs.map((loc, index) => ({ loc, index }))
+  const worker = async () => {
+    while (pending.length > 0) {
+      const next = pending.shift()
+      if (!next) return
+      const url = `${next.loc}.md`
+      const markdown = await fetchDocs(url, "text/markdown, text/plain;q=0.9")
+      if (!markdown || parseModelPageContexts(markdown).length !== 1) {
+        throw new Error(`Expected one model context record in ${url}`)
+      }
+      pages[next.index] = markdown
+    }
+  }
+  await Promise.all(Array.from({ length: 8 }, () => worker()))
+  return pages.join("\n\n")
+}
+
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2))
   const offline = Boolean(options.fromFile && options.contextFromFile)
   const pricingDoc = await loadMarkdown(CURSOR_PRICING_DOC_URL, options.fromFile)
-  const contextDoc = await loadMarkdown(CURSOR_CONTEXT_DOC_URL, options.contextFromFile)
+  const notesByName = options.notesFromFile
+    ? pricingNotesFromHtml(readFileSync(options.notesFromFile, "utf8"))
+    : options.fromFile
+      ? new Map<string, string>()
+      : pricingNotesFromHtml((await fetchDocs(CURSOR_PRICING_DOC_HTML_URL, "text/html")) ?? "")
+  const contextDoc = options.contextFromFile
+    ? await loadMarkdown(CURSOR_CONTEXT_DOC_URL, options.contextFromFile)
+    : { text: await loadModelContextMarkdown(), source: CURSOR_DOCS_SITEMAP_URL }
   const catalog = loadSelectableCatalog()
-  const prepared = preparePricing(pricingDoc.text, contextDoc.text, catalog)
+  const prepared = preparePricing(pricingDoc.text, contextDoc.text, catalog, notesByName)
   const pageIds = prepared.gaps.map((gap) => gap.id)
   let pages: ModelPageInput[]
   if (pageIds.length === 0) {
@@ -2116,6 +2446,12 @@ async function main(): Promise<void> {
     )
   }
   console.log(`Derived prices: ${derived.length}`)
+  if (assembled.retainedCostIds.length > 0 || assembled.retainedContextIds.length > 0) {
+    console.log(
+      `Retained from main ${RETAINED_PRICING_COMMIT}: ` +
+        `${assembled.retainedCostIds.length} prices, ${assembled.retainedContextIds.length} context windows`,
+    )
+  }
   for (const price of derived) {
     console.log(`  ${price.id}: ${JSON.stringify(price.cost)}`)
     console.log(`    ${price.formula}`)
@@ -2152,9 +2488,9 @@ async function main(): Promise<void> {
       `${Object.keys(contextTable).length} context entries)`,
   )
   console.log(`Pricing source: ${pricingDoc.source}`)
-  console.log(`Context source: ${contextDoc.source}`)
-  console.log(`Pricing docs (HTML): ${CURSOR_PRICING_DOC_HTML_URL}`)
-  console.log(`Context docs (HTML): ${CURSOR_CONTEXT_DOC_HTML_URL}`)
+  console.log(`Context index: ${contextDoc.source}`)
+  console.log(`Pricing page: ${CURSOR_PRICING_DOC_HTML_URL}`)
+  console.log(`Model pages: ${CURSOR_MODEL_PAGE_URL}/<slug>.md`)
 }
 
 if (import.meta.main) {

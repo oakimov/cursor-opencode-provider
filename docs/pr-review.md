@@ -8,6 +8,10 @@ Reviews are published by the `caeliq-reviewer` GitHub App.
 
 A review reads the diff, the code, and `.cursor/rules/`, then runs build, typecheck, and unit tests. OpenCode is only the runtime for a live plugin test. Do not send the diff or a review prompt to `opencode run`.
 
+For pricing changes, the isolated harness also runs `LIVE_PRICING` on the
+archived head. Record the public-doc comparison separately from fixture
+coverage and the authenticated OpenCode test.
+
 Nothing in this repository starts a review. There is no pull-request, push, schedule, or credit trigger. The maintainer starts one Cloud Agent and names the pull request.
 
 ## Local checks on different operating systems
@@ -62,7 +66,7 @@ This command never performs a live Cursor request. Contributor PRs still use
 
 ## Manual review
 
-GitHub authentication for posting is a GitHub App installation token. `post` reads `REVIEW_APP_ID` and `REVIEW_APP_PRIVATE_KEY`, or `REVIEW_APP_PRIVATE_KEY_FILE` instead of the inline key. It signs a short-lived JWT and exchanges it for that app's installation token. Set `REVIEW_APP_INSTALLATION_ID` to the installation, or leave it unset to use the installation on the pull request's repository. The review author is the app's bot account. A client secret and the Cloud Agent `gh` login are not used for the review request. Pass `--token-env NAME` to `post`, `threads`, or `complete-resolutions.py` to use a GitHub personal access token (`ghp_` or `github_pat_`) from that environment variable instead of the App; the token is not a command-line argument. That credential is sent on every `gh` call the command makes, including thread listing and the reads before publication, and it wins over an ambient `GH_TOKEN` or `GITHUB_TOKEN`. Without that option the App installation token is the credential for those calls. The private key stays out of the check boundary below. `CURSOR_API_KEY` is a Cursor user API key from [cursor.com/settings](https://cursor.com/settings). It is used only for a live plugin test, and only after a separate trust decision. Passing tests is not that decision.
+GitHub authentication for posting is a GitHub App installation token. `post` reads `REVIEW_APP_ID` and `REVIEW_APP_PRIVATE_KEY`, or `REVIEW_APP_PRIVATE_KEY_FILE` instead of the inline key. It signs a short-lived JWT and exchanges it for that app's installation token. Set `REVIEW_APP_INSTALLATION_ID` to the installation, or leave it unset to use the installation on the pull request's repository. The review author is the app's bot account. A client secret and the Cloud Agent `gh` login are not used for the review request. Pass `--token-env NAME` to `post`, `threads`, or `complete-resolutions.py` to use a GitHub personal access token (`ghp_` or `github_pat_`) from that environment variable instead of the App; the token is not a command-line argument. That credential is sent on every `gh` call the command makes, including thread listing and the reads before publication, and it wins over an ambient `GH_TOKEN` or `GITHUB_TOKEN`. Without that option the App installation token is the credential for those calls. The private key stays out of the check boundary below. `CURSOR_API_KEY` is a Cursor user API key from the [Grok Build API key setup guide](https://docs.grok.com/build/agents-window/security/api-keys#create-a-key). It is used only for a live plugin test, and only after a separate trust decision. Passing tests is not that decision.
 
 Launch a Cursor Cloud Agent on this repository with this instruction, substituting the pull request:
 

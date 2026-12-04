@@ -361,7 +361,8 @@ describe("modelInfoToConfig family", () => {
     // OpenCode 2.0 Model.small: gpt-luna, gemini-flash-lite, gemini-flash, claude-haiku;
     // OpenCode 1.x getSmallModel: gemini-flash, gpt-nano, claude-haiku. Titles fall
     // back to the session model when none of these appear. gemini-flash-lite is
-    // only required when the fixture includes a matching id.
+    // only required when the fixture includes a matching id. The retained GPT
+    // ids keep gpt-luna and gpt-nano in the fixture.
     const required = ["gpt-luna", "gpt-nano", "gemini-flash", "claude-haiku"] as const
     const fixturePath = path.join(import.meta.dir, "fixtures/cursor-pricing-models.txt")
     const ids = (await fs.readFile(fixturePath, "utf8"))
@@ -422,6 +423,7 @@ describe("modelInfoToConfig (context window selection)", () => {
     const gpt = modelInfoToConfig({ ...base, id: "gpt-5.2" } as any)
     expect(grok.limit.context).toBe(256000)
     expect(grok46.limit.context).toBe(256000)
+    // The current docs omit this window. The retained last-known window is 272k.
     expect(gpt.limit.context).toBe(272000)
   })
 

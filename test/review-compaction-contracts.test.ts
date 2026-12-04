@@ -41,12 +41,16 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
         *fetch*|*archive*) return 0 ;;
         *rev-parse*) printf '%s\\n' "$CURSOR_REVIEW_TRUST_SHA" ;;
         *merge-base*) printf '%s\\n' "$BASE_SHA" ;;
+        *diff*scripts/generate-cursor-pricing.ts*) return 0 ;;
         *diff*) [[ "$DIFF_NAMES" != unavailable ]] && printf '%s\\n' "$DIFF_NAMES" ;;
         *) return 1 ;;
       esac
     }
     tar() { return 0; }
-    check_step() { printf '%s=passed\\n' "$1"; return 0; }
+    check_step() {
+      if [[ "$1" == MODEL_CONTRACTS ]]; then check_base_commit="$BASE_SHA"; fi
+      printf '%s=passed\\n' "$1"
+    }
     check_pr_base_sha() { printf '%s\\n' "$BASE_SHA"; }
     check_run_live_compaction() {
       if [[ -n "\${CURSOR_API_KEY:-}" ]]; then printf '%s\\n' KEY_PRESENT=1; fi
@@ -68,7 +72,8 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
   })
 
   const docs = invoke("README.md", true)
-  expect(docs.status, docs.stderr).toBe(0)
+  expect(docs.status, docs.stdout + docs.stderr).toBe(0)
+  expect(docs.stdout).toContain("LIVE_PRICING=skipped (no pricing changes)")
   expect(docs.stdout).toContain("LIVE_COMPACTION_DIFF=none")
   expect(docs.stdout).toContain("LIVE_COMPACTION=skipped")
   expect(docs.stdout).not.toContain("COMPACTION_INVOKED")

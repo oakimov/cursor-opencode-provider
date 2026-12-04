@@ -31,7 +31,7 @@
 #   - Push a tag matching the version (e.g. git tag v0.1.2 && git push --tags).
 #   - This workflow runs install → refresh Cursor pricing → coverage check →
 #     typecheck → test → build → npm publish (OIDC).
-#   - Pricing is regenerated from https://cursor.com/docs/models-and-pricing.md
+#   - Pricing is regenerated from https://docs.grok.com/build/agents-window/models-and-pricing.md
 #     in CI so the published dist/ snapshot matches current docs. The refreshed
 #     src/pricing-data.ts is used for that release build only (not committed).
 #   - Changelog finalization is agent/human-gated (no CI enforcement here).

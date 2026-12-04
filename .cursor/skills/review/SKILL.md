@@ -362,6 +362,13 @@ scripts/isolated-check.sh <pr-number-or-url>
 
 A pull URL must name this checkout's origin. The copy has no `.git` directory. Install, build, typecheck, harness contracts, and `bun test` run inside `scripts/isolate-run.sh`. Exit 0 means those checks passed. Exit 1 is a check failure. Exit 2 is a bad invocation or an unavailable isolation mechanism. The log line `Check root:` is private.
 
+`LIVE_PRICING` compares the archived head's pricing snapshot with public
+Grok Build documentation for changes to pricing code, data, or fixtures.
+Record this check separately from fixture coverage and the authenticated
+OpenCode test. It runs in the ordinary isolated boundary with zero credentials
+and never rewrites the snapshot. A stale snapshot, failed fetch, or unavailable
+diff is a failed or unavailable check that needs diagnosis.
+
 `MODEL_CONTRACTS` runs the review harness's read-only
 `scripts/review-model-contracts.mjs` against the subject's source and installed
 dependencies. It checks known catalog invariants independently of the subject's
@@ -453,7 +460,7 @@ For a diff that touches compaction, pass `--live-compaction` with the same
 trust variables. Record it separately from the credential-free compaction
 contract. See `docs/review-harness.md` for local runs and result retention.
 
-`CURSOR_API_KEY` is a Cursor user API key from https://cursor.com/settings. It is the only secret the live test reads.
+`CURSOR_API_KEY` is a Cursor user API key. See the [API key setup guide](https://docs.grok.com/build/agents-window/security/api-keys#create-a-key). It is the only secret the live test reads.
 
 ## Publish
 

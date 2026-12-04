@@ -998,6 +998,9 @@ These are failure lessons shared by both hosts, not a replacement for
   sparse exclusions without restoring them in the operator's checkout, and
   parser fixtures need their own Git origin. Archived evaluation tools report
   unavailable Git provenance explicitly rather than using an enclosing repo.
+  Review fixtures that stub contract execution must provide its pinned merge
+  base and honor the pricing diff's path filter
+  (`test/review-compaction-contracts.test.ts`).
   Select native tools or a local Linux-container engine from OS capabilities;
   Cursor agent availability does not select the test backend. Windows enters
   through native Python and runs the POSIX suite in Linux containers

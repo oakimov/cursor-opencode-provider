@@ -24,7 +24,8 @@ if [[ -z "${CURSOR_API_KEY:-}" ]]; then
 LIVE_TEST=skipped
 Live OpenCode test skipped.
 Required secret: CURSOR_API_KEY
-Set CURSOR_API_KEY to a Cursor user API key from https://cursor.com/settings.
+Set CURSOR_API_KEY to a Cursor user API key.
+See https://docs.grok.com/build/agents-window/security/api-keys#create-a-key.
 The live test reads no other secrets and does not call Cursor when this variable is unset.
 EOF
   exit 0
