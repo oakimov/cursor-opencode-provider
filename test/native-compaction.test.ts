@@ -4,7 +4,7 @@
  * `summarize_action` (Cursor CLI `/summarize`), answering as it did live
  * 2026-11-28: summary updates, a checkpoint, an empty `turn_ended`.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import fs from "node:fs"
 import http2 from "node:http2"
 import net from "node:net"
@@ -200,6 +200,16 @@ async function read(options: Partial<LanguageModelV3CallOptions>, sessionId = SE
     if (done) return parts
     parts.push(value)
   }
+}
+/**
+ * The host stops the session after every call made so far. A Stop in the same
+ * millisecond as a request counts as before it (`requestedAt < at`), and a
+ * local exchange can fit in one millisecond, so wait for the clock to move on.
+ */
+async function stopAfterEarlierCalls(sessionId = SESSION): Promise<void> {
+  const seen = Date.now()
+  while (Date.now() <= seen) await Bun.sleep(1)
+  await notifyHostInterrupt(sessionId, "user")
 }
 const textOf = (parts: LanguageModelV3StreamPart[]) => parts.map((part) => part.type === "text-delta" ? part.delta : "").join("")
 const compaction = (prompt: LanguageModelV3Prompt, extra: Record<string, unknown> = {}, sessionId = SESSION) =>
@@ -605,7 +615,7 @@ describe("compaction when the checkpoint is missing host history", () => {
     const pending = compaction([user("Hello")], hook).catch((error: unknown) => error)
     await importPumping
     const imported = runs[1]!.request.conversation_id
-    await notifyHostInterrupt(SESSION, "user")
+    await stopAfterEarlierCalls()
     expect(await pending).toBeInstanceOf(Error)
     expect(runs[1]!.received.some((message) => message.conversation_action?.cancel_action)).toBe(true)
     expect(getCheckpoint(imported)).toBeUndefined()
@@ -1184,7 +1194,7 @@ describe("native compaction guards", () => {
     const conversationId = runs[0]!.request.conversation_id
     const pending = compaction([user("Summarize.")]).then(() => undefined, (error: unknown) => error)
     await summaryOpened
-    await notifyHostInterrupt(SESSION, "user")
+    await stopAfterEarlierCalls()
     const failure = await pending
     expect(failure).toBeInstanceOf(Error)
     expect(runs[1]!.received.some((message) => message.conversation_action?.cancel_action)).toBe(true)
@@ -1209,7 +1219,7 @@ describe("native compaction guards", () => {
     const conversationId = runs[0]!.request.conversation_id
     const pending = compaction([user("Summarize.")]).then(() => undefined, (error: unknown) => error)
     await summaryReading
-    await notifyHostInterrupt(SESSION, "user")
+    await stopAfterEarlierCalls()
     runs[1]!.fail(new Error("summary stream failed"))
     const failure = await pending
     expect(failure).toBeInstanceOf(CursorLocalCancellationError)
@@ -1233,6 +1243,83 @@ describe("native compaction edge cases", () => {
     expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
     expect(runs[2]!.request.action.summarize_action).toEqual({})
     expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
+  })
+
+  /**
+   * The agent's shell call waits on the host; the host stops the turn and then
+   * compacts with the call's result in its history (#216). `cancel` is when
+   * Cursor answers the Stop's `cancel_action`, relative to the compaction:
+   * before it starts, or while it waits on that cancel; and how: by ending the
+   * stream without `turn_ended`, or by acknowledging with a checkpoint.
+   */
+  async function compactAfterStop(cancel: { answered: "before-compaction" | "while-compaction-waits"; turnEnded: boolean }) {
+    let answerCancel: () => void = () => {}
+    const cancelAnswered = new Promise<void>((resolve) => { answerCancel = resolve })
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 0) return answer(run, message)
+      if (message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(1) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      } else if (message.conversation_action?.cancel_action) {
+        void cancelAnswered.then(() => {
+          if (cancel.turnEnded) {
+            run.send({ conversation_checkpoint_update: checkpoint(5) })
+            run.send({ interaction_update: { turn_ended: {} } })
+          }
+          run.end()
+        })
+      }
+    }
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const liveId = runs[0]!.request.conversation_id
+    // The compaction's first check after it looked up the held Run; nothing
+    // awaits between there and its wait on the Stop's cancel.
+    let heldWhenCompactionLooked: boolean | undefined
+    const prototype = Object.getPrototypeOf(sessionManager) as typeof sessionManager
+    const looked = spyOn(sessionManager, "hasOpenRunElsewhere").mockImplementation((sessionId) => {
+      heldWhenCompactionLooked ??= !!sessionManager.findOpenByOpenCodeSessionId(SESSION)
+      answerCancel()
+      return prototype.hasOpenRunElsewhere.call(sessionManager, sessionId)
+    })
+    try {
+      await notifyHostInterrupt(SESSION, "user")
+      if (cancel.answered === "before-compaction") {
+        answerCancel()
+        await settleRunSavesForTests()
+      }
+      const summary = await compaction([
+        user("Run make"),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "IMPORTANT BUILD RESULT" } }] },
+      ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+      expect(textOf(summary)).toBe("CURSOR SUMMARY")
+    } finally {
+      looked.mockRestore()
+    }
+    expect(heldWhenCompactionLooked).toBe(cancel.answered === "while-compaction-waits")
+    // The Stop wrote no result for the call; the compaction delivered none either.
+    expect(runs[0]!.received.some((message) => message.exec_client_message)).toBe(false)
+    const imported = runs[1]!.request
+    expect(imported.conversation_id).not.toBe(liveId)
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action)).toContain("IMPORTANT BUILD RESULT")
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
+    expect(runs).toHaveLength(3)
+  }
+
+  it("imports the host's tool result when a Stop ended the held turn before the compaction", async () => {
+    await compactAfterStop({ answered: "before-compaction", turnEnded: false })
+  })
+
+  it("imports the host's tool result when the compaction waits on a Stop that ends the held turn without turn_ended", async () => {
+    await compactAfterStop({ answered: "while-compaction-waits", turnEnded: false })
+  })
+
+  it("imports the host's tool result when the compaction waits on a Stop that Cursor acknowledges", async () => {
+    await compactAfterStop({ answered: "while-compaction-waits", turnEnded: true })
   })
 
   it("opens no summary Run for a request that is already aborted", async () => {

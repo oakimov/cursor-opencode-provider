@@ -374,6 +374,13 @@ These are failure lessons shared by both hosts, not a replacement for
   rewritten history. OpenCode 1.x counts completed summaries and skips earlier
   tool results after a Cursor failure without tools (`summarizeForHostCompaction`,
   `compactionFacts`, `test/native-compaction.test.ts`, `test/plugin.test.ts`).
+- **A held Run is not proof the compaction ended its turn.** Compaction skipped
+  the import whenever a held Run existed when it started. A 2.x Stop still
+  cancelling that Run ended it without the host's results, so the summary came
+  from a checkpoint taken before the tool ran (#216). Only a turn the compaction
+  drained itself skips the checks; one that waited on a cancel decides as if it
+  had started after that cancel (`summarizeForHostCompaction`, `compactAfterStop`
+  in `test/native-compaction.test.ts`).
 - **Predict the tool the remap will produce.** An announced edit on a new file
   becomes `write`; predicting `edit` showed a failed row beside every created
   file. An empty file has no text to replace, so it stays `write` too. A
@@ -903,6 +910,12 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Make tests capable of failing.** Type guards once sat outside tsc's include;
   root ignored permission fixtures. Use real usages, deterministic faults and
   independent host/frame evidence (`test/workspace-facts.test.ts`).
+- **A Stop in the request's millisecond is not after it.** Stop handling cancels
+  only a call with `requestedAt < at`, both `Date.now()`. Over a local stub a
+  summary Run can open within the compaction's millisecond, so a test's Stop
+  was ignored now and then and its stream failure surfaced as a summary error.
+  Move the clock past what the test saw before stopping (`stopAfterEarlierCalls`,
+  `test/native-compaction.test.ts`); a forced equal `at` reproduces the failure.
 - **Publication checks must stop publication.** A failed history scan did not
   stop later pushes in the same shell sequence. Require successful exit before
   publishing, and scan commit bodies and coauthor trailers as well as author /

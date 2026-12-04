@@ -1522,6 +1522,10 @@ export async function summarizeForHostCompaction(input: {
     const historyReplaced = rewrite !== undefined || postCompactionRebaseBySession.has(sessionKey)
       || cursorOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
     let unfinished = false
+    // Only a held turn this compaction drained to its end is Cursor's own and
+    // complete. A held Run seen here is no proof: a host Stop already cancelling
+    // it ends it without the host's results ("none").
+    let drainedHeldTurn = false
     if (held && !held.closed && historyReplaced) {
       const superseded = sessionManager.openSessionsStoppedWith(sessionKey)
         .filter((open) => open.openCodeSessionId === sessionKey)
@@ -1553,20 +1557,21 @@ export async function summarizeForHostCompaction(input: {
       }
       // Without `turn_ended` the checkpoint may predate side effects: import.
       unfinished = prepared === "settled-only"
+      drainedHeldTurn = prepared === "drained"
     }
     assertNotStopped()
     const liveId = peekConversationId(sessionKey)
     const checkpoint = getCheckpoint(liveId)
     const lost = peekLostRequest(sessionKey)
     previous = { conversationId: liveId, checkpoint, rewrite, lost }
-    // A turn that was held here was Cursor's own: its history is not foreign.
-    const foreign = checkpoint?.length && !historyReplaced && !held
+    // A turn drained here was Cursor's own: its history is not foreign.
+    const foreign = checkpoint?.length && !historyReplaced && !drainedHeldTurn
       ? detectForeignHistory({ sessionKey, conversationId: liveId, prompt: input.history })
       : undefined
-    // The provider's last step ended in tool calls but no Run holds them (a
-    // restart or a lost Run): the checkpoint predates results the host has.
+    // The provider's last step ended in tool calls that no Run took results for
+    // (a restart, a lost Run, a host Stop): the checkpoint predates results the host has.
     const step = getTurnProvenance(sessionKey)
-    const owesResults = !held && step?.conversationId === liveId && step.toolCallIds.length > 0
+    const owesResults = !drainedHeldTurn && step?.conversationId === liveId && step.toolCallIds.length > 0
     // Even a Run that reached turn_ended can leave the request uncheckpointed.
     // Use the same checkpoint identity as the ordinary turn's carry.
     const lostRequest = !historyReplaced
