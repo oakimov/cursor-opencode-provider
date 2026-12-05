@@ -18,15 +18,16 @@ import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests, lastFrameArrival } from "../src/transport/connect.js"
 import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { sessionManager, type CursorSession } from "../src/session.js"
-import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
+import { parseTurnProvenance, resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
-import { resetTurnStateForTests } from "../src/language-model.js"
+import { HISTORY_IMPORT_ACK, resetTurnStateForTests, settleRunSavesForTests } from "../src/language-model.js"
 import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
-import { getPersistedConversation, resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
+import { conversationCacheFilePath, getPersistedConversation, resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
 import { decodePersistedHostNotes } from "../src/protocol/host-notes.js"
 import { writeStreamMessage } from "../src/stream-write.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
+import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION } from "../src/shared.js"
 import {
   announceHostSteer,
   clearUnansweredEarlySteers,
@@ -262,6 +263,8 @@ async function withModel(
       retry: { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 1 },
     }).languageModel("composer-2.5"), root)
   } finally {
+    sessionManager.dispose()
+    await settleRunSavesForTests()
     fs.rmSync(root, { recursive: true, force: true })
   }
 }
@@ -1157,6 +1160,74 @@ function coldMemory(): void {
 }
 
 describe("steer restart and mixed-message regressions", () => {
+  it.each([false, true])("imports an unanswered steer after a failed continuation and restart (held save: %p)", async (heldSave) => {
+    await withModel("failed-continuation-compaction", async (model, cacheDir) => {
+      const sessionKey = "ses_early_failed_continuation_compaction"
+      const file = probeFile(cacheDir)
+      const continued = Uint8Array.of(0x0a, 0x01, 0x44)
+      let injectionId = ""
+      const { first, announce } = await waitingRun(model, sessionKey, {
+        inject: (run, id) => { injectionId = id; readOnSteer(file)(run, id) },
+        next: (run, message) => {
+          if (message.exec_client_message?.read_result) {
+            run.send({ interaction_update: { tool_call_completed: { call_id: "tc-1" } } })
+            injectionState(run, injectionId, "delivered")
+            run.send({ interaction_update: { text_delta: { text: "Still working." } } })
+            run.send({ conversation_checkpoint_update: continued })
+            run.end("unavailable")
+          } else if (message.run_request) {
+            run.end("unavailable")
+          }
+        },
+      })
+      const message = announce("Read probe.txt and remember that the release color is blue.")
+      const step = readStep(readCall(await first), file, message.text)
+      if (heldSave) {
+        await waitFor(() => fs.existsSync(conversationCacheFilePath(cacheDir, sessionKey)), "the held tool snapshot")
+        await settleRunSavesForTests()
+        expect((await getPersistedConversation(cacheDir, sessionKey))?.checkpoint).toEqual(CHECKPOINT)
+      }
+      expect(await failure(collect(model, step, sessionKey))).toBeInstanceOf(Error)
+      expect(runs[1]?.received[0]?.run_request).toMatchObject({
+        action: { resume_action: {} }, conversation_state: continued,
+      })
+
+      await settleRunSavesForTests()
+      coldMemory()
+      const saved = await getPersistedConversation(cacheDir, sessionKey)
+      expect(saved?.checkpoint).toEqual(continued)
+      expect(saved?.lostRequest).toBeUndefined()
+      const stepOnDisk = parseTurnProvenance(saved?.turnProvenance ?? "")
+      expect(stepOnDisk).toMatchObject({ text: "Stillworking.", toolCallIds: [] })
+      expect(stepOnDisk?.checkpointIncomplete).not.toBe(true)
+      restoreEarlySteers(sessionKey, saved?.earlySteers)
+      expect(matchEarlySteers(sessionKey, [message.text], (receipt) => !receipt.answered && receipt.checkpointed)).toHaveLength(1)
+      coldMemory()
+
+      const summary = "The release color is blue. The user asked for a probe read first, and the host delivered the file contents before the connection failed."
+      onRun = (run, request) => {
+        if (request.run_request?.action.summarize_action) {
+          run.send({ interaction_update: { summary: { summary } } })
+          run.send({ conversation_checkpoint_update: Uint8Array.of(0x0a, 0x01, 0x45) })
+          run.send({ interaction_update: { turn_ended: {} } })
+        } else if (request.run_request) {
+          endTurn(run, "Imported.")
+        }
+      }
+      const restarted = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir }).languageModel("composer-2.5")
+      const compacted = await restarted.doGenerate({
+        prompt: [...step, assistant("Still working.")],
+        tools: [],
+        headers: { "x-opencode-session-id": sessionKey },
+        providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" } },
+      })
+      expect(compacted.content).toContainEqual({ type: "text", text: summary })
+      expect(runs[2]?.received[0]?.run_request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+      expect(userText(runs[2]!)).toContain(message.text)
+      expect(runs[3]?.received[0]?.run_request.conversation_id).toBe(runs[2]?.received[0]?.run_request.conversation_id)
+    })
+  }, 30_000)
+
   for (const identical of [false, true]) {
     it(`keeps a consumed receipt across restart without swallowing the next message (${identical ? "same text" : "new text"})`, async () => {
       await withModel(`receipt-scope-${identical}`, async (model, cacheDir) => {

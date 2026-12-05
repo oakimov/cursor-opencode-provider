@@ -2231,9 +2231,15 @@ async function doStreamImpl(
           trace(`pull: pump threw (cleaning up): ${(e as Error).message}`)
           // A Run the host stopped is drained and closed by its cancel.
           if (!activeSession.hostInterrupted) {
-            // Only the snapshot carries a request Cursor never checkpointed
-            // past a restart; a failed Run reaches no other save.
-            if (hasLostRequest(activeSession.openCodeSessionId)) {
+            const failedSessionKey = activeSession.openCodeSessionId
+            const openRun = sessionManager.findOpenByOpenCodeSessionId(failedSessionKey)
+            const saveSteers = needsHostHistory(failedSessionKey, undefined)
+              && (!openRun || openRun === activeSession)
+              && !sessionManager.hasOpenRunElsewhere(failedSessionKey)
+            // A failed Run has no TurnEnded save. Keep recovery records with
+            // the checkpoint before returning the error to the host.
+            if (hasLostRequest(failedSessionKey) || saveSteers) {
+              if (saveSteers) rememberIncompleteTerminalCheckpoint(activeSession)
               await persistRunInProgress(activeSession, "failed Run")
             }
             sessionManager.close(activeSession)

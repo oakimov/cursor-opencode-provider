@@ -451,7 +451,8 @@ Messages that cannot be admitted early retain the normal host delivery path.
 Answered copies are deduplicated across restart/retry, while later identical
 requests, unmatched messages and attachments remain intact. If a Run fails after
 an unanswered steer was promoted or checkpointed and recovery cannot preserve
-it, the next attempt or compaction rebuilds from host history. Compaction fails
+it, the provider saves the receipt with the checkpoint. The next attempt or
+compaction rebuilds from host history, including after a restart. Compaction fails
 if the import would lose a promoted steer. The next turn sends any answered
 steer's host copy that arrives after the import. Stop
 notifies the Cursor Run and saves recoverable state; the next turn preserves the checkpoint
