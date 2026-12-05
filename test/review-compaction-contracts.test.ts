@@ -33,13 +33,27 @@ test("compaction contracts accept this tree", () => {
 test("live compaction follows the live trust rule and a compaction diff", () => {
   const base = "b".repeat(40)
   const head = "a".repeat(40)
-  const invoke = (diff: string | null, trust: boolean) => spawnSync("bash", ["-c", `
+  const invoke = (diff: string | null, trust: boolean, extra: Record<string, string> = {}) => spawnSync("bash", ["-c", `
     set -euo pipefail
     source scripts/isolated-check.sh
     git() {
       case "$*" in
         *fetch*|*archive*) return 0 ;;
-        *rev-parse*) printf '%s\\n' "$CURSOR_REVIEW_TRUST_SHA" ;;
+        *rev-parse*)
+          count=0
+          if [[ -n "\${REVPARSE_COUNT_FILE:-}" ]]; then
+            if [[ -f "$REVPARSE_COUNT_FILE" ]]; then
+              count="$(cat "$REVPARSE_COUNT_FILE")"
+            fi
+            count=$((count + 1))
+            printf '%s\\n' "$count" > "$REVPARSE_COUNT_FILE"
+          fi
+          if [[ -n "\${MISMATCH_AFTER:-}" && "$count" -gt "$MISMATCH_AFTER" ]]; then
+            printf '%s\\n' "$OTHER_SHA"
+          else
+            printf '%s\\n' "$CURSOR_REVIEW_TRUST_SHA"
+          fi
+          ;;
         *merge-base*) printf '%s\\n' "$BASE_SHA" ;;
         *diff*scripts/generate-cursor-pricing.ts*) return 0 ;;
         *diff*) [[ "$DIFF_NAMES" != unavailable ]] && printf '%s\\n' "$DIFF_NAMES" ;;
@@ -68,6 +82,9 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
       CURSOR_REVIEW_TRUST: trust ? "1" : "",
       CURSOR_REVIEW_TRUST_SHA: head,
       CURSOR_API_KEY: "test-only-no-credential",
+      MISMATCH_AFTER: "",
+      OTHER_SHA: "",
+      ...extra,
     },
   })
 
@@ -88,6 +105,40 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
   expect(touched.status, `${touched.stdout}\n${touched.stderr}`).toBe(0)
   expect(touched.stdout, `${touched.stdout}\n${touched.stderr}`).toContain("LIVE_COMPACTION_DIFF=src/language-model.ts")
   expect(touched.stdout).toContain("COMPACTION_INVOKED")
+
+  const mismatchSha = "c".repeat(40)
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-trust-"))
+  try {
+    for (const changed of ["src/host-steer.ts", "src/host-history-rewrite.ts", "src/lost-request.ts", "src/protocol/turn-provenance.ts"]) {
+      const history = invoke(changed, true)
+      expect(history.status, `${changed}\n${history.stdout}\n${history.stderr}`).toBe(0)
+      expect(history.stdout, changed).toContain(`LIVE_COMPACTION_DIFF=${changed}`)
+      expect(history.stdout, changed).toContain("COMPACTION_INVOKED")
+      expect(history.stdout, changed).toContain("KEY_PRESENT=1")
+      expect(history.stdout + history.stderr, changed).not.toContain("test-only-no-credential")
+
+      const withheld = invoke(changed, false)
+      expect(withheld.status, `${changed}\n${withheld.stdout}\n${withheld.stderr}`).toBe(0)
+      expect(withheld.stdout, changed).toContain("LIVE_COMPACTION=skipped")
+      expect(withheld.stdout, changed).toContain("CURSOR_API_KEY was not passed")
+      expect(withheld.stdout, changed).not.toContain("COMPACTION_INVOKED")
+      expect(withheld.stdout, changed).not.toContain("KEY_PRESENT=1")
+      expect(withheld.stdout + withheld.stderr, changed).not.toContain("test-only-no-credential")
+
+      const mismatch = invoke(changed, true, {
+        MISMATCH_AFTER: "1",
+        OTHER_SHA: mismatchSha,
+        REVPARSE_COUNT_FILE: path.join(scratch, changed.replaceAll("/", "-")),
+      })
+      expect(mismatch.status, `${changed}\n${mismatch.stdout}\n${mismatch.stderr}`).toBe(2)
+      expect(mismatch.stderr, changed).toContain("Refusing to forward the key")
+      expect(mismatch.stdout + mismatch.stderr, changed).not.toContain("COMPACTION_INVOKED")
+      expect(mismatch.stdout + mismatch.stderr, changed).not.toContain("KEY_PRESENT=1")
+      expect(mismatch.stdout + mismatch.stderr, changed).not.toContain("test-only-no-credential")
+    }
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true })
+  }
   expect(touched.stdout).toContain("KEY_PRESENT=1")
   expect(touched.stdout).not.toContain("test-only-no-credential")
 

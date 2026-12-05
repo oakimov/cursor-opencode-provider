@@ -15,7 +15,7 @@ Greptile comments and `caeliq-reviewer` review comments have the same weight, an
 
 - Every review: `docs/review-rules.md`, `docs/pr-review.md`, `CONTRIBUTING.md`, and the in-scope `.cursor/rules/` files
 - When the diff touches `src/**`, `test/**`, `package.json`, or `scripts/**`: `AGENTS.md`
-- When the diff touches `src/context/**`, `src/session.ts`, `src/language-model.ts`, `src/protocol/**`, `src/billing.ts`, or `src/usage.ts`: `docs/cache-log-runbook.md`
+- When the diff touches `src/context/**`, `src/session.ts`, `src/language-model.ts`, `src/protocol/**`, `src/billing.ts`, `src/usage.ts`, `src/compaction-run.ts`, `src/host-history-rewrite.ts`, `src/host-steer.ts`, or `src/lost-request.ts`: `docs/cache-log-runbook.md`
 - When the diff touches `src/protocol/create-plan.ts`, `src/protocol/switch-mode.ts`, `src/host-agent-mode.ts`, `src/host-plan-file.ts`, or `src/context/**`: `docs/host-compat-acceptance.md`
 
 Report logic and syntax. Style nits, at most five, as `docs/review-rules.md` describes. Cite a repository-relative `file:line`, the rule id, the severity, and the consequence. Say what you could not check. Absolute worktree and plugin paths stay in the private log.
@@ -457,8 +457,20 @@ CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<commit> scripts/isolated-check.sh
 On your own checkout, `bun run live-test` does the same against the current build. It prints `LIVE_TEST=skipped` and exits 0 when `CURSOR_API_KEY` is unset. The live model is `cursor/default` unless `OPENCODE_LIVE_MODEL` is set. The assistant reply must be exactly `pong`.
 
 For a diff that touches compaction, pass `--live-compaction` with the same
-trust variables. Record it separately from the credential-free compaction
-contract. See `docs/review-harness.md` for local runs and result retention.
+trust variables. The trigger is `src/compaction-run.ts`,
+`src/opencode2/compaction-hook.ts`, `src/language-model.ts`, `src/plugin.ts`,
+`src/plugin-opencode2.ts`, `src/host-steer.ts`, `src/host-history-rewrite.ts`,
+`src/lost-request.ts`, or `src/protocol/turn-provenance.ts`. A change only in
+one of the history modules still needs the live run. Record it separately
+from the credential-free compaction contract. The planted-token scenario does
+not cover a Stop during a held turn, a lost request, or an unanswered steer.
+See `docs/review-harness.md` for local runs and result retention.
+
+Record the `MODEL_STATS` lines from `live-test`, `live-compaction`, and
+`compaction-eval` (per call, by category, plus the computed total and
+`missing_calls`). A script exit of 0 does not mean every call had usage.
+Say when `usage` is `missing` or `partial`. Do not print token values from
+prompts, and do not print credentials.
 
 `CURSOR_API_KEY` is a Cursor user API key. See the [API key setup guide](https://docs.grok.com/build/agents-window/security/api-keys#create-a-key). It is the only secret the live test reads.
 
