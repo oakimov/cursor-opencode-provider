@@ -218,6 +218,10 @@ export function needsHostHistory(sessionID: string | undefined, openRun: string 
     !record.answered && record.run !== openRun && (record.promoted || record.checkpointed))
 }
 
+export function earlySteerRecords(sessionID: string): readonly EarlySteer[] {
+  return state.injected.get(sessionID) ?? []
+}
+
 /** Keep answered receipts until the new turn succeeds, so a host retry still omits its copies. */
 export function clearUnansweredEarlySteers(sessionID: string | undefined): void {
   if (sessionID) keep(sessionID, (state.injected.get(sessionID) ?? []).filter((record) => record.answered))

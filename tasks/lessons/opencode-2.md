@@ -224,4 +224,18 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   recovery kept a checkpoint that lacked the host's promoted message. Rebuild
   from host history when that unanswered steer was promoted or checkpointed;
   a clean finish must settle receipts so the following turn still warm-reuses
-  (`test/early-steer.test.ts`).
+  (`test/early-steer.test.ts`). A failed tool continuation never reached the
+  terminal save, and its newer checkpoint had already cleared the lost-request
+  record. Save recoverable steer receipts with that checkpoint before the host
+  receives the failure so a restart can still recognize the steer. Compaction
+  must import on the same
+  `needsHostHistory` predicate as the turn path, and clear unanswered receipts
+  when the import is adopted, before its save. A successful import can still
+  omit a promoted steer when it trims the transcript, or leave stale answered
+  receipts that suppress a late host copy after a failed summary. Verify the
+  actual retained seed before adopting. Only keep an answered receipt when its
+  exact host boundary was already observed and its copy is in that seed. On
+  the first resumed request, omit only the first
+  matching checkpoint wrapper, and only after Cursor updates its checkpoint.
+  A steer quoting the summary and a summary the checkpoint lacks must still
+  reach Cursor (`test/native-compaction.test.ts`).

@@ -47,8 +47,8 @@ Synced models set `time.released` to `0` (Cursor AvailableModels does not expose
 
 The plugin answers OpenCode's session `compaction` hook with Cursor's own
 summary (`summarize_action`, as Cursor CLI's `/summarize`), so OpenCode skips
-its model request and its summary-template check. The conversation id stays the
-same and the next turn continues on the summarized checkpoint.
+its model request and its summary-template check. In-place compaction keeps the
+conversation id, and the next turn resumes Cursor's checkpoint.
 
 - **Mid-turn** (Cursor waits on tool results): the provider first ends that
   turn with the tool results in the hook's messages, cancels any call without
@@ -56,18 +56,18 @@ same and the next turn continues on the summarized checkpoint.
   Cursor has checkpointed those replies, the provider summarizes the
   conversation in place once. OpenCode does not resume the
   waiting Run after a compaction: its next request opens with the summary as a
-  `<conversation-checkpoint>` user message. Cursor's checkpoint already holds the
-  summary, so the first Run after the compaction leaves that message out and
-  continues the task. If the drain ends without a checkpoint covering the
-  delivered replies, the provider imports the hook's messages. It remembers a
-  stopped turn's incomplete checkpoint across restarts, including when the
-  assistant had started replying after the tool result.
+  `<conversation-checkpoint>` user message. If Cursor updated its checkpoint
+  for the summary, the first Run leaves that message out and continues the task.
+  Otherwise it sends the host's summary. If the drain ends without a checkpoint
+  covering the delivered replies, the provider imports the hook's messages.
+  It remembers a stopped turn's incomplete checkpoint across restarts,
+  including when the assistant had started replying after the tool result.
 - The summary runs with the session's model variant: the plugin adds the
   model's and the variant's settings, as OpenCode's own model call would.
 - **History Cursor does not hold** (another model answered, no checkpoint, an
-  uncheckpointed request, a history rewrite, or a restart with unanswered tool
-  calls): the hook's messages are imported into a fresh conversation as
-  earlier turns, then summarized.
+  uncheckpointed request, an unanswered steer, a history rewrite, or a restart
+  with unanswered tool calls): the hook's messages are imported into a fresh
+  conversation as earlier turns, then summarized.
   The import carries the compaction agent's system prompt, so the next turn
   replaces that conversation's system rule with the session agent's once,
   instead of resending the agent's prompt as a context update.
@@ -451,7 +451,10 @@ Messages that cannot be admitted early retain the normal host delivery path.
 Answered copies are deduplicated across restart/retry, while later identical
 requests, unmatched messages and attachments remain intact. If a Run fails after
 an unanswered steer was promoted or checkpointed and recovery cannot preserve
-it, the next attempt rebuilds from host history to retain the message. Stop
+it, the provider saves the receipt with the checkpoint. The next attempt or
+compaction rebuilds from host history, including after a restart. Compaction fails
+if the import would lose a promoted steer. The next turn sends any answered
+steer's host copy that arrives after the import. Stop
 notifies the Cursor Run and saves recoverable state; the next turn preserves the checkpoint
 when safe and otherwise rebuilds from host history. See [2.x incident lessons](../tasks/lessons/opencode-2.md#early-steers-stop-and-restart)
 and [acceptance checks](host-compat-acceptance.md#opencode-2-early-steers-and-stop).
