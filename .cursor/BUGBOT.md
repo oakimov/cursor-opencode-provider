@@ -1,6 +1,6 @@
 # Bugbot
 
-Review checklist for `cursor-opencode-provider`. Cursor does not apply `.cursor/rules/*.mdc` on a Bugbot run. This file is the Bugbot copy of `.greptile/config.json` (`strictness` 2, comment types `logic` and `syntax`) and the judgment rules in `docs/review-rules.md` and `.cursor/skills/review/SKILL.md`.
+Review checklist for `cursor-opencode-provider`. Cursor does not apply `.cursor/rules/*.mdc` on a Bugbot run. This file is the Bugbot copy of `.greptile/config.json` (`strictness` 2, comment types `logic` and `syntax`) and the judgment rules in `docs/review-rules.md` and `.cursor/skills/review/SKILL.md`. Run settings are in `.cursor/config/bugbot.yaml`.
 
 Comment on logic and syntax. Cite a repository-relative `file:line`, the rule id, the severity, and the consequence. Say what you could not check. Do not praise. Do not pad. If nothing is wrong, say nothing. Put an inline comment only on a line in the current diff. Report at most five nits.
 
