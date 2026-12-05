@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenCode 2: a compaction after a steer Cursor never answered imports the host history first, so the next turn continues on Cursor's summary instead of starting a new conversation without it ([#219](https://github.com/oakimov/cursor-opencode-provider/issues/219), [@nkoynov](https://github.com/nkoynov)).
+
 ## [0.9.1] - 2026-12-05
 
 ### Added

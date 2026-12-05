@@ -1588,8 +1588,11 @@ export async function summarizeForHostCompaction(input: {
     const latestAnswer = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
+    // The next turn rebuilds from host history over a steer Cursor never answered
+    // (`needsHostHistory`); a summary made in place would be dropped.
+    const unansweredSteer = needsHostHistory(sessionKey, undefined)
     if (checkpoint?.length && !historyReplaced && !unfinished && !checkpointIncomplete
-      && !foreign && !owesResults && !hostSaysForeign && !lostRequest) {
+      && !foreign && !owesResults && !hostSaysForeign && !lostRequest && !unansweredSteer) {
       const summary = await runSummarizeAction({
         target, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         expectedLostRequest: lost,
@@ -1602,7 +1605,7 @@ export async function summarizeForHostCompaction(input: {
       `reason=${historyReplaced ? "host-history-rewrite" : unfinished ? "unfinished-held-turn"
         : checkpointIncomplete ? "incomplete-checkpoint" : foreign ? `foreign-history:${foreign}`
         : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}`
-        : lostRequest ? "lost-request" : "no-checkpoint"}`)
+        : lostRequest ? "lost-request" : unansweredSteer ? "unanswered-steer" : "no-checkpoint"}`)
   }
 
   if (!omittedLostText && !input.history.some((message) => message.role === "user" || message.role === "assistant")) {
@@ -1677,6 +1680,9 @@ export async function summarizeForHostCompaction(input: {
       acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
       postCompactionRebaseBySession.delete(sessionKey)
       dropLostRequest(sessionKey)
+      // The import is built from host history, like the turn path's rebase: forget
+      // unanswered receipts before the save so a retry or restart summarizes in place.
+      clearUnansweredEarlySteers(sessionKey)
       forgetHeldHistoryImages(sessionKey)
       trackTurnProvenance(sessionKey, conversationId, importedAssistant)
       rememberPromptIdentity(sessionKey, {

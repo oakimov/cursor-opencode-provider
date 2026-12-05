@@ -29,12 +29,14 @@ import { writeStreamMessage } from "../src/stream-write.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import {
   announceHostSteer,
+  clearUnansweredEarlySteers,
   forgetEarlySteerOfInbox,
   forgetUndeliveredEarlySteer,
   handOverEarlySteers,
   listenForHostSteers,
   markEarlySteersCheckpointed,
   matchEarlySteers,
+  needsHostHistory,
   recordEarlySteer,
   restoreEarlySteers,
   serializeEarlySteers,
@@ -498,6 +500,26 @@ describe("host steer registry", () => {
     expect(matchEarlySteers("ses_registry", [queued.text], () => true)).toEqual([])
     handOverEarlySteers("ses_registry", "run_b", undefined)
     expect(matchEarlySteers("ses_registry", ["held"], () => true)).toEqual([])
+  })
+
+  it("needs host history for unanswered checkpointed or promoted steers on a closed Run", () => {
+    expect(needsHostHistory("ses_registry", undefined)).toBe(false)
+    const checkpointed = record({ text: "checkpointed", delivered: true, checkpointed: true })
+    expect(needsHostHistory("ses_registry", undefined)).toBe(true)
+    expect(needsHostHistory("ses_registry", checkpointed.run)).toBe(false)
+    clearUnansweredEarlySteers("ses_registry")
+    expect(needsHostHistory("ses_registry", undefined)).toBe(false)
+    expect(matchEarlySteers("ses_registry", ["checkpointed"], () => true)).toEqual([])
+
+    const promoted = record({ text: "promoted", delivered: true, promoted: true })
+    expect(needsHostHistory("ses_registry", undefined)).toBe(true)
+    expect(needsHostHistory("ses_registry", promoted.run)).toBe(false)
+
+    clearUnansweredEarlySteers("ses_registry")
+    const answered = record({ text: "answered", delivered: true, checkpointed: true, answered: true })
+    expect(needsHostHistory("ses_registry", undefined)).toBe(false)
+    clearUnansweredEarlySteers("ses_registry")
+    expect(matchEarlySteers("ses_registry", ["answered"], (r) => r.answered)).toEqual([answered])
   })
 })
 

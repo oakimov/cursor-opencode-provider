@@ -319,7 +319,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - OpenCode 2.x early-steer receipts persist with checkpoints. Deduplicate exact
   promoted copies at their host boundary, preserve later identical requests and
   attachments, rebuild an unanswered promoted/checkpointed steer after failed
-  recovery, and deliver all pending user messages in order.
+  recovery; a compaction imports host history over such a receipt and clears it
+  once the import is adopted; and deliver all pending user messages in order.
 
 ## Tools, planning and images
 
