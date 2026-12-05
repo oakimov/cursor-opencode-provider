@@ -84,31 +84,6 @@ test("the compact turn uses that model's limit, not another model's checkpoint",
   }
 })
 
-test("context-window still finds bun when PATH dropped the directory shared with opencode", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "context-window-path-"))
-  try {
-    const cache = path.join(dir, "cursor-models.json")
-    fs.writeFileSync(cache, JSON.stringify({
-      fetchedAt: 1,
-      models: [{ id: "default", variants: [], maxContext: 300000 }],
-    }))
-    // Same shape as compaction harness tests: no bun on PATH.
-    const result = spawnSync("python3", [script, "cursor/default", cache], {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        PATH: "/usr/bin:/bin",
-        BUN: "",
-        PYTHONDONTWRITEBYTECODE: "1",
-      },
-    })
-    expect(result.status, result.stderr).toBe(0)
-    expect(result.stdout.trim()).toBe("300000")
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
-})
-
 test("the harness layout loads this checkout's catalog, including a generated long-context id", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "context-window-harness-"))
   const harness = path.join(dir, "opt", "harness")

@@ -15,7 +15,7 @@ Greptile comments and `caeliq-reviewer` review comments have the same weight, an
 
 - Every review: `docs/review-rules.md`, `docs/pr-review.md`, `CONTRIBUTING.md`, and the in-scope `.cursor/rules/` files
 - When the diff touches `src/**`, `test/**`, `package.json`, or `scripts/**`: `AGENTS.md`
-- When the diff touches `src/context/**`, `src/session.ts`, `src/language-model.ts`, `src/protocol/**`, `src/billing.ts`, or `src/usage.ts`: `docs/cache-log-runbook.md`
+- When the diff touches `src/context/**`, `src/session.ts`, `src/language-model.ts`, `src/protocol/**`, `src/billing.ts`, `src/usage.ts`, `src/compaction-run.ts`, `src/host-history-rewrite.ts`, `src/host-steer.ts`, or `src/lost-request.ts`: `docs/cache-log-runbook.md`
 - When the diff touches `src/protocol/create-plan.ts`, `src/protocol/switch-mode.ts`, `src/host-agent-mode.ts`, `src/host-plan-file.ts`, or `src/context/**`: `docs/host-compat-acceptance.md`
 
 Report logic and syntax. Style nits, at most five, as `docs/review-rules.md` describes. Cite a repository-relative `file:line`, the rule id, the severity, and the consequence. Say what you could not check. Absolute worktree and plugin paths stay in the private log.
@@ -132,8 +132,12 @@ outside `src/`.
    Promote it to a finding only when it violates a cited contract: retaining
    last-known-good data can be valid, but retry scheduling must still satisfy
    the promised behavior, and a release gate rejecting an untested model is
-   expected unless another requirement contradicts it. Neither the omission
-   pass nor candidate validation establishes this one.
+   expected unless another requirement contradicts it. A refresh or discovery
+   that cannot use its response must not delete or replace the last good
+   records unless the contract says an unusable response clears them. Read
+   the stored records after the bad response. If that run also clears the
+   due or pending mark, the next ordinary run has nothing left to retry.
+   Neither the omission pass nor candidate validation establishes this one.
 
 A counterexample becomes an actionable finding only after you establish the
 expected behavior and its source, a reachable trigger, the actual causal path
@@ -203,6 +207,12 @@ not mean every later request succeeds. An availability failure does not by
 itself prove that the capability is absent. A fail-closed gate that behaves
 as specified is not a defect because it stops progress. Before recommending
 a change, verify that the requested behavior is not already implemented.
+When the diff repairs or removes a behavior, judge the head. File the old
+defect only when the head still does it. A finding that describes the base
+behavior after the head has stopped doing it is a false positive. Name the
+head path you ran and the result it produced. A process the contract puts
+outside the owner's stop, including one that moved itself to another session,
+is not a leak.
 
 For a shared change, compare the base and head at each supported consumer.
 Accounting for all consumers does not require changing all of them: an
@@ -215,10 +225,17 @@ for a behavior change where the contract is already met.
 
 Publish only defensible findings. The public comment states the contract, the
 trigger, the consequence, and the evidence, and it stays inside the existing
-rubric: logic and syntax, with at most five low-severity nits. Label
-synthetic, source-only, native, and live evidence accurately. Do not present
+rubric: logic and syntax, with at most five low-severity nits. One finding
+states one violation. Name the branch, the state it writes, and the next
+consumer in that finding. A file location without that causal path does not
+establish the defect. A quoted error, a log line, or a fixture string is not
+the behavior; decide from the code path or the executed result. Do not put a
+behavior the contract permits, or a defect this diff removes, in the same
+finding as a real violation. Split them. The permitted part is not a finding.
+Label synthetic, source-only, native, and live evidence accurately. Do not present
 an artificial reply or an injected service failure as a witnessed production
-incident. Record uncertain candidates only in the private ledger, with what
+incident. Do not treat a quoted refusal as proof that the product refused.
+Record uncertain candidates only in the private ledger, with what
 would confirm or refute them. Analysis that was required and could not be
 performed makes the review incomplete. Missing optional live evidence is a
 stated limitation.
@@ -457,8 +474,20 @@ CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<commit> scripts/isolated-check.sh
 On your own checkout, `bun run live-test` does the same against the current build. It prints `LIVE_TEST=skipped` and exits 0 when `CURSOR_API_KEY` is unset. The live model is `cursor/default` unless `OPENCODE_LIVE_MODEL` is set. The assistant reply must be exactly `pong`.
 
 For a diff that touches compaction, pass `--live-compaction` with the same
-trust variables. Record it separately from the credential-free compaction
-contract. See `docs/review-harness.md` for local runs and result retention.
+trust variables. The trigger is `src/compaction-run.ts`,
+`src/opencode2/compaction-hook.ts`, `src/language-model.ts`, `src/plugin.ts`,
+`src/plugin-opencode2.ts`, `src/host-steer.ts`, `src/host-history-rewrite.ts`,
+`src/lost-request.ts`, or `src/protocol/turn-provenance.ts`. A change only in
+one of the history modules still needs the live run. Record it separately
+from the credential-free compaction contract. The planted-token scenario does
+not cover a Stop during a held turn, a lost request, or an unanswered steer.
+See `docs/review-harness.md` for local runs and result retention.
+
+Record the `MODEL_STATS` lines from `live-test`, `live-compaction`, and
+`compaction-eval` (per call, by category, plus the computed total and
+`missing_calls`). A script exit of 0 does not mean every call had usage.
+Say when `usage` is `missing` or `partial`. Do not print token values from
+prompts, and do not print credentials.
 
 `CURSOR_API_KEY` is a Cursor user API key. See the [API key setup guide](https://docs.grok.com/build/agents-window/security/api-keys#create-a-key). It is the only secret the live test reads.
 

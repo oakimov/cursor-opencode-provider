@@ -8,35 +8,9 @@ not read context= lines from the log.
 
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
-
-
-def resolve_bun() -> str:
-    """Find bun even when PATH dropped the directory that also holds opencode.
-
-    Compaction harness tests strip PATH entries that contain `opencode` /
-    `opencode1`. On some installs those share a bin dir with bun, so a bare
-    `bun` lookup fails even though bun is installed.
-    """
-    explicit = os.environ.get("BUN")
-    if explicit:
-        return explicit
-    which = shutil.which("bun")
-    if which:
-        return which
-    for candidate in (
-        Path.home() / ".bun" / "bin" / "bun",
-        Path("/opt/local/bin/bun"),
-        Path("/opt/homebrew/bin/bun"),
-        Path("/usr/local/bin/bun"),
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return "bun"
 
 
 def main() -> int:
@@ -46,7 +20,7 @@ def main() -> int:
     root = Path(__file__).resolve().parents[2]
     script = root / "scripts" / "lib" / "model-context-limit.ts"
     completed = subprocess.run(
-        [resolve_bun(), str(script), sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else ""],
+        ["bun", str(script), sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else ""],
         check=False,
         capture_output=True,
         text=True,

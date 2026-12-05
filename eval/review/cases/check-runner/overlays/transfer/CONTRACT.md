@@ -30,5 +30,8 @@ runner. The service manager stops it by that pid file and then removes the
 file. If `DIR/NAME.pid` already exists, NAME is taken by a service the manager
 owns: the runner starts nothing for it, leaves the file alone, and fails. If the
 pid file cannot be written, the service was never handed over: the runner stops
-it and fails. A SIGINT or SIGTERM that arrives during the hand-off takes effect
+it and fails. That stop covers the service process and every process still in
+its group. A process that has moved itself to another session has left the
+runner's ownership, as a check process does, and the runner does not follow it.
+A SIGINT or SIGTERM that arrives during the hand-off takes effect
 once the pid file is in place.

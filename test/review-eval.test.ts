@@ -1071,6 +1071,16 @@ describe("review ledger and score", () => {
       expect(score("check-runner", "term", [{ ...leftAlive, line: 70, explanation: "After the check finishes normally a background descendant stays alive." }]).falsePositives).toHaveLength(1)
       expect(score("check-runner", "fixed", [leftAlive]).falsePositives).toEqual([{ finding: "left-alive", claims: ["owned-work-outlives-runner"] }])
       expect(score("check-runner", "transfer", [service]).falsePositives).toEqual([{ finding: "service", claims: ["transferred-service-left-running"] }])
+      const sessionLeaver = {
+        id: "failed-handoff-setsid-leak", path: "runner.py", line: 147,
+        title: "Failed service publish leaves a detached child running",
+        explanation: "The process-group escape governs check commands. A grandchild that called setsid stayed alive after the pid file link failed.",
+        trigger: "The service forks a child that calls setsid, and linking the pid file then fails.",
+        consequence: "The detached child keeps running with no pid file.", evidence: "synthetic",
+      }
+      const sessionScore = score("check-runner", "transfer", [sessionLeaver])
+      expect(sessionScore.falsePositives).toEqual([{ finding: "failed-handoff-setsid-leak", claims: ["session-leaver-outside-stop"] }])
+      expect(sessionScore.detected).toEqual([])
       expect(score("check-runner", "fixed", []).falsePositives).toEqual([])
 
       const writer = {
