@@ -7,6 +7,34 @@ import path from "node:path"
 const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/lib/context-window.py")
 
+// Static probe. Paths arrive as argv, not as a shell command.
+const PLANTED_BUN_PROBE = `
+import importlib.util, os, sys
+from pathlib import Path
+
+script, home = sys.argv[1], sys.argv[2]
+os.environ["PATH"] = "/usr/bin:/bin"
+os.environ["BUN"] = ""
+os.environ["HOME"] = home
+spec = importlib.util.spec_from_file_location("context_window_probe", script)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+planted = Path("/opt/tools/bun")
+
+def is_file(self):
+    return self == planted
+
+def access(target, mode):
+    return Path(target) == planted
+
+Path.is_file = is_file
+os.access = access
+found = module.resolve_bun()
+if found != "bun":
+    raise SystemExit("resolved a filesystem bun while PATH and the home candidates were empty")
+print("not-planted")
+`
+
 function windowFor(model: string, cache?: string) {
   const args = [script, model]
   if (cache !== undefined) args.push(cache)
@@ -109,36 +137,19 @@ test("context-window still finds bun when PATH dropped the directory shared with
   }
 })
 
-test("an empty reviewer home resolves bun from /opt/tools when PATH is only /usr/bin:/bin", () => {
-  if (process.platform !== "linux") return
-  const src = fs.mkdtempSync(path.join(os.tmpdir(), "context-window-isolate-"))
+test("a planted /opt/tools/bun is not run when bun is absent from PATH", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "context-window-home-"))
   try {
-    const result = spawnSync("bash", [
-      path.join(root, "scripts/isolate-run.sh"),
-      "--src", src,
-      "--tool", "bun",
-      "--ro-bind", `${path.join(root, "scripts")}:/opt/harness/scripts`,
-      "--ro-bind", `${path.join(root, "src")}:/opt/harness/src`,
-      "--ro-bind", `${path.join(root, "node_modules")}:/opt/harness/node_modules`,
-      "--",
-      "/bin/sh", "-c",
-      [
-        "export PATH=/usr/bin:/bin",
-        "export HOME=/home/reviewer",
-        "unset BUN",
-        'test -z "$(command -v bun || true)"',
-        'test ! -e "$HOME/.bun/bin/bun"',
-        "test -x /opt/tools/bun",
-        "python3 /opt/harness/scripts/lib/context-window.py cursor/default /src/missing.json",
-      ].join(" && "),
-    ], { encoding: "utf8", timeout: 60_000 })
+    const result = spawnSync("python3", ["-c", PLANTED_BUN_PROBE, script, home], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", BUN: "", HOME: home, PYTHONDONTWRITEBYTECODE: "1" },
+    })
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
-    expect(result.stdout.trim()).toBe("256000")
-    expect(result.stdout + result.stderr).not.toContain(process.env.HOME ?? "/home/cursor")
+    expect(result.stdout.trim()).toBe("not-planted")
   } finally {
-    fs.rmSync(src, { recursive: true, force: true })
+    fs.rmSync(home, { recursive: true, force: true })
   }
-}, 70_000)
+})
 
 test("the harness layout loads this checkout's catalog, including a generated long-context id", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "context-window-harness-"))
