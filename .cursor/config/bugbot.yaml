@@ -1,0 +1,34 @@
+# Bugbot reads this file from the pull request's base branch.
+# It does not read the copy on the pull request head.
+# https://cursor.com/docs/bugbot
+version: 1
+
+triggers:
+  # Drafts are not reviewed. frequency is omitted on purpose: everyPush and
+  # oncePerPr both start a review with no comment, and this file overrides
+  # the dashboard. Manual-only is the repository setting "Run only when
+  # mentioned" (Admin API field manualTriggerOnly). A review then starts
+  # only from a comment of `bugbot run` or `cursor review`.
+  drafts: false
+
+review:
+  # Greptile strictness is 2, not maximum. Runtime, tests, and harness
+  # scripts still get the deeper pass the review procedure requires.
+  # Smart does not read BUGBOT.md, so the choice has to be in this prompt.
+  effort: smart
+  smartPrompt: >-
+    Use high when the diff touches src/, test/, or scripts/.
+    Use default when every change is docs, changelog, or CI.
+    Do not use low.
+  # Re-check the whole pull request diff. An incremental slice can miss a
+  # finding that is still present on the current head.
+  incremental: false
+
+prSummary:
+  # The harness updates one summary. It does not rewrite the pull request body.
+  mode: comment
+  riskScore: false
+
+autofix:
+  # A review reports findings. It does not commit a fix.
+  mode: disabled
