@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-05
+
 ### Added
 
 - Enable image input for GPT-6 Astra, Luna, and Sol, GPT-6.1 Sol and Terra, and GPT-6.2 Astra and Sol after live Cursor probes.
