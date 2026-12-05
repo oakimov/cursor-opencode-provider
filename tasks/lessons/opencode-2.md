@@ -226,5 +226,12 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   a clean finish must settle receipts so the following turn still warm-reuses
   (`test/early-steer.test.ts`). Compaction must import on the same
   `needsHostHistory` predicate as the turn path, and clear unanswered receipts
-  when the import is adopted, before its save (`summarizeForHostCompaction`,
-  `test/native-compaction.test.ts`).
+  when the import is adopted, before its save. A successful import can still
+  omit a promoted steer when it trims the transcript, or leave stale answered
+  receipts that suppress a late host copy after a failed summary. Verify the
+  actual retained seed before adopting. Only keep an answered receipt when its
+  exact host boundary was already observed and its copy is in that seed. On
+  the first resumed request, omit only the first
+  matching checkpoint wrapper, and only after Cursor updates its checkpoint.
+  A steer quoting the summary and a summary the checkpoint lacks must still
+  reach Cursor (`test/native-compaction.test.ts`).

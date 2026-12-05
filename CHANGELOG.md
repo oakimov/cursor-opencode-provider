@@ -5,6 +5,7 @@
 ### Fixed
 
 - OpenCode 2: a compaction after a steer Cursor never answered imports the host history first, so the next turn continues on Cursor's summary instead of starting a new conversation without it ([#219](https://github.com/oakimov/cursor-opencode-provider/issues/219), [#220](https://github.com/oakimov/cursor-opencode-provider/pull/220), [@nkoynov](https://github.com/nkoynov)).
+- OpenCode 2: compaction preserves pending steers through history imports and forwards the host's summary when Cursor returns it without updating its checkpoint ([#220](https://github.com/oakimov/cursor-opencode-provider/pull/220)).
 
 ## [0.9.1] - 2026-12-05
 

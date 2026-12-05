@@ -320,7 +320,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   promoted copies at their host boundary, preserve later identical requests and
   attachments, rebuild an unanswered promoted/checkpointed steer after failed
   recovery; a compaction imports host history over such a receipt and clears it
-  once the import is adopted; and deliver all pending user messages in order.
+  once the import is adopted. When adopting an import, retain answered receipts
+  only for host copies already observed at their boundary and included in the
+  imported seed. Deliver all pending user messages in order.
 
 ## Tools, planning and images
 
