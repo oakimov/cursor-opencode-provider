@@ -1,5 +1,5 @@
 ---
-description: Medium. Runtime fixes must account for OpenCode 1.x and 2.0.
+description: Medium. Runtime fixes must account for OpenCode 1.x and 2.x.
 globs: src/**
 alwaysApply: false
 ---
@@ -13,3 +13,4 @@ Verify each major's consumed representation and behavior on base and head.
 An unchanged major that already satisfies the contract needs no behavior
 change. Report an incomplete fix only with a concrete unmet requirement in
 that major; absence of an edit or a shared field being ignored is insufficient.
+An inaccurate pull-request claim is a separate finding from a runtime defect.

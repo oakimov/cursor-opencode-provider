@@ -28,6 +28,11 @@ def resolve_bun() -> str:
     which = shutil.which("bun")
     if which:
         return which
+    # The isolate sandbox mounts the bun binary here and does not mount the
+    # reviewer home. A dropped PATH cannot see that file through `which`.
+    sandbox = Path("/opt/tools/bun")
+    if sandbox.is_file() and os.access(sandbox, os.X_OK):
+        return str(sandbox)
     for candidate in (
         Path.home() / ".bun" / "bin" / "bun",
         Path("/opt/local/bin/bun"),

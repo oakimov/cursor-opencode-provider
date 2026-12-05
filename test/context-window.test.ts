@@ -109,6 +109,37 @@ test("context-window still finds bun when PATH dropped the directory shared with
   }
 })
 
+test("an empty reviewer home resolves bun from /opt/tools when PATH is only /usr/bin:/bin", () => {
+  if (process.platform !== "linux") return
+  const src = fs.mkdtempSync(path.join(os.tmpdir(), "context-window-isolate-"))
+  try {
+    const result = spawnSync("bash", [
+      path.join(root, "scripts/isolate-run.sh"),
+      "--src", src,
+      "--tool", "bun",
+      "--ro-bind", `${path.join(root, "scripts")}:/opt/harness/scripts`,
+      "--ro-bind", `${path.join(root, "src")}:/opt/harness/src`,
+      "--ro-bind", `${path.join(root, "node_modules")}:/opt/harness/node_modules`,
+      "--",
+      "/bin/sh", "-c",
+      [
+        "export PATH=/usr/bin:/bin",
+        "export HOME=/home/reviewer",
+        "unset BUN",
+        'test -z "$(command -v bun || true)"',
+        'test ! -e "$HOME/.bun/bin/bun"',
+        "test -x /opt/tools/bun",
+        "python3 /opt/harness/scripts/lib/context-window.py cursor/default /src/missing.json",
+      ].join(" && "),
+    ], { encoding: "utf8", timeout: 60_000 })
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+    expect(result.stdout.trim()).toBe("256000")
+    expect(result.stdout + result.stderr).not.toContain(process.env.HOME ?? "/home/cursor")
+  } finally {
+    fs.rmSync(src, { recursive: true, force: true })
+  }
+}, 70_000)
+
 test("the harness layout loads this checkout's catalog, including a generated long-context id", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "context-window-harness-"))
   const harness = path.join(dir, "opt", "harness")

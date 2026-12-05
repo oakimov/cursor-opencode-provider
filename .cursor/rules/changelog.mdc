@@ -7,4 +7,4 @@ Greptile id: changelog
 Severity: medium
 Scope: all files (Greptile rule had no scope)
 
-A user-facing behavior change needs a CHANGELOG.md line under ## [Unreleased].
+A user-facing behavior change needs a CHANGELOG.md line under ## [Unreleased]. Pure docs, test, and CI corrections are exempt.

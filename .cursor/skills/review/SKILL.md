@@ -15,7 +15,7 @@ Greptile comments and `caeliq-reviewer` review comments have the same weight, an
 
 - Every review: `docs/review-rules.md`, `docs/pr-review.md`, `CONTRIBUTING.md`, and the in-scope `.cursor/rules/` files
 - When the diff touches `src/**`, `test/**`, `package.json`, or `scripts/**`: `AGENTS.md`
-- When the diff touches `src/context/**`, `src/session.ts`, `src/language-model.ts`, `src/protocol/**`, `src/billing.ts`, or `src/usage.ts`: `docs/cache-log-runbook.md`
+- When the diff touches `src/context/**`, `src/session.ts`, `src/language-model.ts`, `src/protocol/**`, `src/billing.ts`, `src/usage.ts`, `src/compaction-run.ts`, `src/host-history-rewrite.ts`, `src/host-steer.ts`, or `src/lost-request.ts`: `docs/cache-log-runbook.md`
 - When the diff touches `src/protocol/create-plan.ts`, `src/protocol/switch-mode.ts`, `src/host-agent-mode.ts`, `src/host-plan-file.ts`, or `src/context/**`: `docs/host-compat-acceptance.md`
 
 Report logic and syntax. Style nits, at most five, as `docs/review-rules.md` describes. Cite a repository-relative `file:line`, the rule id, the severity, and the consequence. Say what you could not check. Absolute worktree and plugin paths stay in the private log.
