@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Enable image input for GPT-6 Astra, Luna, and Sol, GPT-6.1 Sol and Terra, and GPT-6.2 Astra and Sol after live Cursor probes.
+
 ### Changed
 
-- Pricing and context windows are read from the current Grok Build docs. GPT-5 family prices the docs no longer list stay at the last rates Cursor published, including Fast and long-context tiers, and a refresh keeps them. Context windows the docs no longer list are kept the same way. A price or window the docs publish replaces that retained value.
+- Pricing and context windows are read from the current Grok Build docs. GPT-5 family prices the docs no longer list stay at the last rates Cursor published, including Fast and long-context tiers, and a refresh keeps them. Context windows the docs no longer list are kept the same way. A price or window the docs publish replaces that retained value ([#217](https://github.com/oakimov/cursor-opencode-provider/pull/217)).
 - Added published Standard, Fast, and long-context pricing for seven GPT-6 models. Gemini 4 Argon and Carbon now use the published rates after their introductory pricing ended.
 - Pricing reviews compare the committed snapshot with the live public docs without provider credentials.
 
@@ -12,10 +16,10 @@
 
 - Compaction on OpenCode 1.x and 2.x imports the host history when a turn ends before Cursor checkpoints its delivered tool results. The provider remembers that the checkpoint is incomplete after a Stop or restart ([#218](https://github.com/oakimov/cursor-opencode-provider/pull/218)).
 - On OpenCode 2.x, a compaction started right after a Stop, while the Stop was still cancelling a turn that waited on a tool, no longer summarizes a checkpoint taken before that tool ran. It now imports the host history, tool results included, as it already did when the Stop had finished first ([#216](https://github.com/oakimov/cursor-opencode-provider/issues/216), [@nkoynov](https://github.com/nkoynov)).
-- Accept fine-grained Cursor API keys (`grok_…`) for exchange and renewal in OpenCode 1.x and 2.x, including model discovery after sign-in ([#212](https://github.com/oakimov/cursor-opencode-provider/issues/212), [@asomers](https://github.com/asomers)).
-- A finished plan step reports its outcome even when Cursor returns no final text. When the host repeats a finished tool result, the provider acknowledges it locally, preserves the conversation checkpoint, and carries any new host notes into the next turn ([#209](https://github.com/oakimov/cursor-opencode-provider/issues/209)).
-- A compaction no longer replaces the conversation with an unusable summary from Cursor. Cursor once answered a summary with `[toxicity=0]<bos>`; the provider accepted it and the agent lost its context mid-turn. A summary Cursor reports as failed, or that is empty, model marker tokens or under 100 characters without them, in its text or in the checkpoint the conversation resumes from, is now asked for once more; a second one fails the compaction and the conversation keeps its checkpoint ([#208](https://github.com/oakimov/cursor-opencode-provider/issues/208), [@nkoynov](https://github.com/nkoynov)).
-- Compaction imports rewritten history or a request missing from Cursor's checkpoint, even if its Run finished. Failed imports keep the prior checkpoint for retry. On OpenCode 1.x, completed summaries count toward the latest answer, and a Cursor failure without tool results avoids replaying an older step's results ([#214](https://github.com/oakimov/cursor-opencode-provider/issues/214), [@nkoynov](https://github.com/nkoynov)).
+- Accept fine-grained Cursor API keys (`grok_…`) for exchange and renewal in OpenCode 1.x and 2.x, including model discovery after sign-in ([#212](https://github.com/oakimov/cursor-opencode-provider/issues/212), [#213](https://github.com/oakimov/cursor-opencode-provider/pull/213), [@asomers](https://github.com/asomers)).
+- A finished plan step reports its outcome even when Cursor returns no final text. When the host repeats a finished tool result, the provider acknowledges it locally, preserves the conversation checkpoint, and carries any new host notes into the next turn ([#209](https://github.com/oakimov/cursor-opencode-provider/issues/209), [#211](https://github.com/oakimov/cursor-opencode-provider/pull/211)).
+- A compaction no longer replaces the conversation with an unusable summary from Cursor. Cursor once answered a summary with `[toxicity=0]<bos>`; the provider accepted it and the agent lost its context mid-turn. A summary Cursor reports as failed, or that is empty, model marker tokens or under 100 characters without them, in its text or in the checkpoint the conversation resumes from, is now asked for once more; a second one fails the compaction and the conversation keeps its checkpoint ([#208](https://github.com/oakimov/cursor-opencode-provider/issues/208), [#210](https://github.com/oakimov/cursor-opencode-provider/pull/210), [@nkoynov](https://github.com/nkoynov)).
+- Compaction imports rewritten history or a request missing from Cursor's checkpoint, even if its Run finished. Failed imports keep the prior checkpoint for retry. On OpenCode 1.x, completed summaries count toward the latest answer, and a Cursor failure without tool results avoids replaying an older step's results ([#214](https://github.com/oakimov/cursor-opencode-provider/issues/214), [#215](https://github.com/oakimov/cursor-opencode-provider/pull/215), [@nkoynov](https://github.com/nkoynov)).
 
 ## [0.9.0] - 2026-11-29
 
