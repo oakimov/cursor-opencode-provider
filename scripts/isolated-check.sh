@@ -22,8 +22,10 @@
 # --live-compaction uses that same trust decision and this checkout's
 # scripts/live-compaction.sh. It runs only when the diff touches compaction
 # (src/compaction-run.ts, src/opencode2/compaction-hook.ts,
-# src/language-model.ts, src/plugin.ts, or src/plugin-opencode2.ts). A diff
-# that does not is skipped and does not receive the key. The context helper
+# src/language-model.ts, src/plugin.ts, src/plugin-opencode2.ts,
+# src/host-steer.ts, src/host-history-rewrite.ts, src/lost-request.ts, or
+# src/protocol/turn-provenance.ts). A diff that does not is skipped and does
+# not receive the key. The context helper
 # imports this checkout's catalog through scripts/lib → ../../src. That
 # graph includes installed packages. The archived subject is mounted at
 # /src, so the boundary also mounts this checkout's src and node_modules
@@ -324,7 +326,7 @@ check_compaction_touching() {
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
     case "$path" in
-      src/compaction-run.ts|src/opencode2/compaction-hook.ts|src/language-model.ts|src/plugin.ts|src/plugin-opencode2.ts)
+      src/compaction-run.ts|src/opencode2/compaction-hook.ts|src/language-model.ts|src/plugin.ts|src/plugin-opencode2.ts|src/host-steer.ts|src/host-history-rewrite.ts|src/lost-request.ts|src/protocol/turn-provenance.ts)
         echo "LIVE_COMPACTION_DIFF=$path"
         found=1
         ;;
