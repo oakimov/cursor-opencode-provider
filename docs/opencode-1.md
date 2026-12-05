@@ -145,7 +145,8 @@ conversation the session agent's system rule once, instead of resending the
 agent's prompt as a context update. The plugin reads the session's
 messages to see whether another model gave the latest answer; if it cannot
 read them, the provider imports too. Only completed compaction summaries count.
-A failed history import leaves the prior checkpoint eligible for a retry.
+Transient history-import failures follow the provider's Run retry policy, even
+after the import streams output. A failed import keeps the prior checkpoint.
 A Stop cancels a summary in progress and
 the conversation keeps its checkpoint. A summary Cursor reports as failed, or
 that is empty, model marker tokens or under 100 characters, is asked for once

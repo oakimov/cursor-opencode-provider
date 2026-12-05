@@ -13,7 +13,7 @@ import os from "node:os"
 import path from "node:path"
 import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { CursorLocalCancellationError } from "../src/errors.js"
-import { createCursor } from "../src/index.js"
+import { createCursor, type CursorRetryOptions } from "../src/index.js"
 import { CURSOR_WIRE_MODEL_ID_KEY } from "../src/models.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
@@ -187,13 +187,13 @@ const assistant = (text: string): LanguageModelV3Prompt[number] => ({ role: "ass
 const tools = [{ type: "function" as const, name: "bash", description: "Run a shell command", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
 const SESSION = "ses_native_compaction"
 
-function model() {
-  return createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root })
+function model(retry?: CursorRetryOptions) {
+  return createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root, retry })
     .languageModel("composer-2.5")
 }
 
-async function read(options: Partial<LanguageModelV3CallOptions>, sessionId = SESSION): Promise<LanguageModelV3StreamPart[]> {
-  const { stream } = await model().doStream({
+async function read(options: Partial<LanguageModelV3CallOptions>, sessionId = SESSION, language = model()): Promise<LanguageModelV3StreamPart[]> {
+  const { stream } = await language.doStream({
     headers: { "x-opencode-session-id": sessionId },
     ...options,
   } as LanguageModelV3CallOptions)
@@ -425,6 +425,100 @@ describe("native compaction", () => {
 
 describe("compaction when the checkpoint is missing host history", () => {
   const hook = { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" as const }
+  const importCall = (prompt: LanguageModelV3Prompt, viaHook = true) => ({
+    prompt,
+    tools: [],
+    providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, ...(viaHook ? hook : {}) } },
+  })
+
+  it.each([
+    { host: "1.x", output: "silence", viaHook: false, update: undefined },
+    { host: "2.x", output: "reasoning", viaHook: true, update: { thinking_delta: { text: "Import reasoning" } } },
+    { host: "2.x", output: "text", viaHook: true, update: { text_delta: { text: "Partial import reply" } } },
+  ])("retries a dropped history import on OpenCode $host after $output", async ({ viaHook, update }) => {
+    const history = viaHook
+      ? [user("Check the build"), { role: "tool" as const, content: [{
+          type: "tool-result" as const, toolName: "bash", toolCallId: "build-call",
+          output: { type: "text" as const, value: "Build completed" },
+        }] }, assistant("Build reported by another model")]
+      : [user("<conversation>\n[User]: Check the build\n[Tool result]: Build completed\n</conversation>\n\nSummarize.")]
+    script = (run, message) => {
+      if (!message.run_request) return
+      if (runs.length === 1) {
+        if (update) run.send({ interaction_update: update })
+        rejectRun(run, "unavailable")
+      } else {
+        answer(run, message, "IMPORTED SUMMARY")
+      }
+    }
+
+    const parts = await read(importCall(history, viaHook), SESSION, model({ maxAttempts: 2, baseDelayMs: 1 }))
+    expect(textOf(parts)).toBe("IMPORTED SUMMARY")
+    expect(parts.some((part) => part.type === "reasoning-delta")).toBe(false)
+    expect(runs).toHaveLength(3)
+    const [first, retry, summary] = runs.map((run) => run.request)
+    const original = first!.action.user_message_action
+    const reopened = retry!.action.user_message_action
+    expect(original.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(reopened.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(reopened)).toBe(seedText(original))
+    expect(seedText(reopened)).toContain("Build completed")
+    expect(retry!.conversation_id).not.toBe(first!.conversation_id)
+    expect(summary!.action.summarize_action).toEqual({})
+    expect(summary!.conversation_id).toBe(retry!.conversation_id)
+    expect(Array.from(summary!.conversation_state)).toEqual(Array.from(checkpoint(2)))
+  })
+
+  it("resumes a checkpointed import and stops after two resumes stream without a new checkpoint", async () => {
+    script = (run, message) => {
+      if (!message.run_request) return
+      if (runs.length === 1) run.send({ conversation_checkpoint_update: checkpoint(1) })
+      else if (runs.length === 2) run.send({ interaction_update: { thinking_delta: { text: "Still importing" } } })
+      else run.send({ interaction_update: { text_delta: { text: "Partial reply" } } })
+      rejectRun(run, "unavailable")
+    }
+
+    await expect(read(importCall([user("Earlier request")]), SESSION, model({ maxAttempts: 4, baseDelayMs: 1 })))
+      .rejects.toThrow("2 resume attempts made no progress")
+    expect(runs).toHaveLength(3)
+    const conversationId = runs[0]!.request.conversation_id
+    for (const { request } of runs.slice(1)) {
+      expect(request.action.resume_action).toBeDefined()
+      expect(request.action.user_message_action).toBeUndefined()
+      expect(request.conversation_id).toBe(conversationId)
+      expect(Array.from(request.conversation_state)).toEqual(Array.from(checkpoint(1)))
+    }
+    expect(getCheckpoint(conversationId)).toBeUndefined()
+  })
+
+  it("keeps the replay barrier for a refused exec after discarded import reasoning", async () => {
+    script = (run, message) => {
+      if (message.run_request) {
+        run.send({ interaction_update: { thinking_delta: { text: "Import reasoning" } } })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "echo hello", tool_call_id: "call-echo" } } })
+      } else if (message.exec_client_message) {
+        rejectRun(run, "unavailable")
+      }
+    }
+
+    await expect(read(importCall([user("Earlier request")]), SESSION, model({ maxAttempts: 2, baseDelayMs: 1 })))
+      .rejects.toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+    expect(runs).toHaveLength(1)
+    expect(runs[0]!.received.find((message) => message.exec_client_message)?.exec_client_message.id).toBe(1)
+  })
+
+  it("honors retry.maxAttempts for a dropped history import", async () => {
+    script = (run, message) => {
+      if (!message.run_request) return
+      if (runs.length === 1) rejectRun(run, "unavailable")
+      else answer(run, message)
+    }
+
+    await expect(read(importCall([user("Earlier request")]), SESSION, model({ maxAttempts: 1 })))
+      .rejects.toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+    expect(runs).toHaveLength(1)
+  })
+
   const transcript = (lines: string[]) => [user(lines.join("\n\n"))]
   const summaries = (...replies: Array<string | { text: string; failed: true }>) => (run: Run, message: Record<string, any>) => {
     if (!message.run_request) return

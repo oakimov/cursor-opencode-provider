@@ -71,7 +71,8 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   The import carries the compaction agent's system prompt, so the next turn
   replaces that conversation's system rule with the session agent's once,
   instead of resending the agent's prompt as a context update.
-  A failed history import leaves the prior checkpoint eligible for a retry.
+  Transient history-import failures follow the provider's Run retry policy, even
+  after the import streams output. A failed import keeps the prior checkpoint.
 - **Background summaries** (`compaction.background`, on by default) are
   declined without a Run: Cursor summarizes in the background itself. OpenCode
   stops asking after two declines until the next compaction; set
