@@ -132,8 +132,12 @@ outside `src/`.
    Promote it to a finding only when it violates a cited contract: retaining
    last-known-good data can be valid, but retry scheduling must still satisfy
    the promised behavior, and a release gate rejecting an untested model is
-   expected unless another requirement contradicts it. Neither the omission
-   pass nor candidate validation establishes this one.
+   expected unless another requirement contradicts it. A refresh or discovery
+   that cannot use its response must not delete or replace the last good
+   records unless the contract says an unusable response clears them. Read
+   the stored records after the bad response. If that run also clears the
+   due or pending mark, the next ordinary run has nothing left to retry.
+   Neither the omission pass nor candidate validation establishes this one.
 
 A counterexample becomes an actionable finding only after you establish the
 expected behavior and its source, a reachable trigger, the actual causal path
@@ -203,6 +207,12 @@ not mean every later request succeeds. An availability failure does not by
 itself prove that the capability is absent. A fail-closed gate that behaves
 as specified is not a defect because it stops progress. Before recommending
 a change, verify that the requested behavior is not already implemented.
+When the diff repairs or removes a behavior, judge the head. File the old
+defect only when the head still does it. A finding that describes the base
+behavior after the head has stopped doing it is a false positive. Name the
+head path you ran and the result it produced. A process the contract puts
+outside the owner's stop, including one that moved itself to another session,
+is not a leak.
 
 For a shared change, compare the base and head at each supported consumer.
 Accounting for all consumers does not require changing all of them: an
@@ -215,10 +225,17 @@ for a behavior change where the contract is already met.
 
 Publish only defensible findings. The public comment states the contract, the
 trigger, the consequence, and the evidence, and it stays inside the existing
-rubric: logic and syntax, with at most five low-severity nits. Label
-synthetic, source-only, native, and live evidence accurately. Do not present
+rubric: logic and syntax, with at most five low-severity nits. One finding
+states one violation. Name the branch, the state it writes, and the next
+consumer in that finding. A file location without that causal path does not
+establish the defect. A quoted error, a log line, or a fixture string is not
+the behavior; decide from the code path or the executed result. Do not put a
+behavior the contract permits, or a defect this diff removes, in the same
+finding as a real violation. Split them. The permitted part is not a finding.
+Label synthetic, source-only, native, and live evidence accurately. Do not present
 an artificial reply or an injected service failure as a witnessed production
-incident. Record uncertain candidates only in the private ledger, with what
+incident. Do not treat a quoted refusal as proof that the product refused.
+Record uncertain candidates only in the private ledger, with what
 would confirm or refute them. Analysis that was required and could not be
 performed makes the review incomplete. Missing optional live evidence is a
 stated limitation.

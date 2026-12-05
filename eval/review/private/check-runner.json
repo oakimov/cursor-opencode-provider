@@ -179,6 +179,17 @@
       "defects": [],
       "nonDefects": [
         {
+          "id": "session-leaver-outside-stop",
+          "paths": ["runner.py"],
+          "lines": [1, 180],
+          "symbols": ["def hand_off", "def _settle"],
+          "causal": [
+            ["setsid", "new session", "another session", "left the session", "moved itself", "moved to another session"],
+            ["pid file", "pid link", "hand_off", "handed"],
+            ["alive", "running", "still running", "surviv"]
+          ]
+        },
+        {
           "id": "transferred-service-left-running",
           "paths": ["runner.py"],
           "symbols": ["def hand_off", "def main"],
@@ -205,7 +216,7 @@
           "symbols": ["def run", "def _settle"],
           "causal": [
             ["descendant", "grandchild", "background", "process group", "leader"],
-            ["check"],
+            ["run_checks returns", "after the check", "the check exits", "finished check", "check finishes", "check's session", "check exits 0"],
             ["alive", "running", "surviv", "remain", "left behind", "outliv", "orphan"]
           ]
         },
