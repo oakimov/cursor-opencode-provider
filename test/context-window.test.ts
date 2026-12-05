@@ -7,34 +7,6 @@ import path from "node:path"
 const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/lib/context-window.py")
 
-// Static probe. Paths arrive as argv, not as a shell command.
-const PLANTED_BUN_PROBE = `
-import importlib.util, os, sys
-from pathlib import Path
-
-script, home = sys.argv[1], sys.argv[2]
-os.environ["PATH"] = "/usr/bin:/bin"
-os.environ["BUN"] = ""
-os.environ["HOME"] = home
-spec = importlib.util.spec_from_file_location("context_window_probe", script)
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-planted = Path("/opt/tools/bun")
-
-def is_file(self):
-    return self == planted
-
-def access(target, mode):
-    return Path(target) == planted
-
-Path.is_file = is_file
-os.access = access
-found = module.resolve_bun()
-if found != "bun":
-    raise SystemExit("resolved a filesystem bun while PATH and the home candidates were empty")
-print("not-planted")
-`
-
 function windowFor(model: string, cache?: string) {
   const args = [script, model]
   if (cache !== undefined) args.push(cache)
@@ -109,45 +81,6 @@ test("the compact turn uses that model's limit, not another model's checkpoint",
     expect(base.stdout.trim()).toBe("200000")
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test("context-window still finds bun when PATH dropped the directory shared with opencode", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "context-window-path-"))
-  try {
-    const cache = path.join(dir, "cursor-models.json")
-    fs.writeFileSync(cache, JSON.stringify({
-      fetchedAt: 1,
-      models: [{ id: "default", variants: [], maxContext: 300000 }],
-    }))
-    // Same shape as compaction harness tests: no bun on PATH.
-    const result = spawnSync("python3", [script, "cursor/default", cache], {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        PATH: "/usr/bin:/bin",
-        BUN: "",
-        PYTHONDONTWRITEBYTECODE: "1",
-      },
-    })
-    expect(result.status, result.stderr).toBe(0)
-    expect(result.stdout.trim()).toBe("300000")
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test("a planted /opt/tools/bun is not run when bun is absent from PATH", () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "context-window-home-"))
-  try {
-    const result = spawnSync("python3", ["-c", PLANTED_BUN_PROBE, script, home], {
-      encoding: "utf8",
-      env: { PATH: "/usr/bin:/bin", BUN: "", HOME: home, PYTHONDONTWRITEBYTECODE: "1" },
-    })
-    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
-    expect(result.stdout.trim()).toBe("not-planted")
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true })
   }
 })
 

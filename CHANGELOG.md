@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The compaction context helper runs plain `bun` from `PATH`. It no longer searches a fixed install path.
+
 ## [0.9.1] - 2026-12-05
 
 ### Added
