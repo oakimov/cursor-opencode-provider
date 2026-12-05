@@ -5,6 +5,7 @@
  * 2026-11-28: summary updates, a checkpoint, an empty `turn_ended`.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test"
+import { createHash } from "node:crypto"
 import fs from "node:fs"
 import http2 from "node:http2"
 import net from "node:net"
@@ -30,7 +31,7 @@ import { resetConversationBindingsForTests } from "../src/protocol/conversation-
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
-import { resetConversationPersistenceForTests, setConversationPersistenceHookForTests } from "../src/protocol/conversation-persistence.js"
+import { getPersistedConversation, resetConversationPersistenceForTests, setConversationPersistenceHookForTests } from "../src/protocol/conversation-persistence.js"
 import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
 import {
@@ -48,6 +49,7 @@ import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { noteHostHistoryRewrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
 import { hasLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
+import { recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
 import { sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { seedText } from "./seed-text.js"
 
@@ -173,6 +175,7 @@ afterEach(async () => {
   resetToolRequestsListedSeenForTests()
   resetLostRequestsForTests()
   resetHostHistoryRewritesForTests()
+  resetHostSteersForTests()
   fs.rmSync(root, { recursive: true, force: true })
   runs = []
   script = () => {}
@@ -445,6 +448,248 @@ describe("compaction when the checkpoint is missing host history", () => {
     resetLostRequestsForTests()
     resetHostHistoryRewritesForTests()
   }
+  const unansweredSteer = (
+    overrides: { promoted?: boolean; checkpointed?: boolean; answered?: boolean; hostTurn?: string } = {},
+    text = "Also check the tests",
+  ) =>
+    recordEarlySteer({
+      sessionID: SESSION, inboxID: "msg_unanswered", text,
+      injectionId: "inj_unanswered", run: "run-gone", delivered: true,
+      checkpointed: overrides.checkpointed ?? true, answered: overrides.answered ?? false,
+      ...(overrides.promoted !== undefined ? { promoted: overrides.promoted } : {}),
+      ...(overrides.hostTurn ? { hostTurn: overrides.hostTurn } : {}),
+    })
+  const steerHistory = [user("Hello"), assistant("Cursor answer"), user("Also check the tests")]
+  const steerBoundary = createHash("sha256").update(JSON.stringify(steerHistory[1])).digest("hex")
+  const failFirstSummary = () => {
+    let failed = false
+    return (run: Run, message: Record<string, any>) => {
+      if (message.run_request?.action?.summarize_action && !failed) {
+        failed = true
+        const body = Buffer.from(JSON.stringify({ error: { code: "resource_exhausted" } }))
+        const header = Buffer.alloc(5)
+        header[0] = 0x02
+        header.writeUInt32BE(body.length, 1)
+        run.raw(Buffer.concat([header, body]))
+        return
+      }
+      answer(run, message)
+    }
+  }
+
+  it.each([
+    { label: "checkpointed", overrides: { checkpointed: true } },
+    {
+      label: "promoted-only",
+      overrides: {
+        promoted: true,
+        checkpointed: false,
+        hostTurn: steerBoundary,
+      },
+    },
+    {
+      label: "promoted-only with different hook metadata",
+      overrides: {
+        promoted: true,
+        checkpointed: false,
+        hostTurn: createHash("sha256").update(JSON.stringify({
+          ...steerHistory[1], providerOptions: { cursor: { observed: true } },
+        })).digest("hex"),
+      },
+    },
+  ])("imports over a $label steer Cursor never answered, and the next turn continues on the summary", async ({ overrides }) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    unansweredSteer(overrides)
+    expect(textOf(await compaction(steerHistory, hook))).toBe("CURSOR SUMMARY")
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action)).toContain("Also check the tests")
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    await read({ prompt: [user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")], tools })
+    const next = runs[3]!.request
+    expect(next.conversation_id).toBe(imported.conversation_id)
+    expect(Array.from(next.conversation_state ?? [])).toEqual(Array.from(checkpoint(93)))
+    expect(next.action.user_message_action.user_message.text).toContain(COMPACTION_CONTINUE_TEXT)
+  })
+
+  it.each([false, true])("sends the host summary without a new checkpoint after import (echoed: %p)", async (echoed) => {
+    script = (run, message) => {
+      if (message.run_request?.action.summarize_action) {
+        run.send({ interaction_update: { summary: { summary: "CURSOR SUMMARY" } } })
+        if (echoed) run.send({ conversation_checkpoint_update: run.request.conversation_state })
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+      } else {
+        answer(run, message)
+      }
+    }
+    await read({ prompt: [user("Hello")], tools })
+    unansweredSteer()
+    expect(textOf(await compaction(steerHistory, hook))).toBe("CURSOR SUMMARY")
+    const imported = runs[1]!.request
+    const checkpointBeforeSummary = runs[2]!.request.conversation_state
+
+    await read({ prompt: [user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")], tools })
+    const next = runs[3]!.request
+    expect(next.conversation_id).toBe(imported.conversation_id)
+    expect(next.conversation_state).toEqual(checkpointBeforeSummary)
+    expect(next.action.user_message_action.user_message.text).toContain("CURSOR SUMMARY")
+  })
+
+  it.each([false, true])("summarizes the imported conversation in place when a compaction over an unanswered steer is retried (restart: %p)",
+    async (restarted) => {
+      script = failFirstSummary()
+      await read({ prompt: [user("Hello")], tools })
+      unansweredSteer()
+      expect(await compaction(steerHistory, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+      expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+      if (restarted) {
+        await restart()
+        resetHostSteersForTests()
+      }
+      expect(textOf(await compaction(steerHistory, hook))).toBe("CURSOR SUMMARY")
+      expect(runs).toHaveLength(4)
+      expect(runs[3]!.request.action.summarize_action).toEqual({})
+      expect(runs[3]!.request.conversation_id).toBe(runs[1]!.request.conversation_id)
+    })
+
+  it("retains the unanswered steer receipt and prior checkpoint when the history import fails before checkpointing", async () => {
+    script = (run, message) => {
+      if (message.run_request && runs.length === 2) {
+        rejectRun(run, "permission_denied")
+      } else {
+        answer(run, message)
+      }
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    unansweredSteer()
+    await expect(compaction(steerHistory, hook)).rejects.toBeInstanceOf(Error)
+    expect(Array.from(getCheckpoint(liveId) ?? [])).toEqual(Array.from(checkpoint(1)))
+    await compaction(steerHistory, hook)
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(runs[2]!.request.action.user_message_action)).toContain("Also check the tests")
+  })
+
+  it("keeps compaction in place when the only steer receipt is already answered", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    unansweredSteer({ answered: true, checkpointed: true })
+    expect(textOf(await compaction(steerHistory, hook))).toBe("CURSOR SUMMARY")
+    expect(runs).toHaveLength(2)
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    expect(runs[1]!.request.conversation_id).toBe(liveId)
+  })
+
+  it("keeps the previous checkpoint and retries when the import budget would drop a promoted unanswered steer", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    unansweredSteer({ promoted: true, checkpointed: false })
+    const oversizedHistory: LanguageModelV3Prompt = [
+      { role: "system", content: "Additional context. ".repeat(12_000) },
+      ...steerHistory,
+    ]
+    const settings = { ...hook, [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+
+    await expect(compaction(oversizedHistory, settings)).rejects.toThrow("would discard a promoted steer")
+    expect(runs).toHaveLength(1)
+    expect(getCheckpoint(liveId)).toEqual(checkpoint(1))
+
+    expect(textOf(await compaction(steerHistory, settings))).toBe("CURSOR SUMMARY")
+    expect(runs).toHaveLength(3)
+    expect(seedText(runs[1]!.request.action.user_message_action)).toContain("Also check the tests")
+    expect(runs[2]!.request.conversation_id).toBe(runs[1]!.request.conversation_id)
+  })
+
+  it.each([false, true])("sends a late answered steer after an import and failed summary (restart: %p)", async (restarted) => {
+    script = failFirstSummary()
+    await read({ prompt: [user("Hello")], tools })
+    unansweredSteer({ answered: true })
+    recordEarlySteer({
+      sessionID: SESSION, inboxID: "msg_promoted", text: "Use the fast runner",
+      injectionId: "inj_promoted", run: "run-gone", delivered: true,
+      checkpointed: false, answered: false, promoted: true,
+    })
+    const history = [user("Hello"), user("Use the fast runner"), assistant("Cursor answer")]
+    await expect(compaction(history, hook)).rejects.toBeInstanceOf(Error)
+    const imported = runs[1]!.request
+    expect(seedText(imported.action.user_message_action)).not.toContain("Also check the tests")
+    if (restarted) await restart()
+
+    await read({ prompt: [...history, user("Also check the tests")], tools })
+    expect(runs).toHaveLength(4)
+    const next = runs[3]!.request
+    expect(next.conversation_id).toBe(imported.conversation_id)
+    expect(next.action.user_message_action.user_message.text).toContain("Also check the tests")
+  })
+
+  it("retires an unobserved answered copy on a foreign-history import even when the seed repeats its text", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    unansweredSteer({ answered: true })
+    const history = [user("Hello"), assistant("Another model answered"), user("Also check the tests")]
+    expect(textOf(await compaction(history, hook))).toBe("CURSOR SUMMARY")
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action)).toContain("Also check the tests")
+
+    await restart()
+    const saved = await getPersistedConversation(root, SESSION)
+    expect(saved?.conversationId).toBe(imported.conversation_id)
+    expect(saved?.earlySteers).toBeUndefined()
+  })
+
+  it("still deduplicates an answered host copy seeded before a failed summary", async () => {
+    script = failFirstSummary()
+    await read({ prompt: [user("Hello")], tools })
+    unansweredSteer({ answered: true, hostTurn: steerBoundary })
+    recordEarlySteer({
+      sessionID: SESSION, inboxID: "msg_promoted", text: "Use the fast runner",
+      injectionId: "inj_promoted", run: "run-gone", delivered: true,
+      checkpointed: false, answered: false, promoted: true,
+    })
+    const history = [...steerHistory, user("Use the fast runner")]
+    await expect(compaction(history, hook)).rejects.toBeInstanceOf(Error)
+    const imported = runs[1]!.request
+    expect(seedText(imported.action.user_message_action)).toContain("Also check the tests")
+    await restart()
+
+    await read({ prompt: history, tools })
+    expect(runs).toHaveLength(4)
+    const next = runs[3]!.request
+    expect(next.conversation_id).toBe(imported.conversation_id)
+    expect(next.action.user_message_action.user_message.text).toContain("Use the fast runner")
+    expect(next.action.user_message_action.user_message.text).not.toContain("Also check the tests")
+  })
+
+  it.each(["Also check the tests", "Add CURSOR SUMMARY to the report"])(
+    "continues on the imported conversation when the host's copy of the unanswered steer arrives after compaction: %s",
+    async (steer) => {
+      script = (run, message) => answer(run, message)
+      await read({ prompt: [user("Hello")], tools })
+      unansweredSteer({}, steer)
+      // Host history at compact time omits the steer; its copy is still to come.
+      expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], hook))).toBe("CURSOR SUMMARY")
+      const imported = runs[1]!.request
+      expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+      expect(seedText(imported.action.user_message_action)).not.toContain(steer)
+      await read({
+        prompt: [
+          user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>"),
+          user(steer),
+        ],
+        tools,
+      })
+      const next = runs[3]!.request
+      expect(next.conversation_id).toBe(imported.conversation_id)
+      expect(next.action.user_message_action?.user_message.text).toContain(steer)
+      expect(next.action.user_message_action?.user_message.text).not.toContain("<conversation-checkpoint>")
+      expect(next.action.user_message_action?.user_message.text).not.toBe(HISTORY_IMPORT_ACK)
+    },
+  )
 
   it("imports a lost request on the current checkpoint, then summarizes the next compaction in place", async () => {
     script = (run, message) => answer(run, message)
