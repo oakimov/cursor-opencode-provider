@@ -4,9 +4,12 @@
 version: 1
 
 triggers:
-  # The review harness re-reviews each new head. Drafts are not that review.
+  # Drafts are not reviewed. frequency is omitted on purpose: everyPush and
+  # oncePerPr both start a review with no comment, and this file overrides
+  # the dashboard. Manual-only is the repository setting "Run only when
+  # mentioned" (Admin API field manualTriggerOnly). A review then starts
+  # only from a comment of `bugbot run` or `cursor review`.
   drafts: false
-  frequency: everyPush
 
 review:
   # Greptile strictness is 2, not maximum. Runtime, tests, and harness
