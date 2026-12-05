@@ -131,12 +131,13 @@ turn continues on the summarized checkpoint. When the compaction comes while
 Cursor waits on tool results, the provider first ends that turn, as a new user
 turn would: the plugin reads the step's tool results from the session's
 messages, the provider delivers them, cancels any call without one (saying the
-tool may have run) and waits for Cursor to end the turn. Then the conversation
-is summarized in place, once. OpenCode then continues with its synthetic
-"Continue" message on the summarized checkpoint. Cursor CLI never compacts a busy
-conversation from the client, and OpenCode does not resume the waiting Run after
-a compaction. If Cursor does not end the turn cleanly, the transcript is
-imported instead. When Cursor does not hold the session's history (another
+tool may have run) and waits for Cursor to end the turn. If Cursor has
+checkpointed those replies, the provider summarizes the conversation in place
+once. OpenCode continues with its synthetic "Continue" message on the
+summarized checkpoint. Cursor CLI never compacts a busy conversation from the
+client, and OpenCode does not resume the waiting Run after a compaction. If the
+drain ends without a checkpoint covering the delivered replies, the provider
+imports the transcript. When Cursor does not hold the session's history (another
 model answered, no checkpoint, an uncheckpointed request, or a restart with
 unanswered tool calls), the provider imports OpenCode's transcript as earlier
 turns, then summarizes it. The next turn gives that

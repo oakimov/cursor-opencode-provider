@@ -280,6 +280,7 @@ import {
   beginEmittedStep,
   detectForeignHistory,
   finishEmittedStep,
+  markTurnCheckpointIncomplete,
   recordEmittedPart,
   recordSettledToolNotice,
   resumeEmittedStep,
@@ -1091,6 +1092,7 @@ function acceptResumeCheckpoint(session: CursorSession, bytes: Uint8Array, frame
     : undefined
   session.checkpointRevoked = false
   session.checkpointRevokedByHostResult = false
+  session.checkpointMissingToolResults = false
   session.resumeCheckpointAfterFrame = undefined
 }
 
@@ -1522,6 +1524,8 @@ export async function summarizeForHostCompaction(input: {
     const historyReplaced = rewrite !== undefined || postCompactionRebaseBySession.has(sessionKey)
       || cursorOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
     let unfinished = false
+    // A held turn can end without incorporating the host's tool results.
+    let drainedHeldTurn = false
     if (held && !held.closed && historyReplaced) {
       const superseded = sessionManager.openSessionsStoppedWith(sessionKey)
         .filter((open) => open.openCodeSessionId === sessionKey)
@@ -1551,22 +1555,25 @@ export async function summarizeForHostCompaction(input: {
       if (prepared === "busy") {
         throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy")
       }
-      // Without `turn_ended` the checkpoint may predate side effects: import.
-      unfinished = prepared === "settled-only"
+      // Even a terminal drain needs a checkpoint after the acknowledgements
+      // for delivered tool results. Import if the checkpoint still lacks them.
+      drainedHeldTurn = prepared === "drained" && !held.checkpointMissingToolResults
+      unfinished = prepared === "settled-only" || (prepared === "drained" && !drainedHeldTurn)
     }
     assertNotStopped()
     const liveId = peekConversationId(sessionKey)
     const checkpoint = getCheckpoint(liveId)
     const lost = peekLostRequest(sessionKey)
     previous = { conversationId: liveId, checkpoint, rewrite, lost }
-    // A turn that was held here was Cursor's own: its history is not foreign.
-    const foreign = checkpoint?.length && !historyReplaced && !held
+    // A turn drained here was Cursor's own: its history is not foreign.
+    const foreign = checkpoint?.length && !historyReplaced && !drainedHeldTurn
       ? detectForeignHistory({ sessionKey, conversationId: liveId, prompt: input.history })
       : undefined
-    // The provider's last step ended in tool calls but no Run holds them (a
-    // restart or a lost Run): the checkpoint predates results the host has.
+    // The provider's last step ended in tool calls that no Run took results for
+    // (a restart, a lost Run, a host Stop): the checkpoint predates results the host has.
     const step = getTurnProvenance(sessionKey)
-    const owesResults = !held && step?.conversationId === liveId && step.toolCallIds.length > 0
+    const checkpointIncomplete = step?.conversationId === liveId && step.checkpointIncomplete
+    const owesResults = !drainedHeldTurn && step?.conversationId === liveId && step.toolCallIds.length > 0
     // Even a Run that reached turn_ended can leave the request uncheckpointed.
     // Use the same checkpoint identity as the ordinary turn's carry.
     const lostRequest = !historyReplaced
@@ -1581,7 +1588,8 @@ export async function summarizeForHostCompaction(input: {
     const latestAnswer = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
-    if (checkpoint?.length && !historyReplaced && !unfinished && !foreign && !owesResults && !hostSaysForeign && !lostRequest) {
+    if (checkpoint?.length && !historyReplaced && !unfinished && !checkpointIncomplete
+      && !foreign && !owesResults && !hostSaysForeign && !lostRequest) {
       const summary = await runSummarizeAction({
         target, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         expectedLostRequest: lost,
@@ -1591,7 +1599,8 @@ export async function summarizeForHostCompaction(input: {
       return { summary, mode: "live", conversationId: liveId }
     }
     trace(`summarize: importing host history first sessionKey=${sessionKey} ` +
-      `reason=${historyReplaced ? "host-history-rewrite" : unfinished ? "unfinished-held-turn" : foreign ? `foreign-history:${foreign}`
+      `reason=${historyReplaced ? "host-history-rewrite" : unfinished ? "unfinished-held-turn"
+        : checkpointIncomplete ? "incomplete-checkpoint" : foreign ? `foreign-history:${foreign}`
         : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}`
         : lostRequest ? "lost-request" : "no-checkpoint"}`)
   }
@@ -3615,8 +3624,9 @@ export const FRESH_TURN_PENDING_CANCEL_REASON =
 /** Persist an acknowledged terminal checkpoint without inventing usage counters. */
 async function persistTerminalCheckpoint(session: Pick<CursorSession,
   "openCodeSessionId" | "cacheDir" | "conversationId" | "requestContext" | "toolCatalog"
-  | "postCompactionRebase" | "hostAgent" | "stableSystemPromptHash">): Promise<void> {
+  | "postCompactionRebase" | "hostAgent" | "stableSystemPromptHash" | "checkpointMissingToolResults">): Promise<void> {
   if (!session.openCodeSessionId) return
+  rememberIncompleteTerminalCheckpoint(session)
   await persistConversationState(session.cacheDir ?? opencodeGlobalCacheDir(), {
     sessionKey: session.openCodeSessionId,
     conversationId: session.conversationId,
@@ -3629,6 +3639,15 @@ async function persistTerminalCheckpoint(session: Pick<CursorSession,
   }).catch((error) => {
     trace(`conversation persistence: terminal save failed sessionKey=${session.openCodeSessionId}: ${String(error)}`)
   })
+}
+
+/** A later Run on the same conversation can inherit the incomplete checkpoint. */
+function rememberIncompleteTerminalCheckpoint(session: Pick<CursorSession,
+  "openCodeSessionId" | "conversationId" | "checkpointMissingToolResults">): void {
+  const { openCodeSessionId, conversationId } = session
+  if (session.checkpointMissingToolResults && openCodeSessionId && isActiveConversationBinding(openCodeSessionId, conversationId)) {
+    markTurnCheckpointIncomplete(openCodeSessionId, conversationId)
+  }
 }
 
 /**
@@ -3715,6 +3734,7 @@ export async function preparePriorSessionForFreshTurn(
     })
     if (!written) return "settled-only"
     invalidateResumeCheckpoint(prior, beforeReply, true)
+    prior.checkpointMissingToolResults = true
     const unacknowledged = prior.unacknowledgedHostResults ??= []
     unacknowledged.push({ callId: queuedPlan.createPlanToolCallId, afterFrame: beforeReply })
     prior.queuedCreatePlanAction = undefined
@@ -4127,7 +4147,10 @@ async function cancelRun(session: CursorSession, reason: string, opts?: { graceM
   if (!saved) keepUndeliveredHostNotes(session)
   sessionManager.close(session, "host-interrupted")
   // Closing leaves the conversation's checkpoint and blobs in place for this save.
-  if (!saved) await persistRunInProgress(session, "host interrupt")
+  if (!saved) {
+    rememberIncompleteTerminalCheckpoint(session)
+    await persistRunInProgress(session, "host interrupt")
+  }
 }
 
 const HOST_INTERRUPT_MEMORY_MS = 10 * 60_000
@@ -4344,28 +4367,7 @@ export async function drainSessionUntilTurnEnded(
         keepUndeliveredHostNotes(session)
         settleEarlySteers(session.openCodeSessionId, session.sessionId)
         confirmRunImagesAtTurnEnd(session)
-        if (session.openCodeSessionId) {
-          await persistConversationState(
-            session.cacheDir ?? opencodeGlobalCacheDir(),
-            {
-              sessionKey: session.openCodeSessionId,
-              conversationId: session.conversationId,
-              requestContext: session.requestContext,
-              toolCatalog: session.toolCatalog ?? [],
-              postCompactionRebase: session.postCompactionRebase,
-              hostAgent: session.hostAgent,
-              systemPromptHash: session.stableSystemPromptHash,
-              hostNote: encodePersistedHostNotes(
-                undeliveredHostNotes(session.openCodeSessionId),
-              ),
-            },
-          ).catch((error) => {
-            trace(
-              `fresh turn drain: TurnEnded save failed ` +
-                `sessionKey=${session.openCodeSessionId}: ${String(error)}`,
-            )
-          })
-        }
+        await persistTerminalCheckpoint(session)
         // Record TurnEnded cache counters on diagnostics for the abandoned Run
         // even though no OpenCode stream consumer will see this finish.
         const turnEnded = iu.turn_ended as Record<string, unknown>
@@ -5039,6 +5041,7 @@ async function deliverContinuationResultsNow(
       invalidateResumeCheckpoint(session, beforeResultWrite, true)
       // A display-only mirror sends nothing to Cursor: its server completion
       // already arrived before the host call. Only a real reply needs an ack.
+      if (outcome.framesWritten > 0 || replyDeferred) session.checkpointMissingToolResults = true
       if (outcome.framesWritten > 0) {
         const exec = session.replaySafety?.execs?.find(exec => exec.sessionId === session.sessionId && exec.id === r.execId)
         const metadata = pending.resultMetadata

@@ -43,6 +43,8 @@ export type TurnProvenance = EmittedStep & {
   unfinished?: boolean
   /** The step before an unfinished one, which the host's history may still end on. */
   previous?: EmittedStep
+  /** A closed Run left delivered tool results outside this conversation's checkpoint. */
+  checkpointIncomplete?: true
 }
 
 export type ForeignHistoryReason = "foreign-assistant"
@@ -162,6 +164,10 @@ export function trackTurnProvenance(sessionKey: string, conversationId: string, 
   }
 }
 
+export function markTurnCheckpointIncomplete(sessionKey: string, conversationId: string): void {
+  entryFor(sessionKey, conversationId).checkpointIncomplete = true
+}
+
 export function recordSettledToolNotice(sessionKey: string, conversationId: string, notice: string): boolean {
   const entry = entryFor(sessionKey, conversationId)
   const text = normalizeText(notice)
@@ -178,6 +184,7 @@ export function getTurnProvenance(sessionKey: string): TurnProvenance | undefine
     ...copyStep(entry),
     ...(entry.unfinished ? { unfinished: true } : {}),
     ...(entry.unfinished && entry.previous ? { previous: copyStep(entry.previous) } : {}),
+    ...(entry.checkpointIncomplete ? { checkpointIncomplete: true } : {}),
   }
 }
 
@@ -187,6 +194,7 @@ export function restoreTurnProvenance(sessionKey: string, value: TurnProvenance)
     ...copyStep(value),
     ...(value.unfinished ? { unfinished: true } : {}),
     ...(value.unfinished && value.previous ? { previous: copyStep(value.previous) } : {}),
+    ...(value.checkpointIncomplete ? { checkpointIncomplete: true } : {}),
     stepPending: false,
   })
 }
@@ -231,6 +239,7 @@ export function parseTurnProvenance(raw: string): TurnProvenance | undefined {
       ...parseStep(value),
       ...(unfinished ? { unfinished } : {}),
       ...(previous ? { previous } : {}),
+      ...(value.checkpointIncomplete === true ? { checkpointIncomplete: true } : {}),
     }
   } catch {
     return undefined

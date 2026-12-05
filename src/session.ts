@@ -240,6 +240,8 @@ export type CursorSession = {
   checkpointRevoked?: boolean
   /** Only a delivered host result, rather than an unrepresented follow-up, revoked it. */
   checkpointRevokedByHostResult?: boolean
+  /** A delivered host result still needs a checkpoint, even if a follow-up also revoked it. */
+  checkpointMissingToolResults?: boolean
   /** Ignore queued checkpoints received before the latest message/result delivery. */
   resumeCheckpointAfterFrame?: number
   /** Results sent locally but not yet acknowledged by a matching server completion. */
