@@ -23,6 +23,7 @@ import {
   COMPACTION_CONTINUE_TEXT,
   COMPACTION_PENDING_CANCEL_REASON,
   compactionCallHistory,
+  HELD_RUN_SAVE_DELAY_MS,
   HISTORY_IMPORT_ACK,
   resetTurnStateForTests,
   settleRunSavesForTests,
@@ -1864,6 +1865,181 @@ describe("native compaction edge cases", () => {
     expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
     expect(runs[2]!.request.action.summarize_action).toEqual({})
     expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
+  })
+
+  async function restartProcess(): Promise<void> {
+    await settleRunSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    resetTurnProvenanceForTests()
+    resetLostRequestsForTests()
+  }
+
+  const builtStep = (call: LanguageModelV3StreamPart | undefined): LanguageModelV3Prompt => {
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    return [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "BUILT-RESULT" } }] },
+    ]
+  }
+
+  it.each([["fails", ""], ["fails", " after a restart"], ["is stopped", ""]])(
+    "rebuilds the next turn from the host history when the import after a held turn ended without turn_ended %s%s", async (ending, restart) => {
+      const held = heldFirst({ endsWithoutTurnEnded: true })
+      let importOpened: () => void = () => {}
+      const importPumping = new Promise<void>((resolve) => { importOpened = resolve })
+      let imports = 0
+      script = (run, message) => {
+        if (message.run_request?.action.user_message_action?.user_message.text === HISTORY_IMPORT_ACK && ++imports === 1) {
+          if (ending === "fails") return rejectRun(run, "permission_denied")
+          return importOpened()
+        }
+        if (run === runs[1] && message.conversation_action?.cancel_action) {
+          run.send({ interaction_update: { turn_ended: {} } })
+          return run.end()
+        }
+        held(run, message)
+      }
+      const history = builtStep((await read({ prompt: [user("Run make")], tools })).find((part) => part.type === "tool-call"))
+      const liveId = runs[0]!.request.conversation_id
+      // The held Run's state reaches disk once its tool has run a while.
+      if (restart) await Bun.sleep(HELD_RUN_SAVE_DELAY_MS + 150)
+      const hook = { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }
+      const failed = compaction(history, hook).then(() => undefined, (error: unknown) => error)
+      if (ending === "is stopped") {
+        await importPumping
+        await stopAfterEarlierCalls()
+      }
+      expect(await failed).toBeInstanceOf(Error)
+      expect(Array.from(getCheckpoint(liveId) ?? [])).toEqual(Array.from(checkpoint(1)))
+      if (restart) await restartProcess()
+
+      const opened = runs.length
+      await read({ prompt: [...history, user("Next step")], tools })
+      const next = runs[opened]!.request
+      expect(seedText(next.action.user_message_action)).toContain("BUILT-RESULT")
+      expect(next.conversation_id).not.toBe(liveId)
+      expect(textOf(await compaction([...history, user("Next step"), assistant("Cursor answer")], hook))).toBe("CURSOR SUMMARY")
+      expect(runs[opened + 1]!.request.action.summarize_action).toEqual({})
+      expect(runs[opened + 1]!.request.conversation_id).toBe(next.conversation_id)
+    })
+
+  it.each(["a final error", "a shutdown"])(
+    "imports on the next compaction after a continuation that streamed past its delivered result ends with %s", async (ending) => {
+      script = (run, message) => {
+        if (run !== runs[0]) return answer(run, message)
+        if (message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(1) })
+          run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+        } else if (message.exec_client_message) {
+          run.send({ interaction_update: { tool_call_completed: {
+            call_id: "call-make", tool_call: { shell_tool_call: { args: { command: "make" } } },
+          } } })
+          run.send({ interaction_update: { text_delta: { text: "Build finished, now" } } })
+          if (ending === "a final error") rejectRun(run, "permission_denied")
+        }
+      }
+      const step = builtStep((await read({ prompt: [user("Run make")], tools })).find((part) => part.type === "tool-call"))
+      if (ending === "a final error") {
+        expect(await read({ prompt: step, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+      } else {
+        const { stream } = await model().doStream({ prompt: step, tools, headers: { "x-opencode-session-id": SESSION } })
+        const reader = stream.getReader()
+        for (;;) {
+          const part = await reader.read()
+          if (part.done) throw new Error("Expected the continuation's text before the shutdown")
+          if (part.value.type === "text-delta") break
+        }
+        await notifyHostInterrupt(SESSION, "shutdown")
+        // A real shutdown ends the process after this save; here the Run's stream closes and saves again.
+        const shutdownSave = await getPersistedConversation(root, SESSION)
+        await restartProcess()
+        for (;;) {
+          const part = await reader.read().catch(() => undefined)
+          if (!part || part.done) break
+        }
+        await settleRunSavesForTests()
+        await persistConversation(root, shutdownSave!)
+        resetConversationPersistenceForTests()
+      }
+      expect(JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))).toContain("BUILT-RESULT")
+      script = (run, message) => answer(run, message)
+      await compaction([...step, assistant("Build finished, now")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+      const next = runs[1]!.request
+      expect(next.action.summarize_action).toBeUndefined()
+      expect(next.action.user_message_action?.user_message.text).toBe(HISTORY_IMPORT_ACK)
+      expect(seedText(next.action.user_message_action)).toContain("BUILT-RESULT")
+    })
+
+  it.each([
+    ["no checkpoint", "rebuilds", false], ["no checkpoint", "rebuilds", true],
+    ["a checkpoint after the result", "resumes", false],
+    ["turn_ended", "resumes", false], ["turn_ended", "resumes", true],
+  ] as const)("after a continuation cut with %s the next turn %s (restart: %p)", async (ending, next, restart) => {
+    script = (run, message) => {
+      if (run !== runs[0]) return answer(run, message)
+      if (message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(1) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      } else if (message.exec_client_message) {
+        // An ended turn keeps its conversation even when its last checkpoint came before the completion.
+        if (ending === "turn_ended") run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ interaction_update: { tool_call_completed: {
+          call_id: "call-make", tool_call: { shell_tool_call: { args: { command: "make" } } },
+        } } })
+        run.send({ interaction_update: { text_delta: { text: "Build finished, now" } } })
+        if (ending === "a checkpoint after the result") run.send({ conversation_checkpoint_update: checkpoint(2) })
+        if (ending === "turn_ended") {
+          run.send({ interaction_update: { turn_ended: {} } })
+          run.end()
+        } else rejectRun(run, "permission_denied")
+      }
+    }
+    const step = builtStep((await read({ prompt: [user("Run make")], tools })).find((part) => part.type === "tool-call"))
+    const failure = await read({ prompt: step, tools }).then(() => undefined, (error: unknown) => error)
+    expect(failure instanceof Error).toBe(ending !== "turn_ended")
+    if (restart) await restartProcess()
+
+    const liveId = runs[0]!.request.conversation_id
+    await read({ prompt: [...step, assistant("Build finished, now"), user("Next step")], tools })
+    expect(runs).toHaveLength(2)
+    const request = runs[1]!.request
+    const seed = seedText(request.action.user_message_action)
+    expect(request.action.user_message_action.user_message.text).toContain("Next step")
+    if (next === "resumes") {
+      expect(request.conversation_id).toBe(liveId)
+      expect(Array.from(request.conversation_state)).toEqual(Array.from(checkpoint(2)))
+      expect(seed).not.toContain("BUILT-RESULT")
+    } else {
+      expect(request.conversation_id).not.toBe(liveId)
+      expect(seed.match(/BUILT-RESULT/g)).toHaveLength(1)
+      expect(seed.match(/Run make/g)).toHaveLength(1)
+    }
+  })
+
+  it("still appends a request the 1.x transcript omits when the import of an unfinished held turn is retried", async () => {
+    let imports = 0
+    script = (run, message) => {
+      if (message.run_request?.action.user_message_action?.user_message.text === HISTORY_IMPORT_ACK && ++imports === 1) {
+        return rejectRun(run, "permission_denied")
+      }
+      if (run !== runs[1]) return answer(run, message)
+      if (message.run_request) run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      else if (message.exec_client_message) run.end()
+    }
+    await read({ prompt: [user("Hello")], tools })
+    await read({ prompt: [user("Hello"), assistant("Cursor answer"), user("Run make")], tools })
+    const transcript = [user("<conversation>\n[User]: Hello\n\n[Assistant]: Cursor answer\n</conversation>\n\nSummarize.")]
+    expect(await compaction(transcript).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    expect(textOf(await compaction(transcript))).toBe("CURSOR SUMMARY")
+    const seeds = runs.filter((run) => run.request.action.user_message_action?.user_message.text === HISTORY_IMPORT_ACK)
+      .map((run) => seedText(run.request.action.user_message_action).match(/Run make/g)?.length)
+    expect(seeds).toEqual([1, 1])
   })
 
   /**
