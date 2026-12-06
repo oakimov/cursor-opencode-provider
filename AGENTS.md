@@ -176,7 +176,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   actions, final error codes, `isRetryable: false` and bare `permission_denied`
   end the turn. Final and auth failures reach both hosts as `APICallError` with
   `x-should-retry: false`, a status below 500 and a message without OpenCode 1.x
-  retry triggers (`src/errors.ts`); the Connect code stays on `cause`. A
+  retry triggers (`src/errors.ts`); the Connect code stays on `cause`. A content
+  refusal sent as `unauthenticated` is a 400 and never renews the token. A
   `hostRetryable` failure is the exception: an `APICallError` with
   `isRetryable: true`, `x-should-retry: true` and no status, so both hosts retry.
 

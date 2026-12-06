@@ -29,6 +29,9 @@ const ORIGIN = "https://agentn.run-error-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
 // ErrorDetails{error:13, details{title, detail, is_retryable:false, analytics}, is_expected:true}, as Cursor sent it.
 const POLICY_BLOCK = "CA0SlgEKHFJlcXVlc3QgYmxvY2tlZCBieSBBbnRocm9waWMSXVdlIGFyZSB1bmFibGUgdG8gY29tcGxldGUgdGhpcyByZXF1ZXN0IGJlY2F1c2UgaXQgd2FzIGJsb2NrZWQgdW5kZXIgQW50aHJvcGljJ3MgVXNhZ2UgUG9saWN5LiAAUhUKE2N5YmVyX3BvbGljeV9yZXZpZXcYAQ"
+// ErrorDetails{error:ERROR_UNAUTHORIZED, details{title:"Unauthorized request.", detail:"The provider refused to serve
+// this request based on the content", is_retryable:false, analytics{action_required:"login"}}, is_expected:true}, as Cursor sent it.
+const CONTENT_REFUSAL = "CCYSYwoVVW5hdXRob3JpemVkIHJlcXVlc3QuEj9UaGUgcHJvdmlkZXIgcmVmdXNlZCB0byBzZXJ2ZSB0aGlzIHJlcXVlc3QgYmFzZWQgb24gdGhlIGNvbnRlbnQgAFIHCgVsb2dpbhgB"
 
 let server: http2.Http2Server
 let client: http2.ClientHttp2Session
@@ -1082,6 +1085,42 @@ describe("Run errors as the host sees them", () => {
     expect((error as Error).message).toBe("Cursor API error (code=invalid_argument): Request blocked by Anthropic " +
       "We are unable to complete this request because it was blocked under Anthropic's Usage Policy.")
     expect(runs).toBe(1)
+  }, 30_000)
+
+  it.each([
+    ["with", [{ type: "aiserver.v1.ErrorDetails", value: CONTENT_REFUSAL }]],
+    ["without", undefined],
+  ])("reports a content refusal %s ErrorDetails as a refused request, not a login failure", async (_, details) => {
+    trailer = { error: { code: "unauthenticated", message: "The provider refused to serve this request based on the content", details } }
+    let renewals = 0
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-content-refusal-"))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const model = createCursor({
+        name: "cursor", agentBaseURL: ORIGIN, cacheDir: root,
+        getAccessToken: async (request) => {
+          if (request?.forceRefresh) renewals++
+          return "example-token"
+        },
+        retry: { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 1 },
+      }).languageModel("composer-2.5")
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+        headers: { "x-opencode-session-id": "ses_content_refusal" },
+      } as LanguageModelV3CallOptions)
+      const error = await (async () => {
+        for (const reader = stream.getReader(); !(await reader.read()).done;) { /* drain */ }
+      })().then(() => undefined, (caught: unknown) => caught)
+
+      expect(APICallError.isInstance(error)).toBe(true)
+      expect({ status: (error as APICallError).statusCode, runs, renewals }).toEqual({ status: 400, runs: 1, renewals: 0 })
+      expect(error).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+      // OpenCode 2 classifies this provider code as `provider.content-filter`.
+      expect((error as APICallError).data).toEqual({ error: { code: "content_filter" } })
+      expect((error as Error).message).toBe("Cursor refused the request: The provider refused to serve this request based on the content")
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
   }, 30_000)
 
   it("keeps an error without a Cursor verdict as the provider error", async () => {

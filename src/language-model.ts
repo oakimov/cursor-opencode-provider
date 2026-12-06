@@ -321,6 +321,7 @@ import {
 } from "./session.js"
 import {
   CursorAuthError,
+  CursorContentRefusalError,
   CursorLocalCancellationError,
   CursorProtocolError,
   CursorProviderError,
@@ -872,6 +873,10 @@ export function connectFrameError(payload: string): CursorProviderError {
     // Cursor CLI shows `${title} ${detail}` and follows its own retry verdict.
     const explanation = [cursorDetails?.title, cursorDetails?.detail].filter(Boolean).join(" ")
     const retryable = cursorCliRetryable(code, cursorDetails)
+    const refusal = code === "unauthenticated"
+      ? CursorContentRefusalError.from(code, [cursorDetails?.detail, envelope.error?.message])
+      : undefined
+    if (refusal) return refusal
     // Cursor's final details take precedence over the Connect login code.
     // Only a bare credential rejection is eligible for one forced renewal.
     if (code === "unauthenticated" && retryable !== false) {

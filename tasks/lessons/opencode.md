@@ -861,6 +861,9 @@ These are failure lessons shared by both hosts, not a replacement for
   Cursor's final error details precede the Connect login code; reading
   `unauthenticated` first reopened final usage refusals with a renewed token
   (`test/run-interruption.test.ts`).
+  A model provider's content refusal has the same code, detail enum and login
+  action as a rejected login; only its text differs. Treated as auth, it told
+  the user to sign in again (#231, `CursorContentRefusalError`).
   A new `grok_` key format was silently passed through as a Bearer token and
   left model discovery empty; keep every raw-key path on `isExchangeableApiKey`
   and cover both prefixes through each host's credential flow. Cover the

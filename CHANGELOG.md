@@ -10,6 +10,7 @@
 - OpenCode 2: compaction preserves pending steers through history imports and forwards the host's summary when Cursor returns it without updating its checkpoint ([#220](https://github.com/oakimov/cursor-opencode-provider/pull/220)).
 - OpenCode 2: save unanswered steer receipts when a Run fails so a restart can still use them to recover from host history ([#220](https://github.com/oakimov/cursor-opencode-provider/pull/220)).
 - Retry a Run that Cursor drops after it summarized an oversized history inside the turn and before it saved a checkpoint. A rebuilt turn or a compaction's history import failed instead with "automatic retry unsafe" ([#226](https://github.com/oakimov/cursor-opencode-provider/issues/226), [@nkoynov](https://github.com/nkoynov)).
+- A request the model's provider refuses for its content is reported as refused, not as a failed login. The error told users to sign in again, and OpenCode 2 now records it as a content-filter failure ([#231](https://github.com/oakimov/cursor-opencode-provider/issues/231), [@nkoynov](https://github.com/nkoynov)).
 
 ## [0.9.1] - 2026-12-05
 
