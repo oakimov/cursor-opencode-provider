@@ -239,7 +239,43 @@ test("compaction contracts flag independent import failures even when ordinary r
       expect(result.stderr).toContain(`COMPACTION_RETRY_CONTRACT=${scenario}:failed`)
     }
     expect(result.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=COMPACTION_RETRY_CONTRACTS:failed")
+
+    // Files written elsewhere under TMPDIR fail the Node TMPDIR guard and are removed.
+    const leaky = source.replace(
+      "export async function settleRunSavesForTests() {",
+      'export async function settleRunSavesForTests() {\n  fs.writeFileSync(path.join(process.env.TMPDIR, "compaction-retry-stray"), "x");',
+    )
+    expect(leaky).not.toBe(source)
+    fs.writeFileSync(file, leaky)
+    const leaked = runRetryContract()
+    expect(leaked.status, leaked.stdout + leaked.stderr).toBe(1)
+    expect(leaked.stderr).toContain("left 1 entries in TMPDIR: compaction-retry-stray")
+    expect(fs.readdirSync(scratch)).toEqual([])
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
 }, 60_000)
+
+test("isolated review boundary stages node-tmpdir.mjs alongside contract probes", () => {
+  const result = spawnSync("bash", ["-c", `
+    set -euo pipefail
+    source scripts/isolated-check.sh
+    trap check_cleanup EXIT
+    check_supervise() {
+      local bind=""
+      while [[ "$#" -gt 0 ]]; do
+        if [[ "$1" == "--ro-bind" ]]; then bind="$2"; shift 2; continue; fi
+        shift
+      done
+      local host="\${bind%%:*}" dest="\${bind#*:}"
+      printf 'DEST=%s\\n' "$dest"
+      test -f "$host/scripts/review-compaction-retry.mjs"
+      test -f "$host/test/node-tmpdir.mjs"
+      echo STAGED_OK
+    }
+    check_run_isolated true
+  `], { cwd: root, encoding: "utf8" })
+  expect(result.status, result.stdout + result.stderr).toBe(0)
+  expect(result.stdout).toContain("DEST=/opt/harness")
+  expect(result.stdout).toContain("STAGED_OK")
+})

@@ -281,15 +281,17 @@ check_supervise() {
 check_run_isolated() {
   if [[ -z "$isolate_contracts" ]]; then
     isolate_contracts="$(mktemp -d "${TMPDIR:-/tmp}/cursor-review-contracts.XXXXXX")"
+    mkdir -p "$isolate_contracts/scripts" "$isolate_contracts/test" || return 2
     local spec script
     for spec in "${CHECK_CONTRACTS[@]}"; do
       script="${spec##*:}"
-      cp "$ROOT/scripts/$script" "$isolate_contracts/$script" || return 2
+      cp "$ROOT/scripts/$script" "$isolate_contracts/scripts/$script" || return 2
     done
+    cp "$ROOT/test/node-tmpdir.mjs" "$isolate_contracts/test/node-tmpdir.mjs" || return 2
   fi
   check_supervise --src "${ISOLATE_SRC:-$PWD}" \
     --tool bun --tool node --tool git --tool python3 \
-    --ro-bind "$isolate_contracts:/opt/harness/scripts" -- "$@"
+    --ro-bind "$isolate_contracts:/opt/harness" -- "$@"
 }
 
 # Load the archived tree with this checkout's harness. Tests replace this.
