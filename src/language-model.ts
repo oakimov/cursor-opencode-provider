@@ -3041,6 +3041,8 @@ async function startSession(
   }
   if (sessionKey && !ephemeralRun && !isCompaction) {
     if (bound.reset) acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
+    // The host's new history replaces the conversation these steers waited in, also when this Run then fails to open.
+    if (resetState.reset) clearUnansweredEarlySteers(sessionKey)
     trackTurnProvenance(sessionKey, bound.conversationId)
   }
   let conversationState = ephemeralRun
@@ -5638,9 +5640,17 @@ function trailingUserTexts(prompt: LanguageModelV3CallOptions["prompt"]): {
   return { start, texts, nonText, notes }
 }
 
-/** The same host history boundary must scope both answered copies and already-promoted receipts. */
-function steerHostTurn(prompt: LanguageModelV3CallOptions["prompt"], start: number): string {
-  return createHash("sha256").update(JSON.stringify(prompt[start - 1])).digest("hex")
+/**
+ * The same host history boundary must scope both answered copies and already-promoted receipts.
+ * OpenCode 2 lowers one message differently for a model request and for its compaction hook (tool
+ * outputs, part metadata), so only its role, text and tool call ids identify it.
+ */
+export function steerHostTurn(prompt: LanguageModelV3CallOptions["prompt"], start: number): string {
+  const message = prompt[start - 1]
+  const content = typeof message?.content === "string" ? [message.content] : message?.content.flatMap((part) =>
+    part.type === "tool-call" || part.type === "tool-result" ? [part.toolCallId]
+      : part.type === "text" && part.text ? [part.text] : [])
+  return createHash("sha256").update(JSON.stringify([message?.role, content])).digest("hex")
 }
 
 function compactionSteerCopies(
@@ -5674,7 +5684,7 @@ function compactionSteerCopies(
     const matching = copies.filter((copy) => (!steer.answered || copy.trailing) && carriesSteer(copy.text, steer.text))
     const copy = steer.hostTurn
       ? matching.find((candidate) => candidate.hostTurn === steer.hostTurn)
-        // The hook can project tool metadata differently from the ordinary prompt.
+        // A receipt saved by an older version has another boundary hash.
         ?? (!steer.answered && matching.length === 1 ? matching[0] : undefined)
       : matching[0]
     if (copy) copies.splice(copies.indexOf(copy), 1)

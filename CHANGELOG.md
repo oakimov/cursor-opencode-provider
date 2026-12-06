@@ -12,6 +12,7 @@
 - Retry a Run that Cursor drops after it summarized an oversized history inside the turn and before it saved a checkpoint. A rebuilt turn or a compaction's history import failed instead with "automatic retry unsafe" ([#226](https://github.com/oakimov/cursor-opencode-provider/issues/226), [@nkoynov](https://github.com/nkoynov)).
 - A request the model's provider refuses for its content is reported as refused, not as a failed login. The error told users to sign in again, and OpenCode 2 now records it as a content-filter failure ([#231](https://github.com/oakimov/cursor-opencode-provider/issues/231), [@nkoynov](https://github.com/nkoynov)).
 - OpenCode 2: a compaction imports a request Cursor never checkpointed once. It was appended a second time, as the latest request, when tool media, a host note or another message followed it. When a compaction trims older history to fit the model, it now fails if it would drop that request, even if a tool result quotes it, and no longer fails when the request is kept ([#230](https://github.com/oakimov/cursor-opencode-provider/issues/230), [@nkoynov](https://github.com/nkoynov)).
+- OpenCode 2: compaction no longer fails with "would discard a promoted steer" while the host history still holds that steer after a failed tool, or after another provider's compaction already absorbed it ([#232](https://github.com/oakimov/cursor-opencode-provider/issues/232), [@nkoynov](https://github.com/nkoynov)).
 
 ## [0.9.1] - 2026-12-05
 
