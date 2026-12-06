@@ -1,0 +1,323 @@
+import assert from "node:assert/strict"
+import { EventEmitter } from "node:events"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import http2 from "node:http2"
+import { tmpdir } from "node:os"
+import { delimiter, join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+
+// Own the simulated peer. The subject still opens, pumps, retries and adopts
+// its real Runs. No sockets or credentials are needed inside the review boundary.
+const ORIGIN = "https://agentn.review-compaction.cursor.sh"
+const ACK = "The earlier turns above are this session's conversation so far, imported from OpenCode. Reply only: OK"
+const SUMMARY = "The earlier build succeeded. The remaining work is to check the reports and record the results before continuing the next task."
+const user = (text) => ({ role: "user", content: [{ type: "text", text }] })
+const tools = [{ type: "function", name: "bash", inputSchema: { type: "object" } }]
+const checkpoint = (n) => Uint8Array.from([0x2a, 5, 8, 42, 16, 0x80, n])
+const text = (parts) => parts.filter((part) => part.type === "text-delta").map((part) => part.delta).join("")
+const finish = (parts) => parts.find((part) => part.type === "finish")
+const subject = resolve(process.argv[2] ?? process.cwd())
+const load = (name) => import(pathToFileURL(join(subject, "dist", `${name}.js`)).href)
+let failed = false
+
+async function check(name, run) {
+  try {
+    await run()
+    console.log(`COMPACTION_RETRY_CONTRACT=${name}:passed`)
+  } catch (error) {
+    failed = true
+    console.error(`COMPACTION_RETRY_CONTRACT=${name}:failed ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+function peer({ decodeMessage, encodeMessage }, { decodeFramePayload, encodeFrame }, receive) {
+  const streams = new Set()
+  const runs = []
+  const connection = Object.assign(new EventEmitter(), {
+    closed: false,
+    destroyed: false,
+    ref() {},
+    unref() {},
+    ping(callback) { callback(null); return true },
+    close() { this.destroy() },
+    destroy() {
+      if (this.destroyed) return
+      this.destroyed = true
+      for (const stream of streams) stream.close()
+      this.emit("close")
+    },
+    request(headers) {
+      assert.equal(headers[":path"], "/agent.v1.AgentService/Run")
+      let run
+      const stream = Object.assign(new EventEmitter(), {
+        closed: false,
+        write(bytes) {
+          const message = decodeMessage("AgentClientMessage", decodeFramePayload({
+            flags: bytes[0], payload: bytes.subarray(5),
+          }))
+          if (message.run_request) {
+            stream.emit("response", { ":status": 200 })
+            run = {
+              request: message.run_request,
+              index: runs.length,
+              closed: new Promise((resolve) => stream.once("close", resolve)),
+              send: (value) => stream.emit("data", encodeFrame(0, encodeMessage("AgentServerMessage", value))),
+              fail: (retryAfter) => {
+                const payload = Buffer.from(JSON.stringify({ error: { code: "unavailable", retryAfter } }))
+                stream.emit("data", encodeFrame(2, payload))
+                stream.emit("end")
+              },
+            }
+            runs.push(run)
+          }
+          if (run) receive(run, message)
+          return true
+        },
+        end() { this.close() },
+        close() {
+          if (this.closed) return
+          this.closed = true
+          streams.delete(this)
+          this.emit("close")
+        },
+        destroy() { this.close() },
+      })
+      streams.add(stream)
+      return stream
+    },
+  })
+  return { connection, runs }
+}
+
+async function checkCompactionRetries() {
+  const [{ createCursor }, language, transport, messages, framing, sessions, shared, interrupts, paths, persistence] =
+    await Promise.all([
+      load("index"), load("language-model"), load("transport/connect"),
+      load("protocol/messages"), load("protocol/framing"), load("session"),
+      load("shared"), load("host-interrupt"), load("context/paths"), load("protocol/conversation-persistence"),
+    ])
+
+  const acknowledge = (run, bytes = checkpoint(run.index + 1), counters = {}) => {
+    run.send({ conversation_checkpoint_update: bytes })
+    run.send({ interaction_update: { turn_ended: counters } })
+  }
+  const answer = (run, message) => {
+    if (!message.run_request) return
+    if (run.request.action.summarize_action) run.send({ interaction_update: { summary: { summary: SUMMARY } } })
+    acknowledge(run)
+  }
+  const occupied = messages.encodeMessage("ConversationStateStructure", {
+    token_details: { used_tokens: 1000, max_tokens: 200_000 },
+  })
+
+  async function scenario(name, runScenario) {
+    await check(name, async () => {
+      const sessionKey = `review-compaction-${name}`
+      const root = await mkdtemp(join(tmpdir(), "compaction-retry-contract-"))
+      const previousCache = paths.getHostCacheDirOverride()
+      const abort = new AbortController()
+      const env = {
+        CURSOR_CLIENT_VERSION: "cli-review-fixture",
+        CURSOR_PROVIDER_DEBUG: "0",
+        CURSOR_ENDLESS_RETRIES: undefined,
+        PATH: process.env.PATH,
+      }
+      const saved = new Map(Object.keys(env).map((key) => [key, process.env[key]]))
+      for (const [key, value] of Object.entries(env)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      const realConnect = http2.connect
+      const realFetch = globalThis.fetch
+      const networkAttempts = []
+      const denyNetwork = (operation) => () => {
+        networkAttempts.push(operation)
+        throw new Error(`unexpected external ${operation}`)
+      }
+      http2.connect = denyNetwork("HTTP/2 connection")
+      globalThis.fetch = denyNetwork("fetch")
+      let receive = answer
+      const { connection, runs } = peer(messages, framing, (run, message) => receive(run, message))
+      const read = async (prompt, { classic = false, compact = true, rewrite = false, retry, getAccessToken } = {}) => {
+        const model = createCursor({
+          name: "cursor", agentBaseURL: ORIGIN, workspaceRoot: root, cacheDir: root,
+          getAccessToken: getAccessToken ?? (async () => "review-fixture-token"),
+          retry: { baseDelayMs: 1, ...retry },
+        }).languageModel("composer-2.5")
+        const { stream } = await model.doStream({
+          prompt,
+          headers: { "x-opencode-session-id": sessionKey },
+          abortSignal: abort.signal,
+          tools: compact ? [] : tools,
+          providerOptions: { cursor: {
+            ...(compact ? { [shared.CURSOR_COMPACTION_OPTION]: true } : {}),
+            ...(compact && !classic ? { [shared.CURSOR_COMPACTION_HOOK_OPTION]: "hook" } : {}),
+            ...(rewrite ? { [shared.CURSOR_HISTORY_REWRITE_OPTION]: true } : {}),
+          } },
+        })
+        const parts = []
+        for await (const part of stream) parts.push(part)
+        return parts
+      }
+      let timer, running
+      try {
+        if (process.platform === "darwin") {
+          const bin = join(root, "bin")
+          await mkdir(bin)
+          await writeFile(join(bin, "ioreg"), '#!/bin/sh\nprintf \'IOPlatformUUID = "review-fixture"\\n\'\n', { mode: 0o755 })
+          process.env.PATH = bin + delimiter + (env.PATH ?? "")
+        }
+        transport.cacheHttp2SessionForTests(ORIGIN, connection)
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            abort.abort()
+            reject(new Error("compaction scenario exceeded its deadline"))
+          }, 4000)
+        })
+        running = runScenario({ sessionKey, runs, read, receive: (next) => { receive = next } })
+        await Promise.race([running, deadline])
+        assert.deepEqual(networkAttempts, [], "compaction probe attempted external networking")
+      } finally {
+        clearTimeout(timer)
+        abort.abort()
+        sessions.sessionManager.dispose()
+        transport.closeCachedHttp2SessionsForTests()
+        await running?.catch(() => undefined)
+        await language.settleRunSavesForTests()
+        await persistence.waitForConversationMaintenanceForTests(root)
+        paths.setHostCacheDirOverride(previousCache)
+        http2.connect = realConnect
+        globalThis.fetch = realFetch
+        for (const [key, value] of saved) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
+        }
+        await rm(root, { recursive: true, force: true })
+      }
+    })
+  }
+
+  for (const classic of [true, false]) {
+    await scenario(classic ? "import-replay-classic" : "import-replay-hook", async ({ runs, read, receive }) => {
+      receive((run, message) => {
+        if (run.index !== 0 || !message.run_request) return answer(run, message)
+        if (!classic) run.send({ interaction_update: { thinking_delta: { text: "Discarded import reasoning" } } })
+        run.fail()
+      })
+      const prompt = classic
+        ? [user("<conversation>\n[User]: Check the build\n[Tool result]: Build passed\n</conversation>\n\nSummarize.")]
+        : [user("Check the build"), { role: "assistant", content: [{ type: "text", text: "Build passed" }] }]
+      assert.equal(text(await read(prompt, { classic, retry: { maxAttempts: 2 } })), SUMMARY)
+      assert.equal(runs.length, 3)
+      const [first, retry, summary] = runs.map((run) => run.request)
+      const initialAction = first.action.user_message_action
+      const nextAction = retry.action.user_message_action
+      assert.equal(initialAction.user_message.text, ACK)
+      assert.equal(nextAction.user_message.text, ACK, "replay changed the import action")
+      const seed = (action) => action.prepend_user_messages?.map((message) => message.text)
+      assert.deepEqual(seed(nextAction), seed(initialAction), "replay changed the transcript")
+      assert.match(JSON.stringify(seed(nextAction)), /Build passed/)
+      assert.ok(retry.conversation_id !== first.conversation_id, "fresh retry reused the failed conversation")
+      assert.equal(summary.conversation_id, retry.conversation_id)
+      assert.deepEqual(summary.action.summarize_action, {})
+      assert.deepEqual(Array.from(summary.conversation_state), Array.from(checkpoint(2)))
+    })
+  }
+
+  for (const drop of [false, true]) {
+    await scenario(drop ? "import-setup-shared-budget" : "import-setup-retry", async ({ runs, read, receive }) => {
+      let tokenRequests = 0
+      const getAccessToken = async () => {
+        if (++tokenRequests === 2) throw Object.assign(new Error("Connection refused"), { code: "ECONNREFUSED" })
+        return "review-fixture-token"
+      }
+      receive((run, message) => {
+        if (message.run_request && drop) run.fail()
+        else answer(run, message)
+      })
+      const result = read([user("Import this request")], { retry: { maxAttempts: 2 }, getAccessToken })
+      if (drop) {
+        await assert.rejects(result, (error) => error.isRetryable === false && error.responseHeaders?.["x-should-retry"] === "false")
+        assert.equal(runs.length, 1, "setup used one attempt in the shared budget")
+      } else {
+        assert.equal(text(await result), SUMMARY)
+        assert.equal(runs.length, 2)
+        assert.deepEqual(runs[1].request.action.summarize_action, {})
+      }
+      assert.equal(tokenRequests, 3)
+      assert.equal(runs[0].request.action.user_message_action.user_message.text, ACK)
+    })
+  }
+
+  await scenario("import-stop-during-backoff", async ({ runs, read, receive, sessionKey }) => {
+    let markClosing
+    const closing = new Promise((resolve) => { markClosing = resolve })
+    receive((run, message) => {
+      if (!message.run_request) return
+      markClosing(run.closed)
+      run.fail({ nanos: 700_000_000 })
+    })
+    // The scenario deadline is the only caller-signal source. Stop comes from
+    // the native event well before it, as it does for the 2.x hook.
+    const result = read([user("Import this request")], { retry: { maxAttempts: 2 } })
+    const outcome = result.then(() => "succeeded", (error) => error.name)
+    let timer
+    try {
+      assert.equal(await Promise.race([closing.then(() => "closed"), outcome]), "closed")
+      await interrupts.notifyHostInterrupt(sessionKey, "user", Date.now() + 1)
+      const tooLate = new Promise((resolve) => { timer = setTimeout(resolve, 350, "still in backoff") })
+      assert.equal(await Promise.race([outcome, tooLate]), "CursorLocalCancellationError", "native Stop did not settle the import during backoff")
+      assert.equal(runs.length, 1, "Stop allowed another Run")
+    } finally {
+      clearTimeout(timer)
+      await outcome
+    }
+  })
+
+  await scenario("import-discarded-finish", async ({ read, receive }) => {
+    receive((run, message) => {
+      if (!message.run_request) return
+      if (run.request.action.summarize_action) return answer(run, message)
+      acknowledge(run, occupied, run.index === 0
+        ? { input_tokens: 950, output_tokens: 50 }
+        : { input_tokens: 950, output_tokens: 1 })
+    })
+    const summary = await read([user("Earlier request")])
+    assert.equal(text(summary), SUMMARY)
+    assert.equal(finish(summary)?.providerMetadata?.copilot?.totalNanoAiu, 0)
+    const next = await read([user("Earlier request"), user("Next request")], { compact: false })
+    assert.equal(finish(next)?.usage.outputTokens.total, 51, "discarded finish consumed outstanding import usage")
+  })
+
+  await scenario("import-failed-refusal", async ({ runs, read, receive }) => {
+    await read([user("Earlier request")], { compact: false })
+    const prior = runs[0].request.conversation_id
+    receive((run, message) => {
+      if (message.run_request && run.index === 1) {
+        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "echo review", tool_call_id: "contract-call" } } })
+      } else answer(run, message)
+    })
+    // Inject a local write failure after upload, the point where a provider
+    // protocol error would normally be sent to a visible SDK stream.
+    const beginPump = sessions.sessionManager.beginPump
+    sessions.sessionManager.beginPump = function (session, owner) {
+      beginPump.call(this, session, owner)
+      session.stream.write = () => { throw new TypeError("fixture cannot write the refusal") }
+    }
+    try {
+      await assert.rejects(read([user("Earlier request")], { rewrite: true }), /Failed to reject/)
+    } finally {
+      sessions.sessionManager.beginPump = beginPump
+    }
+    assert.equal(runs.length, 2, "unfinished import opened a summary Run")
+    const next = await read([user("Next request")], { compact: false })
+    assert.ok(finish(next))
+    assert.equal(runs[2].request.conversation_id, prior, "unfinished import replaced the prior conversation")
+    assert.deepEqual(Array.from(runs[2].request.conversation_state), Array.from(checkpoint(1)))
+  })
+}
+
+await checkCompactionRetries()
+console.log(`REVIEW_CONTRACT_COMPLETE=COMPACTION_RETRY_CONTRACTS:${failed ? "failed" : "passed"}`)
+process.exitCode = failed ? 1 : 0

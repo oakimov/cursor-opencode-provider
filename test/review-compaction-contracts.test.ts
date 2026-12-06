@@ -8,7 +8,10 @@ const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/review-compaction-contracts.mjs")
 
 function run(subject: string) {
-  return spawnSync(process.execPath, [script, subject], { cwd: root, encoding: "utf8", timeout: 30_000 })
+  const env = { ...process.env }
+  delete env.CURSOR_API_KEY
+  delete env.OPENCODE_AUTH_CONTENT
+  return spawnSync(process.execPath, [script, subject], { cwd: root, encoding: "utf8", timeout: 30_000, env })
 }
 
 function copySubject(): string {
@@ -103,6 +106,7 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
 
   const touched = invoke("src/language-model.ts", true)
   expect(touched.status, `${touched.stdout}\n${touched.stderr}`).toBe(0)
+  expect(touched.stdout).toContain("COMPACTION_RETRY_CONTRACTS=passed")
   expect(touched.stdout, `${touched.stdout}\n${touched.stderr}`).toContain("LIVE_COMPACTION_DIFF=src/language-model.ts")
   expect(touched.stdout).toContain("COMPACTION_INVOKED")
 
@@ -180,3 +184,62 @@ test("compaction contracts fail when the prepend cap or the summarize action cha
     fs.rmSync(directory, { recursive: true, force: true })
   }
 })
+
+test("compaction contracts flag independent import failures even when ordinary replies work", () => {
+  const directory = copySubject()
+  try {
+    const scratch = path.join(directory, "tmp")
+    fs.mkdirSync(scratch)
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      NODE_COMPILE_CACHE: path.join(directory, "node-cache"),
+      TMPDIR: scratch,
+      TMP: scratch,
+      TEMP: scratch,
+    }
+    delete env.CURSOR_API_KEY
+    delete env.OPENCODE_AUTH_CONTENT
+    for (const file of ["tsconfig.json", "package.json"]) fs.copyFileSync(path.join(root, file), path.join(directory, file))
+    const build = spawnSync(process.execPath, ["run", "build"], { cwd: directory, encoding: "utf8", timeout: 20_000, env })
+    expect(build.status, build.stdout + build.stderr).toBe(0)
+    const runRetryContract = () => spawnSync("node", [path.join(root, "scripts/review-compaction-retry.mjs"), directory], {
+      cwd: root, encoding: "utf8", timeout: 20_000, env,
+    })
+    const baseline = runRetryContract()
+    expect(baseline.status, baseline.stderr).toBe(0)
+    for (const scenario of [
+      "import-replay-classic", "import-replay-hook", "import-setup-retry", "import-setup-shared-budget",
+      "import-stop-during-backoff", "import-discarded-finish", "import-failed-refusal",
+    ]) {
+      expect(baseline.stdout).toContain(`COMPACTION_RETRY_CONTRACT=${scenario}:passed`)
+    }
+    expect(baseline.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=COMPACTION_RETRY_CONTRACTS:passed")
+
+    const file = path.join(directory, "dist/language-model.js")
+    const source = fs.readFileSync(file, "utf8")
+    const regressions = [
+      ["initialSession: await openInitialImport()", "initialSession: await openImport()"],
+      ["await sleepForRetry(delayMs, retryOwner)", "await new Promise((resolve) => setTimeout(resolve, delayMs))"],
+      ["if (streamClosed || !controller)", "if (!controller) return true;\n        if (streamClosed)"],
+      ["throw new CursorProtocolError(err.message, { code: RUN_REPLY_FAILED, cause: err });", "return;"],
+    ] as const
+    let subject = source
+    for (const [before, after] of regressions) {
+      expect(subject.split(before)).toHaveLength(2)
+      subject = subject.replace(before, after)
+    }
+    fs.writeFileSync(file, subject)
+
+    const result = runRetryContract()
+    expect(result.status, result.stderr).toBe(1)
+    expect(result.stdout).toContain("COMPACTION_RETRY_CONTRACT=import-replay-hook:passed")
+    for (const scenario of [
+      "import-setup-retry", "import-setup-shared-budget", "import-stop-during-backoff", "import-discarded-finish", "import-failed-refusal",
+    ]) {
+      expect(result.stderr).toContain(`COMPACTION_RETRY_CONTRACT=${scenario}:failed`)
+    }
+    expect(result.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=COMPACTION_RETRY_CONTRACTS:failed")
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+}, 60_000)
