@@ -1506,7 +1506,7 @@ export async function summarizeForHostCompaction(input: {
   }
   assertNotStopped()
   let omittedLostText: string | undefined
-  let requiredLostText: string | undefined
+  let lostRequestMessages: readonly number[] | undefined
   let priorSteers: readonly EarlySteer[] = []
   let historyReplaced = false
   let previous: {
@@ -1594,8 +1594,12 @@ export async function summarizeForHostCompaction(input: {
     const lostRequest = !historyReplaced
       && lost?.conversationId === liveId && lost.checkpointKey === checkpointKey(checkpoint)
     if (lostRequest) {
-      requiredLostText = lost.text
-      if (!compactionHistoryEndsWithRequest(input.history, lost.text, input.recordStep)) omittedLostText = lost.text
+      lostRequestMessages = compactionRequestMessages(input.history, lost.text, input.recordStep)
+      if (!lostRequestMessages) {
+        // The import appends it after the host's messages.
+        omittedLostText = lost.text
+        lostRequestMessages = [input.history.length]
+      }
     }
     // OpenCode 1.x sends a serialized transcript with no assistant messages, so
     // its plugin reports whether the latest answer was Cursor's. Another model's
@@ -1652,8 +1656,7 @@ export async function summarizeForHostCompaction(input: {
       importHistory: {
         conversations: imports,
         previousId: previous?.conversationId,
-        requiredLostText,
-        classic: input.recordStep,
+        lostRequestMessages,
         priorSteers: historyReplaced || input.recordStep ? [] : priorSteers,
         hostMessageCount: input.history.length,
       },
@@ -1768,22 +1771,27 @@ function compactionUserText(text: string, classic: boolean): string {
     .trimEnd()
 }
 
-function compactionHistoryEndsWithRequest(
+/**
+ * The indexes of the host messages that hold the lost request: one user message,
+ * or successive ones carried into one request; undefined when the host left it out. The request's own turn goes on
+ * after it, and an interrupted answer can separate the carried ones, so
+ * answers, tool steps and host notes in between do not count. OpenCode 1.x may
+ * leave the latest request out of its transcript, so there only the last one
+ * can be it: an older request with the same text was answered.
+ */
+function compactionRequestMessages(
   history: LanguageModelV3CallOptions["prompt"], text: string, classic: boolean,
-): boolean {
-  let end = history.length
-  while (end > 0 && history[end - 1]?.role !== "user") end--
-  let suffix = ""
-  for (let index = end - 1; index >= 0; index--) {
-    const message = history[index]!
-    if (message.role === "system" || hostTailNote(message)) continue
-    if (message.role !== "user") break
-    const request = compactionUserText(extractUserText(message), classic)
-    suffix = suffix ? `${request}\n\n${suffix}` : request
-    if (suffix === text) return true
-    if (suffix.length >= text.length) return false
+): number[] | undefined {
+  const requests = history.flatMap((message, index) => message.role === "user" && !hostTailNote(message)
+    ? [{ index, text: compactionUserText(extractUserText(message), classic) }] : [])
+  for (let end = requests.length; end > 0; end--) {
+    let start = end - 1
+    let suffix = requests[start]!.text
+    while (start > 0 && suffix.length < text.length) suffix = `${requests[--start]!.text}\n\n${suffix}`
+    if (suffix === text) return requests.slice(start, end).map((request) => request.index)
+    if (classic) return undefined
   }
-  return false
+  return undefined
 }
 
 /**
@@ -2920,8 +2928,8 @@ async function startSession(
     importHistory?: {
       conversations: Map<string, CompactionImport>
       previousId?: string
-      requiredLostText?: string
-      classic: boolean
+      /** Prompt indexes of the request Cursor never checkpointed; trimming may not drop them. */
+      lostRequestMessages?: readonly number[]
       priorSteers: readonly EarlySteer[]
       hostMessageCount: number
     }
@@ -3153,7 +3161,7 @@ async function startSession(
     && !cursorTools.some((tool) => tool.name === CURSOR_PLAN_STAGE_TOOL)
   // Mode reminders are chronological Mid-Conversation updates (V2), including on
   // checkpoint Turns — never folded into the frozen system baseline.
-  const userSeeds = historyImport?.priorSteers.length ? new Map<number, SeedHistoryMessage>() : undefined
+  const userSeeds = historyImport ? new Map<number, SeedHistoryMessage>() : undefined
   let history = extractPromptHistory(prompt, {
     liveTurnStart: liveTurn?.start,
     preserveTrailingUser: continueInterruptedTurn,
@@ -3311,12 +3319,11 @@ async function startSession(
   if (!conversationState?.length && history.length > 0) {
     if (isCompaction) {
       const trimmed = trimHistoryToMeasuredContext(cursorModelId, history, (systemPrompt?.length ?? 0) + userText.length)
-      if (historyImport.requiredLostText && trimmed[0] !== history[0]) {
-        const keptUserText = trimmed.filter((message) => message.role === "user")
-          .map((message) => compactionUserText(message.content, historyImport.classic)).join("\n\n")
-        if (!`\n\n${keptUserText}\n\n`.includes(`\n\n${historyImport.requiredLostText}\n\n`)) {
-          throw new CursorSummarizeError("Cursor compaction would discard an uncheckpointed request")
-        }
+      if (historyImport.lostRequestMessages?.some((index) => {
+        const seed = userSeeds?.get(index)
+        return seed && !trimmed.includes(seed)
+      })) {
+        throw new CursorSummarizeError("Cursor compaction would discard an uncheckpointed request")
       }
       history = trimmed
     } else {
@@ -3325,7 +3332,7 @@ async function startSession(
   }
   if (historyImport && !resuming) {
     const imported = historyImport.conversations.get(conversationId)!
-    if (userSeeds) {
+    if (userSeeds && historyImport.priorSteers.length) {
       imported.answeredSteers = compactionSteerCopies(
         prompt.slice(0, historyImport.hostMessageCount), userSeeds, history, historyImport.priorSteers,
       )

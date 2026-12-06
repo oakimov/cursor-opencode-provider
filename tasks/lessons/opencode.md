@@ -368,8 +368,12 @@ These are failure lessons shared by both hosts, not a replacement for
   previous attempt's own text is a retry (`carryLostRequest`,
   `test/lost-request-run.test.ts`). A compaction that sees that same record
   imports the host transcript, and appends the text when the transcript omitted
-  it at the end of the user history. An older quote cannot stand in for the
-  latest request. A Run can reach `turn_ended` on its starting checkpoint,
+  it. An older quote cannot stand in for the latest request where 1.x omits it;
+  the 2.x hook passes every message, so look for the request anywhere among the
+  user's messages: requiring it last sent it twice once its turn had gone on
+  with a media caption, a host note or a steer (#230). Check the
+  trimmed import for those same messages, not for their text: tool results are
+  user text there, so they split a carried request and can quote a dropped one. A Run can reach `turn_ended` on its starting checkpoint,
   which still lacks the request. Adopt the imported conversation only when
   its turn produces a checkpoint, so a failed import keeps the prior
   checkpoint and recovery record. A pending, restored, or explicitly marked
