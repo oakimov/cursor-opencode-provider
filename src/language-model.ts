@@ -1744,6 +1744,8 @@ export async function summarizeForHostCompaction(input: {
         throw new CursorSummarizeError("Cursor compaction: this session changed during the history import")
       }
       restoreConversationBinding(sessionKey, conversationId)
+      // The replaced checkpoint held these notes, and the summary need not.
+      deferInterruptedRunHostNotes(sessionKey)
       const imported = imports.get(conversationId)
       imports.delete(conversationId)
       clearCompactionConversation(previous.conversationId)
@@ -5443,6 +5445,14 @@ export function restoreInterruptedRunHostNotes(sessionKey: string, persisted: st
   }
 }
 
+/** Without the interrupted Run's checkpoint, its notes wait with the deferred ones every snapshot saves. */
+function deferInterruptedRunHostNotes(sessionKey: string): void {
+  const interrupted = interruptedRunHostNotesBySession.get(sessionKey)
+  if (!interrupted) return
+  interruptedRunHostNotesBySession.delete(sessionKey)
+  appendUndeliveredHostNotes(sessionKey, [interrupted])
+}
+
 /** Notes the restart snapshot kept for this session's next user turn. */
 export function restorePersistedHostNotes(sessionKey: string, persisted: string | undefined): void {
   const notes = decodePersistedHostNotes(persisted)
@@ -5471,17 +5481,12 @@ export function prepareUserTurnHostNotes(input: {
   // Notes injected into a Run that closed without acknowledging them can no
   // longer be delivered there; a still-open Run keeps its own.
   if (sessionKey && !isCompaction && !ephemeralRun) releaseHostNoteInjections(sessionKey, "run-closed")
-  const interrupted = sessionKey && !ephemeralRun ? interruptedRunHostNotesBySession.get(sessionKey) : undefined
-  const checkpointedNotes = interrupted && !isCompaction && (startedWithCheckpoint || resuming) ? [interrupted] : []
-  if (interrupted) {
-    // A Run on the interrupted Run's checkpoint already holds them. A
-    // compaction does not deliver them, but the main Run after it rebases from
-    // the summary, so they wait with the deferred notes every snapshot saves.
-    if (checkpointedNotes.length === 0) {
-      interruptedRunHostNotesBySession.delete(sessionKey!)
-      appendUndeliveredHostNotes(sessionKey!, [interrupted])
-    }
-  }
+  // A compaction's history import leaves that Run's checkpoint in place until it
+  // replaces the conversation, so only its adoption defers the notes.
+  const interrupted = sessionKey && !ephemeralRun && !isCompaction ? interruptedRunHostNotesBySession.get(sessionKey) : undefined
+  // A Run on the interrupted Run's checkpoint already holds them.
+  const checkpointedNotes = interrupted && (startedWithCheckpoint || resuming) ? [interrupted] : []
+  if (interrupted && checkpointedNotes.length === 0) deferInterruptedRunHostNotes(sessionKey!)
   // An interrupted-turn resume carries no user message; notes wait for the next one.
   const undelivered = isCompaction || ephemeralRun || resuming || !sessionKey
     ? undefined
