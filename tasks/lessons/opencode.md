@@ -401,6 +401,11 @@ These are failure lessons shared by both hosts, not a replacement for
   replace the tool-call step before Stop, and a later compaction or restart
   still needs to import the tool result
   (`summarizeForHostCompaction`, `test/native-compaction.test.ts`).
+  Recording it per exit path missed the others: a final error, a shutdown and a
+  failed import each lost the result (#227). Record it when the result is
+  delivered and clear it when a checkpoint holds it (`unsavedResults`). Keep a
+  turn that ended apart: it resumes warm, and only a compaction imports. Do not
+  stand in the host-rewrite mark for it; that drops the lost request and steers.
 - **Predict the tool the remap will produce.** An announced edit on a new file
   becomes `write`; predicting `edit` showed a failed row beside every created
   file. An empty file has no text to replace, so it stays `write` too. A

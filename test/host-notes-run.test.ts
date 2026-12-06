@@ -1345,7 +1345,7 @@ describe("host notes through a full provider Run", () => {
     }
   }, 30_000)
 
-  it("keeps a delivered note across a restart while its Run waits on a host tool", async () => {
+  it.each([true, false])("keeps a delivered note across a restart while its Run waits on a host tool (checkpoint holds the read: %p)", async (completes) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-host-notes-restart-"))
     cacheHttp2SessionForTests(ORIGIN, client)
     try {
@@ -1362,8 +1362,9 @@ describe("host notes through a full provider Run", () => {
           run.send({ exec_server_message: { id: 0, exec_id: "exec-0", read_args: { path: file, tool_call_id: "tc-0" } } })
         } else if (message.conversation_action?.inject_context_action) {
           const injectionId = message.conversation_action.inject_context_action.injection_id
-          // Live order: the result step's checkpoint, then the delivery ack, then the next host call.
+          // Live order: the read's completion and the result step's checkpoint, then the delivery ack, then the next host call.
           run.send({ interaction_update: { context_injection_state: { injection_id: injectionId, state: { queued: {} } } } })
+          if (completes) run.send({ interaction_update: { tool_call_completed: { call_id: "tc-0" } } })
           run.send({ conversation_checkpoint_update: resultCheckpoint })
           run.send({ interaction_update: { context_injection_state: { injection_id: injectionId, state: { delivered: { step: 1 } } } } })
           run.send({ exec_server_message: { id: 1, exec_id: "exec-1", read_args: { path: file, tool_call_id: "tc-1" } } })
@@ -1404,7 +1405,8 @@ describe("host notes through a full provider Run", () => {
       ] as Prompt, sessionKey)
       expect(runs).toHaveLength(2)
       const request = runs[1]!.received[0]!.run_request
-      const notes = (request.action.user_message_action.user_message.text as string).split("BAZEL-77").length - 1
+      const notes = seedText(request.action.user_message_action).split("BAZEL-77").length - 1
+      expect(request.conversation_state?.length ? "resumed" : "rebuilt").toBe(completes ? "resumed" : "rebuilt")
       // The checkpoint from before the delivery ack lacks the note: start after the note, or carry it once.
       const afterNote = Buffer.from(request.conversation_state ?? []).equals(noteCheckpoint)
       expect({ afterNote, notes }).toEqual(afterNote ? { afterNote, notes: 0 } : { afterNote, notes: 1 })

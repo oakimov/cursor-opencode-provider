@@ -146,7 +146,9 @@ agent's prompt as a context update. The plugin reads the session's
 messages to see whether another model gave the latest answer; if it cannot
 read them, the provider imports too. Only completed compaction summaries count.
 History-import setup and stream failures share the provider's Run retry budget.
-A failed import keeps the prior checkpoint. Stop cancels the import, including
+A failed import keeps the prior checkpoint. If that checkpoint lacks tool results
+Cursor received in a turn that never ended, the next turn rebuilds from the host
+history, also after a Run error or a restart. Stop cancels the import, including
 any retry wait, or the summary in progress. A summary Cursor reports as failed, or
 that is empty, model marker tokens or under 100 characters, is asked for once
 more. If the summary still fails, compaction ends and the last checkpoint stays

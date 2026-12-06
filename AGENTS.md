@@ -254,9 +254,13 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   fresh-turn cancel), and dispatch it again in a later host step; release only
   on its result, Cursor's completion or abort, never a timer. A host refusal or
   interruption of the change cancels its followers. A released step books nothing.
-- Drain a held Run before a fresh user turn. Rebuild late tool results from
-  host history; checkpoint resume would request the tool again. Never replay
-  side effects after the replay barrier or treat EOF as successful `stop`.
+- Drain a held Run before a fresh user turn. A result's delivery records
+  `unsavedResults` in turn provenance until a checkpoint holds it; once its Run
+  is gone, the next turn rebuilds from host history and a compaction imports it.
+  A turn that ended keeps its conversation (`checkpointIncomplete`), and only a
+  compaction imports. Rebuild late tool results from host history; checkpoint
+  resume would request the tool again. Never replay side effects after the
+  replay barrier or treat EOF as successful `stop`.
 - Retry like Cursor CLI's Run loop: an attempt without its own checkpoint
   resumes the turn's latest eligible one. Delivered tool results and follow-up
   user messages revoke earlier checkpoints; queued frames use receipt order.
