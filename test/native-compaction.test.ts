@@ -5,7 +5,6 @@
  * 2026-11-28: summary updates, a checkpoint, an empty `turn_ended`.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test"
-import { createHash } from "node:crypto"
 import fs from "node:fs"
 import http2 from "node:http2"
 import net from "node:net"
@@ -27,12 +26,18 @@ import {
   HISTORY_IMPORT_ACK,
   resetTurnStateForTests,
   settleRunSavesForTests,
+  steerHostTurn,
 } from "../src/language-model.js"
 import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
-import { getPersistedConversation, resetConversationPersistenceForTests, setConversationPersistenceHookForTests } from "../src/protocol/conversation-persistence.js"
+import {
+  getPersistedConversation,
+  persistConversation,
+  resetConversationPersistenceForTests,
+  setConversationPersistenceHookForTests,
+} from "../src/protocol/conversation-persistence.js"
 import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
 import {
@@ -51,7 +56,7 @@ import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { setOfflineClockForTests } from "../src/offline.js"
 import { noteHostHistoryRewrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
 import { hasLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
-import { recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
+import { recordEarlySteer, resetHostSteersForTests, serializeEarlySteers } from "../src/host-steer.js"
 import { sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { seedText } from "./seed-text.js"
 
@@ -714,7 +719,7 @@ describe("compaction when the checkpoint is missing host history", () => {
       ...(overrides.hostTurn ? { hostTurn: overrides.hostTurn } : {}),
     })
   const steerHistory = [user("Hello"), assistant("Cursor answer"), user("Also check the tests")]
-  const steerBoundary = createHash("sha256").update(JSON.stringify(steerHistory[1])).digest("hex")
+  const steerBoundary = steerHostTurn(steerHistory, 2)
   const failFirstSummary = () => {
     let failed = false
     return (run: Run, message: Record<string, any>) => {
@@ -742,13 +747,11 @@ describe("compaction when the checkpoint is missing host history", () => {
       },
     },
     {
-      label: "promoted-only with different hook metadata",
+      label: "promoted-only, other-boundary",
       overrides: {
         promoted: true,
         checkpointed: false,
-        hostTurn: createHash("sha256").update(JSON.stringify({
-          ...steerHistory[1], providerOptions: { cursor: { observed: true } },
-        })).digest("hex"),
+        hostTurn: steerHostTurn([user("Hello"), assistant("An earlier answer")], 2),
       },
     },
   ])("imports over a $label steer Cursor never answered, and the next turn continues on the summary", async ({ overrides }) => {
@@ -765,6 +768,21 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(next.conversation_id).toBe(imported.conversation_id)
     expect(Array.from(next.conversation_state ?? [])).toEqual(Array.from(checkpoint(93)))
     expect(next.action.user_message_action.user_message.text).toContain(COMPACTION_CONTINUE_TEXT)
+  })
+
+  it("scopes a steer boundary the same way however the host lowered its tool results and options", () => {
+    const toolStep = (toolCallId: string, output: Record<string, unknown>, cursor?: Record<string, unknown>) => [
+      user("continue"),
+      { role: "tool", content: [{
+        type: "tool-result", toolCallId, toolName: "read", output, ...(cursor ? { providerOptions: { cursor } } : {}),
+      }] },
+    ] as LanguageModelV3Prompt
+    const failed = { opencodeToolResult: { callID: "call-1", status: "error" } }
+    const hook = steerHostTurn(toolStep("call-1", { type: "error-text", value: "denied" }, failed), 2)
+    expect(steerHostTurn(toolStep("call-1", { type: "text", value: "denied" }, { ...failed, observed: true }), 2)).toBe(hook)
+    expect(steerHostTurn(toolStep("call-2", { type: "error-text", value: "denied" }, failed), 2)).not.toBe(hook)
+    const annotated = { ...steerHistory[1]!, providerOptions: { cursor: { observed: true } } } as LanguageModelV3Prompt[number]
+    expect(steerHostTurn([steerHistory[0]!, annotated], 2)).toBe(steerBoundary)
   })
 
   it.each([false, true])("sends the host summary without a new checkpoint after import (echoed: %p)", async (echoed) => {
@@ -1293,6 +1311,37 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(runs[2]!.request.action.summarize_action).toEqual({})
     expect(runs[2]!.request.conversation_id).toBe(turned)
   })
+
+  it.each(["none", "before the turn", "after the turn"])("forgets a steer another provider's compaction absorbed when the next turn fails before its Run (restart: %s)",
+    async (restarted) => {
+      script = (run, message) => answer(run, message)
+      await read({ prompt: [user("Hello")], tools })
+      unansweredSteer({ promoted: true, checkpointed: false })
+      await settleRunSavesForTests()
+      const saved = (await getPersistedConversation(root, SESSION))!
+      await persistConversation(root, { ...saved, earlySteers: serializeEarlySteers(SESSION) })
+      await noteHostHistoryRewrite(root, SESSION, "evt_other_provider_compacted")
+      const restartHost = async () => {
+        await restart()
+        resetHostSteersForTests()
+      }
+      if (restarted === "before the turn") await restartHost()
+      const history: LanguageModelV3Prompt = [
+        { role: "system", content: "Additional context. ".repeat(12_000) },
+        user("<conversation-checkpoint>\n<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n</conversation-checkpoint>"),
+        user("Next"),
+      ]
+      const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+      const turn = await read({ prompt: history, tools, providerOptions: { cursor: settings } })
+        .then(() => undefined, (error: unknown) => error)
+      expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
+      expect(runs).toHaveLength(1)
+      if (restarted === "after the turn") await restartHost()
+
+      expect(textOf(await compaction(history, { ...hook, ...settings }))).toBe("CURSOR SUMMARY")
+      expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+      expect(runs[2]!.request.action.summarize_action).toEqual({})
+    })
 
   it("imports when the call carries opencodeHistoryRewrite, and again only while the call still carries it", async () => {
     script = (run, message) => answer(run, message)
