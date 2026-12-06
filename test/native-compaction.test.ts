@@ -12,6 +12,7 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { billingLedger } from "../src/billing.js"
 import { CursorLocalCancellationError } from "../src/errors.js"
 import { createCursor, type CursorRetryOptions } from "../src/index.js"
 import { CURSOR_WIRE_MODEL_ID_KEY } from "../src/models.js"
@@ -76,8 +77,8 @@ function frame(payload: Uint8Array): Buffer {
   return Buffer.concat([header, Buffer.from(payload)])
 }
 
-function rejectRun(run: Run, code: string): void {
-  const failure = frame(Buffer.from(JSON.stringify({ error: { code } })))
+function rejectRun(run: Run, code: string, retryAfter?: { nanos: number }): void {
+  const failure = frame(Buffer.from(JSON.stringify({ error: { code, retryAfter } })))
   failure[0] = 2
   run.raw(failure)
   run.end()
@@ -517,6 +518,103 @@ describe("compaction when the checkpoint is missing host history", () => {
     await expect(read(importCall([user("Earlier request")]), SESSION, model({ maxAttempts: 1 })))
       .rejects.toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
     expect(runs).toHaveLength(1)
+  })
+
+  it.each([false, true])("shares the import retry budget with setup failures (dropped Run: %p)", async (drop) => {
+    let tokenRequests = 0
+    const language = createCursor({
+      name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+      retry: { maxAttempts: 2, baseDelayMs: 1 },
+      getAccessToken: async () => {
+        // The first resolution supplies the summary target. The import needs its own token.
+        if (++tokenRequests === 2) throw Object.assign(new Error("Connection refused"), { code: "ECONNREFUSED" })
+        return "example-token"
+      },
+    }).languageModel("composer-2.5")
+    script = (run, message) => {
+      if (drop && message.run_request) return rejectRun(run, "unavailable")
+      answer(run, message)
+    }
+
+    const result = read(importCall([user("Earlier request")]), SESSION, language)
+    if (drop) {
+      await expect(result).rejects.toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+      expect(runs).toHaveLength(1)
+    } else {
+      expect(textOf(await result)).toBe("CURSOR SUMMARY")
+      expect(runs).toHaveLength(2)
+      expect(runs[1]!.request.action.summarize_action).toEqual({})
+    }
+    expect(tokenRequests).toBe(3)
+    expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+  })
+
+  it("cancels the history import during retry backoff on a native Stop", async () => {
+    const firstClosed = Promise.withResolvers<void>()
+    const close = sessionManager.close.bind(sessionManager)
+    const closeSpy = spyOn(sessionManager, "close").mockImplementation((...args) => {
+      close(...args)
+      if (args[1] === "remote-error") firstClosed.resolve()
+    })
+    script = (run, message) => {
+      if (message.run_request) rejectRun(run, "unavailable", { nanos: 700_000_000 })
+    }
+    const result = read(importCall([user("Earlier request")]), SESSION, model({ maxAttempts: 2 }))
+      .then(() => undefined, (error: unknown) => error)
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    try {
+      await firstClosed.promise
+      await stopAfterEarlierCalls()
+      const deadline = new Promise<string>((resolve) => {
+        timeout = setTimeout(() => resolve("still waiting for the retry delay"), 350)
+      })
+      expect(await Promise.race([result, deadline])).toBeInstanceOf(CursorLocalCancellationError)
+      expect(runs).toHaveLength(1)
+    } finally {
+      clearTimeout(timeout)
+      closeSpy.mockRestore()
+      await result
+    }
+  })
+
+  it("keeps cost and output unsettled when a retried import discards its finish", async () => {
+    const sessionId = "ses_native_compaction_billing"
+    let importAttempts = 0
+    script = (run, message) => {
+      if (!message.run_request) return
+      if (run.request.action.summarize_action) return answer(run, message)
+      if (++importAttempts === 1) {
+        run.send({ interaction_update: { text_delta: { text: "Partial import reply" } } })
+        return rejectRun(run, "unavailable")
+      }
+      run.send({ conversation_checkpoint_update: encodeMessage("ConversationStateStructure", {
+        token_details: { used_tokens: 1000, max_tokens: 200_000 },
+      }) })
+      run.send({ interaction_update: { turn_ended: { input_tokens: 950, output_tokens: 50 } } })
+      run.end()
+    }
+
+    const parts = await read(importCall([user("Earlier request")]), sessionId, model({ maxAttempts: 2, baseDelayMs: 1 }))
+    const finish = parts.find((part) => part.type === "finish")
+    expect(importAttempts).toBe(2)
+    expect(finish?.usage).toEqual(emptyLanguageModelV3Usage())
+    expect(finish?.providerMetadata?.copilot).toEqual({ totalNanoAiu: 0 })
+    expect(billingLedger.outputTotals(sessionId).reported.output).toBe(0)
+    expect(billingLedger.totals(sessionId).billedUsd).toBe(0)
+    expect(billingLedger.totals(sessionId).realUsd).toBeGreaterThan(0)
+    expect(billingLedger.outstandingOutput(sessionId).output).toBe(50)
+
+    script = (run, message) => {
+      if (!message.run_request) return
+      run.send({ conversation_checkpoint_update: encodeMessage("ConversationStateStructure", {
+        token_details: { used_tokens: 1000, max_tokens: 200_000 },
+      }) })
+      run.send({ interaction_update: { turn_ended: { input_tokens: 950, output_tokens: 1 } } })
+      run.end()
+    }
+    const next = await read({ prompt: [user("Earlier request"), user("Next request")], tools }, sessionId)
+    expect(next.find((part) => part.type === "finish")?.usage.outputTokens.total).toBe(51)
+    expect(billingLedger.outstandingOutput(sessionId).output).toBe(0)
   })
 
   const transcript = (lines: string[]) => [user(lines.join("\n\n"))]

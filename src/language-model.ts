@@ -651,11 +651,12 @@ function waitsForNetwork(failure: CursorProviderError, policy: CursorRetryPolicy
   return policy.maxAttempts === undefined && failure.transient && isOfflineFailure(failure)
 }
 
-/** An outage has no open Run for the native host's Stop listener to cancel. */
-async function waitForNetwork(
-  outage: OfflineWait,
-  failure: CursorProviderError,
-  owner: { signal?: AbortSignal; stoppedWithSessionId?: string; requestedAt: number },
+type RetryWaitOwner = { signal?: AbortSignal; stoppedWithSessionId?: string; requestedAt: number }
+
+/** During backoff there is no open Run for the native host's Stop listener to cancel. */
+async function waitWithRetryCancellation(
+  owner: RetryWaitOwner,
+  wait: (signal: AbortSignal) => Promise<void>,
 ): Promise<void> {
   const stop = new AbortController()
   const cancel = () => stop.abort()
@@ -667,7 +668,7 @@ async function waitForNetwork(
   if (owner.signal?.aborted || (previousStop && owner.requestedAt < previousStop.at)) cancel()
   try {
     if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor retry cancelled")
-    await waitOffline(outage, failure, stop.signal)
+    await wait(stop.signal)
     if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor retry cancelled")
   } finally {
     owner.signal?.removeEventListener("abort", cancel)
@@ -675,19 +676,22 @@ async function waitForNetwork(
   }
 }
 
-function sleepForRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(new CursorLocalCancellationError("Cursor retry cancelled"))
-  return new Promise((resolve, reject) => {
+function waitForNetwork(outage: OfflineWait, failure: CursorProviderError, owner: RetryWaitOwner): Promise<void> {
+  return waitWithRetryCancellation(owner, (signal) => waitOffline(outage, failure, signal))
+}
+
+function sleepForRetry(delayMs: number, owner: RetryWaitOwner): Promise<void> {
+  return waitWithRetryCancellation(owner, (signal) => new Promise((resolve, reject) => {
     const timer = setTimeout(finish, delayMs)
     const onAbort = () => finish(new CursorLocalCancellationError("Cursor retry cancelled"))
     function finish(error?: Error) {
       clearTimeout(timer)
-      signal?.removeEventListener("abort", onAbort)
+      signal.removeEventListener("abort", onAbort)
       if (error) reject(error)
       else resolve()
     }
-    signal?.addEventListener("abort", onAbort, { once: true })
-  })
+    signal.addEventListener("abort", onAbort, { once: true })
+  }))
 }
 
 function retryDelayFromValue(value: unknown): number | undefined {
@@ -1637,6 +1641,7 @@ export async function summarizeForHostCompaction(input: {
   const imports = new Map<string, CompactionImport>()
   let importRun: CursorSession | undefined
   const openImport = async (recovery?: CursorRunRecovery) => {
+    assertNotStopped()
     const session = await startSession(modelId, await resolveRunBearerToken(options), importCall, options, {
       recovery,
       importHistory: {
@@ -1653,11 +1658,37 @@ export async function summarizeForHostCompaction(input: {
     cancelIfHostStoppedSince(session)
     return session
   }
+  const retryBudget = newRetryBudget()
+  const retryPolicy = input.retryPolicy
+  const retryOwner = { signal, stoppedWithSessionId: sessionKey, requestedAt }
+  // The compaction hook cannot perform a host retry. Own setup failures as
+  // well as streamed failures, with one budget for the entire import.
+  const openInitialImport = async () => {
+    let outage: OfflineWait | undefined
+    for (;;) {
+      try {
+        return await openImport()
+      } catch (error) {
+        assertNotStopped()
+        const failure = toCursorProviderError(error, { replaySafe: true, fallback: "Cursor import setup failed" })
+        if (!failure.transient || !failure.replaySafe) throw error
+        if (waitsForNetwork(failure, retryPolicy)) {
+          outage ??= startOfflineWait()
+          await waitForNetwork(outage, failure, retryOwner)
+        } else {
+          outage = undefined
+          reserveRetry(retryBudget, failure, retryPolicy.maxAttempts)
+          await sleepForRetry(retryDelayMs(failure, retryBudget.retries, retryPolicy), retryOwner)
+        }
+      }
+    }
+  }
   try {
     const session = await pumpWithRecovery({
-      initialSession: await openImport(),
+      initialSession: await openInitialImport(),
       abortSignal: signal,
-      retryPolicy: input.retryPolicy,
+      retryPolicy,
+      retryBudget,
       recover: openImport,
     })
     if (!session.closed) {
@@ -2552,6 +2583,11 @@ export async function pumpWithRecovery(input: {
       // when we can still resume or replay safely. A stateful turn with no
       // checkpoint stays fail-closed: waiting does not make that replay safe.
       const canRecoverOffline = failure.replaySafe || checkpoint !== undefined || historyRecovery
+      const retryOwner = {
+        signal: input.abortSignal,
+        stoppedWithSessionId: stoppedWith(pumpedSession),
+        requestedAt: pumpedSession.requestedAt ?? pumpedSession.createdAt,
+      }
       if (canRecoverOffline && waitsForNetwork(failure, retryPolicy)) {
         outage ??= startOfflineWait()
         trace(
@@ -2560,11 +2596,7 @@ export async function pumpWithRecovery(input: {
         )
         retryBudget.stallStartedAt = undefined
         sessionManager.close(pumpedSession, "remote-error", failure)
-        await waitForNetwork(outage, failure, {
-          signal: input.abortSignal,
-          stoppedWithSessionId: stoppedWith(pumpedSession),
-          requestedAt: pumpedSession.requestedAt ?? pumpedSession.createdAt,
-        })
+        await waitForNetwork(outage, failure, retryOwner)
         await reopenAttempt(pumpedSession, failure, checkpoint)
         attempt--
         continue
@@ -2592,9 +2624,9 @@ export async function pumpWithRecovery(input: {
           `err=${failure.message} — ${checkpoint ? `resuming ${checkpoint.length}B checkpoint` : "rebasing fresh Run"}`,
       )
       sessionManager.close(pumpedSession, "remote-error", failure)
-      const delayMs = retryDelayMs(failure, attempt + 1, retryPolicy)
+      const delayMs = retryDelayMs(failure, input.controller ? attempt + 1 : retryBudget.retries, retryPolicy)
       trace(`Run retry backoff: attempt=${attempt + 1}/${maxRecoveries} delayMs=${delayMs}`)
-      await sleepForRetry(delayMs, input.abortSignal)
+      await sleepForRetry(delayMs, retryOwner)
       await reopenAttempt(pumpedSession, failure, checkpoint)
     } finally {
       input.abortSignal?.removeEventListener("abort", stopPumpedRun)
@@ -6105,9 +6137,9 @@ export async function pump(
   let stepOutputChars = 0
   let stepReasoningChars = 0
   const safeEnqueue = (part: V3Part, modelOutput = true): boolean => {
-    if (streamClosed) return false
+    if (streamClosed || !controller) return false
     try {
-      controller?.enqueue(part)
+      controller.enqueue(part)
       if (modelOutput) {
         stepOutputChars += streamedOutputChars(part)
         if (part.type === "reasoning-delta") stepReasoningChars += part.delta.length
