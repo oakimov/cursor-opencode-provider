@@ -31,7 +31,12 @@ type EmittedStep = {
   textWithReasoning: string
   /** Exact text of a local tool acknowledgment the host may keep or drop. */
   settledToolNotice?: string
+  /** A history import seeded this step with its tool results: no Run waits for them. */
+  imported?: true
 }
+
+/** The latest assistant step a history import seeded. */
+export type ImportedStep = { text: string; toolCallIds: readonly string[] }
 
 /** The latest non-empty step, as fields of the record itself. */
 export type TurnProvenance = EmittedStep & {
@@ -43,8 +48,13 @@ export type TurnProvenance = EmittedStep & {
   unfinished?: boolean
   /** The step before an unfinished one, which the host's history may still end on. */
   previous?: EmittedStep
-  /** A closed Run left delivered tool results outside this conversation's checkpoint. */
+  /** A turn ended and left tool results Cursor received outside this conversation's checkpoint. */
   checkpointIncomplete?: true
+  /**
+   * Cursor received tool results in a turn that has not ended, and no checkpoint
+   * holds them yet. When that turn's Run is gone, only host history has them.
+   */
+  unsavedResults?: true
 }
 
 export type ForeignHistoryReason = "foreign-assistant"
@@ -91,6 +101,7 @@ function copyStep(step: EmittedStep): EmittedStep {
     text: step.text,
     textWithReasoning: step.textWithReasoning,
     ...(step.settledToolNotice ? { settledToolNotice: step.settledToolNotice } : {}),
+    ...(step.imported ? { imported: true } : {}),
   }
 }
 
@@ -104,6 +115,7 @@ function contentEntry(sessionKey: string, conversationId: string): Entry {
     entry.text = ""
     entry.textWithReasoning = ""
     delete entry.settledToolNotice
+    delete entry.imported
   }
   return entry
 }
@@ -154,18 +166,31 @@ export function resumeEmittedStep(sessionKey: string, conversationId: string): v
 
 /**
  * Bind provenance to the conversation a Run was opened on. A reminted
- * conversation can recognize the latest assistant text it actually imported.
+ * conversation can recognize the latest assistant step it actually imported.
  */
-export function trackTurnProvenance(sessionKey: string, conversationId: string, importedAssistant?: string): void {
+export function trackTurnProvenance(sessionKey: string, conversationId: string, imported?: ImportedStep): void {
   const entry = entryFor(sessionKey, conversationId)
-  if (importedAssistant) {
-    entry.text = appendCapped("", normalizeText(importedAssistant))
+  if (imported) {
+    entry.text = appendCapped("", normalizeText(imported.text))
     entry.textWithReasoning = entry.text
+    entry.toolCallIds = imported.toolCallIds.slice(0, MAX_TOOL_CALL_IDS)
+    entry.imported = true
   }
 }
 
-export function markTurnCheckpointIncomplete(sessionKey: string, conversationId: string): void {
-  entryFor(sessionKey, conversationId).checkpointIncomplete = true
+/** Tool results reached Cursor, or a checkpoint now holds every one it received. */
+export function noteUnsavedResults(sessionKey: string, conversationId: string, unsaved: boolean): void {
+  const entry = entryFor(sessionKey, conversationId)
+  if (unsaved) entry.unsavedResults = true
+  else delete entry.unsavedResults
+}
+
+/** The turn ended: results still unsaved now stay outside the conversation's checkpoint. */
+export function endTurnResults(sessionKey: string, conversationId: string): void {
+  const entry = provenanceBySession.get(sessionKey)
+  if (entry?.conversationId !== conversationId || !entry.unsavedResults) return
+  delete entry.unsavedResults
+  entry.checkpointIncomplete = true
 }
 
 export function recordSettledToolNotice(sessionKey: string, conversationId: string, notice: string): boolean {
@@ -185,6 +210,7 @@ export function getTurnProvenance(sessionKey: string): TurnProvenance | undefine
     ...(entry.unfinished ? { unfinished: true } : {}),
     ...(entry.unfinished && entry.previous ? { previous: copyStep(entry.previous) } : {}),
     ...(entry.checkpointIncomplete ? { checkpointIncomplete: true } : {}),
+    ...(entry.unsavedResults ? { unsavedResults: true } : {}),
   }
 }
 
@@ -195,6 +221,7 @@ export function restoreTurnProvenance(sessionKey: string, value: TurnProvenance)
     ...(value.unfinished ? { unfinished: true } : {}),
     ...(value.unfinished && value.previous ? { previous: copyStep(value.previous) } : {}),
     ...(value.checkpointIncomplete ? { checkpointIncomplete: true } : {}),
+    ...(value.unsavedResults ? { unsavedResults: true } : {}),
     stepPending: false,
   })
 }
@@ -223,6 +250,7 @@ function parseStep(value: Partial<EmittedStep>): EmittedStep {
     ...(typeof value.settledToolNotice === "string"
       ? { settledToolNotice: value.settledToolNotice.slice(0, MAX_TEXT_CHARS) }
       : {}),
+    ...(value.imported === true ? { imported: true } : {}),
   }
 }
 
@@ -240,6 +268,7 @@ export function parseTurnProvenance(raw: string): TurnProvenance | undefined {
       ...(unfinished ? { unfinished } : {}),
       ...(previous ? { previous } : {}),
       ...(value.checkpointIncomplete === true ? { checkpointIncomplete: true } : {}),
+      ...(value.unsavedResults === true ? { unsavedResults: true } : {}),
     }
   } catch {
     return undefined

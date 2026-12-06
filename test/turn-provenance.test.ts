@@ -256,6 +256,22 @@ describe("detectForeignHistory", () => {
     expect(detect(promptEndingWith(assistantToolCall("call_ours")))).toBe("foreign-assistant")
   })
 
+  it.each([
+    { answer: "a tool call", text: "", toolCallIds: ["call_imported"] },
+    { answer: "text and a tool call", text: "Reading it", toolCallIds: ["call_imported"] },
+  ])("matches an imported answer that is $answer after a stopped step the host dropped", ({ text, toolCallIds }) => {
+    trackTurnProvenance(SESSION, CONVERSATION, { text, toolCallIds })
+    // The import brought the results: no Run owes them.
+    expect(getTurnProvenance(SESSION)?.imported).toBe(true)
+    const imported = promptEndingWith(assistantToolCall("call_imported", text || undefined))
+    expect(detect(imported)).toBeUndefined()
+    beginEmittedStep(SESSION, CONVERSATION)
+    recordEmittedPart(SESSION, CONVERSATION, { type: "reasoning-delta", delta: "Thinking" })
+    expect(detect(imported)).toBeUndefined()
+    expect(getTurnProvenance(SESSION)?.imported).toBeUndefined()
+    expect(detect(promptEndingWith(assistantToolCall("call_theirs")))).toBe("foreign-assistant")
+  })
+
   it("treats a step continued after its turn ended as unfinished until it finishes again", () => {
     trackTurnProvenance(SESSION, CONVERSATION)
     beginEmittedStep(SESSION, CONVERSATION)

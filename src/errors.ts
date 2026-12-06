@@ -133,13 +133,16 @@ export function hostFacingError(error: unknown): Error {
   const connectStatus = error.code !== undefined && Object.hasOwn(CONNECT_CODE_HTTP_STATUS, error.code)
     ? CONNECT_CODE_HTTP_STATUS[error.code]!
     : CONNECT_CODE_HTTP_STATUS.unknown!
-  const status = auth ? (error.statusCode === 403 ? 403 : 401) : connectStatus
+  const refused = error instanceof CursorContentRefusalError
+  const status = auth ? (error.statusCode === 403 ? 403 : 401) : refused ? 400 : connectStatus
   return new APICallError({
     message: sanitizeHostTerminalMessage(error.message),
     url: "cursor://agent.v1.AgentService/Run",
     requestBodyValues: {},
     statusCode: status >= 500 ? NON_RETRYABLE_SERVER_STATUS : status,
     responseHeaders: { "x-should-retry": "false" },
+    // OpenCode 2 reports this code as `provider.content-filter`; 1.x shows the message.
+    ...(refused ? { data: { error: { code: "content_filter" } } } : {}),
     isRetryable: false,
     cause: error,
   })
@@ -174,6 +177,24 @@ export class CursorServerError extends CursorProviderError {
   constructor(message: string, options: Omit<CursorProviderErrorOptions, "origin">) {
     super(message, { ...options, origin: "server" })
     this.name = "CursorServerError"
+  }
+}
+
+// No error code or detail tells this refusal from a rejected login: Cursor sends
+// `unauthenticated`, ERROR_UNAUTHORIZED and a login action for both.
+const CONTENT_REFUSAL_TEXT = /\brefused to serve this request based on (?:the|its) content\b/i
+
+/** The model's provider refused the request for what it says. The credential works, and the same request is refused again. */
+export class CursorContentRefusalError extends CursorServerError {
+  constructor(explanation: string, code: string) {
+    super(`Cursor refused the request: ${explanation}`, { transient: false, retryable: false, replaySafe: true, code })
+    this.name = "CursorContentRefusalError"
+  }
+
+  /** The refusal among Cursor's texts for a failure, most specific first. */
+  static from(code: string, texts: readonly unknown[]): CursorContentRefusalError | undefined {
+    const explanation = texts.find((text): text is string => typeof text === "string" && CONTENT_REFUSAL_TEXT.test(text))
+    return explanation === undefined ? undefined : new CursorContentRefusalError(explanation, code)
   }
 }
 

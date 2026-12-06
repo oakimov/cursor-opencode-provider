@@ -122,6 +122,9 @@ These are failure lessons shared by both hosts, not a replacement for
   injection changes conversation state and must retain its replay barrier, even
   where history can represent it (#159)
   (`test/replay-safety.test.ts`, `test/run-interruption.test.ts`).
+  The reverse also holds: Cursor's in-turn summary frames (#9-#11) were unknown
+  members, so every drop while Cursor condensed an oversized seed was final. They
+  reach the conversation only through a later checkpoint (#226).
 - **Apply protobuf defaults deliberately.** Omitted scalars may mean zero, while
   protobufjs encodes explicitly owned zero values; omission assertions need raw
   field inspection or sparse decoding. Fragmented varints also need a streaming
@@ -365,11 +368,16 @@ These are failure lessons shared by both hosts, not a replacement for
   previous attempt's own text is a retry (`carryLostRequest`,
   `test/lost-request-run.test.ts`). A compaction that sees that same record
   imports the host transcript, and appends the text when the transcript omitted
-  it at the end of the user history. An older quote cannot stand in for the
-  latest request. A Run can reach `turn_ended` on its starting checkpoint,
+  it. An older quote cannot stand in for the latest request where 1.x omits it;
+  the 2.x hook passes every message, so look for the request anywhere among the
+  user's messages: requiring it last sent it twice once its turn had gone on
+  with a media caption, a host note or a steer (#230). A Run can reach `turn_ended` on its starting checkpoint,
   which still lacks the request. Adopt the imported conversation only when
   its turn produces a checkpoint, so a failed import keeps the prior
-  checkpoint and recovery record. A pending, restored, or explicitly marked
+  checkpoint and recovery record. Record the imported answer with its tool
+  calls: knowing only its text, the next turn took a step of tool calls for
+  another model's and discarded the conversation it had just imported (#229).
+  A pending, restored, or explicitly marked
   history rewrite closes a Run still waiting on tools, then imports the
   rewritten history. OpenCode 1.x counts completed summaries and skips earlier
   tool results after a Cursor failure without tools (`summarizeForHostCompaction`,
@@ -394,6 +402,11 @@ These are failure lessons shared by both hosts, not a replacement for
   replace the tool-call step before Stop, and a later compaction or restart
   still needs to import the tool result
   (`summarizeForHostCompaction`, `test/native-compaction.test.ts`).
+  Recording it per exit path missed the others: a final error, a shutdown and a
+  failed import each lost the result (#227). Record it when the result is
+  delivered and clear it when a checkpoint holds it (`unsavedResults`). Keep a
+  turn that ended apart: it resumes warm, and only a compaction imports. Do not
+  stand in the host-rewrite mark for it; that drops the lost request and steers.
 - **Predict the tool the remap will produce.** An announced edit on a new file
   becomes `write`; predicting `edit` showed a failed row beside every created
   file. An empty file has no text to replace, so it stays `write` too. A
@@ -858,6 +871,9 @@ These are failure lessons shared by both hosts, not a replacement for
   Cursor's final error details precede the Connect login code; reading
   `unauthenticated` first reopened final usage refusals with a renewed token
   (`test/run-interruption.test.ts`).
+  A model provider's content refusal has the same code, detail enum and login
+  action as a rejected login; only its text differs. Treated as auth, it told
+  the user to sign in again (#231, `CursorContentRefusalError`).
   A new `grok_` key format was silently passed through as a Bearer token and
   left model discovery empty; keep every raw-key path on `isExchangeableApiKey`
   and cover both prefixes through each host's credential flow. Cover the

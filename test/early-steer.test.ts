@@ -28,6 +28,8 @@ import { decodePersistedHostNotes } from "../src/protocol/host-notes.js"
 import { writeStreamMessage } from "../src/stream-write.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION } from "../src/shared.js"
+import { hookPrompt } from "../src/opencode2/compaction-hook.js"
+import { preserveNativeToolResults } from "../src/opencode2/tool-results.js"
 import {
   announceHostSteer,
   clearUnansweredEarlySteers,
@@ -276,7 +278,7 @@ async function withModel(
 async function waitingRun(model: Model, sessionKey: string, handlers: {
   inject?: (run: FakeRun, injectionId: string) => void
   next?: (run: FakeRun, message: ClientMessage) => void
-} = {}) {
+} = {}, opening = ask) {
   let waiting = false
   onRun = (run, message) => {
     if (message.run_request && runs.indexOf(run) === 0) {
@@ -288,7 +290,7 @@ async function waitingRun(model: Model, sessionKey: string, handlers: {
       handlers.next?.(run, message)
     }
   }
-  const first = collect(model, [ask], sessionKey)
+  const first = collect(model, [opening], sessionKey)
   first.catch(() => {})
   await waitFor(() => waiting && !!pumping(sessionKey), "the waiting Run")
   return {
@@ -1225,6 +1227,65 @@ describe("steer restart and mixed-message regressions", () => {
       expect(runs[2]?.received[0]?.run_request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
       expect(userText(runs[2]!)).toContain(message.text)
       expect(runs[3]?.received[0]?.run_request.conversation_id).toBe(runs[2]?.received[0]?.run_request.conversation_id)
+    })
+  }, 30_000)
+
+  it("compacts through the OpenCode 2 hook over a stopped steer that repeats an earlier message after a failed tool", async () => {
+    await withModel("repeated-steer-tool-error", async (model, cacheDir) => {
+      const sessionKey = "ses_early_repeated_steer_tool_error"
+      const summary = "The user asked to continue twice. Reading probe.txt failed with a permission error before the user stopped the turn."
+      const { first, announce } = await waitingRun(model, sessionKey, {
+        inject: readOnSteer(probeFile(cacheDir)),
+        next: (run, message) => {
+          if (message.exec_client_message) {
+            run.send({ interaction_update: { text_delta: { text: "Reading." } } })
+          } else if (message.conversation_action?.cancel_action) {
+            run.send({ conversation_checkpoint_update: Uint8Array.from([0x0a, 0x01, 0x33]) })
+            run.end("canceled")
+          } else if (message.run_request?.action.summarize_action) {
+            run.send({ interaction_update: { summary: { summary } } })
+            run.send({ conversation_checkpoint_update: Uint8Array.from([0x0a, 0x01, 0x34]) })
+            run.send({ interaction_update: { turn_ended: {} } })
+          } else if (message.run_request) {
+            endTurn(run, "Imported.")
+          }
+        },
+      }, user("continue"))
+      const message = announce("continue")
+      const call = readCall(await first)
+      const [nativeResult] = preserveNativeToolResults([{ role: "tool", content: [{
+        type: "tool-result", id: call.toolCallId, name: "read", result: { type: "error", value: "Permission denied: probe.txt" },
+      }] }])
+      const nativeHistory = [
+        { role: "user", content: [{ type: "text", text: "continue" }] },
+        { role: "assistant", content: [{ type: "tool-call", id: call.toolCallId, name: "read", input: JSON.parse(call.input) }] },
+        nativeResult,
+        { role: "user", content: [{ type: "text", text: message.text }] },
+      ]
+      // OpenCode 2.4's AI SDK route sends an error result as text and keeps its metadata.
+      const step = [
+        user("continue"),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "read", input: JSON.parse(call.input) }] },
+        { role: "tool", content: [{
+          type: "tool-result", toolCallId: call.toolCallId, toolName: "read",
+          output: { type: "text", value: "Permission denied: probe.txt" }, providerOptions: nativeResult.content[0].providerMetadata,
+        }] },
+        user(message.text),
+      ] as Prompt
+      const continuation = failure(collect(model, step, sessionKey))
+      await waitFor(() => runs[0]!.received.some((m) => m.exec_client_message), "the read result")
+      await notifyHostInterrupt(sessionKey, "user", Date.now())
+      await continuation
+
+      const compacted = await model.doGenerate({
+        prompt: hookPrompt([], nativeHistory),
+        tools: [],
+        headers: { "x-opencode-session-id": sessionKey },
+        providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" } },
+      })
+      expect(compacted.content).toContainEqual({ type: "text", text: summary })
+      expect(runs[1]?.received[0]?.run_request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+      expect(userText(runs[1]!).split("continue").length - 1).toBe(2)
     })
   }, 30_000)
 

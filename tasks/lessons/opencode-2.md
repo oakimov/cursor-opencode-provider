@@ -186,8 +186,9 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   opening upload succeeds (`keeps restored request notes` in
   `test/run-error-host.test.ts`). An
   unacknowledged injection may be missing from the checkpoint, so it is
-  deferred; a compaction Run defers the restored notes too, or its snapshot
-  drops them. Decide
+  deferred. A compaction defers the restored notes when it adopts its import, or
+  the snapshot drops them; deferring them when the import opened sent them twice
+  once it failed, because the old checkpoint still held them (#228). Decide
   helper isolation before closing held Runs, or a helper takes the rebase.
   Keep consumed receipts as bounded tombstones: another copy can deliver the
   same event late (#131, `foreign compaction follow-ups`).
@@ -209,7 +210,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   before a no-Run dedup outcome (`test/early-steer.test.ts`).
 - **Dedup is scoped to the consumed host boundary.** Tool-result promotions and
   queued follow-ups also need that scope; otherwise a later identical request
-  disappears (`steerHostTurn`, `test/early-steer.test.ts`).
+  disappears (`steerHostTurn`, `test/early-steer.test.ts`). Identify the boundary
+  by role, text and tool call ids: hashing the whole message never matched in the
+  compaction hook, which lowers a failed tool's output differently from a model
+  request, so every compaction after a repeated steer failed (#232).
 - **Filter matched messages, not the whole range.** One attachment neighbor
   defeated dedup or lost media. Preserve unmatched message order, every part and
   exact image bytes (`test/early-steer.test.ts`).
@@ -238,4 +242,7 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   the first resumed request, omit only the first
   matching checkpoint wrapper, and only after Cursor updates its checkpoint.
   A steer quoting the summary and a summary the checkpoint lacks must still
-  reach Cursor (`test/native-compaction.test.ts`).
+  reach Cursor (`test/native-compaction.test.ts`). A host history rewrite ends
+  the conversation the steers waited in: clear them when the turn consumes it,
+  not after its Run opens. A turn that then failed with 413 left receipts whose
+  copies no longer existed, and compaction refused to discard them (#232).
