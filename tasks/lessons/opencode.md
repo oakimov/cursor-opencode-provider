@@ -376,7 +376,10 @@ These are failure lessons shared by both hosts, not a replacement for
   user text there, so they split a carried request and can quote a dropped one. A Run can reach `turn_ended` on its starting checkpoint,
   which still lacks the request. Adopt the imported conversation only when
   its turn produces a checkpoint, so a failed import keeps the prior
-  checkpoint and recovery record. A pending, restored, or explicitly marked
+  checkpoint and recovery record. Record the imported answer with its tool
+  calls: knowing only its text, the next turn took a step of tool calls for
+  another model's and discarded the conversation it had just imported (#229).
+  A pending, restored, or explicitly marked
   history rewrite closes a Run still waiting on tools, then imports the
   rewritten history. OpenCode 1.x counts completed summaries and skips earlier
   tool results after a Cursor failure without tools (`summarizeForHostCompaction`,
