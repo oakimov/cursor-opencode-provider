@@ -1041,6 +1041,44 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(runs[3]!.request.conversation_id).toBe(summary.conversation_id)
   })
 
+  const toolCallHistory: LanguageModelV3Prompt = [
+    user("Build it"),
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "call_other", toolName: "bash", input: { command: "make" } }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "call_other", toolName: "bash", output: { type: "text", value: "built" } }] },
+  ]
+
+  it("resumes an import whose latest answer is a tool call after its summary failed", async () => {
+    script = failFirstSummary()
+    await expect(compaction(toolCallHistory, hook)).rejects.toBeInstanceOf(Error)
+    const imported = runs[0]!.request
+    await read({ prompt: [...toolCallHistory, user("Next")], tools })
+    expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
+    expect(runs[2]!.request.conversation_state?.length).toBeGreaterThan(0)
+  })
+
+  it.each([false, true])("summarizes an import whose latest answer is a tool call in place when the compaction is retried after its summary failed (restart: %p)", async (restarted) => {
+    script = failFirstSummary()
+    await expect(compaction(toolCallHistory, hook)).rejects.toBeInstanceOf(Error)
+    const imported = runs[0]!.request
+    if (restarted) {
+      await restart()
+      resetTurnProvenanceForTests()
+    }
+    expect(textOf(await compaction(toolCallHistory, hook))).toBe("CURSOR SUMMARY")
+    expect(runs).toHaveLength(3)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
+  })
+
+  it("imports again when the history lacked the result of its latest tool call", async () => {
+    script = failFirstSummary()
+    await expect(compaction(toolCallHistory.slice(0, 2), hook)).rejects.toBeInstanceOf(Error)
+    await compaction(toolCallHistory, hook)
+    const again = runs[2]!.request
+    expect(again.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(again.action.user_message_action)).toContain("built")
+  })
+
   it("imports a lost request the host transcript omitted, on the 2.x hook and the 1.x transcript", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })

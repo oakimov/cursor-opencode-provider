@@ -289,6 +289,7 @@ import {
   getTurnProvenance,
   trackTurnProvenance,
   type ForeignHistoryReason,
+  type ImportedStep,
 } from "./protocol/turn-provenance.js"
 import {
   clearPersistedConversationState,
@@ -1497,7 +1498,7 @@ async function runSummarizeAction(input: {
   return result.summary
 }
 
-type CompactionImport = { assistant?: string; answeredSteers?: Set<EarlySteer> }
+type CompactionImport = { answer?: ImportedStep; answeredSteers?: Set<EarlySteer> }
 
 /**
  * Summarize the session's Cursor conversation for a host compaction. `history`
@@ -1614,7 +1615,7 @@ export async function summarizeForHostCompaction(input: {
     // (a restart, a lost Run, a host Stop): the checkpoint predates results the host has.
     const step = getTurnProvenance(sessionKey)
     const checkpointIncomplete = step?.conversationId === liveId && (step.checkpointIncomplete || step.unsavedResults)
-    const owesResults = !drainedHeldTurn && step?.conversationId === liveId && step.toolCallIds.length > 0
+    const owesResults = !drainedHeldTurn && step?.conversationId === liveId && step.toolCallIds.length > 0 && !step.imported
     // Even a Run that reached turn_ended can leave the request uncheckpointed.
     // Use the same checkpoint identity as the ordinary turn's carry.
     const lostRequest = !historyReplaced
@@ -1759,7 +1760,7 @@ export async function summarizeForHostCompaction(input: {
         rememberSteerAnsweringRun(sessionKey, { ...session, openCodeSessionId: sessionKey })
       }
       forgetHeldHistoryImages(sessionKey)
-      trackTurnProvenance(sessionKey, conversationId, imported?.assistant)
+      trackTurnProvenance(sessionKey, conversationId, imported?.answer)
       rememberPromptIdentity(sessionKey, {
         hostAgent: session.hostAgent || promptIdentityBySession.get(sessionKey)?.hostAgent,
         systemPromptHash: session.stableSystemPromptHash,
@@ -3190,14 +3191,14 @@ async function startSession(
     && !cursorTools.some((tool) => tool.name === CURSOR_PLAN_STAGE_TOOL)
   // Mode reminders are chronological Mid-Conversation updates (V2), including on
   // checkpoint Turns — never folded into the frozen system baseline.
-  const userSeeds = historyImport?.priorSteers.length ? new Map<number, SeedHistoryMessage>() : undefined
+  const seeds = historyImport ? new Map<number, SeedHistoryMessage>() : undefined
   let history = extractPromptHistory(prompt, {
     liveTurnStart: liveTurn?.start,
     preserveTrailingUser: continueInterruptedTurn,
     // A foreign-history rebase replays the other model's tool results too.
     toolResults: resetState.reset || foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase
       ? "all" : (recovery?.kind === "rebase" ? "trailing" : "omit"),
-    userSeeds,
+    seeds,
   })
   const userTurnHostNotes = prepareUserTurnHostNotes({
     sessionKey,
@@ -3360,21 +3361,14 @@ async function startSession(
       assertMeasuredContextFits({ cursorModelId, history, systemPrompt, userText })
     }
   }
-  if (historyImport && !resuming) {
+  if (historyImport && seeds && !resuming) {
     const imported = historyImport.conversations.get(conversationId)!
-    if (userSeeds) {
+    if (historyImport.priorSteers.length) {
       imported.answeredSteers = compactionSteerCopies(
-        prompt.slice(0, historyImport.hostMessageCount), userSeeds, history, historyImport.priorSteers,
+        prompt.slice(0, historyImport.hostMessageCount), seeds, history, historyImport.priorSteers,
       )
     }
-    // Future host calls still see this assistant in the transcript. Recognize it
-    // only if the import actually seeded its text after trimming.
-    const lastAssistant = prompt.filter((message) => message.role === "assistant").at(-1)
-    const assistantText = lastAssistant && extractAssistantHistoryText(lastAssistant)
-    const lastSeededAssistant = history.filter((message) => message.role === "assistant").at(-1)
-    if (assistantText && lastSeededAssistant?.content.endsWith(assistantText)) {
-      imported.assistant = assistantText
-    }
+    imported.answer = importedAnswer(prompt, seeds, history)
   }
 
   // Freeze RequestContext per conversation_id (CLI parity). Rebuilding every
@@ -5672,9 +5666,35 @@ export function steerHostTurn(prompt: LanguageModelV3CallOptions["prompt"], star
   return createHash("sha256").update(JSON.stringify([message?.role, content])).digest("hex")
 }
 
+/**
+ * The latest assistant step, if the import seeded it after trimming: its text,
+ * or the results of every call when it is tool calls alone. Future host calls
+ * still see this step in the transcript and must not read it as another model's.
+ */
+function importedAnswer(
+  prompt: LanguageModelV3CallOptions["prompt"],
+  seeds: ReadonlyMap<number, SeedHistoryMessage>,
+  history: readonly SeedHistoryMessage[],
+): ImportedStep | undefined {
+  const index = prompt.map((message) => message.role).lastIndexOf("assistant")
+  const step = prompt[index]
+  if (step?.role !== "assistant") return undefined
+  const kept = (at: number) => {
+    const seed = seeds.get(at)
+    return !!seed && history.includes(seed)
+  }
+  const results = new Set(prompt.flatMap((message, at) => at > index && message.role === "tool" && kept(at)
+    ? message.content.flatMap((part) => part.type === "tool-result" ? [part.toolCallId] : []) : []))
+  const calls = step.content.flatMap((part) => part.type === "tool-call" ? [part.toolCallId] : [])
+  const toolCallIds = calls.filter((id) => results.has(id))
+  const text = extractAssistantHistoryText(step)
+  const seeded = text ? kept(index) : calls.length > 0 && toolCallIds.length === calls.length
+  return seeded ? { text, toolCallIds } : undefined
+}
+
 function compactionSteerCopies(
   prompt: LanguageModelV3CallOptions["prompt"],
-  userSeeds: ReadonlyMap<number, SeedHistoryMessage>,
+  seeds: ReadonlyMap<number, SeedHistoryMessage>,
   history: readonly SeedHistoryMessage[],
   receipts: readonly EarlySteer[],
 ): Set<EarlySteer> {
@@ -5689,7 +5709,7 @@ function compactionSteerCopies(
       start = index + 1
       hostTurn = ""
     }
-    const seed = userSeeds.get(index)
+    const seed = seeds.get(index)
     if (message.role !== "user" || !seed) continue
     if (start > 0) hostTurn ||= steerHostTurn(prompt, start)
     copies.push({ text: extractUserText(message), hostTurn, trailing: index >= tailStart, kept: kept.has(seed) })
@@ -9404,7 +9424,8 @@ export function extractPromptHistory(
     preserveTrailingUser?: boolean
     toolResults?: "omit" | "all" | "trailing"
     liveTurnStart?: number
-    userSeeds?: Map<number, SeedHistoryMessage>
+    /** Receives the seed message each user, assistant and tool message went into, by prompt index. */
+    seeds?: Map<number, SeedHistoryMessage>
   },
 ): SeedHistoryMessage[] {
   const out: SeedHistoryMessage[] = []
@@ -9434,13 +9455,16 @@ export function extractPromptHistory(
       if (text && text !== ".") {
         const seed: SeedHistoryMessage = { role: "user", content: text }
         out.push(seed)
-        options?.userSeeds?.set(messageIndex, seed)
+        options?.seeds?.set(messageIndex, seed)
       }
       continue
     }
     if (m.role === "assistant") {
       const text = extractAssistantHistoryText(m as unknown as Record<string, unknown>)
-      if (text) appendSeedHistory(out, "assistant", text)
+      if (text) {
+        const seed = appendSeedHistory(out, "assistant", text)
+        options?.seeds?.set(messageIndex, seed)
+      }
       continue
     }
     if (m.role === "tool" && Array.isArray(m.content)) {
@@ -9463,7 +9487,10 @@ export function extractPromptHistory(
           isError: result.isError,
         }))
       }
-      if (results.length > 0) appendSeedHistory(out, "user", results.join("\n\n"))
+      if (results.length > 0) {
+        const seed = appendSeedHistory(out, "user", results.join("\n\n"))
+        options?.seeds?.set(messageIndex, seed)
+      }
     }
   }
   // Live user message is the Run action, not seed history.
@@ -9506,14 +9533,15 @@ function appendSeedHistory(
   out: SeedHistoryMessage[],
   role: SeedHistoryMessage["role"],
   content: string,
-): void {
-  if (!content) return
+): SeedHistoryMessage {
   const last = out[out.length - 1]
   if (last?.role === role) {
     last.content += `\n\n${content}`
-    return
+    return last
   }
-  out.push({ role, content })
+  const seed: SeedHistoryMessage = { role, content }
+  out.push(seed)
+  return seed
 }
 
 /** The seed budget of a route with a measured silent cutoff, or undefined (no check, like Cursor CLI). */

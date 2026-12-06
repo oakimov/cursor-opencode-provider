@@ -31,7 +31,12 @@ type EmittedStep = {
   textWithReasoning: string
   /** Exact text of a local tool acknowledgment the host may keep or drop. */
   settledToolNotice?: string
+  /** A history import seeded this step with its tool results: no Run waits for them. */
+  imported?: true
 }
+
+/** The latest assistant step a history import seeded. */
+export type ImportedStep = { text: string; toolCallIds: readonly string[] }
 
 /** The latest non-empty step, as fields of the record itself. */
 export type TurnProvenance = EmittedStep & {
@@ -96,6 +101,7 @@ function copyStep(step: EmittedStep): EmittedStep {
     text: step.text,
     textWithReasoning: step.textWithReasoning,
     ...(step.settledToolNotice ? { settledToolNotice: step.settledToolNotice } : {}),
+    ...(step.imported ? { imported: true } : {}),
   }
 }
 
@@ -109,6 +115,7 @@ function contentEntry(sessionKey: string, conversationId: string): Entry {
     entry.text = ""
     entry.textWithReasoning = ""
     delete entry.settledToolNotice
+    delete entry.imported
   }
   return entry
 }
@@ -159,13 +166,15 @@ export function resumeEmittedStep(sessionKey: string, conversationId: string): v
 
 /**
  * Bind provenance to the conversation a Run was opened on. A reminted
- * conversation can recognize the latest assistant text it actually imported.
+ * conversation can recognize the latest assistant step it actually imported.
  */
-export function trackTurnProvenance(sessionKey: string, conversationId: string, importedAssistant?: string): void {
+export function trackTurnProvenance(sessionKey: string, conversationId: string, imported?: ImportedStep): void {
   const entry = entryFor(sessionKey, conversationId)
-  if (importedAssistant) {
-    entry.text = appendCapped("", normalizeText(importedAssistant))
+  if (imported) {
+    entry.text = appendCapped("", normalizeText(imported.text))
     entry.textWithReasoning = entry.text
+    entry.toolCallIds = imported.toolCallIds.slice(0, MAX_TOOL_CALL_IDS)
+    entry.imported = true
   }
 }
 
@@ -241,6 +250,7 @@ function parseStep(value: Partial<EmittedStep>): EmittedStep {
     ...(typeof value.settledToolNotice === "string"
       ? { settledToolNotice: value.settledToolNotice.slice(0, MAX_TEXT_CHARS) }
       : {}),
+    ...(value.imported === true ? { imported: true } : {}),
   }
 }
 
