@@ -1595,7 +1595,7 @@ export async function summarizeForHostCompaction(input: {
       && lost?.conversationId === liveId && lost.checkpointKey === checkpointKey(checkpoint)
     if (lostRequest) {
       requiredLostText = lost.text
-      if (!compactionHistoryEndsWithRequest(input.history, lost.text, input.recordStep)) omittedLostText = lost.text
+      if (!compactionHistoryHasRequest(input.history, lost.text, input.recordStep)) omittedLostText = lost.text
     }
     // OpenCode 1.x sends a serialized transcript with no assistant messages, so
     // its plugin reports whether the latest answer was Cursor's. Another model's
@@ -1768,20 +1768,24 @@ function compactionUserText(text: string, classic: boolean): string {
     .trimEnd()
 }
 
-function compactionHistoryEndsWithRequest(
+/**
+ * Whether the host's history already holds the lost request: one user message,
+ * or successive ones carried into one request. The request's own turn goes on
+ * after it, and an interrupted answer can separate the carried ones, so
+ * answers, tool steps and host notes in between do not count. OpenCode 1.x may
+ * leave the latest request out of its transcript, so there only the last one
+ * can be it: an older request with the same text was answered.
+ */
+function compactionHistoryHasRequest(
   history: LanguageModelV3CallOptions["prompt"], text: string, classic: boolean,
 ): boolean {
-  let end = history.length
-  while (end > 0 && history[end - 1]?.role !== "user") end--
-  let suffix = ""
-  for (let index = end - 1; index >= 0; index--) {
-    const message = history[index]!
-    if (message.role === "system" || hostTailNote(message)) continue
-    if (message.role !== "user") break
-    const request = compactionUserText(extractUserText(message), classic)
-    suffix = suffix ? `${request}\n\n${suffix}` : request
+  const requests = history.flatMap((message) => message.role === "user" && !hostTailNote(message)
+    ? [compactionUserText(extractUserText(message), classic)] : [])
+  for (let end = requests.length; end > 0; end--) {
+    let suffix = requests[end - 1]!
+    for (let index = end - 2; index >= 0 && suffix.length < text.length; index--) suffix = `${requests[index]!}\n\n${suffix}`
     if (suffix === text) return true
-    if (suffix.length >= text.length) return false
+    if (classic) return false
   }
   return false
 }

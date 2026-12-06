@@ -1979,6 +1979,52 @@ describe("native compaction edge cases", () => {
     expect(runs).toHaveLength(4)
   })
 
+  const caption = (): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text: "Attached media from tool result:" },
+    { type: "file", mediaType: "image/png", data: "AQID" }] })
+  const turnTails: Record<string, LanguageModelV3Prompt> = {
+    "a tool-media caption after the result": [caption()],
+    "a host note after the result": [user("<system-update>BG SHELL DONE</system-update>")],
+    "a reminder after the result": [user("<system-reminder>Plan mode is active.</system-reminder>")],
+    "a host note after Cursor's answer": [assistant("Built"), user("<system-update>BG SHELL DONE</system-update>")],
+    "a caption between two tool steps": [caption(),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "call_two", toolName: "bash", input: { command: "make test" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "call_two", toolName: "bash", output: { type: "text", value: "tested" } }] }],
+    "a later user message after the result": [user("Then test it")],
+  }
+  it.each(Object.keys(turnTails))("imports a held turn's uncheckpointed request once with %s", async (tail) => {
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 1) return answer(run, message)
+      if (message.run_request) run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      else if (message.exec_client_message) run.end()
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const turn: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"), user("Run make")]
+    const call = (await read({ prompt: turn, tools })).find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    expect(hasLostRequest(SESSION)).toBe(true)
+    const history: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "BUILT-RESULT" } }] },
+      ...turnTails[tail]!,
+    ]
+    expect(textOf(await compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    const imported = runs.find((run) => run.request.action.user_message_action?.user_message.text === HISTORY_IMPORT_ACK)
+    expect(seedText(imported!.request.action.user_message_action).match(/Run make/g)).toHaveLength(1)
+  })
+
+  it("imports carried requests once when interrupted answers separate them", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId),
+      text: "Run make\n\nUse clang", latest: "Use clang" })
+    await compaction([user("Hello"), assistant("Cursor answer"), user("Run make"), assistant("Starting"), user("Use clang")],
+      { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    const seed = seedText(runs[1]!.request.action.user_message_action)
+    expect(seed.match(/Run make/g)).toHaveLength(1)
+    expect(seed.match(/Use clang/g)).toHaveLength(1)
+  })
+
   it("opens no summary Run for a request that is already aborted", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })
