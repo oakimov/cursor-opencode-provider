@@ -9,6 +9,7 @@
 - OpenCode 2: a compaction after a steer Cursor never answered imports the host history first, so the next turn continues on Cursor's summary instead of starting a new conversation without it ([#219](https://github.com/oakimov/cursor-opencode-provider/issues/219), [#220](https://github.com/oakimov/cursor-opencode-provider/pull/220), [@nkoynov](https://github.com/nkoynov)).
 - OpenCode 2: compaction preserves pending steers through history imports and forwards the host's summary when Cursor returns it without updating its checkpoint ([#220](https://github.com/oakimov/cursor-opencode-provider/pull/220)).
 - OpenCode 2: save unanswered steer receipts when a Run fails so a restart can still use them to recover from host history ([#220](https://github.com/oakimov/cursor-opencode-provider/pull/220)).
+- Retry a Run that Cursor drops after it summarized an oversized history inside the turn and before it saved a checkpoint. A rebuilt turn or a compaction's history import failed instead with "automatic retry unsafe" ([#226](https://github.com/oakimov/cursor-opencode-provider/issues/226), [@nkoynov](https://github.com/nkoynov)).
 
 ## [0.9.1] - 2026-12-05
 

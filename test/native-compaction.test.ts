@@ -472,6 +472,26 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(Array.from(summary!.conversation_state)).toEqual(Array.from(checkpoint(2)))
   })
 
+  it.each(["history import", "rebuilt turn"])("retries a %s dropped after Cursor summarized its oversized input", async (kind) => {
+    script = (run, message) => {
+      if (!message.run_request) return
+      if (runs.length === 1) {
+        run.send({ interaction_update: { summary_started: {} } })
+        run.send({ interaction_update: { summary: { summary: "Cursor's in-turn summary" } } })
+        run.send({ interaction_update: { summary_completed: {} } })
+        rejectRun(run, "unavailable")
+      } else {
+        answer(run, message)
+      }
+    }
+    const history = [user("Check the build"), assistant("Build reported by another model")]
+    const call = kind === "history import" ? importCall(history) : { prompt: [...history, user("Continue")], tools }
+
+    expect(textOf(await read(call, SESSION, model({ maxAttempts: 2, baseDelayMs: 1 }))))
+      .toBe(kind === "history import" ? "CURSOR SUMMARY" : "Cursor answer")
+    expect(seedText(runs[1]!.request.action.user_message_action)).toContain("Build reported by another model")
+  })
+
   it("resumes a checkpointed import and stops after two resumes stream without a new checkpoint", async () => {
     script = (run, message) => {
       if (!message.run_request) return

@@ -122,6 +122,9 @@ These are failure lessons shared by both hosts, not a replacement for
   injection changes conversation state and must retain its replay barrier, even
   where history can represent it (#159)
   (`test/replay-safety.test.ts`, `test/run-interruption.test.ts`).
+  The reverse also holds: Cursor's in-turn summary frames (#9-#11) were unknown
+  members, so every drop while Cursor condensed an oversized seed was final. They
+  reach the conversation only through a later checkpoint (#226).
 - **Apply protobuf defaults deliberately.** Omitted scalars may mean zero, while
   protobufjs encodes explicitly owned zero values; omission assertions need raw
   field inspection or sparse decoding. Fragmented varints also need a streaming

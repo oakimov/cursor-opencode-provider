@@ -392,7 +392,8 @@ and Cursor is told they did not run. See [tool call order](../README.md#tool-cal
 OpenCode retries a transient failure after only text or reasoning when the
 turn has no new checkpoint. An unfinished tool display row also permits retry
 if no exec or started tool lifecycle arrived; it closes without execution.
-Stateful activity stays a replay barrier. Like Cursor CLI, an active Run with no
+Stateful activity stays a replay barrier; Cursor summarizing an oversized
+history inside the turn is not one. Like Cursor CLI, an active Run with no
 pending host work fails after 30 s without an inbound frame; heartbeats and
 partial inputs renew that deadline, while client heartbeats do not. The 120 s
 transport read-idle watchdog remains a backstop. A drop immediately after

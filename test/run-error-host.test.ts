@@ -422,7 +422,7 @@ describe("checkpoint eligibility across host results", () => {
     "soft-denied-background", "soft-denied-background-after-result", "soft-denied-fetch",
     "await-sleep", "await-timed-out", "await-named-poll", "await-finished", "await-woken", "await-short-sleep",
     "await-mismatched-task", "await-mismatched-duration",
-    "web-fetch",
+    "web-fetch", "summarized",
   ] as const) {
     it(`recovers a post-result drop only from represented completed work (${scenario})`, async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-result-history-"))
@@ -590,6 +590,12 @@ describe("checkpoint eligibility across host results", () => {
               stream.write(frame(Uint8Array.from([0x0a, body.length + 2, 0x1a, body.length, ...body])))
             }
             if (scenario === "unannounced-completion") send({ interaction_update: { tool_call_completed: { call_id: "never-started" } } })
+            // Cursor's in-turn summary: InteractionUpdate summary_started #10, summary #9 {summary #1}, summary_completed #11.
+            if (scenario === "summarized") {
+              for (const update of [bytes(10, []), bytes(9, text(1, "Condensed history")), bytes(11, [])]) {
+                stream.write(frame(Uint8Array.from(bytes(1, update))))
+              }
+            }
             if (scenario === "new-output") send({ interaction_update: { text_delta: { text: "new output" } } })
             // Arrival after a local write does not prove the checkpoint holds its result.
             if (scenario === "unacknowledged-checkpoint") send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 7) })
@@ -639,7 +645,8 @@ describe("checkpoint eligibility across host results", () => {
           || scenario === "unacknowledged-checkpoint" || scenario === "terminal-poll"
           || scenario === "missing-read" || scenario === "new-file-edit" || scenario === "soft-denied-background"
           // A wait that timed out, or a sleep that ran its whole length, told the model nothing history lacks.
-          || scenario === "await-sleep" || scenario === "await-timed-out" || scenario === "await-named-poll") {
+          || scenario === "await-sleep" || scenario === "await-timed-out" || scenario === "await-named-poll"
+          || scenario === "summarized") {
           const parts = await read()
           expect(parts.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
           expect(parts.some(part => part.type === "tool-call")).toBe(false)
