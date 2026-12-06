@@ -59,9 +59,33 @@ check_blocking=""
 isolate_home=""
 isolate_tmp=""
 isolate_contracts=""
+CHECK_CONTRACT_LABEL=""
 pr=""
 pr_slug=""
 origin_slug=""
+
+# Registered subject contract probes: "LABEL:RUNTIME:SCRIPT".
+# Each entry is copied into the isolated boundary, dispatched as a head/base
+# contract pair with CHECK_CONTRACT_LABEL set, and required to finish with
+# REVIEW_CONTRACT_COMPLETE=<LABEL>:(passed|failed).
+CHECK_CONTRACTS=(
+  "MODEL_CONTRACTS:bun:review-model-contracts.mjs"
+  "MODEL_CACHE_CONTRACTS:node:review-model-cache-contract.mjs"
+  "RETENTION_CONTRACTS:bun:review-retention-contracts.mjs"
+  "SUPERVISOR_CONTRACTS:bun:review-supervisor-contracts.mjs"
+  "COMPACTION_CONTRACTS:bun:review-compaction-contracts.mjs"
+  "COMPACTION_RETRY_CONTRACTS:node:review-compaction-retry.mjs"
+)
+
+check_is_contract() {
+  local needle="$1" spec
+  for spec in "${CHECK_CONTRACTS[@]}"; do
+    if [[ "${spec%%:*}" == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
 
 check_cleanup() {
   cd "$ROOT" 2>/dev/null || true
@@ -257,15 +281,17 @@ check_supervise() {
 check_run_isolated() {
   if [[ -z "$isolate_contracts" ]]; then
     isolate_contracts="$(mktemp -d "${TMPDIR:-/tmp}/cursor-review-contracts.XXXXXX")"
-    cp "$ROOT/scripts/review-model-contracts.mjs" "$isolate_contracts/review-model-contracts.mjs" || return 2
-    cp "$ROOT/scripts/review-retention-contracts.mjs" "$isolate_contracts/review-retention-contracts.mjs" || return 2
-    cp "$ROOT/scripts/review-model-cache-contract.mjs" "$isolate_contracts/review-model-cache-contract.mjs" || return 2
-    cp "$ROOT/scripts/review-supervisor-contracts.mjs" "$isolate_contracts/review-supervisor-contracts.mjs" || return 2
-    cp "$ROOT/scripts/review-compaction-contracts.mjs" "$isolate_contracts/review-compaction-contracts.mjs" || return 2
+    mkdir -p "$isolate_contracts/scripts" "$isolate_contracts/test" || return 2
+    local spec script
+    for spec in "${CHECK_CONTRACTS[@]}"; do
+      script="${spec##*:}"
+      cp "$ROOT/scripts/$script" "$isolate_contracts/scripts/$script" || return 2
+    done
+    cp "$ROOT/test/node-tmpdir.mjs" "$isolate_contracts/test/node-tmpdir.mjs" || return 2
   fi
   check_supervise --src "${ISOLATE_SRC:-$PWD}" \
     --tool bun --tool node --tool git --tool python3 \
-    --ro-bind "$isolate_contracts:/opt/harness/scripts" -- "$@"
+    --ro-bind "$isolate_contracts:/opt/harness" -- "$@"
 }
 
 # Load the archived tree with this checkout's harness. Tests replace this.
@@ -407,7 +433,7 @@ check_prepare_base() {
     return 1
   fi
   set +e
-  CHECK_TREE=base ISOLATE_SRC="$base_tree" check_run_isolated bun install --frozen-lockfile --ignore-scripts
+  CHECK_TREE=base CHECK_CONTRACT_LABEL="" ISOLATE_SRC="$base_tree" check_run_isolated bun install --frozen-lockfile --ignore-scripts
   code=$?
   set -e
   if [[ "$code" -ne 0 ]]; then
@@ -416,7 +442,7 @@ check_prepare_base() {
     return 1
   fi
   set +e
-  CHECK_TREE=base ISOLATE_SRC="$base_tree" check_run_isolated bun run build
+  CHECK_TREE=base CHECK_CONTRACT_LABEL="" ISOLATE_SRC="$base_tree" check_run_isolated bun run build
   code=$?
   set -e
   if [[ "$code" -ne 0 ]]; then
@@ -442,7 +468,7 @@ check_write_signatures() {
       next
     }
     /^MODEL_CONTRACT_CASE=/ { print $0; next }
-    /^(MODEL_CACHE_CONTRACT|MODEL_ALIAS_CONTRACT|RETENTION_CONTRACT|RETENTION_TEMP|RETENTION_ENV|RETENTION_QUARANTINE|SUPERVISOR_CONTRACT|COMPACTION_CONTRACT)=[^[:space:]]+:failed([[:space:]]|$)/ { print $0; next }
+    /^(MODEL_CACHE_CONTRACT|MODEL_ALIAS_CONTRACT|RETENTION_CONTRACT|RETENTION_TEMP|RETENTION_ENV|RETENTION_QUARANTINE|SUPERVISOR_CONTRACT|COMPACTION_CONTRACT|COMPACTION_RETRY_CONTRACT)=[^[:space:]]+:failed([[:space:]]|$)/ { print $0; next }
     /^RETENTION_CLEANUP=failed([[:space:]]|$)/ { print $0; next }
     /; count=/ {
       line = $0
@@ -530,7 +556,7 @@ check_contract_pair() {
   new_sigs="$compare_dir/${label}.new"
   old_sigs="$compare_dir/${label}.old"
   set +e
-  CHECK_TREE=head ISOLATE_SRC="${worktree:-$PWD}" check_run_isolated "$@" >"$head_log" 2>&1
+  CHECK_TREE=head CHECK_CONTRACT_LABEL="$label" ISOLATE_SRC="${worktree:-$PWD}" check_run_isolated "$@" >"$head_log" 2>&1
   head_code=$?
   set -e
   echo "${label}_HEAD_BEGIN"
@@ -544,7 +570,7 @@ check_contract_pair() {
   base_code=2
   if [[ "$base_ready" -eq 1 ]]; then
     set +e
-    CHECK_TREE=base ISOLATE_SRC="$base_tree" check_run_isolated "$@" >"$base_log" 2>&1
+    CHECK_TREE=base CHECK_CONTRACT_LABEL="$label" ISOLATE_SRC="$base_tree" check_run_isolated "$@" >"$base_log" 2>&1
     base_code=$?
     set -e
     echo "${label}_BASE_BEGIN"
@@ -620,17 +646,15 @@ check_contract_pair() {
 check_step() {
   local label="$1" code=0
   shift
-  case "$label" in
-    MODEL_CONTRACTS|MODEL_CACHE_CONTRACTS|RETENTION_CONTRACTS|SUPERVISOR_CONTRACTS|COMPACTION_CONTRACTS)
-      set +e
-      check_contract_pair "$label" "$@"
-      code=$?
-      set -e
-      return "$code"
-      ;;
-  esac
+  if check_is_contract "$label"; then
+    set +e
+    check_contract_pair "$label" "$@"
+    code=$?
+    set -e
+    return "$code"
+  fi
   set +e
-  CHECK_TREE=head ISOLATE_SRC="${worktree:-$PWD}" check_run_isolated "$@"
+  CHECK_TREE=head CHECK_CONTRACT_LABEL="" ISOLATE_SRC="${worktree:-$PWD}" check_run_isolated "$@"
   code=$?
   set -e
   if [[ "$code" -eq 0 ]]; then
@@ -730,29 +754,17 @@ check_main() {
       # whose diagnostics already fail on the merge base does not close the
       # live credential gate. Install, build, typecheck, unit tests, live
       # pricing, and new contract failures do.
-      local phase=0
-      check_step MODEL_CONTRACTS bun /opt/harness/scripts/review-model-contracts.mjs /src || phase=$?
-      checks="$phase"
-      if [[ "$checks" -ne 2 ]]; then
+      local phase=0 spec label runtime script rest
+      for spec in "${CHECK_CONTRACTS[@]}"; do
+        label="${spec%%:*}"
+        rest="${spec#*:}"
+        runtime="${rest%%:*}"
+        script="${rest#*:}"
         phase=0
-        check_step MODEL_CACHE_CONTRACTS node /opt/harness/scripts/review-model-cache-contract.mjs /src || phase=$?
+        check_step "$label" "$runtime" "/opt/harness/scripts/$script" /src || phase=$?
         if [[ "$phase" -gt "$checks" ]]; then checks="$phase"; fi
-      fi
-      if [[ "$checks" -ne 2 ]]; then
-        phase=0
-        check_step RETENTION_CONTRACTS bun /opt/harness/scripts/review-retention-contracts.mjs /src || phase=$?
-        if [[ "$phase" -gt "$checks" ]]; then checks="$phase"; fi
-      fi
-      if [[ "$checks" -ne 2 ]]; then
-        phase=0
-        check_step SUPERVISOR_CONTRACTS bun /opt/harness/scripts/review-supervisor-contracts.mjs /src || phase=$?
-        if [[ "$phase" -gt "$checks" ]]; then checks="$phase"; fi
-      fi
-      if [[ "$checks" -ne 2 ]]; then
-        phase=0
-        check_step COMPACTION_CONTRACTS bun /opt/harness/scripts/review-compaction-contracts.mjs /src || phase=$?
-        if [[ "$phase" -gt "$checks" ]]; then checks="$phase"; fi
-      fi
+        if [[ "$checks" -eq 2 ]]; then break; fi
+      done
       if [[ "$checks" -ne 2 ]]; then
         phase=0
         check_live_pricing "$fetched" || phase=$?

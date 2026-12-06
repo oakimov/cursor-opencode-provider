@@ -411,14 +411,23 @@ record finalization and payload shutdown separately after group-leader death.
 It observes only processes in the test job's session. A platform skip leaves
 these failure paths unverified on that run.
 
+`COMPACTION_RETRY_CONTRACTS` opens the archived subject's built provider in Node
+against a synthetic Cursor peer. It checks the classic transcript and 2.x hook
+projections, the reopened action and seed, the shared setup and stream retry
+budget, native Stop between Runs, usage on the next visible finish, and
+preservation of the prior checkpoint when a reply fails. Read each scenario's
+head result. An ordinary live compaction does not exercise these injected
+failures.
+
 After build and typecheck, contract checks and the subject unit suite collect
 independent results even when another contract fails. An unavailable boundary
 stops them immediately. Each contract also runs on the merge base of the
 reviewed head and the pull request's base, in the same secret-free boundary.
 A head failure whose diagnostic signatures already fail on that base is
-`pre-existing`: the log and `CHECK_SUMMARY` say so, the summary reports it as
-pre-existing rather than a finding against this pull request, and it does not
-block the live credential. A failure line the base does not have blocks,
+`pre-existing` in the log and `CHECK_SUMMARY` and leaves the live credential
+gate open. Assess the failure on the head before writing the verdict. A failed
+contract reached by the changed behavior remains actionable and should be
+reported with its base provenance. A failure line the base does not have blocks,
 including a catalog message that does not start with `OpenCode` and an
 `error:` line the structured prefixes do not name. A nonzero contract
 result with no signature, or a base that cannot be prepared, is a new
