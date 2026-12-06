@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- OpenCode 1.x and 2.x retry a compaction history import under one Run retry budget for setup and streaming failures, including after discarded output. Stop cancels a pending retry, and discarded finishes leave usage available for the next visible turn ([#223](https://github.com/oakimov/cursor-opencode-provider/issues/223), [@nkoynov](https://github.com/nkoynov)).
+- A compaction history import that cannot send a tool refusal keeps the prior conversation checkpoint.
 - OpenCode 2: a compaction after a steer Cursor never answered imports the host history first, so the next turn continues on Cursor's summary instead of starting a new conversation without it ([#219](https://github.com/oakimov/cursor-opencode-provider/issues/219), [#220](https://github.com/oakimov/cursor-opencode-provider/pull/220), [@nkoynov](https://github.com/nkoynov)).
 - OpenCode 2: compaction preserves pending steers through history imports and forwards the host's summary when Cursor returns it without updating its checkpoint ([#220](https://github.com/oakimov/cursor-opencode-provider/pull/220)).
 - OpenCode 2: save unanswered steer receipts when a Run fails so a restart can still use them to recover from host history ([#220](https://github.com/oakimov/cursor-opencode-provider/pull/220)).

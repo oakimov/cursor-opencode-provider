@@ -651,11 +651,12 @@ function waitsForNetwork(failure: CursorProviderError, policy: CursorRetryPolicy
   return policy.maxAttempts === undefined && failure.transient && isOfflineFailure(failure)
 }
 
-/** An outage has no open Run for the native host's Stop listener to cancel. */
-async function waitForNetwork(
-  outage: OfflineWait,
-  failure: CursorProviderError,
-  owner: { signal?: AbortSignal; stoppedWithSessionId?: string; requestedAt: number },
+type RetryWaitOwner = { signal?: AbortSignal; stoppedWithSessionId?: string; requestedAt: number }
+
+/** During backoff there is no open Run for the native host's Stop listener to cancel. */
+async function waitWithRetryCancellation(
+  owner: RetryWaitOwner,
+  wait: (signal: AbortSignal) => Promise<void>,
 ): Promise<void> {
   const stop = new AbortController()
   const cancel = () => stop.abort()
@@ -667,7 +668,7 @@ async function waitForNetwork(
   if (owner.signal?.aborted || (previousStop && owner.requestedAt < previousStop.at)) cancel()
   try {
     if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor retry cancelled")
-    await waitOffline(outage, failure, stop.signal)
+    await wait(stop.signal)
     if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor retry cancelled")
   } finally {
     owner.signal?.removeEventListener("abort", cancel)
@@ -675,19 +676,22 @@ async function waitForNetwork(
   }
 }
 
-function sleepForRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(new CursorLocalCancellationError("Cursor retry cancelled"))
-  return new Promise((resolve, reject) => {
+function waitForNetwork(outage: OfflineWait, failure: CursorProviderError, owner: RetryWaitOwner): Promise<void> {
+  return waitWithRetryCancellation(owner, (signal) => waitOffline(outage, failure, signal))
+}
+
+function sleepForRetry(delayMs: number, owner: RetryWaitOwner): Promise<void> {
+  return waitWithRetryCancellation(owner, (signal) => new Promise((resolve, reject) => {
     const timer = setTimeout(finish, delayMs)
     const onAbort = () => finish(new CursorLocalCancellationError("Cursor retry cancelled"))
     function finish(error?: Error) {
       clearTimeout(timer)
-      signal?.removeEventListener("abort", onAbort)
+      signal.removeEventListener("abort", onAbort)
       if (error) reject(error)
       else resolve()
     }
-    signal?.addEventListener("abort", onAbort, { once: true })
-  })
+    signal.addEventListener("abort", onAbort, { once: true })
+  }))
 }
 
 function retryDelayFromValue(value: unknown): number | undefined {
@@ -1468,12 +1472,6 @@ async function runSummarizeAction(input: {
   return result.summary
 }
 
-/** A stream controller that drops every part: the history-import turn's reply is not shown. */
-function discardingController(): ReadableStreamDefaultController<V3Part> {
-  const ignore = () => {}
-  return { desiredSize: 1, enqueue: ignore, close: ignore, error: ignore } as unknown as ReadableStreamDefaultController<V3Part>
-}
-
 type CompactionImport = { assistant?: string; answeredSteers?: Set<EarlySteer> }
 
 /**
@@ -1487,6 +1485,7 @@ export async function summarizeForHostCompaction(input: {
   history: LanguageModelV3CallOptions["prompt"]
   /** The host replays the summary as an assistant message (OpenCode 1.x). */
   recordStep: boolean
+  retryPolicy: CursorRetryPolicy
   requestedAt: number
 }): Promise<{ summary: string; mode: CompactionMode; conversationId: string }> {
   const { modelId, options, callOptions, requestedAt } = input
@@ -1642,6 +1641,7 @@ export async function summarizeForHostCompaction(input: {
   const imports = new Map<string, CompactionImport>()
   let importRun: CursorSession | undefined
   const openImport = async (recovery?: CursorRunRecovery) => {
+    assertNotStopped()
     const session = await startSession(modelId, await resolveRunBearerToken(options), importCall, options, {
       recovery,
       importHistory: {
@@ -1658,11 +1658,37 @@ export async function summarizeForHostCompaction(input: {
     cancelIfHostStoppedSince(session)
     return session
   }
+  const retryBudget = newRetryBudget()
+  const retryPolicy = input.retryPolicy
+  const retryOwner = { signal, stoppedWithSessionId: sessionKey, requestedAt }
+  // The compaction hook cannot perform a host retry. Own setup failures as
+  // well as streamed failures, with one budget for the entire import.
+  const openInitialImport = async () => {
+    let outage: OfflineWait | undefined
+    for (;;) {
+      try {
+        return await openImport()
+      } catch (error) {
+        assertNotStopped()
+        const failure = toCursorProviderError(error, { replaySafe: true, fallback: "Cursor import setup failed" })
+        if (!failure.transient || !failure.replaySafe) throw error
+        if (waitsForNetwork(failure, retryPolicy)) {
+          outage ??= startOfflineWait()
+          await waitForNetwork(outage, failure, retryOwner)
+        } else {
+          outage = undefined
+          reserveRetry(retryBudget, failure, retryPolicy.maxAttempts)
+          await sleepForRetry(retryDelayMs(failure, retryBudget.retries, retryPolicy), retryOwner)
+        }
+      }
+    }
+  }
   try {
     const session = await pumpWithRecovery({
-      initialSession: await openImport(),
-      controller: discardingController(),
+      initialSession: await openInitialImport(),
       abortSignal: signal,
+      retryPolicy,
+      retryBudget,
       recover: openImport,
     })
     if (!session.closed) {
@@ -1843,6 +1869,7 @@ async function compactionStream(
   modelId: string,
   options: CreateCursorOptions,
   callOptions: LanguageModelV3CallOptions,
+  retryPolicy: CursorRetryPolicy,
   requestedAt: number,
 ): Promise<LanguageModelV3StreamResult> {
   const cursorOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
@@ -1863,6 +1890,7 @@ async function compactionStream(
     history: hookMark === "hook" ? callOptions.prompt : compactionCallHistory(callOptions.prompt),
     // 2.x opens its next request with the summary as a checkpoint message, not an assistant turn.
     recordStep: hookMark !== "hook",
+    retryPolicy,
     requestedAt,
   })
   return { stream: compactionSummaryStream(summary, mode) }
@@ -1878,7 +1906,7 @@ async function doStreamImpl(
 ): Promise<LanguageModelV3StreamResult> {
   await restoreSessionState(opencodeSessionKey(callOptions), opencodeGlobalCacheDir())
   if (isCompactionCall(callOptions, opencodeSessionKey(callOptions))) {
-    return compactionStream(modelId, options, callOptions, requestedAt)
+    return compactionStream(modelId, options, callOptions, retryPolicy, requestedAt)
   }
   const rewriteSessionKey = opencodeSessionKey(callOptions)
   const rewriteTools = extractTools(callOptions)
@@ -2278,7 +2306,8 @@ async function doStreamImpl(
 
 export async function pumpWithRecovery(input: {
   initialSession: CursorSession
-  controller: ReadableStreamDefaultController<V3Part>
+  /** Omitted for the compaction history import, whose reply is discarded. */
+  controller?: ReadableStreamDefaultController<V3Part>
   abortSignal?: AbortSignal
   retryPolicy?: CursorRetryPolicy
   retryBudget?: RetryBudget
@@ -2425,6 +2454,7 @@ export async function pumpWithRecovery(input: {
 
   for (let attempt = 0; ; attempt++) {
     const pumpedSession = session
+    const outputTokensAtStart = pumpedSession.usageEstimate.outputTokens
     const pumpStartedAt = Date.now()
     const pumpOwner = Symbol("cursor-pump")
     // A Run that opened proves the network worked; a later outage gets its own window.
@@ -2531,8 +2561,11 @@ export async function pumpWithRecovery(input: {
         continue
       }
       if (!failure.transient) throw failure
+      // Discarded reasoning/text cannot block replay, but it still shows a
+      // resumed Run streamed without advancing its checkpoint.
+      const discardedOutput = !input.controller && pumpedSession.usageEstimate.outputTokens > outputTokensAtStart
       if (!pumpedSession.resumeCheckpoint && !pumpedSession.checkpointRevoked
-        && resumedAttempt && failure.replayBarrier) {
+        && resumedAttempt && (failure.replayBarrier || discardedOutput)) {
         noProgressResumes++
         if (noProgressResumes >= 2) {
           trace(
@@ -2550,6 +2583,11 @@ export async function pumpWithRecovery(input: {
       // when we can still resume or replay safely. A stateful turn with no
       // checkpoint stays fail-closed: waiting does not make that replay safe.
       const canRecoverOffline = failure.replaySafe || checkpoint !== undefined || historyRecovery
+      const retryOwner = {
+        signal: input.abortSignal,
+        stoppedWithSessionId: stoppedWith(pumpedSession),
+        requestedAt: pumpedSession.requestedAt ?? pumpedSession.createdAt,
+      }
       if (canRecoverOffline && waitsForNetwork(failure, retryPolicy)) {
         outage ??= startOfflineWait()
         trace(
@@ -2558,11 +2596,7 @@ export async function pumpWithRecovery(input: {
         )
         retryBudget.stallStartedAt = undefined
         sessionManager.close(pumpedSession, "remote-error", failure)
-        await waitForNetwork(outage, failure, {
-          signal: input.abortSignal,
-          stoppedWithSessionId: stoppedWith(pumpedSession),
-          requestedAt: pumpedSession.requestedAt ?? pumpedSession.createdAt,
-        })
+        await waitForNetwork(outage, failure, retryOwner)
         await reopenAttempt(pumpedSession, failure, checkpoint)
         attempt--
         continue
@@ -2590,9 +2624,9 @@ export async function pumpWithRecovery(input: {
           `err=${failure.message} — ${checkpoint ? `resuming ${checkpoint.length}B checkpoint` : "rebasing fresh Run"}`,
       )
       sessionManager.close(pumpedSession, "remote-error", failure)
-      const delayMs = retryDelayMs(failure, attempt + 1, retryPolicy)
+      const delayMs = retryDelayMs(failure, input.controller ? attempt + 1 : retryBudget.retries, retryPolicy)
       trace(`Run retry backoff: attempt=${attempt + 1}/${maxRecoveries} delayMs=${delayMs}`)
-      await sleepForRetry(delayMs, input.abortSignal)
+      await sleepForRetry(delayMs, retryOwner)
       await reopenAttempt(pumpedSession, failure, checkpoint)
     } finally {
       input.abortSignal?.removeEventListener("abort", stopPumpedRun)
@@ -3059,7 +3093,9 @@ async function startSession(
       },
     } : undefined)
     : undefined
-  let userText = recovery?.kind === "rebase" && !checkpointUnusable && !unfinishedPriorRun
+  // An import retry seeds the same transcript and keeps the acknowledgment as its action.
+  const continueInterruptedTurn = recovery?.kind === "rebase" && !isCompaction && !checkpointUnusable && !unfinishedPriorRun
+  let userText = continueInterruptedTurn
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
     : answeredSummary && liveTurn?.text === "."
       ? COMPACTION_CONTINUE_TEXT
@@ -3115,7 +3151,7 @@ async function startSession(
   const userSeeds = historyImport?.priorSteers.length ? new Map<number, SeedHistoryMessage>() : undefined
   let history = extractPromptHistory(prompt, {
     liveTurnStart: liveTurn?.start,
-    preserveTrailingUser: recovery?.kind === "rebase" && !checkpointUnusable && !unfinishedPriorRun,
+    preserveTrailingUser: continueInterruptedTurn,
     // A foreign-history rebase replays the other model's tool results too.
     toolResults: resetState.reset || foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase
       ? "all" : (recovery?.kind === "rebase" ? "trailing" : "omit"),
@@ -5987,7 +6023,7 @@ function manageBackgroundShell(
  */
 export async function pump(
   session: CursorSession,
-  controller: ReadableStreamDefaultController<V3Part>,
+  controller: ReadableStreamDefaultController<V3Part> | undefined,
   ids: {
     textId: string
     reasoningId: string
@@ -6101,7 +6137,7 @@ export async function pump(
   let stepOutputChars = 0
   let stepReasoningChars = 0
   const safeEnqueue = (part: V3Part, modelOutput = true): boolean => {
-    if (streamClosed) return false
+    if (streamClosed || !controller) return false
     try {
       controller.enqueue(part)
       if (modelOutput) {
@@ -6123,6 +6159,9 @@ export async function pump(
     }
   }
   const safeError = (err: Error): void => {
+    // A history import has no host stream to report an error through. Let its
+    // caller reject rather than adopt a checkpoint from an unfinished Run.
+    if (!controller) throw new CursorProtocolError(err.message, { code: RUN_REPLY_FAILED, cause: err })
     if (streamClosed) return
     try {
       controller.error(err)
@@ -6452,7 +6491,7 @@ export async function pump(
     // but Cursor still narrates and tries tools first; those calls are refused.
     // Hold its text so the narration before a refused call can be dropped and
     // only the answer reaches the host (a title is the first line of it).
-    if (!session.allowTools) {
+    if (!session.allowTools && controller) {
       toollessText += withParagraphBreak(toollessText, text)
       return
     }
@@ -6473,7 +6512,7 @@ export async function pump(
   const emitVisibleText = (input: string, modelOutput = true) => {
     const text = withParagraphBreak(assistantText, input)
     assistantText += text
-    replaySafety.markBarrier("visible-text")
+    if (controller) replaySafety.markBarrier("visible-text")
     // Close reasoning before text (hosts expect reasoning-end before text-start).
     if (reasoningStarted && !textStarted) {
       safeEnqueue({ type: "reasoning-end", id: reasoningId } as V3Part)
@@ -6502,7 +6541,7 @@ export async function pump(
   }
   const emitReasoning = (text: string) => {
     if (!text) return
-    replaySafety.markBarrier("visible-reasoning")
+    if (controller) replaySafety.markBarrier("visible-reasoning")
     if (!reasoningStarted) {
       safeEnqueue({ type: "reasoning-start", id: reasoningId } as V3Part)
       reasoningStarted = true

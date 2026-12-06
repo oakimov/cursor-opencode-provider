@@ -126,8 +126,8 @@ See [conversation persistence](../README.md#known-limitations).
 OpenCode's compaction on a Cursor model is Cursor's own summary
 (`summarize_action`, as Cursor CLI's `/summarize`). The provider ignores the
 compaction prompt's template and streams Cursor's summary as the reply, so its
-sections follow Cursor's layout. The conversation id stays the same and the next
-turn continues on the summarized checkpoint. When the compaction comes while
+sections follow Cursor's layout. In-place compaction keeps the conversation id,
+and the next turn continues on the summarized checkpoint. When compaction comes while
 Cursor waits on tool results, the provider first ends that turn, as a new user
 turn would: the plugin reads the step's tool results from the session's
 messages, the provider delivers them, cancels any call without one (saying the
@@ -145,11 +145,12 @@ conversation the session agent's system rule once, instead of resending the
 agent's prompt as a context update. The plugin reads the session's
 messages to see whether another model gave the latest answer; if it cannot
 read them, the provider imports too. Only completed compaction summaries count.
-A failed history import leaves the prior checkpoint eligible for a retry.
-A Stop cancels a summary in progress and
-the conversation keeps its checkpoint. A summary Cursor reports as failed, or
+History-import setup and stream failures share the provider's Run retry budget.
+A failed import keeps the prior checkpoint. Stop cancels the import, including
+any retry wait, or the summary in progress. A summary Cursor reports as failed, or
 that is empty, model marker tokens or under 100 characters, is asked for once
-more. A failed summary fails the compaction; nothing is reseeded.
+more. If the summary still fails, compaction ends and the last checkpoint stays
+available, including any successful history import.
 
 ## Planning and session edit rules
 

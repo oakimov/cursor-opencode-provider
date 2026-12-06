@@ -131,6 +131,8 @@ Max mode follows Cursor's variant markers (including `*-1m` and other max tiers)
 
 On a Cursor model, OpenCode compaction uses Cursor's own `summarize_action`. Mid-turn compaction ends the held turn first. It summarizes in place when Cursor's checkpoint covers the host history, and imports the transcript first when the checkpoint lacks it. OpenCode 2.x answers the `compaction` hook with that summary. Compaction on another provider rebases the next Cursor turn from the compacted host history. See the [OpenCode 2.x guide](docs/opencode-2.md#compaction-with-another-provider).
 
+A history import follows the provider's Run retry policy. Its reply is discarded.
+
 ## Programmatic usage
 
 ```ts
