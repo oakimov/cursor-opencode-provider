@@ -1184,6 +1184,62 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(hasLostRequest(SESSION)).toBe(true)
   })
 
+  it.each(["fails", "is stopped", "succeeds"])("sends a restored held Run's note once when its staged import %s", async (ending) => {
+    script = (run, message) => {
+      if (runs.indexOf(run) === 1) {
+        if (message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(2) })
+          run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+        }
+        return
+      }
+      if (ending !== "succeeds" && message.run_request?.action.user_message_action?.user_message.text === HISTORY_IMPORT_ACK) {
+        if (ending === "fails") rejectRun(run, "permission_denied")
+        return
+      }
+      if (message.conversation_action?.cancel_action) return run.end()
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const turn = [user("Hello"), assistant("Cursor answer"), user("<system-update>NOTE-99 shell finished</system-update>"), user("Run make")]
+    const first = await read({ prompt: turn, tools })
+    expect(JSON.stringify(runs[1]!.request.action.user_message_action)).toContain("NOTE-99")
+    const call = first.find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    const liveId = runs[1]!.request.conversation_id
+    await notifyHostInterrupt(SESSION, "shutdown")
+    await restart()
+    resetTurnProvenanceForTests()
+    resetFrozenRequestContextsForTests()
+    const history: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    const compacted = compaction(history, hook).then(() => undefined, (error: unknown) => error)
+    if (ending === "is stopped") {
+      while (runs.length < 3) await Bun.sleep(5)
+      await stopAfterEarlierCalls()
+    }
+    const failure = await compacted
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    if (ending === "succeeds") {
+      expect(failure).toBeUndefined()
+      // The main Run after the import continues on the summary, which need not hold the note.
+      await read({ prompt: [user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")], tools })
+      const next = runs.at(-1)!.request
+      expect(next.conversation_id).toBe(runs[2]!.request.conversation_id)
+      expect(next.action.user_message_action.user_message.text).toContain("NOTE-99")
+      return
+    }
+    expect(failure).toBeInstanceOf(Error)
+    await read({ prompt: [...history, user("Next step")], tools })
+    const next = runs.at(-1)!.request
+    // The checkpoint the next Run resumes already holds the note.
+    expect(next.conversation_id).toBe(liveId)
+    expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(2)))
+    expect(JSON.stringify(next.action.user_message_action)).not.toContain("NOTE-99")
+  })
+
   it("discards an in-flight summary when a newer request failed on the same checkpoint", async () => {
     let acknowledgeSummary: () => void = () => {}
     const summaryPumping = new Promise<void>((resolve) => { acknowledgeSummary = resolve })

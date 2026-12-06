@@ -186,8 +186,9 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   opening upload succeeds (`keeps restored request notes` in
   `test/run-error-host.test.ts`). An
   unacknowledged injection may be missing from the checkpoint, so it is
-  deferred; a compaction Run defers the restored notes too, or its snapshot
-  drops them. Decide
+  deferred. A compaction defers the restored notes when it adopts its import, or
+  the snapshot drops them; deferring them when the import opened sent them twice
+  once it failed, because the old checkpoint still held them (#228). Decide
   helper isolation before closing held Runs, or a helper takes the rebase.
   Keep consumed receipts as bounded tombstones: another copy can deliver the
   same event late (#131, `foreign compaction follow-ups`).
