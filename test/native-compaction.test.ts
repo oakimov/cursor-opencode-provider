@@ -48,6 +48,7 @@ import { emptyLanguageModelV3Usage } from "../src/usage.js"
 import { setSummarizeReadIdleMsForTests } from "../src/language-model.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
+import { setOfflineClockForTests } from "../src/offline.js"
 import { noteHostHistoryRewrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
 import { hasLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
 import { recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
@@ -166,6 +167,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   setMinSummaryCharsForTests()
+  setOfflineClockForTests(undefined)
   sessionManager.dispose()
   await settleRunSavesForTests()
   setHostCacheDirOverride(previousCache)
@@ -549,6 +551,46 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
   })
 
+  it.each([false, true])("waits through an import setup outage unless the native host stops it (%p)", async (stop) => {
+    let tokenRequests = 0
+    let waits = 0
+    setOfflineClockForTests({
+      now: () => 0,
+      sleep: async () => {
+        waits++
+        expect(runs).toHaveLength(0)
+        if (stop) await stopAfterEarlierCalls()
+      },
+    })
+    const language = createCursor({
+      name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+      retry: { baseDelayMs: 1 },
+      getAccessToken: async () => {
+        tokenRequests++
+        if (tokenRequests > 1 && tokenRequests <= 13) {
+          throw Object.assign(new Error("Name resolution failed"), { code: "ENOTFOUND" })
+        }
+        return "example-token"
+      },
+    }).languageModel("composer-2.5")
+    script = (run, message) => answer(run, message)
+
+    const result = read(importCall([user("Earlier request")]), SESSION, language)
+    if (stop) {
+      await expect(result).rejects.toBeInstanceOf(CursorLocalCancellationError)
+      expect(tokenRequests).toBe(2)
+      expect(waits).toBe(1)
+      expect(runs).toHaveLength(0)
+    } else {
+      expect(textOf(await result)).toBe("CURSOR SUMMARY")
+      expect(tokenRequests).toBe(14)
+      expect(waits).toBe(12)
+      expect(runs).toHaveLength(2)
+      expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+      expect(runs[1]!.request.action.summarize_action).toEqual({})
+    }
+  })
+
   it("cancels the history import during retry backoff on a native Stop", async () => {
     const firstClosed = Promise.withResolvers<void>()
     const close = sessionManager.close.bind(sessionManager)
@@ -762,6 +804,43 @@ describe("compaction when the checkpoint is missing host history", () => {
     await compaction(steerHistory, hook)
     expect(runs[2]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
     expect(seedText(runs[2]!.request.action.user_message_action)).toContain("Also check the tests")
+  })
+
+  it("keeps the previous checkpoint when a checkpointed import cannot write a tool refusal", async () => {
+    script = (run, message) => {
+      if (message.run_request && runs.length === 2) {
+        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "echo hello", tool_call_id: "call-echo" } } })
+      } else {
+        answer(run, message)
+      }
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    unansweredSteer()
+
+    let failedWrites = 0
+    const beginPump = sessionManager.beginPump.bind(sessionManager)
+    const pumpSpy = spyOn(sessionManager, "beginPump").mockImplementation((session, owner) => {
+      beginPump(session, owner)
+      session.stream.write = () => {
+        failedWrites++
+        throw new TypeError("Reply could not be written")
+      }
+    })
+    try {
+      await expect(compaction(steerHistory, hook)).rejects.toThrow("Failed to reject allowTools=false")
+    } finally {
+      pumpSpy.mockRestore()
+    }
+
+    expect(failedWrites).toBe(1)
+    expect(runs).toHaveLength(2)
+    expect(getCheckpoint(liveId)).toEqual(checkpoint(1))
+    expect(getCheckpoint(runs[1]!.request.conversation_id)).toBeUndefined()
+    expect(textOf(await compaction(steerHistory, hook))).toBe("CURSOR SUMMARY")
+    expect(seedText(runs[2]!.request.action.user_message_action)).toContain("Also check the tests")
+    expect(runs[3]!.request.conversation_id).toBe(runs[2]!.request.conversation_id)
   })
 
   it("keeps compaction in place when the only steer receipt is already answered", async () => {

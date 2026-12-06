@@ -6159,9 +6159,12 @@ export async function pump(
     }
   }
   const safeError = (err: Error): void => {
+    // A history import has no host stream to report an error through. Let its
+    // caller reject rather than adopt a checkpoint from an unfinished Run.
+    if (!controller) throw new CursorProtocolError(err.message, { code: RUN_REPLY_FAILED, cause: err })
     if (streamClosed) return
     try {
-      controller?.error(err)
+      controller.error(err)
     } catch (e) {
       trace(`pump: controller.error failed (suppressing) err=${(e as Error).message}`)
     }

@@ -378,8 +378,10 @@ These are failure lessons shared by both hosts, not a replacement for
   import acknowledgment as its action (#223). Its discarded reply does not
   block replay, and its discarded finish cannot settle usage. The hook cannot
   retry a failed setup itself, so setup and streamed failures share one import
-  retry budget. Native Stop cancels the backoff between Runs. Keep the checkpoint
-  progress cutoff and stateful replay barriers (`test/native-compaction.test.ts`).
+  retry budget. Native Stop cancels the backoff between Runs. A failed reply
+  must reject the import even without a host stream, so a partial checkpoint
+  cannot replace the prior conversation. Keep the checkpoint progress cutoff
+  and stateful replay barriers (`test/native-compaction.test.ts`).
 - **A held Run is not proof the compaction ended its turn.** Compaction skipped
   the import whenever a held Run existed when it started. A 2.x Stop still
   cancelling that Run ended it without the host's results, so the summary came
