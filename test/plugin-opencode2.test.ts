@@ -41,7 +41,7 @@ import {
   queueHostAgentModeSwitch,
   resetHostAgentModeSwitchForTests,
 } from "../src/host-agent-mode.js"
-import { consumeCursorShellResult, CURSOR_TIMEOUT_BACKGROUND, registerCursorShellCall, resetCursorShellCalls } from "../src/shell-timeout.js"
+import { consumeCursorShellResult, CURSOR_TIMEOUT_BACKGROUND, CURSOR_TIMEOUT_CANCEL, registerCursorShellCall, resetCursorShellCalls } from "../src/shell-timeout.js"
 import { createManagedTerminal } from "../src/terminal-runner.js"
 import { listenForHostSteers, matchEarlySteers, recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
 import { toolResultFailure } from "../src/opencode2/tool-results.js"
@@ -2941,6 +2941,83 @@ describe("opencode2 setup", () => {
     expect(result.content[0]?.text).toBe(raw)
     expect(result.metadata.output).toBe(raw)
     expect(consumeCursorShellResult(id, result.content[0]!.text)).toEqual({ output: raw, outcome: { kind: "exit", code: 0 } })
+  })
+
+  test("shell execute.after reports OpenCode 2 cancel timeout-background as timeout", async () => {
+    const { ctx, hooks } = fakeContext()
+    await setupPlugin(ctx)
+    const id = "cursor_shell_cancel_timeout_bg"
+    registerCursorShellCall(id, {
+      shell_stream: true,
+      command: "sleep 60",
+      working_directory: "/tmp",
+      timeout_ms: 3_000,
+      timeout_behavior: CURSOR_TIMEOUT_CANCEL,
+    })
+    const raw = [
+      "partial",
+      "Command moved to the background (shell ID: shl_9).",
+      "PID: 777003",
+      "Output is streaming to: /tmp/out.txt",
+      "",
+      "The command did not finish within its timeout of 3 seconds and was moved to the background. Do not start another copy while it is running.",
+    ].join("\n")
+    const result = {
+      output: {
+        output: raw,
+        status: "running",
+        shellID: "shl_9",
+        pid: 777003,
+        fullOutputPath: "/tmp/out.txt",
+        truncated: false,
+      },
+      content: [{ type: "text", text: raw }],
+      metadata: { exit: 0, status: "running", shellID: "shl_9", pid: 777003 },
+    }
+    await hooks.get("tool.execute.after")!({ tool: "shell", id, status: "completed", input: { command: "sleep 60" }, result })
+    expect(result.output.output).toContain("Timed out after 3000ms.")
+    expect(consumeCursorShellResult(id, result.output.output as string).outcome).toEqual({
+      kind: "timeout",
+      timeoutMs: 3_000,
+    })
+  })
+
+  test("shell execute.after reports a user-moved background shell as backgrounded", async () => {
+    const { ctx, hooks } = fakeContext()
+    await setupPlugin(ctx)
+    const id = "cursor_shell_user_bg"
+    registerCursorShellCall(id, {
+      shell_stream: true,
+      command: "sleep 60",
+      working_directory: "/tmp",
+      timeout_ms: 30_000,
+      timeout_behavior: CURSOR_TIMEOUT_CANCEL,
+    })
+    const raw = [
+      "Command moved to the background (shell ID: shl_11).",
+      "PID: 666004",
+      "Output is streaming to: /tmp/user.txt",
+    ].join("\n")
+    const result = {
+      output: {
+        output: raw,
+        status: "running",
+        shellID: "shl_11",
+        pid: 666004,
+        fullOutputPath: "/tmp/user.txt",
+        truncated: false,
+      },
+      content: [{ type: "text", text: raw }],
+      metadata: { exit: 0, status: "running", shellID: "shl_11", pid: 666004 },
+    }
+    await hooks.get("tool.execute.after")!({ tool: "shell", id, status: "completed", input: { command: "sleep 60" }, result })
+    expect(result.output.output).toBe(raw)
+    expect(consumeCursorShellResult(id, result.output.output as string).outcome).toMatchObject({
+      kind: "backgrounded",
+      shellId: 11,
+      pid: 666004,
+      outputFile: "/tmp/user.txt",
+    })
   })
 
   test("shell execute.after keeps a wrapped command's real exit beside the host's own notice", async () => {

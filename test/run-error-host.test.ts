@@ -782,7 +782,7 @@ describe("checkpoint eligibility across host results", () => {
           return parts
         }
         // OpenCode 2.x's notice that a background shell finished, after the first result.
-        const notice = `<shell id="job-1" state="completed" command="sleep 1">\nbackground job finished\n</shell>`
+        const notice = `<background-result kind="shell" id="job-1" state="completed" command="sleep 1">\nbackground job finished\n</background-result>`
         for (const output of ["first completed", "second completed"]) {
           const parts = await read()
           const call = parts.find(part => part.type === "tool-call")

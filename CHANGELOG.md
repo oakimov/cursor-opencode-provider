@@ -2,8 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Tell the model when a Cursor-managed background shell finishes. Completions are delivered as `<background-result>` host notes (held Run or idle synthetic/`promptAsync`), once per shell, with AwaitShell and terminal-record reads suppressing a second report, Stop dropping the queue, and pending watches surviving restart ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
+
+### Changed
+
+- Recognize OpenCode 2.x `<background-result kind="…" state="completed|cancelled|error">` notices (all kinds) as host notes; the legacy `<shell …>` wrapper is no longer matched. Compaction no longer re-sends completion notices a checkpoint already held, preferring instruction notes under the 64K host-note cap ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
+
 ### Fixed
 
+- OpenCode 2: Cursor cancel-on-timeout shells stop at Cursor's deadline and report `timeout` instead of keeping the process running after the host moves it to the background with exit 0. A user-moved background shell is reported as backgrounded, not as a successful exit. OpenCode 1.x still kills cancel-on-timeout natively.
 - OpenCode 1.x and 2.x retry a compaction history import under one Run retry budget for setup and streaming failures, including after discarded output. Stop cancels a pending retry, and discarded finishes leave usage available for the next visible turn ([#223](https://github.com/oakimov/cursor-opencode-provider/issues/223), [@nkoynov](https://github.com/nkoynov)).
 - A compaction history import that cannot send a tool refusal keeps the prior conversation checkpoint.
 - OpenCode 2: a compaction after a steer Cursor never answered imports the host history first, so the next turn continues on Cursor's summary instead of starting a new conversation without it ([#219](https://github.com/oakimov/cursor-opencode-provider/issues/219), [#220](https://github.com/oakimov/cursor-opencode-provider/pull/220), [@nkoynov](https://github.com/nkoynov)).

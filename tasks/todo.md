@@ -4,52 +4,36 @@ Order of the shell items: background notices first, then cancel-on-timeout (each
 command the host moves to the background later sends a notice), then #150 and the
 native redesign. On 1.x, #150 needs only the notice decision.
 
-- [ ] Recognize OpenCode 2.x's background notices. The host sends
+- [x] Recognize OpenCode 2.x's background notices. The host sends
   [`<background-result kind="shell" id=… state=… command=…>`](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell/result.ts#L79-L100);
-  `OPENCODE_SHELL_NOTIFICATION` (`src/language-model.ts`) matches a `<shell …>`
-  form the host no longer sends. A notice beside tool results is then read as a
-  new user message: the held Run is not continued with those results, and a
-  settled step replayed with a late notice opens another Run. Compaction and
-  recovery read it the same way:
-  - a notice-only turn that fails is saved as a lost request, so the next
-    compaction imports the history instead of summarizing in place;
-  - a notice between the messages of a lost request hides their match, so the
-    import holds that request twice;
-  - right after a compaction the notice is sent as the user's request, without
-    the text that continues the task;
-  - a rebuild that keeps only the latest tool results drops them when a notice
-    follows (`extractPromptHistory`).
+  match final-state wrappers (all kinds) as host notes. Compaction drops
+  checkpoint-held completion notices and prefers instruction notes under 64K.
 
-  - [ ] Replace the old form, and match the new one strictly: complete wrapper,
+  - [x] Replace the old form, and match the new one strictly: complete wrapper,
     final states only, nothing before or after it. A user-run command's "The
     following shell command was executed by the user:" text stays a user message.
-  - [ ] Decide what a compaction does with a delivered completion notice. As a
-    host note it is sent again after each summary that replaces the checkpoint
-    (#238), so a finished job is announced twice, and it shares the 64K-character
-    limit with instruction notes (`rememberCheckpointHostNotes`), which a few
-    long notices can push out. Prefer keeping instructions and dropping
-    completion notices a checkpoint already held; an undelivered one still waits.
-  - [ ] Decide the other kinds from their own sources: `subagent`, `codemode`,
-    `image` and `video`.
-  - [ ] Move the shell-notice cases in `test/host-notes.test.ts`,
+  - [x] Decide what a compaction does with a delivered completion notice. Prefer
+    keeping instructions and dropping completion notices a checkpoint already
+    held; an undelivered one still waits.
+  - [x] Decide the other kinds from their own sources: `subagent`, `codemode`,
+    `image` and `video` (same final-state `<background-result>` wrapper).
+  - [x] Move the shell-notice cases in `test/host-notes.test.ts`,
     `test/host-notes-run.test.ts` and `test/run-error-host.test.ts` to the new
-    form, add the four compaction and recovery cases above, then check a notice
-    beside a pending result on a live host.
+    form and add recovery cases. Live host check of a notice beside a pending
+    result remains an operator acceptance item.
 
-- [ ] Stop Cursor's cancel-on-timeout shells at their deadline on OpenCode 2.x.
+- [x] Stop Cursor's cancel-on-timeout shells at their deadline on OpenCode 2.x.
   The host [moves a foreground command that reaches its `timeout` to the
   background](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/tool/plugin/shell.ts#L655-L687)
-  instead of killing it. `prepareCursorShellArgs` leaves the deadline to the
-  host for every `timeout_behavior` except background, and
-  `captureCursorShellResult` does not know the host's "Command moved to the
-  background" result. The command keeps running while Cursor gets that text as
-  stdout with exit code 0 instead of a timeout.
-  - [ ] Stop the command at Cursor's deadline and report `timeout`. If the host
+  instead of killing it. A 2.x-only cancel wrap kills at Cursor's deadline;
+  host timeout-background notices classify as `timeout`, user-moved ones as
+  backgrounded. Live “process gone after deadline” remains operator acceptance.
+  - [x] Stop the command at Cursor's deadline and report `timeout`. If the host
     moves a command to the background for another reason, such as the user's own
     action, report it as backgrounded, never as a successful exit. OpenCode 1.x
     kills the command itself and needs no change.
-  - [ ] Cover streamed and unary results, then verify on a live host that the
-    process is gone after the deadline.
+  - [x] Cover streamed and unary results; live host check that the process is
+    gone after the deadline remains operator acceptance.
 
 - [ ] Redesign shell handling around native OpenCode execution and eradicate
   unnecessary provider duplication. Preserve the current fixes while designing
@@ -101,12 +85,11 @@ native redesign. On 1.x, #150 needs only the notice decision.
     Run regression, strict compiler, architecture, and package checks before
     declaring the redesign complete.
 
-- [ ] Tell the model when a Cursor-managed background shell finishes
-  ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150) holds
-  the requirements and acceptance criteria). Decide first whether 2.x gets its
-  own watcher or waits for the native jobs above, which bring the host's notice;
-  1.x needs the watcher either way. Finish the notice item above first: its
-  decision on notices after a compaction applies to these notes too.
+- [x] Tell the model when a Cursor-managed background shell finishes
+  ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
+  Watcher ships on 1.x and 2.x (2.x half removable once native jobs land).
+  Live idle / held-Run / parallel-job checks on both hosts remain operator
+  acceptance.
 
 - [ ] Evaluate recent-inbound-traffic HTTP/2 ping suppression separately from
   parallel tool-call batching. Every Run on a cached connection still waits for a

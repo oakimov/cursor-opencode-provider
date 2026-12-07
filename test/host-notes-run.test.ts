@@ -1002,7 +1002,7 @@ describe("host notes through a full provider Run", () => {
       const first = await collect(model, initial, sessionKey, tools)
       const calls = first.filter((part) => part.type === "tool-call")
       expect(calls).toHaveLength(4)
-      const notices = [1, 2, 3].map((id) => `<shell id="sh_test_${id}" state="completed" command="echo MARKER-P${id}; exit ${id}">\nMARKER-P${id}\n\nExited with code ${id}\n</shell>`)
+      const notices = [1, 2, 3].map((id) => `<background-result kind="shell" id="sh_test_${id}" state="completed" command="echo MARKER-P${id}; exit ${id}">\nMARKER-P${id}\n\nExited with code ${id}\n</background-result>`)
       const second = await collect(model, [
         ...initial,
         { role: "assistant", content: calls.map((call) => ({ type: "tool-call", toolCallId: call.toolCallId, toolName: "shell", input: JSON.parse(call.input) })) },
@@ -1037,7 +1037,7 @@ describe("host notes through a full provider Run", () => {
       const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
       const assistant = (text: string): Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
       const instructions = `Instructions from: ${path.join(root, "AGENTS.md")}\nUse bazel.`
-      const delayed = '<shell id="sh_settled" state="completed" command="echo READY">\nREADY\n\nExited with code 0\n</shell>'
+      const delayed = '<background-result kind="shell" id="sh_settled" state="completed" command="echo READY">\nREADY\n\nExited with code 0\n</background-result>'
       onRun = (run, message) => {
         if (message.run_request && runs.length === 1) {
           run.send({ exec_server_message: { id: 1, read_args: { path: file, tool_call_id: "read-probe" } } })

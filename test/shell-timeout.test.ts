@@ -7,8 +7,10 @@ import { createManagedTerminal } from "../src/terminal-runner.js"
 import { runtimeLayout } from "../src/runtime-files.js"
 import {
   CURSOR_TIMEOUT_BACKGROUND,
+  CURSOR_TIMEOUT_CANCEL,
   armCursorShellCreate,
   buildBackgroundShellCommand,
+  buildCancelTimeoutCommand,
   buildSoftBackgroundCommand,
   sanitizeCursorShellDisplayOutput,
   sanitizeRegisteredCursorShellOutput,
@@ -16,6 +18,8 @@ import {
   consumeCursorShellResult,
   cursorShellEnvForCall,
   disarmCursorShellCreate,
+  killHostBackgroundPid,
+  mergeShellCaptureMetadata,
   prepareCursorShellArgs,
   prepareCursorShellCreate,
   registerCursorShellCall,
@@ -223,6 +227,104 @@ describe("Cursor shell timeout translation", () => {
       kind: "timeout",
       timeoutMs: 60_000,
     })
+  })
+
+  it("does not wrap cancel-on-timeout on the classic OpenCode 1.x path", () => {
+    const id = "cursor_cancel_classic"
+    registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_CANCEL, timeout_ms: 5_000 }))
+    const args: Record<string, unknown> = { command: "sleep 60", timeout: 5_000 }
+    prepareCursorShellArgs(id, args)
+    expect(args.timeout).toBe(5_000)
+    expect(args.command).toBe("sleep 60")
+    expect(cursorShellEnvForCall(id)).toBeUndefined()
+  })
+
+  it("wraps cancel-on-timeout only on the OpenCode 2.x prepare path", () => {
+    setCursorShellPath("/bin/bash")
+    const id = "cursor_cancel_opencode2"
+    registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_CANCEL, timeout_ms: 5_000 }))
+    const args: Record<string, unknown> = { command: "sleep 60", timeout: 5_000 }
+    prepareCursorShellArgs(id, args, { deferToShellHook: true })
+    expect(args.timeout).toBe(20_000)
+    expect(args.command).toBe("sleep 60")
+    const env = cursorShellEnvForCall(id)
+    expect(env?.BASH_ENV).toBeString()
+    const injector = readFileSync(env!.BASH_ENV, "utf8")
+    const wrapperMatch = injector.match(/exec \/bin\/sh '([^']+)'/)
+    const wrapper = readFileSync(wrapperMatch![1]!, "utf8")
+    expect(wrapper).toContain("__CURSOR_SHELL_TIMEOUT__")
+    expect(wrapper).not.toContain("__CURSOR_SHELL_BACKGROUND__")
+    expect(wrapper).toContain("kill -TERM")
+    expect(buildCancelTimeoutCommand({
+      command: "sleep 60",
+      workingDirectory: "/tmp",
+      timeoutMs: 5_000,
+      timeoutBehavior: CURSOR_TIMEOUT_CANCEL,
+      shellPath: "/bin/sh",
+    })).toContain("__CURSOR_SHELL_TIMEOUT__")
+    releaseCursorShellEnv(id)
+  })
+
+  it("turns a cancel wrapper timeout sentinel into a typed timeout", () => {
+    const id = "cursor_cancel_marker"
+    registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_CANCEL, timeout_ms: 5_000 }))
+    const clean = captureCursorShellResult(id, "partial\n__CURSOR_SHELL_TIMEOUT__5000\n", { exit: 124 })
+    expect(clean).toBe("partial\nTimed out after 5000ms.\n")
+    expect(consumeCursorShellResult(id, clean).outcome).toEqual({ kind: "timeout", timeoutMs: 5_000 })
+  })
+
+  it("classifies OpenCode 2.x timeout-background host text as timeout for cancel policies", () => {
+    const id = "cursor_cancel_host_bg"
+    registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_CANCEL, timeout_ms: 2_000 }))
+    const raw = [
+      "partial",
+      "Command moved to the background (shell ID: shl_42).",
+      "PID: 999001",
+      "Output is streaming to: /tmp/shell-42.txt",
+      "",
+      "The command did not finish within its timeout of 2 seconds and was moved to the background. Do not start another copy while it is running.",
+    ].join("\n")
+    const meta = mergeShellCaptureMetadata(
+      { exit: 0, status: "running", shellID: "shl_42", pid: 999001 },
+      { output: raw, status: "running", shellID: "shl_42", pid: 999001, fullOutputPath: "/tmp/shell-42.txt" },
+    )
+    const clean = captureCursorShellResult(id, raw, meta)
+    expect(clean).toContain("Timed out after 2000ms.")
+    expect(consumeCursorShellResult(id, clean).outcome).toEqual({ kind: "timeout", timeoutMs: 2_000 })
+  })
+
+  it("classifies a user-moved background host result as backgrounded, never exit 0", () => {
+    const id = "cursor_user_host_bg"
+    registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_CANCEL, timeout_ms: 30_000 }))
+    const raw = [
+      "Command moved to the background (shell ID: shl_77).",
+      "PID: 888002",
+      "Output is streaming to: /tmp/shell-77.txt",
+    ].join("\n")
+    const clean = captureCursorShellResult(id, raw, {
+      exit: 0,
+      status: "running",
+      shellID: "shl_77",
+      pid: 888002,
+      fullOutputPath: "/tmp/shell-77.txt",
+    })
+    expect(clean).toBe(raw)
+    expect(consumeCursorShellResult(id, clean).outcome).toEqual({
+      kind: "backgrounded",
+      shellId: 77,
+      pid: 888002,
+      command: "sleep 60",
+      workingDirectory: "/tmp",
+      msToWait: 0,
+      reason: 1,
+      outputFile: "/tmp/shell-77.txt",
+    })
+  })
+
+  it("killHostBackgroundPid ignores missing and invalid pids", () => {
+    expect(() => killHostBackgroundPid(undefined)).not.toThrow()
+    expect(() => killHostBackgroundPid(0)).not.toThrow()
+    expect(() => killHostBackgroundPid(Number.MAX_SAFE_INTEGER)).not.toThrow()
   })
 
   it("strips exit markers even when bash job-control noise trails them", () => {

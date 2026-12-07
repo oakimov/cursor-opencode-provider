@@ -231,9 +231,10 @@ function processAlive(pid: number): boolean {
  * A live supervisor rewrites its header every second. A running record that
  * has gone quiet and whose supervisor no longer exists (killed, crashed, or
  * lost to a reboot) is finalized as aborted; its group leader has already
- * stopped the command through the supervisor's lifeline.
+ * stopped the command through the supervisor's lifeline. Also used by #150's
+ * completion watcher.
  */
-function finalizeLostTerminal(target: string, now: number): void {
+export function finalizeLostTerminal(target: string, now = Date.now()): void {
   let fd: number
   try { fd = fs.openSync(target, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK) } catch { return }
   try {

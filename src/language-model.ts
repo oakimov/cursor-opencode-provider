@@ -396,11 +396,29 @@ import {
   type CursorShellPolicy,
 } from "./shell-timeout.js"
 import {
+  beginShellCompletionCompaction,
+  deliverIdleShellCompletions,
+  dropQueuedShellCompletions,
+  endShellCompletionCompaction,
+  markShellCompletionSeen,
+  readTerminalCompletion,
+  rememberAwaitShell,
+  releaseAwaitShellCall,
+  resetShellCompletionsForTests,
+  setShellCompletionReadyHandler,
+  shellIdFromTerminalPath,
+  shellIdFromWaitArgs,
+  takeReadyShellCompletionNotes,
+  watchManagedShell,
+} from "./shell-completion.js"
+import {
   type HostNoteBatch,
   decodePersistedHostNotes,
   encodePersistedHostNotes,
   hostNoteHookContexts,
   hostNoteText,
+  isBackgroundCompletionNote,
+  isBackgroundResultHostNote,
   wrapHostNotesForCursor,
 } from "./protocol/host-notes.js"
 import {
@@ -1562,6 +1580,38 @@ export async function summarizeForHostCompaction(input: {
     }
   }
   assertNotStopped()
+  if (sessionKey) beginShellCompletionCompaction(sessionKey)
+  try {
+  return await summarizeForHostCompactionBody(input, {
+    sessionKey, cacheDir, credential, target, signal, assertNotStopped, requestedAt: input.requestedAt,
+  })
+  } finally {
+    if (sessionKey) endShellCompletionCompaction(sessionKey)
+  }
+}
+
+async function summarizeForHostCompactionBody(
+  input: {
+    modelId: string
+    options: CreateCursorOptions
+    callOptions: LanguageModelV3CallOptions
+    history: LanguageModelV3CallOptions["prompt"]
+    recordStep: boolean
+    retryPolicy: CursorRetryPolicy
+    requestedAt: number
+  },
+  ctx: {
+    sessionKey: string | undefined
+    cacheDir: string
+    credential: ReturnType<typeof callCredential>
+    target: Awaited<ReturnType<typeof resolveCompactionTarget>>
+    signal: AbortSignal | undefined
+    assertNotStopped: () => void
+    requestedAt: number
+  },
+): Promise<{ summary: string; mode: CompactionMode; conversationId: string }> {
+  const { modelId, options, callOptions } = input
+  const { sessionKey, cacheDir, credential, target, signal, assertNotStopped, requestedAt } = ctx
   let omittedLostText: string | undefined
   let lostRequestMessages: readonly number[] | undefined
   let priorSteers: readonly EarlySteer[] = []
@@ -1862,8 +1912,14 @@ function compactionUserText(text: string, classic: boolean): string {
 function compactionRequestMessages(
   history: LanguageModelV3CallOptions["prompt"], text: string, classic: boolean,
 ): number[] | undefined {
-  const requests = history.flatMap((message, index) => message.role === "user" && !hostTailNote(message)
-    ? [{ index, text: compactionUserText(extractUserText(message), classic) }] : [])
+  const requests = history.flatMap((message, index) => {
+    if (message.role !== "user" || hostTailNote(message)) return []
+    const body = compactionUserText(extractUserText(message), classic)
+    // OpenCode 1.x serializes notes as `[User]: …`; classify the body so a
+    // completion notice cannot hide a lost request (#150).
+    if (classic && isCompactionHostNoteText(body)) return []
+    return [{ index, text: body }]
+  })
   for (let end = requests.length; end > 0; end--) {
     let start = end - 1
     let suffix = requests[start]!.text
@@ -1872,6 +1928,15 @@ function compactionRequestMessages(
     if (classic) return undefined
   }
   return undefined
+}
+
+/** Host-note shapes after classic `[User]:` unwrap (compaction transcript only). */
+function isCompactionHostNoteText(text: string): boolean {
+  const trimmed = text.trim()
+  return wrappedHostNote(trimmed, SYSTEM_UPDATE_OPEN, SYSTEM_UPDATE_CLOSE)
+    || OPENCODE_INSTRUCTIONS.test(trimmed)
+    || isBackgroundResultHostNote(trimmed)
+    || isBackgroundCompletionNote(trimmed)
 }
 
 /**
@@ -4345,6 +4410,8 @@ async function cancelRun(session: CursorSession, reason: string, opts?: { graceM
   trace(`host interrupt: Run sessionId=${session.sessionId} outcome=${outcome} afterMs=${Date.now() - startedAt}`)
   const saved = outcome === "turn-ended" || outcome === "cancelled"
   if (!saved) keepUndeliveredHostNotes(session)
+  // Cursor CLI drops background-task completions queued when the user stops.
+  if (session.openCodeSessionId) dropQueuedShellCompletions(session.openCodeSessionId)
   sessionManager.close(session, "host-interrupted")
   // Closing leaves the conversation's checkpoint and blobs in place for this save.
   if (!saved) await persistRunInProgress(session, "host interrupt")
@@ -5498,6 +5565,7 @@ function recordCheckpointedHostNotes(session: CursorSession, checkpoint: Uint8Ar
  * Keep the newest notes, and of a repeated note its latest place, so an older
  * state never follows a newer one. The provider states the session's edit rule
  * itself on each turn that needs it; an old statement must not come back.
+ * Under the 64K cap, prefer instruction notes over background completion notices.
  */
 function rememberCheckpointHostNotes(sessionKey: string, batches: readonly HostNoteBatch[]): void {
   const notes = [...batches].sort((a, b) => a.order - b.order)
@@ -5507,8 +5575,17 @@ function rememberCheckpointHostNotes(sessionKey: string, batches: readonly HostN
   let chars = 0
   for (const { note, order } of notes.reverse()) {
     if (seen.has(note) || isSessionEditsReminder(note)) continue
+    if (isBackgroundCompletionNote(note) && chars + note.length > MAX_CHECKPOINT_HOST_NOTE_CHARS && kept.length > 0) {
+      continue
+    }
     chars += note.length
-    if (kept.length > 0 && chars > MAX_CHECKPOINT_HOST_NOTE_CHARS) break
+    if (kept.length > 0 && chars > MAX_CHECKPOINT_HOST_NOTE_CHARS) {
+      if (isBackgroundCompletionNote(note)) {
+        chars -= note.length
+        continue
+      }
+      break
+    }
     seen.add(note)
     kept.unshift({ notes: [note], order })
   }
@@ -5554,13 +5631,20 @@ export function restoreCheckpointHostNotes(sessionKey: string, persisted: string
   rememberCheckpointHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
 }
 
-/** Without the checkpoint that held them, the notes wait with the deferred ones every snapshot saves. */
+/**
+ * Without the checkpoint that held them, instruction notes wait with the
+ * deferred ones every snapshot saves. Completion notices a checkpoint already
+ * held are not sent again (#150 / #238): a second report breaks one-per-shell.
+ */
 function deferCheckpointHostNotes(sessionKey: string): void {
   const held = checkpointHostNotesBySession.get(sessionKey)
   if (!held) return
   checkpointHostNotesBySession.delete(sessionKey)
   const waiting = new Set(undeliveredHostNotes(sessionKey))
-  appendUndeliveredHostNotes(sessionKey, held.filter((batch) => !batch.notes.every((note) => waiting.has(note))))
+  appendUndeliveredHostNotes(sessionKey, held.flatMap((batch) => {
+    const notes = batch.notes.filter((note) => !isBackgroundCompletionNote(note) && !waiting.has(note))
+    return notes.length > 0 ? [{ ...batch, notes }] : []
+  }))
 }
 
 /**
@@ -6178,6 +6262,7 @@ function manageBackgroundShell(
   parsed: ParsedExecRequest,
   policy: CursorShellPolicy,
   context: Record<string, unknown> | undefined,
+  sessionKey?: string,
 ): void {
   const workspaceRoot = workspaceRootFromRequestContext(context)
   // The host runs the command in the directory its wrapper records, so
@@ -6209,6 +6294,14 @@ function manageBackgroundShell(
     managed_command: managed.command,
     managed_job_directory: managed.directory,
     managed_shell_path: policy.shellPath,
+  }
+  if (sessionKey) {
+    watchManagedShell({
+      sessionKey,
+      shellId: managed.shellId,
+      command: policy.command,
+      recordPath: managed.file,
+    })
   }
 }
 
@@ -7339,6 +7432,16 @@ export async function pump(
     if (replayFrame?.barrier === "display-tool-lifecycle") {
       replaySafety.recordToolLifecycle(replayFrame.toolLifecycle)
       acknowledgeHostResults(session, replayFrame.toolLifecycle, frame)
+      const life = replayFrame.toolLifecycle
+      if (life && session.openCodeSessionId) {
+        if (life.kind === "started" && life.waitArgs) {
+          const shellId = shellIdFromWaitArgs(life.waitArgs)
+          if (shellId !== undefined) rememberAwaitShell(session.openCodeSessionId, shellId, life.callId)
+        } else if (life.kind === "completed") {
+          // waitArgs present ⇒ history-safe still_running / sleep; absent finished task.
+          releaseAwaitShellCall(life.callId, !!life.waitArgs)
+        }
+      }
     } else if (iu?.user_message_appended && replayFrame?.barrier === "stateful-interaction") {
       const injection = takeAppendedInjection(session.injections, replayFrame.appendedUserMessage)
       // Field numbers and wire types only, so an unexpected echo shape can be compared.
@@ -7860,7 +7963,17 @@ export async function pump(
           for (const message of runtimeMessages) {
             await writeWithBackpressure(session.stream, message, `runtime metadata reply id=${esmId}`)
           }
-          if (isTerminalRecordRead(esm, session.requestContext)) replaySafety.recordProviderAnswer(esmId, "terminal-read")
+          if (isTerminalRecordRead(esm, session.requestContext)) {
+            replaySafety.recordProviderAnswer(esmId, "terminal-read")
+            const shellId = shellIdFromTerminalPath(String(
+              (esm.read_args as { path?: unknown } | undefined)?.path ?? "",
+            ))
+            const root = runtimeRootFromContext(session.requestContext)
+            if (shellId !== undefined && session.openCodeSessionId && root
+              && readTerminalCompletion(path.join(root, "terminals", `${shellId}.txt`))) {
+              markShellCompletionSeen(session.openCodeSessionId, shellId)
+            }
+          }
           if (displayCallId) session.displayToolCalls.delete(displayCallId)
           disposeExecCall()
           if (closeIfParallelStepComplete()) return
@@ -8248,7 +8361,7 @@ export async function pump(
           }
           const shellPolicy = shellPolicyFromMetadata(parsed.resultMetadata)
           if (shellPolicy && (shellPolicy.backgroundSpawn || shellPolicy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND)) {
-            manageBackgroundShell(parsed, shellPolicy, session.requestContext)
+            manageBackgroundShell(parsed, shellPolicy, session.requestContext, session.openCodeSessionId)
           }
           if (displayCallId) {
             session.displayToolCalls.delete(displayCallId)
@@ -8915,11 +9028,6 @@ const TOOL_MEDIA_CAPTION = "Attached media from tool result:"
 // of `Instructions from: <absolute path>\n<content>` blocks (the same text
 // OpenCode 1 puts in a read's <system-reminder>). No marker reaches the provider.
 const OPENCODE_INSTRUCTIONS = /^Instructions from: (?:\/|[A-Za-z]:[\\/])/
-// OpenCode 2 ShellResult.notification, packages/core/src/shell/result.ts.
-// Its raw command may contain quotes or newlines. Keep the complete notice as
-// context; do not derive execution status by parsing its command or output.
-const OPENCODE_SHELL_NOTIFICATION = /^<shell id="[^"\r\n]+" state="(?:completed|cancelled|error)" command="[\s\S]*">\r?\n[\s\S]*\r?\n<\/shell>$/
-
 type HostTailNote = { text?: string; media?: unknown[] }
 
 function wrappedHostNote(text: string, open: string, close: string): boolean {
@@ -8940,7 +9048,7 @@ function hostTailNote(message: LanguageModelV3CallOptions["prompt"][number]): Ho
     if (
       wrappedHostNote(text, SYSTEM_UPDATE_OPEN, SYSTEM_UPDATE_CLOSE)
       || OPENCODE_INSTRUCTIONS.test(text)
-      || OPENCODE_SHELL_NOTIFICATION.test(text)
+      || isBackgroundResultHostNote(text)
     ) {
       texts.push(text)
       append = true
@@ -10093,7 +10201,36 @@ export function resetTurnStateForTests(): void {
   resetContextEpochsForTests()
   resetFrozenRequestContextsForTests()
   resetSessionEditsGuidanceForTests()
+  resetShellCompletionsForTests()
+  installShellCompletionReadyHandler()
 }
+
+/**
+ * When managed background shells finish, enqueue their notes as host notes.
+ * A held Run is injected on the next continuation; an idle session uses the
+ * plugin's synthetic / promptAsync deliverer when one is installed.
+ */
+function installShellCompletionReadyHandler(): void {
+  setShellCompletionReadyHandler((sessionKey) => {
+    const notes = takeReadyShellCompletionNotes(sessionKey)
+    if (notes.length === 0) return
+    const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+    if (held && !held.closed && !held.stream.isClosed()) {
+      void injectHostNotes(held, notes).then((ok) => {
+        if (!ok) appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
+      })
+      return
+    }
+    void deliverIdleShellCompletions(sessionKey, notes).then((delivered) => {
+      if (!delivered) appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
+    }, (error) => {
+      appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
+      trace(`shell-completion: idle deliver failed sessionKey=${sessionKey}: ${error instanceof Error ? error.message : error}`)
+    })
+  })
+}
+
+installShellCompletionReadyHandler()
 
 function extractUserText(lastUser: Record<string, unknown> | undefined): string {
   if (!lastUser) return "."

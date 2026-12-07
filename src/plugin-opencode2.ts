@@ -34,6 +34,7 @@ import {
   armCursorShellCreate,
   captureCursorShellResult,
   captureCursorShellFailure,
+  mergeShellCaptureMetadata,
   prepareCursorShellCreate,
   prepareCursorShellArgs,
   releaseCursorShellEnv,
@@ -64,6 +65,7 @@ import {
   hostAgentSwitchPromptText,
   setHostAgentModeSwitch,
 } from "./host-agent-mode.js"
+import { setShellCompletionIdleDeliver } from "./shell-completion.js"
 import {
   clearActiveCursorMode,
 } from "./protocol/switch-mode.js"
@@ -236,6 +238,19 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     // Set once the host event stream is open; a switch waits on it below.
     let hostEventsObserved = false
+    // Capability-gated idle delivery for Cursor-managed background-shell completions (#150).
+    // Kept isolated here so a later native-jobs redesign can remove the 2.x half.
+    if (typeof ctx.session.synthetic === "function") {
+      const synthetic = ctx.session.synthetic
+      setShellCompletionIdleDeliver(async (sessionID, text) => {
+        await synthetic({ sessionID, text })
+      })
+    } else if (typeof ctx.session.prompt === "function") {
+      const prompt = ctx.session.prompt
+      setShellCompletionIdleDeliver(async (sessionID, text) => {
+        await prompt({ sessionID, text })
+      })
+    }
     if (typeof ctx.session.switchAgent === "function") {
       const switchAgent = ctx.session.switchAgent
       const continueTurn =
@@ -490,20 +505,20 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           // per-tool output (shell: `{ output: string, ... }`) and the
           // model-facing text lives on `content`. Sanitize every string
           // location; non-strings pass through via the guards in shell-timeout.
+          // Merge structured shell fields (shellID / pid / status) so a host
+          // background-at-timeout can be classified without relying on text alone.
+          const captureMeta = mergeShellCaptureMetadata(
+            result.metadata as Record<string, unknown> | undefined,
+            result.output && typeof result.output === "object"
+              ? result.output as Record<string, unknown>
+              : undefined,
+          )
           if (typeof result.output === "string") {
-            result.output = captureCursorShellResult(
-              executionID,
-              result.output,
-              result.metadata as Record<string, unknown> | undefined,
-            )
+            result.output = captureCursorShellResult(executionID, result.output, captureMeta)
           } else if (result.output && typeof result.output === "object") {
             const structured = result.output as Record<string, unknown>
             if (typeof structured.output === "string") {
-              structured.output = captureCursorShellResult(
-                executionID,
-                structured.output,
-                result.metadata as Record<string, unknown> | undefined,
-              )
+              structured.output = captureCursorShellResult(executionID, structured.output, captureMeta)
             }
           }
           if (typeof result.content === "string") {
@@ -846,6 +861,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       releasePermissionCalls()
       await saveOpenTurnsForShutdown()
       disposeHostAgentModeSwitch?.()
+      setShellCompletionIdleDeliver(undefined)
       disposeNativePlansDir()
       trace(`opencode2 plugin: cleanup directory=${workspaceRoot}`)
       for (const registration of registrations.reverse()) {

@@ -109,3 +109,37 @@ function unescapeSystemUpdateText(text: string): string {
 function escapeReminderTags(text: string): string {
   return text.replace(/system_reminder/gi, "system_reminder_")
 }
+
+/**
+ * OpenCode 2 `BackgroundResult.render` wrapper (packages/core/src/session/background-result.ts).
+ * Final states only; complete message; nothing before or after the tag. Attribute order is free.
+ * A user-run shell notice prefixes the wrapper and must not match.
+ */
+const BACKGROUND_COMPLETION_NOTE =
+  /^<background-result\b[\s\S]*\bstate="(?:completed|cancelled|error)"[\s\S]*>\r?\n[\s\S]*\r?\n<\/background-result>$/
+
+/** True when `text` is (or unwraps to) a final OpenCode background-result completion notice. */
+export function isBackgroundCompletionNote(text: string): boolean {
+  const body = hostNoteBody(text)
+  if (BACKGROUND_COMPLETION_NOTE.test(body)) return true
+  if (body === text.trim()) return false
+  return body.split(/\n\n/).some((part) => BACKGROUND_COMPLETION_NOTE.test(part.trim()))
+}
+
+/** True when a host message part is a final background-result notice (for `hostTailNote`). */
+export function isBackgroundResultHostNote(text: string): boolean {
+  return BACKGROUND_COMPLETION_NOTE.test(text.trim())
+}
+
+/**
+ * Format one managed-shell completion in the host's background-result shape so
+ * recognition, compaction filtering, and native OpenCode notices share one path.
+ */
+export function formatShellCompletionNote(input: {
+  shellId: string
+  command: string
+  state: "completed" | "cancelled" | "error"
+  text: string
+}): string {
+  return `<background-result kind="shell" id="${input.shellId}" state="${input.state}" command="${input.command}">\n${input.text}\n</background-result>`
+}

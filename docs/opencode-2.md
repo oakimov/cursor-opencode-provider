@@ -108,11 +108,11 @@ OpenCode commits that summary, the next normal Cursor request starts from the
 compacted host history, keeping the recent messages and completed tool results.
 The conversation group stays stable; subsequent turns reuse the new checkpoint.
 Preparing a background summary or failing a summary does not reset Cursor.
-Host notes the interrupted Run carried, such as system reminders or
-background-job notices, are sent again with that request unless the compacted
-history still holds them. A helper call on the same session, such as a memory
-or task child with a smaller tool list, stays isolated and leaves the rebase to
-the next normal request.
+Host notes the interrupted Run carried, such as system reminders, are sent
+again with that request unless the compacted history still holds them.
+Completion notices a checkpoint already held are not sent again. A helper call
+on the same session, such as a memory or task child with a smaller tool list,
+stays isolated and leaves the rebase to the next normal request.
 
 The rebase requirement is saved with the conversation snapshot and survives a
 server restart, including a shutdown save from a held tool Run, which also
@@ -346,15 +346,30 @@ Failure labels use the permitted catalog without reading target files.
 See [shared early-row behavior](../README.md#known-limitations).
 
 Wrapped commands expose their real exit status to the host. A hard timeout
-exits 124; a background handoff exits 0. The native final `Exited with code N`
-block remains in history on its own line and is removed from live stdout when
-it matches the captured outcome, including when a command printed nothing and
-the notice is the whole result. Native signal and timeout notices also start on
-their own line. Other text blocks retain their exact bytes.
+exits 124; a background handoff exits 0. Cursor cancel-on-timeout wraps the
+command so the process is killed at Cursor's deadline (the host otherwise moves
+a foreground timeout to the background and would report exit 0). A host notice
+that the user moved a command to the background is reported as backgrounded,
+not as success. The native final `Exited with code N` block remains in history
+on its own line and is removed from live stdout when it matches the captured
+outcome, including when a command printed nothing and the notice is the whole
+result. Native signal and timeout notices also start on their own line. Other
+text blocks retain their exact bytes.
 
 Terminal-record headers and footers stay out of command stdout, including
 when completion races a timeout or background handoff. A handoff result holds
 only the foreground window's output; later output stays in the terminal file.
+
+OpenCode's own `background: true` shells already post
+[`<background-result kind="shell" …>`](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell/result.ts#L79-L100)
+notices; the provider treats final-state wrappers (all kinds) as host notes.
+Cursor-managed background and soft-background shells (supervisor +
+`terminals/<id>.txt`) get the same notice shape from the provider's watcher:
+one report per shell id, held while AwaitShell runs, dropped after a final
+AwaitShell or a footer-bearing terminal read, and dropped from the queue on
+Stop. Idle delivery uses `ctx.session.synthetic` when present. Unmanaged
+wrappers still have no completion notice. A later native-jobs redesign can
+remove this 2.x watcher half.
 
 Shell output keeps path-like text, whitespace and successful timeout-shaped
 text unchanged. Internal wrapper markers are removed without trimming command

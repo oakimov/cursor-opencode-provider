@@ -44,6 +44,7 @@ import { dispatchHostEventBridge } from "./host-event-bridge.js"
 import { createPromptHostAgentModeSwitch, setHostAgentModeSwitch } from "./host-agent-mode.js"
 import { isHostPlanFileResolved, resolveHostPlanFile } from "./host-plan-file.js"
 import { loadSessionForPermissions, permissionsFromSession, sessionRulesDenyEdits } from "./protocol/session-edits.js"
+import { setShellCompletionIdleDeliver } from "./shell-completion.js"
 
 const MODULE_URL = new URL("./index.js", import.meta.url).href
 
@@ -177,6 +178,15 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
   // primary agent the OpenCode 1.x way once its Run has ended. The OpenCode 2.0
   // entrypoint replaces this with `session.switchAgent` in its own setup().
   const refreshHostAgents = installPromptHostAgentModeSwitch(input, sessionClient, promptAsync)
+  // Capability-gated idle delivery for Cursor-managed background-shell completions (#150).
+  if (typeof promptAsync === "function") {
+    setShellCompletionIdleDeliver(async (sessionID, text) => {
+      await promptAsync.call(sessionClient, {
+        path: { id: sessionID },
+        body: { parts: [{ type: "text", text, synthetic: true }] },
+      })
+    })
+  }
   let hostAgentsLoaded: Promise<void> | undefined
   const sessionGet = (sessionClient as { get?: (args: unknown) => Promise<unknown> } | undefined)?.get
   const getSession = typeof sessionGet === "function"
