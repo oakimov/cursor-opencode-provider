@@ -9,6 +9,9 @@ agent protocol. TypeScript ESM; Bun installs/tests; `tsc` builds `dist/`.
   for protocol changes; distinguish fixture results from live host validation.
 - Keep fixes targeted and preserve prompt-cache continuity. Consider both OpenCode
   majors unless the behavior belongs to one entrypoint. Do not commit unless asked.
+- Support only the latest OpenCode 1.x and 2.x releases. Add no code, tests or
+  backlog scope for earlier ones; when a host contract changes, replace the old
+  form instead of accepting both.
 - Before changing behavior, read the [lessons index](tasks/lessons.md), the general
   lessons, and the relevant host lessons. Merge incident lessons by cause; keep
   current requirements here and dated validation in private run reports.
