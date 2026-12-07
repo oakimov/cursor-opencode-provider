@@ -1,11 +1,16 @@
-import { describe, expect, it, spyOn } from "bun:test"
+import { describe, expect, it, setSystemTime, spyOn } from "bun:test"
 import fs from "node:fs/promises"
 import http2 from "node:http2"
 import os from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { resetClientVersionCache } from "../src/protocol/client-version.js"
-import { bidiRunStream, closeCachedHttp2SessionsForTests, getSession } from "../src/transport/connect.js"
+import {
+  bidiRunStream,
+  closeCachedHttp2SessionsForTests,
+  getSession,
+  HTTP2_SESSION_LIVE_WINDOW_MS,
+} from "../src/transport/connect.js"
 
 // Each case runs in a child process against a local HTTP/2 server whose own
 // handles are unref'd, so only the client session can keep the process alive.
@@ -226,14 +231,23 @@ describe("cached HTTP/2 session ref", () => {
       expect(calls).toEqual([`connect ${origin}`, "unref"])
       expect(session).toBe(connected[0]!)
 
+      // Just connected, so reused without a ping: only the Run refs it.
       const run = await bidiRunStream("token", { baseURL: origin })
-      // Reuse ping: ref, then unref with no Run live. The Run then refs it.
-      expect(calls.slice(2)).toEqual(["ref", "unref", "ref"])
+      expect(calls.slice(2)).toEqual(["ref"])
       run.end()
-      await Promise.all([serverClosed[0], untilCalls(6)])
-      expect(calls.slice(5)).toEqual(["unref"])
+      await Promise.all([serverClosed[0], untilCalls(4)])
+      expect(calls.slice(3)).toEqual(["unref"])
+
+      // Idle past the live window. Reuse ping: ref, then unref with no Run live. The Run then refs it.
+      setSystemTime(new Date(Date.now() + HTTP2_SESSION_LIVE_WINDOW_MS + 1_000))
+      const later = await bidiRunStream("token", { baseURL: origin })
+      expect(calls.slice(4)).toEqual(["ref", "unref", "ref"])
+      later.end()
+      await untilCalls(8)
+      expect(calls.slice(7)).toEqual(["unref"])
       expect(connectSpy).toHaveBeenCalledTimes(1)
     } finally {
+      setSystemTime()
       connectSpy.mockRestore()
       for (const key of keys) {
         if (saved[key] === undefined) delete process.env[key]

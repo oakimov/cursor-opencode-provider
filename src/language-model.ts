@@ -1463,6 +1463,7 @@ async function runSummarizeAction(input: {
           stoppedWithSessionId: sessionKey,
           requestedAt: input.requestedAt,
           preserveLostRequest: true,
+          verifiedConnection: true,
           ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
         })
         result = await pumpSummarizeRun(stream, {
@@ -2993,8 +2994,17 @@ async function openRunWithRequest(
   options: { baseURL: string; headers?: Record<string, string> },
   request: Uint8Array,
   operation: string,
-  owner: { signal?: AbortSignal; stoppedWithSessionId?: string; requestedAt: number; readIdleMs?: number; preserveLostRequest?: boolean },
+  owner: {
+    signal?: AbortSignal
+    stoppedWithSessionId?: string
+    requestedAt: number
+    readIdleMs?: number
+    preserveLostRequest?: boolean
+    /** A compaction's Run: its connection is pinged and it is never sent again below its caller. */
+    verifiedConnection?: boolean
+  },
 ): Promise<BidiStream> {
+  const runOptions = { ...options, readIdleMs: owner.readIdleMs, verifiedConnection: owner.verifiedConnection }
   let stream: BidiStream | undefined
   let cancelled = false
   const cancel = () => {
@@ -3014,7 +3024,7 @@ async function openRunWithRequest(
     if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
     await compressRunRequestAhead(request)
     if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
-    stream = await bidiRunStream(token, { ...options, readIdleMs: owner.readIdleMs })
+    stream = await bidiRunStream(token, runOptions)
     if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
     try {
       await writeWithBackpressure(stream, request, operation)
@@ -3023,7 +3033,7 @@ async function openRunWithRequest(
       if (cancelled || !stream.compressionRejected?.()) throw await uploadFailure(stream, error)
       trace(`Run compression: ${operation} refused while uploading; sending it once more uncompressed`)
       stream.destroy()
-      stream = await bidiRunStream(token, { ...options, readIdleMs: owner.readIdleMs })
+      stream = await bidiRunStream(token, runOptions)
       if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
       await writeWithBackpressure(stream, request, operation)
     }
@@ -3640,6 +3650,7 @@ async function startSession(
     stoppedWithSessionId: lifecycle ? undefined : sessionKey,
     requestedAt,
     preserveLostRequest: isCompaction,
+    verifiedConnection: isCompaction,
   })
   const stream = await openRun(token).catch(async (error: unknown) => {
     // Cursor refused the token while the request uploaded, so it acted on none of it.
@@ -3774,6 +3785,7 @@ async function startSession(
       stoppedWithSessionId: session.stoppedWithSessionId ?? session.openCodeSessionId,
       requestedAt: session.requestedAt ?? session.createdAt,
       preserveLostRequest: isCompaction,
+      verifiedConnection: isCompaction,
     })
     abortIfNeeded(signal, next)
     session.heartbeatCancel?.()

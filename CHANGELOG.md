@@ -9,6 +9,7 @@
 ### Changed
 
 - Recognize OpenCode 2.x `<background-result kind="…" state="completed|cancelled|error">` notices (all kinds) as host notes; the legacy `<shell …>` wrapper is no longer matched. Compaction no longer re-sends completion notices a checkpoint already held, preferring instruction notes under the 64K host-note cap ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
+- A Run on a connection that received data in the last 10 seconds, or that goes through `HTTPS_PROXY`, starts without waiting for a health-check ping, as in Cursor CLI. If that connection turns out dead before Cursor answers, the Run is sent once more on a new connection; it is never sent again after Cursor answered or may have taken it. Compaction Runs still ping first and are never resent. Adapted from [@nkoynov](https://github.com/nkoynov)'s fork.
 - OpenCode 2.x soft-background and background-spawn use the host `shell` tool (`timeout` / `background: true`) instead of the provider supervisor. AwaitShell reads a synthetic terminal view over the native output file; host completion notices are filtered for one report / AwaitShell final / Stop. Hard deadline after a soft handoff uses a pid watchdog. OpenCode 1.x keeps the classic supervisor fallback (no background jobs). Cancel-on-timeout remains a named 2.x wrap until a Context stop API exists ([discussion #132](https://github.com/oakimov/cursor-opencode-provider/discussions/132)).
 
 ### Fixed

@@ -72,21 +72,23 @@ native redesign. On 1.x, #150 needs only the notice decision.
   Live idle / held-Run / parallel-job checks on both hosts remain operator
   acceptance.
 
-- [ ] Evaluate recent-inbound-traffic HTTP/2 ping suppression separately from
-  parallel tool-call batching. Every Run on a cached connection still waits for a
-  ping (`getSession`, `src/transport/connect.ts`). Cursor CLI 2026.12.04 pings
-  before a request only when a direct connection had neither response headers
-  nor a ping reply for 10 s, and pings idle connections in the background. Its
-  proxy connections get no ping before a request. Compare that with
-  [the fork's transport optimization](https://github.com/nkoynov/cursor-opencode-provider/commit/c1643f7009a575350dc95f1a1ba299938efdda9e)
-  and [cancellation follow-up](https://github.com/nkoynov/cursor-opencode-provider/commit/e498c9e45b002ca469a0ca793b20555ca6bfea60).
-  Measure the benefit and test retired-session cancellation on Bun and Node;
-  any resend must preserve replay safety and must not treat missing response
-  headers as proof that a stateful Run was never processed. A compaction's Runs
-  use the same connection: never resend `summarize_action` below its caller, add
-  no second retry layer under the import's own attempts, and still report an
-  answer Cursor sent before it read the whole upload. Keep idle sessions
-  unref'd and compressed frames in write order, both newer than the fork's commits.
+- [ ] Measure the HTTP/2 ping skip live, kept separate from parallel tool-call
+  batching. `acquireSession` (`src/transport/connect.ts`) now skips the pre-Run
+  ping on a direct connection that received data within 10 s and on every proxy
+  connection, as Cursor CLI 2026.12.04 does, and resends an unanswered Run once
+  ([the fork's commit](https://github.com/nkoynov/cursor-opencode-provider/commit/c1643f7009a575350dc95f1a1ba299938efdda9e)
+  and [follow-up](https://github.com/nkoynov/cursor-opencode-provider/commit/e498c9e45b002ca469a0ca793b20555ca6bfea60),
+  merged over the gzip queue, unref holds and `maxSessionMemory`). Compaction
+  Runs keep the ping and never resend. Fixtures cover Bun and Node; still open:
+  - [ ] Measure the latency saved per Run against live Cursor, directly and through
+    a proxy. A Run that Cursor closes remotely retires its connection, so count
+    how often the next Run actually finds a cached connection to reuse.
+  - [ ] Check live how often the lost-connection resend fires, and whether Cursor
+    ever processed a resent Run twice. A lost connection before response headers
+    is not proof that Cursor never read the request. The turn-level retry also
+    reopens an interrupted Run, but it never replays an upload that failed while
+    waiting for drain; the transport resend does, before any response.
+  - [ ] Decide whether to add Cursor CLI's background ping of idle connections.
 
 - [ ] Check whether changed host instructions survive a summary in place. A
   changed system prompt or agent reaches Cursor once, as an update after the

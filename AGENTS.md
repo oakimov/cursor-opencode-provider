@@ -179,6 +179,13 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   must work after `end()`. Retiring a cached connection must let siblings drain,
   never destroy them. Direct and proxy connections use `maxSessionMemory: 256`.
   Idle sessions are unref'd; live streams and health-check pings hold a ref.
+- Like Cursor CLI, ping a cached direct connection before a Run only after 10 s
+  (wall clock) without a connect, ping reply, response or data; never ping a
+  proxy one. A Run on an unpinged connection resends its frames once, on a new
+  connection, only if Cursor sent no response headers and refused the stream,
+  sent a GOAWAY that excludes it, or the transport was lost (decided at the
+  stream's first terminal event). Compaction Runs always ping, through a proxy
+  too, and never resend.
 - Decode Cursor's error title/detail and retry verdict like Cursor CLI: required
   actions, final error codes, `isRetryable: false` and bare `permission_denied`
   end the turn. Final and auth failures reach both hosts as `APICallError` with
