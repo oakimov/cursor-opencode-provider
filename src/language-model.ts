@@ -2250,8 +2250,11 @@ async function doStreamImpl(
           : undefined)
         // A helper Run (title, lifecycle) or a compaction Run is not the user's next turn.
         if (session.openCodeSessionId && !session.postCompactionRebase) {
+          const takenOver = needsHostHistory(sessionKey, undefined)
           clearUnansweredEarlySteers(sessionKey)
           steerAnsweringRuns.delete(session.openCodeSessionId)
+          // The reset saved these receipts in case this Run did not open.
+          if (takenOver) await persistRunInProgress(session, "rebuilt Run")
         }
       }
     }
@@ -2971,6 +2974,34 @@ async function openRunWithRequest(
 }
 
 /**
+ * A reset replaces the saved conversation too. Steer receipts and waiting host
+ * notes belong to the session, not to the replaced checkpoint, and this turn can
+ * still fail before its Run opens: save them with the new conversation, which a
+ * restart then seeds from host history. With none of them, nothing is kept.
+ */
+async function replaceSavedConversation(
+  cacheDir: string, sessionKey: string, bound: { conversationId: string; previousId?: string },
+): Promise<void> {
+  releaseHostNoteInjections(sessionKey, "run-closed")
+  deferCheckpointHostNotes(sessionKey)
+  const requestContext = getFrozenRequestContext(bound.conversationId)
+  const keeps = serializeEarlySteers(sessionKey) || undeliveredHostNotes(sessionKey).length > 0
+  await (requestContext && keeps
+    ? persistConversationState(cacheDir, {
+        sessionKey,
+        conversationId: bound.conversationId,
+        requestContext,
+        toolCatalog: snapshotToolCatalog(sessionKey),
+        hostAgent: promptIdentityBySession.get(sessionKey)?.hostAgent,
+        ...sessionHostNotes(sessionKey),
+      })
+    : clearPersistedConversationState(cacheDir, sessionKey, bound.previousId)
+  ).catch((error) => {
+    trace(`conversation persistence: reset save failed sessionKey=${sessionKey}: ${String(error)}`)
+  })
+}
+
+/**
  * Cursor can answer before it has read the whole request, and that answer is
  * then the failure: an HTTP or gRPC status, or a Connect error as the only
  * frame of the response. Without one, the buffered request's fate is unknown.
@@ -3158,9 +3189,7 @@ async function startSession(
   if (bound.reset) {
     if (sessionKey && !isCompaction) {
       forgetHeldHistoryImages(sessionKey)
-      await clearPersistedConversationState(cacheDir, sessionKey, bound.previousId).catch((error) => {
-        trace(`conversation persistence: reset cleanup failed sessionKey=${sessionKey}: ${String(error)}`)
-      })
+      await replaceSavedConversation(cacheDir, sessionKey, bound)
     }
     trace(
       `conversation reset: reason=${resetReason} ` +

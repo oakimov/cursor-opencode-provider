@@ -1830,6 +1830,174 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(runs[2]!.request.action.summarize_action).toEqual({})
     })
 
+  it.each(["none", "before the turn", "after the turn"])("still refuses to drop a steer Cursor never answered when the rebuilt next turn fails before its Run (restart: %s)",
+    async (restarted) => {
+      script = (run, message) => answer(run, message)
+      await read({ prompt: [user("Hello")], tools })
+      unansweredSteer({ promoted: true, checkpointed: false })
+      await settleRunSavesForTests()
+      const saved = (await getPersistedConversation(root, SESSION))!
+      await persistConversation(root, { ...saved, earlySteers: serializeEarlySteers(SESSION) })
+      const restartHost = async () => {
+        await restart()
+        resetHostSteersForTests()
+      }
+      if (restarted === "before the turn") await restartHost()
+      const history: LanguageModelV3Prompt = [
+        { role: "system", content: "Additional context. ".repeat(12_000) },
+        ...steerHistory,
+        user("Next"),
+      ]
+      const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+      const turn = await read({ prompt: history, tools, providerOptions: { cursor: settings } })
+        .then(() => undefined, (error: unknown) => error)
+      expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
+      expect(runs).toHaveLength(1)
+      if (restarted === "after the turn") await restartHost()
+
+      await expect(compaction(history, { ...hook, ...settings })).rejects.toThrow("would discard a promoted steer")
+      expect(runs).toHaveLength(1)
+    })
+
+  it("forgets the replaced conversation's steer receipts once the rebuilt turn's Run opens", async () => {
+    script = (run, message) => {
+      if (!message.run_request) return
+      if (runs.length === 1) return answer(run, message)
+      rejectRun(run, "permission_denied")
+    }
+    await read({ prompt: [user("Hello")], tools })
+    unansweredSteer({ promoted: true, checkpointed: false })
+    await settleRunSavesForTests()
+    const saved = (await getPersistedConversation(root, SESSION))!
+    await persistConversation(root, { ...saved, earlySteers: serializeEarlySteers(SESSION) })
+    await expect(read({ prompt: [...steerHistory, user("Next")], tools })).rejects.toBeInstanceOf(Error)
+    expect(runs).toHaveLength(2)
+    await restart()
+    resetHostSteersForTests()
+    expect((await getPersistedConversation(root, SESSION))?.earlySteers).toBeUndefined()
+  })
+
+  it.each(["opens its Run", "takes over a host history rewrite"])(
+    "forgets receipts kept by a rebuilt turn that failed before its Run once the next turn %s", async (next) => {
+      script = (run, message) => {
+        if (!message.run_request) return
+        if (runs.length === 2 && next === "opens its Run") return rejectRun(run, "permission_denied")
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      unansweredSteer({ promoted: true, checkpointed: false })
+      await settleRunSavesForTests()
+      const saved = (await getPersistedConversation(root, SESSION))!
+      await persistConversation(root, { ...saved, earlySteers: serializeEarlySteers(SESSION) })
+      const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+      const oversized: LanguageModelV3Prompt = [
+        { role: "system", content: "Additional context. ".repeat(12_000) },
+        ...steerHistory,
+        user("Next"),
+      ]
+      const tooLarge = async () => {
+        const turn = await read({ prompt: oversized, tools, providerOptions: { cursor: settings } })
+          .then(() => undefined, (error: unknown) => error)
+        expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
+      }
+      await tooLarge()
+      if (next === "opens its Run") {
+        await expect(read({ prompt: [...steerHistory, user("Next")], tools })).rejects.toBeInstanceOf(Error)
+        expect(runs).toHaveLength(2)
+      } else {
+        await noteHostHistoryRewrite(root, SESSION, "evt_compacted_after_413")
+        await tooLarge()
+        expect(runs).toHaveLength(1)
+      }
+      await restart()
+      resetHostSteersForTests()
+      expect((await getPersistedConversation(root, SESSION))?.earlySteers).toBeUndefined()
+      expect(textOf(await compaction([user("Hello"), assistant("Hi"), user("Next")], hook))).toBe("CURSOR SUMMARY")
+    })
+
+  it("keeps a waiting host note over a restart when the rebuilt turn failed before its Run", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const note = "Instructions from: /repo/AGENTS.md\nUse BAZEL-77."
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes([note]))
+    const rebuilt = [user("Hello"), assistant("Reply from another model"), user("Next")]
+    const turn = await read({
+      prompt: [{ role: "system", content: "Additional context. ".repeat(12_000) }, ...rebuilt], tools,
+      providerOptions: { cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" } },
+    }).then(() => undefined, (error: unknown) => error)
+    expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
+    expect(runs).toHaveLength(1)
+    await restart()
+    resetFrozenRequestContextsForTests()
+
+    await read({ prompt: rebuilt, tools })
+    const next = runs[1]!.request
+    // The replaced checkpoint is gone; the turn seeds from host history.
+    expect(next.conversation_state?.length ?? 0).toBe(0)
+    expect(seedText(next.action.user_message_action)).toContain("Reply from another model")
+    expect(JSON.stringify(next.action.user_message_action).split("BAZEL-77")).toHaveLength(2)
+  })
+
+  it("still rebuilds the turn, with its waiting note, when saving the reset conversation fails", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await settleRunSavesForTests()
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["Instructions from: /repo/AGENTS.md\nUse BAZEL-77."]))
+    let failedSaves = 0
+    setConversationPersistenceHookForTests((phase) => {
+      if (phase !== "before-write" || runs.length > 1) return
+      failedSaves++
+      throw new Error("disk full")
+    })
+    try {
+      const turn = [user("Hello"), assistant("Reply from another model"), user("Next")]
+      expect(textOf(await read({ prompt: turn, tools }))).toBe("Cursor answer")
+    } finally {
+      setConversationPersistenceHookForTests(undefined)
+    }
+    expect(failedSaves).toBe(1)
+    const rebuilt = runs[1]!.request
+    expect(rebuilt.conversation_id).not.toBe(runs[0]!.request.conversation_id)
+    expect(JSON.stringify(rebuilt.action.user_message_action).split("BAZEL-77")).toHaveLength(2)
+    expect((await getPersistedConversation(root, SESSION))?.conversationId).toBe(rebuilt.conversation_id)
+  })
+
+  it("forgets receipts one module copy kept once another copy's next turn opens its Run", async () => {
+    const stopListeners = (globalThis as unknown as Record<symbol, Set<unknown>>)[
+      Symbol.for("cursor-opencode-provider.host-interrupt-listeners")]!
+    const own = new Set(stopListeners)
+    const copy = await import(`../src/language-model.js?copy=${crypto.randomUUID()}`) as typeof import("../src/language-model.js")
+    // This copy shares the session list. Its stop listener would save later tests' Runs without their notes.
+    for (const listener of stopListeners) if (!own.has(listener)) stopListeners.delete(listener)
+    const otherCopy = copy.createCursorLanguageModel("composer-2.5", "cursor",
+      { name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root } as never)
+    script = (run, message) => {
+      if (!message.run_request) return
+      if (runs.length === 2) return rejectRun(run, "permission_denied")
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    unansweredSteer({ promoted: true, checkpointed: false })
+    await settleRunSavesForTests()
+    const saved = (await getPersistedConversation(root, SESSION))!
+    await persistConversation(root, { ...saved, earlySteers: serializeEarlySteers(SESSION) })
+    const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+    const oversized: LanguageModelV3Prompt = [
+      { role: "system", content: "Additional context. ".repeat(12_000) },
+      ...steerHistory,
+      user("Next"),
+    ]
+    const turn = await read({ prompt: oversized, tools, providerOptions: { cursor: settings } })
+      .then(() => undefined, (error: unknown) => error)
+    expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
+    await expect(read({ prompt: [...steerHistory, user("Next")], tools }, SESSION, otherCopy as never)).rejects.toBeInstanceOf(Error)
+    expect(runs).toHaveLength(2)
+    await restart()
+    resetHostSteersForTests()
+    expect((await getPersistedConversation(root, SESSION))?.earlySteers).toBeUndefined()
+    expect(textOf(await compaction([user("Hello"), assistant("Hi"), user("Next")], hook))).toBe("CURSOR SUMMARY")
+  })
+
   it("imports when the call carries opencodeHistoryRewrite, and again only while the call still carries it", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })
