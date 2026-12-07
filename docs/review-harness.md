@@ -46,6 +46,7 @@ That path is not the untrusted-PR boundary.
 | `scripts/review-retention-contracts.mjs` | expiry, quarantine recovery, provenance, writer temps and inherited test settings against archived source |
 | `scripts/review-supervisor-contracts.mjs` | idle wait cleanup, record finalization and payload shutdown after supervisor or group-leader death on Linux |
 | `scripts/review-compaction-contracts.mjs` | summarize wire shape, history cap, persistence and host hook registration |
+| `scripts/review-compaction-retry.mjs` | history-import replay, shared retry budget, native Stop during backoff, usage settlement, and checkpoint preservation, in Node against the archived build |
 | `scripts/complete-resolutions.py` | finish approved thread resolves after a confirmed review |
 | `scripts/cloud-agent-install.sh` | Cloud Agent bootstrap |
 | `eval/review/` | offline detection fixtures and scorer |
@@ -60,7 +61,7 @@ Cursor. Passing tests do **not** mean the review skill finds real defects.
 |-------|------|-------|
 | Publication | `test/review-publish.test.ts` | App/PAT auth, preview approval, native inline re-review anchors and recovery, privacy refusals, artifact retention, thread resolve, evidence/ledger gate |
 | Isolation / live scripts | `test/review-scripts.test.ts` | Cloud install string, isolated-check targets, sandbox PATH/secrets, live-test skip/deadline/cleanup, pid-targeted cancel |
-| Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, independent phase results and broken controls |
+| Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts`, `test/review-compaction-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, compaction retry, independent phase results and broken controls |
 | Eval fixtures / scorer | `test/review-eval.test.ts` | Case orchestration fixtures, mount excludes answer keys, ledger compare, score detection vs false positives |
 
 The test preload clears inherited `CURSOR_PROVIDER_CACHE_TTL_MS` so expiry
@@ -70,10 +71,12 @@ fails that test and is cleared before the next one. Subprocess regressions in
 `test/test-isolation.test.ts` exercise inherited settings and that recovery.
 
 After build and typecheck, isolated PR checks run the harness's catalog,
-model-cache, retention, supervisor and compaction probes and the subject unit suite independently. A contract failure
+model-cache, retention, supervisor, compaction, and compaction-retry probes and the subject unit suite independently. A contract failure
 stays visible while the other checks run; an unavailable boundary stops them.
 Each contract also runs on the merge base. A failure with the same scenario
-and diagnostic on a completed base run is reported as pre-existing.
+and diagnostic on a completed base run is reported as pre-existing and leaves
+the live credential gate open. If the changed behavior reaches that failure,
+report it on the reviewed head and name the base provenance.
 Incomplete output, a newly failing scenario, and disappearance of a feature
 the base exercised block the live credential. A new contract failure, or an
 install, build, typecheck, or unit-test failure, does. Contract probes use synthetic input,

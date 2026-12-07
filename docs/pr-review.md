@@ -119,7 +119,8 @@ review shows the failure, exit code, cause and evidence. A code verdict is not
 a passing test result or merge approval, and the live credential gate still
 requires the isolated check to exit zero. A harness contract failure whose
 diagnostics already fail on the merge base does not fail that exit; the
-summary reports it as pre-existing, not as a finding against the pull request.
+summary reports its base provenance. If the changed behavior reaches that
+failure, report the finding on the reviewed head as well.
 
 ### Reviewed head and fixes elsewhere
 
@@ -569,7 +570,11 @@ Run that live test when a change affects plugin behavior: the provider, protocol
 When a diff touches compaction, `--live-compaction` uses the same trust gate
 to verify two summaries and recall on the original Cursor conversation on both
 OpenCode majors. Record its exit and live results separately from the
-credential-free `COMPACTION_CONTRACTS` probe.
+credential-free compaction probes. `COMPACTION_RETRY_CONTRACTS` injects failures
+through the subject's built provider in Node and checks the retried request,
+native Stop, reported usage and the checkpoint consumed by the next turn. Use
+each head outcome in the verdict, including a failed condition already present
+on base when the diff reaches it.
 
 ## Isolated checks
 
