@@ -41,6 +41,7 @@ That path is not the untrusted-PR boundary.
 | `scripts/review-publish.py` | start → bind → render → stamp → show → approve/deny → post |
 | `scripts/review-ledger.py` | private completion evidence |
 | `scripts/isolated-check.sh` / `isolate-run.sh` | untrusted PR checks |
+| `scripts/live-shell.py` | live restart completion on OpenCode 1.x and native job visibility, Stop, and daemon handoff on 2.x |
 | `scripts/review-model-contracts.mjs` | catalog invariants and OpenCode 2.x alias selection against archived source |
 | `scripts/review-model-cache-contract.mjs` | Node localhost Run capture across equal-timestamp cache generations and recovery after corrupt metadata |
 | `scripts/review-retention-contracts.mjs` | expiry, quarantine recovery, provenance, writer temps and inherited test settings against archived source |
@@ -173,6 +174,39 @@ to select a space-separated subset of `s1 s2 s3 s4`. The grader has its own
 configuration, denies all tools, and reads the summary as data. Set
 `OPENCODE_REVIEW_HOME` for the live check or `OPENCODE_EVAL_HOME` for the eval
 to retain private logs and results in a fresh subdirectory.
+
+#### Native shell lifecycle
+
+Use the live shell scenario when reviewing background shell routing or
+completion delivery. It covers [issue #150](https://github.com/oakimov/cursor-opencode-provider/issues/150)
+and [discussion #132](https://github.com/oakimov/cursor-opencode-provider/discussions/132).
+
+| Check | Evidence |
+|---|---|
+| OpenCode 1.x restart | A detached shell finishes while the server is down. Its original session receives one synthetic notice containing real shell output and finishes a follow-up turn after restart. |
+| OpenCode 2.x visibility and Stop | The owning session lists the Cursor-spawned shell as a native job. Cancelling it through the native job API prevents the payload from writing its completion marker. |
+| OpenCode 2.x restart | A managed daemon handoff restores the same job and shell handles. The original session receives one completion and finishes a follow-up turn. |
+
+Run on a trusted Linux or macOS checkout with both native binaries and Python 3.9+
+available. The script uses private profiles, loopback APIs, and fixed shell
+fixtures. It skips if `CURSOR_API_KEY` is unset. The default live model is
+`cursor/composer-2.5`, which `OPENCODE_LIVE_MODEL` can override.
+
+```bash
+bun run build
+python3 -B scripts/live-shell.py
+```
+
+For a trusted pull request, use the same head and credential gate as `--live`.
+
+```bash
+CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<40-char-sha> \
+  scripts/isolated-check.sh <pr-number-or-url> --live-shell
+```
+
+Record the `LIVE_SHELL` results separately from the reply smoke test and
+supervisor contract probes. These checks use the native APIs that back job
+controls. Interactive rendering in a client needs separate evidence.
 
 #### Incorporating a live test into a review
 

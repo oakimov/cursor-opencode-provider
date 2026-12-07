@@ -61,6 +61,10 @@ Operator setup: [OpenCode 1.x](../../docs/opencode-1.md).
   shell exits hid interruptions. Preserve provenance in the request projection;
   rejection cleanup must also handle paths that skip the after hook
   (`test/classic-tool-results.test.ts`).
+- **A listening server may still be loading the classic plugin.** A fresh
+  profile waits for config dependencies on its first session request. Bound
+  package-fetch retries, allow for bootstrap, and verify plugin initialization
+  on both sides of the restart (`scripts/live-shell.py`).
 - **The cost override is specific to classic OpenCode.** A zero
   `copilot.totalNanoAiu` hid billing here while 2.x still charged token prices.
   Test both formulas rather than extrapolating (`test/billing.test.ts`).

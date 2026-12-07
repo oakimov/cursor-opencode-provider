@@ -292,6 +292,45 @@ describe("configure opencode", () => {
 })
 
 describe("live test script", () => {
+  it("skips the shell lifecycle scenario before starting either host without a key", () => {
+    const result = run("python3", ["-B", "scripts/live-shell.py"], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain("LIVE_SHELL=skipped")
+  })
+
+  it("counts only real host notes and running jobs owned by the probe session", () => {
+    const result = run("python3", ["-B", "-c", `
+from runpy import run_path
+from types import SimpleNamespace
+
+harness = run_path("scripts/live-shell.py")
+notice = '<background-result kind="shell" id="sh_probe" state="completed" command="true">\\nmarker\\n</background-result>'
+probe = SimpleNamespace(command="true", marker="marker")
+classic = SimpleNamespace(major=1, messages=lambda session: [
+    {"parts": [{"type": "text", "text": notice}]},
+    {"parts": [{"type": "text", "synthetic": True, "text": notice}]},
+])
+assert harness["notices"](1, classic.messages("owner"), probe) == [(1, notice)]
+
+job = {"status": "running", "sessionID": "owner", "command": "true", "id": "job", "shellID": "sh_probe"}
+native = SimpleNamespace(
+    major=2,
+    messages=lambda session: [{"type": "user", "text": notice}, {"type": "synthetic", "text": notice}],
+    jobs=lambda session: [dict(job, sessionID="other"), dict(job, status="completed"), job],
+)
+assert harness["notices"](2, native.messages("owner"), probe) == [(1, notice)]
+assert harness["running_job"](native, "owner", probe) == job
+native.jobs = lambda session: [job, job]
+try:
+    harness["running_job"](native, "owner", probe)
+except harness["Failure"]:
+    pass
+else:
+    raise AssertionError("duplicate native jobs passed the visibility check")
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
   it("skips before configure when the key is unset", () => {
     const result = run("bash", ["scripts/live-test.sh"], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status).toBe(0)
@@ -950,7 +989,10 @@ exit 0
     }
   })
 
-  it("archives the captured commit when FETCH_HEAD moves during archive", () => {
+  it.each([
+    ["--live", "check_run_live"],
+    ["--live-shell", "check_run_live_shell"],
+  ])("%s receives the captured commit and key after the trust gate", (flag, runner) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-archive-sha-"))
     const log = path.join(directory, "git.log")
     const archiveArg = path.join(directory, "archive-arg")
@@ -987,12 +1029,12 @@ exit 0
           printf '%s\\n' "$obj" > "$dest/REV"
         }
         check_step() { echo "\${1}=passed"; return 0; }
-        check_run_live() {
+        ${runner}() {
           echo "LIVE_TREE_REVISION=$(cat "$1/REV")"
           if [[ -n "\${CURSOR_API_KEY:-}" ]]; then echo "KEY_WAS_AVAILABLE=1"; fi
           return 0
         }
-        check_main 156 --live
+        check_main 156 ${flag}
       `, {
         LOG: log,
         ARCHIVE_ARG: archiveArg,

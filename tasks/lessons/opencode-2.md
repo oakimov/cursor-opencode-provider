@@ -154,7 +154,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   exit status. Preserve the full handle across the session snapshot and project
   the final status from host lifecycle events. Stop jobs through the native job
   inventory. Test restart in managed server mode with a process-daemon handoff,
-  and verify that the same job produces a completion in the session.
+  and verify that the same job produces a completion in the session. An
+  isolated run can still list and cancel jobs when the process daemon falls
+  back to local spawning. Keep its Unix socket inside a short private path
+  and require a daemon handoff ticket (`scripts/live-shell.py`).
 - **Read shell notices one line at a time.** Adjacent whitespace and value
   matches backtracked on arbitrary shell output. Use literal field prefixes
   and line boundaries, and cover incomplete headers and paths with spaces
