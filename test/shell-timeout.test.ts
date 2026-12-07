@@ -1231,12 +1231,18 @@ describe("shell create adapter argv", () => {
     let stdout = ""
     try {
       const finished = path.join(root, "finished")
+      const release = path.join(root, "release")
+      const command = [
+        `while [ ! -f '${release}' ]; do sleep 0.02; done`,
+        `printf done >'${finished}.tmp' && mv '${finished}.tmp' '${finished}'`,
+      ].join("\n")
       const { spawn } = await import("node:child_process")
-      const launcher = spawn("/bin/sh", ["-c", buildBackgroundShellCommand(`sleep 0.5; printf done >'${finished}'`, "/bin/sh")],
+      const launcher = spawn("/bin/sh", ["-c", buildBackgroundShellCommand(command, "/bin/sh")],
         { detached: true, stdio: ["ignore", "pipe", "ignore"] })
       launcher.stdout!.on("data", (chunk: Buffer) => { stdout += chunk.toString() })
       expect(await new Promise<number | null>(resolve => launcher.on("close", resolve))).toBe(0)
       try { process.kill(-launcher.pid!, "SIGKILL") } catch { /* already empty */ }
+      writeFileSync(release, "")
       const end = performance.now() + 5000
       while (performance.now() < end && !existsSync(finished)) await Bun.sleep(25)
       expect(existsSync(finished) ? readFileSync(finished, "utf8") : "").toBe("done")

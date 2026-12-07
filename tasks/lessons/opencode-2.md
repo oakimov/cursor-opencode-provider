@@ -160,6 +160,8 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   and require a daemon handoff ticket (`scripts/live-shell.py`).
   Bind Stop to the first payload PID and keep later calls from reusing its
   completion marker. Missing process arguments alone do not prove exit.
+  In a process-group fixture, release the payload after the group signal and
+  publish its proof by rename. Redirection opens the file before writing it.
 - **Read shell notices one line at a time.** Adjacent whitespace and value
   matches backtracked on arbitrary shell output. Use literal field prefixes
   and line boundaries, and cover incomplete headers and paths with spaces
