@@ -2,7 +2,7 @@
 
 Order of the shell items: background notices first, then cancel-on-timeout (each
 command the host moves to the background later sends a notice), then #150 and the
-native redesign. #150 on 1.x needs neither of the last two.
+native redesign. On 1.x, #150 needs only the notice decision.
 
 - [ ] Recognize OpenCode 2.x's background notices. The host sends
   [`<background-result kind="shell" id=… state=… command=…>`](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell/result.ts#L79-L100);
