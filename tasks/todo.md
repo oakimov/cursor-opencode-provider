@@ -72,22 +72,23 @@ native redesign. On 1.x, #150 needs only the notice decision.
   Live idle / held-Run / parallel-job checks on both hosts remain operator
   acceptance.
 
-- [ ] Measure the HTTP/2 ping skip live, kept separate from parallel tool-call
+- [x] Measure the HTTP/2 ping skip live, kept separate from parallel tool-call
   batching. `acquireSession` (`src/transport/connect.ts`) now skips the pre-Run
   ping on a direct connection that received data within 10 s and on every proxy
   connection, as Cursor CLI 2026.12.04 does, and resends an unanswered Run once
   ([the fork's commit](https://github.com/nkoynov/cursor-opencode-provider/commit/c1643f7009a575350dc95f1a1ba299938efdda9e)
   and [follow-up](https://github.com/nkoynov/cursor-opencode-provider/commit/e498c9e45b002ca469a0ca793b20555ca6bfea60),
   merged over the gzip queue, unref holds and `maxSessionMemory`). Compaction
-  Runs keep the ping and never resend. Fixtures cover Bun and Node; still open:
-  - [ ] Measure the latency saved per Run against live Cursor, directly and through
-    a proxy. A Run that Cursor closes remotely retires its connection, so count
-    how often the next Run actually finds a cached connection to reuse.
-  - [ ] Check live how often the lost-connection resend fires, and whether Cursor
-    ever processed a resent Run twice. A lost connection before response headers
-    is not proof that Cursor never read the request. The turn-level retry also
-    reopens an interrupted Run, but it never replays an upload that failed while
-    waiting for drain; the transport resend does, before any response.
+  Runs keep the ping and never resend. Fixtures cover Bun and Node. Private
+  direct live run 2026-12-07 (`tasks/plans/http2-ping-live/report.md`): hot
+  reuse skipped ping (`idleMs=64`); after 12 s idle, ping ok; no resend.
+  - [x] Direct path: skip and verify-on-reuse both completed held conversations.
+    Wall times are model-dominated (T2 skip 2270 ms, T3 ping 1037 ms); ping RTT
+    not isolated. Cached session was available for both follow-ups.
+  - [ ] Proxy arm still open (`HTTPS_PROXY`).
+  - [ ] Lost-connection resend frequency / double-process still open (needs a
+    fault-injection or flaky-path run). A lost connection before response
+    headers is not proof that Cursor never read the request.
   - [x] Decide whether to add Cursor CLI's background ping of idle connections
     (`pingIdleConnection: true`, `pingIntervalMs: 10000` in connect-node): **no**.
     connect-node documents that verify-on-reuse (our 10 s direct ping before a
@@ -107,36 +108,24 @@ native redesign. On 1.x, #150 needs only the notice decision.
   - [ ] Check live on both hosts whether the model follows the reasserted
     instructions after `summarize_action` (unit + native-compaction fixtures
     cover reopen; behavior A/B still open). Same-process reopen is enough for
-    the next turn; a restart after the summary already takes the recovery path
-    below, which reasserts live instructions — so an owed-persistence flag is
-    only useful if that recovery reminder is later narrowed or removed.
-  - [ ] Decide owed persistence together with the restart item below: both need
-    the snapshot of what the checkpoint really holds.
+    the next turn; a restart after the summary takes the recovery path below
+    (kept after A/B), so an owed-persistence flag is not required while that
+    reminder remains.
+  - [x] Owed persistence for post-summary updates: not needed while the restart
+    recovery reminder is kept (A/B decision below).
 
-- [ ] Investigate the system prompt resent after a restart, and decide only
-  from A/B results. Compare the frozen system-instructions rule with the
-  recovered context-epoch reminder (`admitContextEpoch`, `src/context/epoch.ts`).
-  Do not remove or narrow the reminder solely from code inspection.
-  Couple with the summary item: a restart right after in-place summarize must
-  keep following a pre-summary instruction/agent change whether via recovery
-  reminder, persisted epoch snapshot, or both.
-  - [ ] Measure first: uncached input and cache reads on the first turn after a
-    restart, with and without the reminder, on both hosts and on several models
-    (Claude, GPT, Grok, composer). Arm B omits the reminder via
-    `CURSOR_PROVIDER_AB_OMIT_RECOVERY_REMINDER=1` (or
-    `setOmitRecoveryReminderForAbForTests`); procedure in the private
-    `tasks/plans/context-epoch-ab/` run report.
-  - [ ] A/B the behavior: after a restart, does the model still follow the host
-    instructions without the reminder? Cover unchanged instructions, an
-    AGENTS.md or MCP instruction change before the restart, an agent switch
-    (build/plan) before the restart, and a restart right after compaction.
-    Test both compactions: a summary in place keeps the conversation, so the
-    reminder is sent, together with the host's copy of the summary (which the
-    provider leaves out only while `answeredSummaryBySession` is in memory);
-    after a history import the first ordinary Run replaces the
-    provisional baseline and sends none.
-  - [ ] Only then choose: keep it, skip it when provably redundant (persist the
-    epoch snapshot the checkpoint actually reflects, including in-progress
-    saves of a held Run; today only the baseline rule and its provisional flag
-    are saved), or send only what changed. Record the results and the reason for
-    the choice in `tasks/lessons/` and AGENTS.md.
+- [x] Investigate the system prompt resent after a restart, and decide only
+  from A/B results. **Keep the recovery reminder.** Private live A/B
+  2026-12-07 on `composer-2.5` (`tasks/plans/context-epoch-ab/report.md`): a
+  post-restart system-instruction change absent from the checkpoint is
+  recalled with the reminder and refused without it; omit saves ~2k uncached
+  tokens but fails behavior. A change already checkpointed before restart is
+  recalled on both arms.
+  - [x] Measure with/without omit: arm A rawUncached 3354 / 84.4% read; arm B
+    1414 / 91.4% read; both `continuity=warm`.
+  - [x] Behavior: change-only-in-live-system after restart → reminder required.
+  - [ ] Optional later: multi-model / both-host matrix, or send-only-what-changed
+    vs checkpoint (persist epoch source snapshot). Not required for correctness.
+  - [ ] Still check live: restart right after in-place summarize keeps a
+    pre-summary instruction/agent change (reopen = same-process; reminder =
+    restart when the checkpoint lacks it).

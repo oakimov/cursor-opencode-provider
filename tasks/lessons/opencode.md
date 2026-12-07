@@ -631,6 +631,14 @@ These are failure lessons shared by both hosts, not a replacement for
 
 ## Context, caching and accounting
 
+- **Keep the restart recovery reminder.** A/B on `composer-2.5` (2026-12-07):
+  after a restart, a live system-instruction change that was not already in the
+  checkpoint is recalled only when `admitContextEpoch` reasserts it; omitting
+  the reminder saved ~2k uncached tokens and failed the vault-PIN check. A
+  change already checkpointed before restart was recalled on both arms. Do not
+  drop the reminder for cache alone; a “send only what changed vs checkpoint”
+  path would need a persisted source snapshot first (private
+  `tasks/plans/context-epoch-ab/report.md`).
 - **Freeze bytes, not just a map entry.** Concurrent builds mutated the prefix;
   recursively freeze, deduplicate first builds and compare encoded bytes
   (`test/frozen-request-context.test.ts`).
