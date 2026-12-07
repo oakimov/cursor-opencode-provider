@@ -48,7 +48,11 @@ import {
   CURSOR_COMPACTION_OPTION,
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
   CURSOR_HISTORY_REWRITE_OPTION,
+  CURSOR_HOST_AGENT_OPTION,
+  CURSOR_SESSION_EDITS_DENIED_OPTION,
 } from "../src/shared.js"
+import { getActiveCursorMode, resetActiveCursorModesForTests } from "../src/protocol/switch-mode.js"
+import { resetHostAgentModeSwitchForTests, setHostAgentModeSwitch } from "../src/host-agent-mode.js"
 import { getCheckpoint } from "../src/protocol/checkpoint.js"
 import { decodeConversationTokenDetails } from "../src/protocol/token-details.js"
 import { emptyLanguageModelV3Usage } from "../src/usage.js"
@@ -205,6 +209,8 @@ afterEach(async () => {
   resetLostRequestsForTests()
   resetHostHistoryRewritesForTests()
   resetHostSteersForTests()
+  resetActiveCursorModesForTests()
+  resetHostAgentModeSwitchForTests()
   fs.rmSync(root, { recursive: true, force: true })
   runs = []
   script = () => {}
@@ -517,6 +523,149 @@ describe("native compaction", () => {
     expect(runs).toHaveLength(4)
     expect(runs[3]!.request.action.summarize_action).toEqual({})
     expect(runs[3]!.request.conversation_id).toBe(liveId)
+  })
+
+  it.each([true, false])("keeps the session's own agent across a history import, so leaving plan mode still works (OpenCode 1.x: %p)", async (classic) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Plan it")], tools, providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan" } } })
+    expect(getActiveCursorMode(SESSION)).toBe("plan")
+    // OpenCode 1.x reports its `compaction` agent with a compaction call; OpenCode 2's compaction hook reports none.
+    if (classic) {
+      await compaction([user("<conversation>\n[User]: Plan it\n</conversation>\n\nSummarize.")],
+        { [CURSOR_HOST_AGENT_OPTION]: "compaction", [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "other" })
+    } else {
+      await compaction([user("Plan it"), assistant("OTHER MODEL PLAN")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    }
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await settleRunSavesForTests()
+    const saved = await getPersistedConversation(root, SESSION)
+    const next = classic
+      ? [user("Summarize."), assistant("CURSOR SUMMARY"), user("Build it")]
+      : [user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>"), user("Build it")]
+    await read({ prompt: next, tools, providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "build" } } })
+    const text = runs.at(-1)!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain("Build it")
+    expect(text).not.toContain("Plan mode is active")
+    expect(getActiveCursorMode(SESSION)).toBe("agent")
+    // The snapshot saved after the summary keeps the session's agent too.
+    expect(saved?.hostAgent).toBe("plan")
+  })
+
+  it.each([true, false])("applies the held turn's edit rule to a staged plan a compaction delivers (edits denied: %p)", async (denied) => {
+    const stageTools = [...tools, { type: "function" as const, name: "cursor_plan_stage", description: "Stage the plan", inputSchema: { type: "object", properties: {} } }]
+    script = (run, message) => {
+      if (runs.indexOf(run) === 0) {
+        if (message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(1) })
+          run.send({ exec_server_message: { id: 1, mcp_args: { name: "opencode-cursor_plan_stage", args: [], tool_call_id: "stage" } } })
+        } else if (message.exec_client_message) {
+          run.send({ conversation_checkpoint_update: checkpoint(2) })
+          run.send({ interaction_update: { turn_ended: {} } })
+          run.end()
+        }
+        return
+      }
+      answer(run, message)
+    }
+    const first = await read({ prompt: [user("Plan the change")], tools: stageTools,
+      providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan", [CURSOR_SESSION_EDITS_DENIED_OPTION]: denied } } })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    expect(getActiveCursorMode(SESSION)).toBe("plan")
+    // Neither plugin reads session permissions for a compaction call.
+    await compaction([
+      user("Plan the change"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "cursor_plan_stage", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "cursor_plan_stage", output: { type: "text", value: "Approved" } }] },
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook", [CURSOR_HOST_AGENT_OPTION]: "compaction" })
+    const delivered = JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))
+    expect(delivered.includes("Execution remains blocked by the session's edit rule")).toBe(denied)
+    expect(getActiveCursorMode(SESSION)).toBe(denied ? "plan" : "agent")
+  })
+
+  it.each([true, false])("hands a plan approval a compaction delivers to the host agent switch (switch selects without a turn: %p)", async (selects) => {
+    const applied: string[] = []
+    setHostAgentModeSwitch(async ({ agent }) => { applied.push(`turn:${agent}`) }, {
+      resumesTurn: true,
+      ...(selects ? { select: async ({ agent }) => { applied.push(`select:${agent}`) } } : {}),
+      accepts: ({ hostAgent, agent }) => hostAgent !== agent,
+    })
+    script = heldFirst()
+    const plan = { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan" } }
+    const first = await read({ prompt: [user("Plan it")], tools, providerOptions: plan })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const held = sessionManager.findOpenByOpenCodeSessionId(SESSION)!
+    sessionManager.registerPending(900, held, "create_plan_request_response", "question", false, {
+      interactionId: 7, createPlanBridgeKind: "approve", planUri: "file:///plans/review.md", createPlanQuestion: "Approve?",
+    })
+    const reviewId = `cursor_${held.sessionId}_900`
+    await compaction([
+      user("Plan it"),
+      { role: "assistant", content: [
+        { type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } },
+        { type: "tool-call", toolCallId: reviewId, toolName: "question", input: {} },
+      ] },
+      { role: "tool", content: [
+        { type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } },
+        { type: "tool-result", toolCallId: reviewId, toolName: "question",
+          output: { type: "text", value: "User has answered your questions: \"Approve?\"=\"Yes\". You can now continue." } },
+      ] },
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook", [CURSOR_HOST_AGENT_OPTION]: "compaction" })
+    const reply = runs[0]!.received.find((message) => message.interaction_response)
+      ?.interaction_response.create_plan_request_response.result
+    expect(reply?.success).toBeDefined()
+    expect(getActiveCursorMode(SESSION)).toBe("agent")
+    // OpenCode goes on with the turn after its compaction: a switch that can, only selects the agent here.
+    expect(applied).toEqual(selects ? ["select:build"] : [])
+    // Otherwise the turn the host continues applies it once it ends.
+    await read({ prompt: [user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")], tools, providerOptions: plan })
+    expect(applied).toEqual([selects ? "select:build" : "turn:build"])
+  })
+
+  it("closes a held Run that would not end before it imports the history and switches the agent", async () => {
+    let openAtSwitch: boolean | undefined
+    setHostAgentModeSwitch(async () => {}, {
+      resumesTurn: true,
+      select: async () => { openAtSwitch = !!sessionManager.findOpenByOpenCodeSessionId(SESSION) },
+      accepts: ({ hostAgent, agent }) => hostAgent !== agent,
+    })
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 0) return answer(run, message)
+      if (message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(1) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      } else if (message.exec_client_message) {
+        run.send({ interaction_update: { text_delta: { text: "Going on" } } })
+      } else if (message.conversation_action?.cancel_action) {
+        // No checkpoint acknowledges the cancellation, and the stream stays open.
+        run.send({ interaction_update: { turn_ended: {} } })
+      }
+    }
+    const first = await read({ prompt: [user("Plan it")], tools, providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan" } } })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const held = sessionManager.findOpenByOpenCodeSessionId(SESSION)!
+    sessionManager.registerPending(900, held, "create_plan_request_response", "question", false, {
+      interactionId: 7, createPlanBridgeKind: "approve", planUri: "file:///plans/review.md", createPlanQuestion: "Approve?",
+    })
+    const reviewId = `cursor_${held.sessionId}_900`
+    expect(textOf(await compaction([
+      user("Plan it"),
+      { role: "assistant", content: [
+        { type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } },
+        { type: "tool-call", toolCallId: reviewId, toolName: "question", input: {} },
+      ] },
+      { role: "tool", content: [
+        { type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } },
+        { type: "tool-result", toolCallId: reviewId, toolName: "question",
+          output: { type: "text", value: "User has answered your questions: \"Approve?\"=\"Yes\". You can now continue." } },
+      ] },
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook", [CURSOR_HOST_AGENT_OPTION]: "compaction" }))).toBe("CURSOR SUMMARY")
+    expect(runs[0]!.received.some((message) => message.conversation_action?.cancel_action)).toBe(true)
+    expect(held.closed).toBe(true)
+    expect(openAtSwitch).toBe(false)
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
   })
 })
 

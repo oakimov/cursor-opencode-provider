@@ -31,6 +31,7 @@ import { hostPlanFileFor, isHostPlanFileResolved, resetHostPlanFilesForTests, se
 import { HOST_PATH_BRIDGE } from "../src/context/paths.js"
 import {
   flushHostAgentModeSwitch,
+  handOverHostAgentModeSwitch,
   hostAgentSwitchPromptText,
   isHostPlanEntryPending,
   queueHostAgentModeSwitch,
@@ -101,6 +102,28 @@ describe("package root exports", () => {
         agent: "plan",
         parts: [{ type: "text", text: hostAgentSwitchPromptText("plan"), synthetic: true }],
       },
+    }])
+    resetHostAgentModeSwitchForTests()
+  })
+
+  it("leaves a switch a compaction hands over for the end of the turn the host continues", async () => {
+    resetHostAgentModeSwitchForTests()
+    const calls: unknown[] = []
+    const hooks = await CursorPlugin({
+      client: {
+        session: { promptAsync: async (args: unknown) => { calls.push(args) } },
+        app: { agents: async () => ({ data: [{ name: "build", mode: "primary" }, { name: "plan", mode: "primary" }] }) },
+      },
+    } as any)
+    await hooks["chat.params"]!({ model: { providerID: "cursor" }, agent: "plan" } as any, { options: {} } as any)
+    expect(queueHostAgentModeSwitch({ sessionID: "s-compact", targetModeID: "agent", cursorSessionID: "held", hostAgent: "plan" }))
+      .toBe(true)
+    await handOverHostAgentModeSwitch("s-compact", "held")
+    expect(calls).toEqual([])
+    expect(await flushHostAgentModeSwitch("s-compact", { cursorSessionID: "continued", terminal: true })).toBe(true)
+    expect(calls).toEqual([{
+      path: { id: "s-compact" },
+      body: { agent: "build", parts: [{ type: "text", text: hostAgentSwitchPromptText("build"), synthetic: true }] },
     }])
     resetHostAgentModeSwitchForTests()
   })

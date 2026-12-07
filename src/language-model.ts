@@ -220,6 +220,7 @@ import {
 import { hostPlanFileFor } from "./host-plan-file.js"
 import {
   flushHostAgentModeSwitch,
+  handOverHostAgentModeSwitch,
   hostAgentModeSwitchKind,
   isHostAgentHandoffPending,
   isHostPlanEntryPending,
@@ -1613,8 +1614,9 @@ export async function summarizeForHostCompaction(input: {
       const prepared = await preparePriorSessionForFreshTurn(sessionKey, {
         toolResults: compactionToolResults(callOptions, input.history),
         cancelReason: COMPACTION_PENDING_CANCEL_REASON,
-        sessionEditsDenied: sessionEditsDeniedFromCallOptions(callOptions),
-        sessionPermissionsUnavailable: sessionPermissionsUnavailableFromCallOptions(callOptions),
+        // Neither plugin reads session permissions for a compaction call; the held turn's still apply.
+        sessionEditsDenied: held.sessionEditsDenied,
+        sessionPermissionsUnavailable: held.sessionPermissionsUnavailable,
       })
       trace(`summarize: ended the held turn sessionKey=${sessionKey} outcome=${prepared}`)
       if (prepared === "busy") {
@@ -1629,7 +1631,11 @@ export async function summarizeForHostCompaction(input: {
         // stopped, the next turn rebuilds from host history, after a restart too.
         markCheckpointMissingToolResults(held, true)
         await persistRunInProgress(held, "unfinished held turn")
+        // A Run that did not end stays open. The import does not supersede it
+        // as a new turn's Run would, and is refused beside it.
+        sessionManager.close(held, "superseded-by-new-run")
       }
+      if (prepared !== "none") await handOverHostAgentModeSwitch(sessionKey, held.sessionId)
     }
     assertNotStopped()
     const liveId = peekConversationId(sessionKey)
@@ -1700,7 +1706,14 @@ export async function summarizeForHostCompaction(input: {
     toolChoice: { type: "none" },
     providerOptions: {
       ...callOptions.providerOptions,
-      cursor: { ...cursorOptions, [CURSOR_COMPACTION_OPTION]: false, [CURSOR_COMPACTION_HOOK_OPTION]: undefined },
+      cursor: {
+        ...cursorOptions,
+        [CURSOR_COMPACTION_OPTION]: false,
+        [CURSOR_COMPACTION_HOOK_OPTION]: undefined,
+        // The imported conversation is the session's. A compaction call names the
+        // host's `compaction` agent (1.x) or none (2.x), never the session's own.
+        [CURSOR_HOST_AGENT_OPTION]: sessionKey ? promptIdentityBySession.get(sessionKey)?.hostAgent : undefined,
+      },
     },
   }
   const imports = new Map<string, CompactionImport>()
@@ -1800,10 +1813,7 @@ export async function summarizeForHostCompaction(input: {
       }
       forgetHeldHistoryImages(sessionKey)
       trackTurnProvenance(sessionKey, conversationId, imported?.answer)
-      rememberPromptIdentity(sessionKey, {
-        hostAgent: session.hostAgent || promptIdentityBySession.get(sessionKey)?.hostAgent,
-        systemPromptHash: session.stableSystemPromptHash,
-      })
+      rememberPromptIdentity(sessionKey, { hostAgent: session.hostAgent, systemPromptHash: session.stableSystemPromptHash })
       await persistTerminalCheckpoint({ ...session, openCodeSessionId: sessionKey })
     }
     const summary = await runSummarizeAction({

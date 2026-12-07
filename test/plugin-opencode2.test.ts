@@ -36,6 +36,7 @@ import {
 } from "../src/session-directory.js"
 import {
   flushHostAgentModeSwitch,
+  handOverHostAgentModeSwitch,
   isHostPlanEntryPending,
   queueHostAgentModeSwitch,
   resetHostAgentModeSwitchForTests,
@@ -2698,6 +2699,20 @@ describe("opencode2 setup", () => {
 
     await cleanup()
     expect(queueHostAgentModeSwitch({ sessionID: "s-mode", targetModeID: "plan" })).toBe(false)
+  })
+
+  test("only selects the agent when a compaction hands the switch over, since OpenCode continues that turn", async () => {
+    const { ctx } = fakeContext()
+    const calls: string[] = []
+    ctx.session.switchAgent = async ({ agent }: { sessionID: string; agent: string }) => { calls.push(`switch:${agent}`) }
+    ctx.session.synthetic = async () => { calls.push("continue"); return {} }
+    await setupPlugin(ctx)
+    expect(queueHostAgentModeSwitch({ sessionID: "s-compacted", hostAgent: "plan", targetModeID: "agent", cursorSessionID: "run" }))
+      .toBe(true)
+    await handOverHostAgentModeSwitch("s-compacted", "run")
+    expect(calls).toEqual(["switch:build"])
+    expect(await flushHostAgentModeSwitch("s-compacted", { cursorSessionID: "next-run", terminal: true })).toBe(false)
+    expect(calls).toEqual(["switch:build"])
   })
 
   test("does not cancel and resume a Run for an already selected native agent", async () => {
