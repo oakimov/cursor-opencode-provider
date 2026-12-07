@@ -5,6 +5,7 @@
  * 2026-11-28: summary updates, a checkpoint, an empty `turn_ended`.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test"
+import crypto from "node:crypto"
 import fs from "node:fs"
 import http2 from "node:http2"
 import net from "node:net"
@@ -77,6 +78,9 @@ let server: http2.Http2Server
 let client: http2.ClientHttp2Session
 let runs: Run[] = []
 let script: (run: Run, message: Record<string, any>) => void = () => {}
+/** The next streams stop reading their request: cut off, or ended with a Connect end-stream error. */
+let cutUploads: Array<"reset" | "disconnect" | "end" | { code: string }> = []
+let streams = 0
 const savedProxy: Record<string, string | undefined> = {}
 
 function frame(payload: Uint8Array): Buffer {
@@ -101,6 +105,20 @@ beforeAll(async () => {
   server.on("stream", (stream, headers) => {
     stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
     stream.on("error", () => {})
+    streams++
+    const cut = cutUploads.shift()
+    if (cut) {
+      setTimeout(() => {
+        if (stream.closed) return
+        if (cut === "reset") return stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR)
+        if (cut === "disconnect") return stream.session?.destroy()
+        if (cut === "end") return stream.end()
+        const failure = frame(Buffer.from(JSON.stringify({ error: { code: cut.code } })))
+        failure[0] = 2
+        stream.end(failure)
+      }, 100)
+      return
+    }
     let pending = Buffer.alloc(0)
     let run: Run | undefined
     stream.on("data", (chunk: Buffer) => {
@@ -190,6 +208,8 @@ afterEach(async () => {
   fs.rmSync(root, { recursive: true, force: true })
   runs = []
   script = () => {}
+  cutUploads = []
+  streams = 0
 })
 
 const checkpoint = (n: number) => Uint8Array.from([0x2a, 5, 8, 42, 16, 0x80, n])
@@ -614,6 +634,124 @@ describe("compaction when the checkpoint is missing host history", () => {
     await expect(read(importCall([user("Earlier request")]), SESSION, model({ maxAttempts: 1 })))
       .rejects.toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
     expect(runs).toHaveLength(1)
+  })
+
+  // Random text stays larger than the stream window once gzipped, so the upload is still waiting for drain.
+  const largeText = () => crypto.randomBytes(300_000).toString("base64")
+
+  /** A cut closes the HTTP/2 session too; each Run resolves a token first, so reconnect to the stub there. */
+  const reconnecting = (renewals?: { count: number }, maxAttempts = 2) => createCursor({
+    name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+    retry: { maxAttempts, baseDelayMs: 1 },
+    getAccessToken: async (request?: { forceRefresh?: boolean }) => {
+      if (request?.forceRefresh && renewals) renewals.count++
+      await ensureClient()
+      return "example-token"
+    },
+  }).languageModel("composer-2.5")
+  const largeHistory = () => [user(largeText()), assistant("Reply from another model")]
+
+  it.each([
+    { cut: "reset" as const, viaHook: false },
+    { cut: "reset" as const, viaHook: true },
+    { cut: "disconnect" as const, viaHook: true },
+    { cut: "end" as const, viaHook: true },
+    { cut: { code: "unavailable" }, viaHook: true },
+  ])("sends a history import again after its upload was cut (%p)", async ({ cut, viaHook }) => {
+    script = (run, message) => answer(run, message)
+    cutUploads = [cut]
+    const history = viaHook ? largeHistory() : [user(`<conversation>\n[User]: ${largeText()}\n</conversation>\n\nSummarize.`)]
+
+    expect(textOf(await read(importCall(history, viaHook), SESSION, reconnecting()))).toBe("CURSOR SUMMARY")
+    expect(streams).toBe(3)
+    expect(runs).toHaveLength(2)
+    expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+  })
+
+  it.each([2, 3])("sends a replacement import again under the same retry budget (%p attempts)", async (maxAttempts) => {
+    script = (run, message) => {
+      if (runs.length > 1 || !message.run_request) return answer(run, message)
+      cutUploads = ["reset"]
+      rejectRun(run, "unavailable")
+    }
+    const result = read(importCall(largeHistory()), SESSION, reconnecting(undefined, maxAttempts))
+    if (maxAttempts === 2) {
+      await expect(result).rejects.toMatchObject({ isRetryable: false })
+      expect(streams).toBe(2)
+    } else {
+      expect(textOf(await result)).toBe("CURSOR SUMMARY")
+      expect(streams).toBe(4)
+    }
+  })
+
+  it("reports why Cursor refused a history import it had not read yet, without sending it again", async () => {
+    script = (run, message) => answer(run, message)
+    cutUploads = Array.from({ length: 12 }, () => ({ code: "permission_denied" }))
+
+    await expect(read(importCall(largeHistory()), SESSION, reconnecting()))
+      .rejects.toMatchObject({ isRetryable: false, message: expect.stringContaining("permission_denied") })
+    expect(streams).toBe(1)
+  })
+
+  it("renews a credential Cursor rejects while the history import uploads", async () => {
+    script = (run, message) => answer(run, message)
+    cutUploads = [{ code: "unauthenticated" }]
+    const renewals = { count: 0 }
+
+    expect(textOf(await read(importCall(largeHistory()), SESSION, reconnecting(renewals)))).toBe("CURSOR SUMMARY")
+    expect(renewals.count).toBe(1)
+    expect(streams).toBe(3)
+  })
+
+  it.each(["permission_denied", "unauthenticated"])("renews only a rejected credential while a replacement import uploads (%p)", async (code) => {
+    script = (run, message) => {
+      if (runs.length > 1 || !message.run_request) return answer(run, message)
+      cutUploads = [{ code }]
+      rejectRun(run, "unavailable")
+    }
+    const renewals = { count: 0 }
+    const result = read(importCall(largeHistory()), SESSION, reconnecting(renewals))
+    if (code === "unauthenticated") expect(textOf(await result)).toBe("CURSOR SUMMARY")
+    else await expect(result).rejects.toMatchObject({ isRetryable: false, message: expect.stringContaining(code) })
+    expect(renewals.count).toBe(code === "unauthenticated" ? 1 : 0)
+    expect(streams).toBe(code === "unauthenticated" ? 4 : 2)
+  })
+
+  it.each([false, true])("renews a credential Cursor rejects while an ordinary turn uploads (replacement: %p)", async (replacement) => {
+    script = (run, message) => {
+      if (!replacement || runs.length > 1 || !message.run_request) return answer(run, message)
+      cutUploads = [{ code: "unauthenticated" }]
+      rejectRun(run, "unavailable")
+    }
+    if (!replacement) cutUploads = [{ code: "unauthenticated" }]
+    const renewals = { count: 0 }
+
+    expect(textOf(await read({ prompt: [user(largeText())], tools }, SESSION, reconnecting(renewals)))).toBe("Cursor answer")
+    expect(renewals.count).toBe(1)
+    expect(streams).toBe(replacement ? 3 : 2)
+  })
+
+  it("ends the turn when the renewed credential is rejected while uploading too", async () => {
+    script = (run, message) => answer(run, message)
+    cutUploads = [{ code: "unauthenticated" }, { code: "unauthenticated" }]
+    const renewals = { count: 0 }
+
+    await expect(read({ prompt: [user(largeText())], tools }, SESSION, reconnecting(renewals))).rejects.toThrow("reauthenticate")
+    expect(renewals.count).toBe(1)
+    expect(streams).toBe(2)
+  })
+
+  it.each([
+    { cut: "reset" as const, reason: "automatic retry unsafe" },
+    { cut: { code: "permission_denied" }, reason: "permission_denied" },
+  ])("never replays an ordinary turn whose upload was cut (%p)", async ({ cut, reason }) => {
+    script = (run, message) => answer(run, message)
+    cutUploads = [cut]
+
+    await expect(read({ prompt: [user(largeText())], tools }, SESSION, reconnecting()))
+      .rejects.toMatchObject({ isRetryable: false, message: expect.stringContaining(reason) })
+    expect(streams).toBe(1)
   })
 
   it.each([false, true])("shares the import retry budget with setup failures (dropped Run: %p)", async (drop) => {

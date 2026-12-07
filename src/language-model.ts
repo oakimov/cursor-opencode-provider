@@ -1707,7 +1707,7 @@ export async function summarizeForHostCompaction(input: {
   let importRun: CursorSession | undefined
   const openImport = async (recovery?: CursorRunRecovery) => {
     assertNotStopped()
-    const session = await startSession(modelId, await credential.token(), importCall, options, {
+    const session = await startSession(modelId, await credential.token(), credential, importCall, options, {
       recovery,
       importHistory: {
         conversations: imports,
@@ -1717,6 +1717,12 @@ export async function summarizeForHostCompaction(input: {
         hostMessageCount: input.history.length,
       },
       requestedAt,
+    }).catch((error: unknown) => {
+      // A turn cannot send a request again that Cursor may have received. Each
+      // import attempt seeds a conversation of its own, so a cut upload can.
+      const cut = error instanceof StreamWriteDrainError && error.cause instanceof CursorTransportError ? error.cause : undefined
+      if (cut?.transient) cut.replaySafe = true
+      throw cut ?? error
     })
     importRun = session
     cancelIfHostStoppedSince(session)
@@ -1735,10 +1741,6 @@ export async function summarizeForHostCompaction(input: {
       } catch (error) {
         assertNotStopped()
         const failure = toCursorProviderError(error, { replaySafe: true, fallback: "Cursor import setup failed" })
-        if (isRejectedCredentialError(failure) && credential.renewRejected()) {
-          trace(`summarize: credential rejected while opening the import err=${failure.message} — renewing the token and reopening`)
-          continue
-        }
         if (!failure.transient || !failure.replaySafe) throw error
         if (waitsForNetwork(failure, retryPolicy)) {
           outage ??= startOfflineWait()
@@ -2024,7 +2026,7 @@ async function doStreamImpl(
   const openSession = async (startOptions?: { recovery?: CursorRunRecovery; isolate?: boolean }) => {
     const token = prefetchedToken ?? await credential.token()
     prefetchedToken = undefined
-    const opened = await startSession(modelId, token, { ...callOptions, abortSignal: runSignal }, options, { ...startOptions, requestedAt })
+    const opened = await startSession(modelId, token, credential, { ...callOptions, abortSignal: runSignal }, options, { ...startOptions, requestedAt })
     cancelIfHostStoppedSince(opened)
     return opened
   }
@@ -2941,7 +2943,7 @@ async function openRunWithRequest(
       await writeWithBackpressure(stream, request, operation)
     } catch (error) {
       // A server without gzip can refuse before reading the body, which fails a large upload.
-      if (cancelled || !stream.compressionRejected?.()) throw error
+      if (cancelled || !stream.compressionRejected?.()) throw await uploadFailure(stream, error)
       trace(`Run compression: ${operation} refused while uploading; sending it once more uncompressed`)
       stream.destroy()
       stream = await bidiRunStream(token, { ...options, readIdleMs: owner.readIdleMs })
@@ -2960,9 +2962,29 @@ async function openRunWithRequest(
   }
 }
 
+/**
+ * Cursor can answer before it has read the whole request, and that answer is
+ * then the failure: an HTTP or gRPC status, or a Connect error as the only
+ * frame of the response. Without one, the buffered request's fate is unknown.
+ */
+async function uploadFailure(stream: BidiStream, error: unknown): Promise<unknown> {
+  if (!(error instanceof StreamWriteDrainError) || !(error.cause instanceof CursorProviderError)) return error
+  const { cause } = error
+  if (cause instanceof CursorLocalCancellationError) return error
+  if (cause.origin !== "transport") return cause
+  try {
+    for await (const frame of stream.frames()) {
+      if (!(frame.flags & 0x02) || frame.payload.length === 0) break
+      return connectFrameError(new TextDecoder().decode(decodeFramePayload(frame)))
+    }
+  } catch { /* the connection broke without an answer */ }
+  return error
+}
+
 async function startSession(
   modelId: string,
   token: string,
+  credential: CallCredential,
   callOptions: LanguageModelV3CallOptions,
   options: CreateCursorOptions,
   startOptions?: {
@@ -3506,13 +3528,21 @@ async function startSession(
   // Cursor may send checkpoints while the opening upload waits for drain.
   // Capture the receipt boundary before opening, rather than after the wait.
   const requestAfterFrame = lastFrameArrival()
-  const stream = await openRunWithRequest(token, {
+  const requestedAt = startOptions?.requestedAt ?? Date.now()
+  const openRun = (bearer: string) => openRunWithRequest(bearer, {
     baseURL: agentBaseUrl, headers: options.headers,
   }, reqBytes, "initial Run request", {
     signal: callOptions.abortSignal,
     stoppedWithSessionId: lifecycle ? undefined : sessionKey,
-    requestedAt: startOptions?.requestedAt ?? Date.now(),
+    requestedAt,
     preserveLostRequest: isCompaction,
+  })
+  const stream = await openRun(token).catch(async (error: unknown) => {
+    // Cursor refused the token while the request uploaded, so it acted on none of it.
+    if (!isRejectedCredentialError(error) || !credential.renewRejected()) throw error
+    trace(`outbound Run: credential rejected while uploading err=${error.message} — renewing the token and sending the request again`)
+    token = await credential.token()
+    return openRun(token)
   })
   userTurnHostNotes.sent()
   if (!isCompaction && !lifecycle && !resuming) recordSessionEditsGuidance(conversationId, sessionEditsDenied)

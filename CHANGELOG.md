@@ -19,6 +19,7 @@
 - A history rebuild or compaction import on a model with a measured context limit counts the system prompt once. It was counted twice, so a rebuild that fits failed with "prompt is too long" and an import left out messages it had room for ([#235](https://github.com/oakimov/cursor-opencode-provider/issues/235), [@nkoynov](https://github.com/nkoynov)).
 - OpenCode 2: after a compaction whose next turn fails before Cursor saves it, the following turn still leaves out the host's copy of the summary. The provider's own "continue" text is added only to a turn that held nothing but that copy, and is no longer carried over or imported as a user request ([#236](https://github.com/oakimov/cursor-opencode-provider/issues/236), [@nkoynov](https://github.com/nkoynov)).
 - A compaction renews a credential Cursor rejects once, like an ordinary turn. The summary also no longer uses the token from before a long history import ([#237](https://github.com/oakimov/cursor-opencode-provider/issues/237), [@nkoynov](https://github.com/nkoynov)).
+- A compaction sends its history import again when the connection drops while the import is still uploading. When Cursor refuses a request before reading all of it, the error now gives Cursor's reason instead of a failed write, and a rejected login is renewed once, on an ordinary turn too ([#239](https://github.com/oakimov/cursor-opencode-provider/issues/239), [@nkoynov](https://github.com/nkoynov)).
 
 ## [0.9.1] - 2026-12-05
 
