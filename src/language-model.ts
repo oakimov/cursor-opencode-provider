@@ -3350,7 +3350,7 @@ async function startSession(
     model: modelInfo,
   })
 
-  if (!conversationState?.length && history.length > 0) {
+  if (!conversationState?.length) {
     if (isCompaction) {
       const trimmed = trimHistoryToMeasuredContext(cursorModelId, history, (systemPrompt?.length ?? 0) + userText.length)
       if (historyImport.lostRequestMessages?.some((index) => {
@@ -9447,12 +9447,7 @@ export function extractPromptHistory(
   for (let messageIndex = 0; messageIndex < prompt.length; messageIndex++) {
     if (!options?.preserveTrailingUser && options?.liveTurnStart !== undefined && messageIndex >= options.liveTurnStart) break
     const m = prompt[messageIndex]!
-    if (m.role === "system") {
-      if (typeof m.content === "string" && m.content.length > 0) {
-        out.push({ role: "system", content: m.content })
-      }
-      continue
-    }
+    // System messages travel as the system-instructions rule, never as history.
     if (m.role === "user") {
       const text = extractUserText(m as unknown as Record<string, unknown>)
       if (text && text !== ".") {
@@ -9549,8 +9544,9 @@ function appendSeedHistory(
 
 /** The seed budget of a route with a measured silent cutoff, or undefined (no check, like Cursor CLI). */
 export function measuredContextBudget(cursorModelId: string): number | undefined {
-  const limit = CURSOR_EFFECTIVE_CONTEXT[cursorModelId]
-  return limit === undefined ? undefined : Math.floor(limit * MEASURED_CONTEXT_SHARE)
+  return Object.hasOwn(CURSOR_EFFECTIVE_CONTEXT, cursorModelId)
+    ? Math.floor(CURSOR_EFFECTIVE_CONTEXT[cursorModelId]! * MEASURED_CONTEXT_SHARE)
+    : undefined
 }
 
 function seedTokens(history: readonly SeedHistoryMessage[], extraChars: number): number {
@@ -9599,7 +9595,7 @@ export function trimHistoryToMeasuredContext(
   extraChars: number,
 ): SeedHistoryMessage[] {
   const budget = measuredContextBudget(cursorModelId)
-  if (budget === undefined || seedTokens(history, extraChars) <= budget) return [...history]
+  if (budget === undefined || history.length === 0 || seedTokens(history, extraChars) <= budget) return [...history]
   const kept: SeedHistoryMessage[] = []
   let chars = extraChars
   for (let index = history.length - 1; index >= 0; index--) {

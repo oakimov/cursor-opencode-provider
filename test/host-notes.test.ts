@@ -536,7 +536,7 @@ describe("host notes on held-Run results", () => {
     ), { preserveTrailingUser: true, toolResults: "trailing" })
 
     expect(JSON.stringify(history)).toContain("Wrote file successfully.")
-    expect(history.slice(-2)).toEqual([{ role: "user", content: NOTE }, { role: "system", content: laterNote }])
+    expect(history.at(-1)).toEqual({ role: "user", content: NOTE })
   })
 })
 

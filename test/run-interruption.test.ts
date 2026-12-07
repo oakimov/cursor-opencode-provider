@@ -1541,9 +1541,8 @@ describe("interrupted Cursor Run handling", () => {
       { role: "user", content: [{ type: "text", text: "finish the migration" }] },
     ] as LanguageModelV3CallOptions["prompt"]
 
-    expect(extractPromptHistory(prompt)).toEqual([{ role: "system", content: "system" }])
+    expect(extractPromptHistory(prompt)).toEqual([])
     expect(extractPromptHistory(prompt, { preserveTrailingUser: true })).toEqual([
-      { role: "system", content: "system" },
       { role: "user", content: "finish the migration" },
     ])
   })
