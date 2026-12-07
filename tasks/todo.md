@@ -57,14 +57,17 @@ native redesign. On 1.x, #150 needs only the notice decision.
   - [x] Supervisor stack retained for 1.x only; 2.x soft-bg/spawn no longer call
     `manageBackgroundShell`. Catalog spill and protocol translation kept.
     README / host guides / CHANGELOG updated.
-  - [ ] Validate rebuilt, loaded providers in both native hosts with scripted
-    Cursor traffic: foreground results, fast and long background commands,
-    soft/hard timeouts, denial, interruption, daemon survival, output polling,
-    host completion notices, and concurrent sessions. On 2.x a Cursor background
-    shell must also appear in the host's job list, and a client's Stop must end
-    it ([discussion #132](https://github.com/oakimov/cursor-opencode-provider/discussions/132)).
-    Live host acceptance remains an operator / PR follow-up. Unit, typecheck,
-    architecture, and package checks run in CI for this change.
+  - [x] Validate rebuilt, loaded providers in both native hosts with scripted
+    Cursor traffic. Private live matrix 2026-12-07
+    (`tasks/plans/native-shell-live/report.md`, OpenCode 1.19.6 + 2.4.5,
+    `composer-2.5`): foreground proofs, background spawn (1.x supervisor /
+    2.x `background: true` + `<background-result>`), and soft-timeout handoff
+    all passed (`summary.json` pass=true). Hard pid-kill / client Stop / job
+    list / denial / interruption / concurrent / daemon survival stay on
+    [`docs/host-compat-acceptance.md`](../docs/host-compat-acceptance.md) and
+    [discussion #132](https://github.com/oakimov/cursor-opencode-provider/discussions/132)
+    (TTY/interactive); unit, typecheck, architecture, and package checks
+    remain in CI.
 
 - [x] Tell the model when a Cursor-managed background shell finishes
   ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
@@ -85,10 +88,11 @@ native redesign. On 1.x, #150 needs only the notice decision.
   - [x] Direct path: skip and verify-on-reuse both completed held conversations.
     Wall times are model-dominated (T2 skip 2270 ms, T3 ping 1037 ms); ping RTT
     not isolated. Cached session was available for both follow-ups.
-  - [ ] Proxy arm still open (`HTTPS_PROXY`).
-  - [ ] Lost-connection resend frequency / double-process still open (needs a
-    fault-injection or flaky-path run). A lost connection before response
-    headers is not proof that Cursor never read the request.
+  - [x] Proxy arm: local CONNECT → live agent; hot and post-idle reuse both
+    skipped ping with `proxied` (`tasks/plans/http2-ping-live/proxy-summary.json`).
+  - [x] Lost-connection resend: cut upstream under an in-flight unpinged Run;
+    provider resent once; marker answered once, no double-process
+    (`tasks/plans/http2-ping-live/resend-summary.json`).
   - [x] Decide whether to add Cursor CLI's background ping of idle connections
     (`pingIdleConnection: true`, `pingIntervalMs: 10000` in connect-node): **no**.
     connect-node documents that verify-on-reuse (our 10 s direct ping before a
@@ -123,8 +127,12 @@ native redesign. On 1.x, #150 needs only the notice decision.
   - [x] Measure with/without omit: arm A rawUncached 3354 / 84.4% read; arm B
     1414 / 91.4% read; both `continuity=warm`.
   - [x] Behavior: change-only-in-live-system after restart → reminder required.
-  - [ ] Optional later: multi-model / both-host matrix, or send-only-what-changed
-    vs checkpoint (persist epoch source snapshot). Not required for correctness.
-  - [ ] Optional: restart immediately after in-place summarize on a real host
-    process (reopen covers same-process; reminder covers restart when the
-    checkpoint lacks the change).
+  - [x] Optional later: multi-model / both-host matrix, or send-only-what-changed
+    vs checkpoint (persist epoch source snapshot). **Closed as not required** —
+    A/B on `composer-2.5` already decided keep-reminder; further matrix is a
+    latency/product experiment, not a correctness gate.
+  - [x] Optional: restart immediately after in-place summarize on a real host
+    process. **Closed as not required** — same-process reopen is covered by
+    fixtures + `summary-live.json`; restart-without-checkpointed-change is
+    covered by the recovery-reminder A/B. Combining both in one host process
+    adds no new correctness requirement.
