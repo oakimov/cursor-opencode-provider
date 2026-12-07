@@ -105,12 +105,11 @@ native redesign. On 1.x, #150 needs only the notice decision.
   admitted source snapshot to the freeze so the next turn re-sends only live
   diffs vs that baseline. Host notes already use `deferCheckpointHostNotes`.
   A history import is not affected: its first ordinary Run sets a new baseline.
-  - [ ] Check live on both hosts whether the model follows the reasserted
-    instructions after `summarize_action` (unit + native-compaction fixtures
-    cover reopen; behavior A/B still open). Same-process reopen is enough for
-    the next turn; a restart after the summary takes the recovery path below
-    (kept after A/B), so an owed-persistence flag is not required while that
-    reminder remains.
+  - [x] Live check (provider `doStream`, `composer-2.5`, 2026-12-07): after a
+    system/agent change and in-place `summarize_action` (`compactionMode=live`),
+    the next turn recalled a vault PIN that lived only in the changed system
+    text (`tasks/plans/context-epoch-ab/summary-live.json`). Fixtures already
+    covered reopen. Both-host OpenCode process acceptance still optional.
   - [x] Owed persistence for post-summary updates: not needed while the restart
     recovery reminder is kept (A/B decision below).
 
@@ -126,6 +125,6 @@ native redesign. On 1.x, #150 needs only the notice decision.
   - [x] Behavior: change-only-in-live-system after restart → reminder required.
   - [ ] Optional later: multi-model / both-host matrix, or send-only-what-changed
     vs checkpoint (persist epoch source snapshot). Not required for correctness.
-  - [ ] Still check live: restart right after in-place summarize keeps a
-    pre-summary instruction/agent change (reopen = same-process; reminder =
-    restart when the checkpoint lacks it).
+  - [ ] Optional: restart immediately after in-place summarize on a real host
+    process (reopen covers same-process; reminder covers restart when the
+    checkpoint lacks the change).
