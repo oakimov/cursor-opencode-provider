@@ -890,14 +890,31 @@ function parseBackgroundSpawnOutcome(
 }
 
 /** OpenCode 2.x host text when a foreground command is moved to the background. */
-const HOST_BACKGROUND_MOVED =
-  /Command moved to the background \(shell ID:\s*([^)]+)\)\.?/
+const HOST_BACKGROUND_HEADER = "Command moved to the background (shell ID:"
 const HOST_BACKGROUND_TIMEOUT =
   /The command did not finish within its timeout of (\d+(?:\.\d+)?) seconds and was moved to the background/
-const HOST_BACKGROUND_PID = /(?:^|\n)PID:\s*(\d+)\s*(?:\n|$)/
-const HOST_BACKGROUND_OUTPUT = /(?:^|\n)Output is streaming to:[ \t]*([^\r\n]+)(?:\n|$)/
 
-function hostBackgroundShellId(text: string, metadata?: Record<string, unknown>): number | undefined {
+function hostBackgroundHandle(lines: readonly string[]): string | undefined {
+  for (const line of lines) {
+    if (!line.startsWith(HOST_BACKGROUND_HEADER)) continue
+    const end = line.indexOf(")", HOST_BACKGROUND_HEADER.length)
+    if (end === -1) continue
+    const handle = line.slice(HOST_BACKGROUND_HEADER.length, end).trim()
+    if (handle) return handle
+  }
+  return undefined
+}
+
+function hostBackgroundField(lines: readonly string[], label: string): string | undefined {
+  for (const line of lines) {
+    if (!line.startsWith(label)) continue
+    const value = line.slice(label.length).trimStart()
+    if (value) return value
+  }
+  return undefined
+}
+
+function hostBackgroundShellId(handle: string | undefined, metadata?: Record<string, unknown>): number | undefined {
   const fromMeta = metadata?.shellID ?? metadata?.shellId
   if (typeof fromMeta === "string") {
     const digits = fromMeta.match(/(\d+)/)
@@ -907,28 +924,25 @@ function hostBackgroundShellId(text: string, metadata?: Record<string, unknown>)
     }
   }
   if (typeof fromMeta === "number" && Number.isSafeInteger(fromMeta) && fromMeta > 0) return fromMeta
-  const match = HOST_BACKGROUND_MOVED.exec(text)
-  if (!match?.[1]) return undefined
-  const digits = match[1].match(/(\d+)/)
+  const digits = handle?.match(/(\d+)/)
   if (!digits) return undefined
   const n = Number(digits[1])
   return Number.isSafeInteger(n) && n > 0 ? n : undefined
 }
 
-function hostBackgroundPid(text: string, metadata?: Record<string, unknown>): number | undefined {
+function hostBackgroundPid(lines: readonly string[], metadata?: Record<string, unknown>): number | undefined {
   const fromMeta = finiteNonNegative(metadata?.pid)
   if (fromMeta !== undefined && fromMeta > 0) return fromMeta
-  const match = HOST_BACKGROUND_PID.exec(text)
-  if (!match?.[1]) return undefined
-  const n = Number(match[1])
+  const value = hostBackgroundField(lines, "PID:")?.trimEnd()
+  if (!value || !/^[0-9]+$/.test(value)) return undefined
+  const n = Number(value)
   return Number.isSafeInteger(n) && n > 0 && n <= 0xffff_ffff ? n : undefined
 }
 
-function hostBackgroundOutputFile(text: string, metadata?: Record<string, unknown>): string | undefined {
+function hostBackgroundOutputFile(lines: readonly string[], metadata?: Record<string, unknown>): string | undefined {
   const fromMeta = metadata?.fullOutputPath ?? metadata?.outputFile
   if (typeof fromMeta === "string" && fromMeta) return fromMeta
-  const match = HOST_BACKGROUND_OUTPUT.exec(text)
-  return match?.[1] || undefined
+  return hostBackgroundField(lines, "Output is streaming to:")
 }
 
 function hostBackgroundTimeoutMs(text: string, policy?: CursorShellPolicy): number | undefined {
@@ -949,11 +963,15 @@ function parseHostBackgroundOutcome(
   policy: CursorShellPolicy | undefined,
   metadata?: Record<string, unknown>,
 ): { output: string; outcome: CursorShellOutcome } | undefined {
-  const moved = HOST_BACKGROUND_MOVED.test(output)
   const runningMeta = metadata?.status === "running"
     && (typeof metadata.shellID === "string" || typeof metadata.shellId === "string"
       || typeof metadata.shellID === "number" || typeof metadata.shellId === "number")
-  if (!runningMeta && (!moved || metadata?.exit !== undefined || typeof metadata?.shellID !== "string")) return undefined
+  if (!runningMeta && (metadata?.exit !== undefined || typeof metadata?.shellID !== "string")) return undefined
+  // Interpret each host field within one line. Shell output can contain
+  // arbitrary whitespace and incomplete notices.
+  const lines = output.split(/\r?\n/)
+  const handle = hostBackgroundHandle(lines)
+  if (!runningMeta && !handle) return undefined
 
   const timeoutMs = hostBackgroundTimeoutMs(output, policy)
   if (policy?.timeoutBehavior === CURSOR_TIMEOUT_CANCEL && timeoutMs !== undefined) {
@@ -967,10 +985,10 @@ function parseHostBackgroundOutcome(
   const hostId = metadata?.shellID
   const shellId = typeof hostId === "string" && hostId.startsWith("sh_")
     ? nativeShellNumber(hostId)
-    : hostBackgroundShellId(output, metadata)
+    : hostBackgroundShellId(handle, metadata)
   if (shellId === undefined) return undefined
-  const pid = hostBackgroundPid(output, metadata) ?? 0
-  const outputFile = hostBackgroundOutputFile(output, metadata)
+  const pid = hostBackgroundPid(lines, metadata) ?? 0
+  const outputFile = hostBackgroundOutputFile(lines, metadata)
   const softMs = policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND ? policy.timeoutMs : 0
   return {
     output,
@@ -1031,10 +1049,8 @@ export function sanitizeCursorShellDisplayOutput(
     const wrapper = parseSoftBackgroundOutcome(output, policy)
     if (wrapper) return formatShellOutcomeDisplay(wrapper.output, wrapper.outcome)
   }
-  if (capturedOutcome?.kind === "timeout" && HOST_BACKGROUND_MOVED.test(output)) {
-    return formatShellOutcomeDisplay(output, capturedOutcome)
-  }
-  if (capturedOutcome?.kind === "backgrounded" && HOST_BACKGROUND_MOVED.test(output)) {
+  if ((capturedOutcome?.kind === "timeout" || capturedOutcome?.kind === "backgrounded")
+    && hostBackgroundHandle(output.split(/\r?\n/))) {
     return formatShellOutcomeDisplay(output, capturedOutcome)
   }
   // Secondary display strings share the native outcome already captured from

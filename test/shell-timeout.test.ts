@@ -349,6 +349,32 @@ describe("Cursor shell timeout translation", () => {
     expect(consumeCursorShellResult(id, output).outcome).toEqual({ kind: "exit", code: 0 })
   })
 
+  it("does not read an incomplete background header across lines", () => {
+    const id = "cursor_incomplete_background_header"
+    registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_CANCEL }))
+    const output = "Command moved to the background (shell ID: \t\r\n" +
+      "ordinary output with a closing parenthesis)\r\n"
+    expect(captureCursorShellResult(id, output, { shellID: "shl_77" })).toBe(output)
+    expect(consumeCursorShellResult(id, output).outcome).toBeUndefined()
+    expect(sanitizeCursorShellDisplayOutput(output, undefined, { kind: "timeout", timeoutMs: 2000 })).toBe(output)
+  })
+
+  it("keeps the PID and a spaced output path from a CRLF background notice", () => {
+    const id = "cursor_background_crlf"
+    registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_CANCEL }))
+    const output = [
+      "Command moved to the background (shell ID: shl_77).",
+      "PID:\t888002",
+      "Output is streaming to: \t/tmp/shell output 77.txt",
+    ].join("\r\n") + "\r\n"
+    expect(captureCursorShellResult(id, output, { shellID: "host-handle" })).toBe(output)
+    expect(consumeCursorShellResult(id, output).outcome).toMatchObject({
+      kind: "backgrounded", shellId: 77, pid: 888002, outputFile: "/tmp/shell output 77.txt",
+    })
+    expect(sanitizeCursorShellDisplayOutput(output, undefined, { kind: "timeout", timeoutMs: 2000 }))
+      .toContain("Timed out after 2000ms.")
+  })
+
   it("strips exit markers even when bash job-control noise trails them", () => {
     const id = "cursor_session_exit_trailing_noise"
     registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_BACKGROUND }))

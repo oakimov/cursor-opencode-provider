@@ -155,6 +155,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   the final status from host lifecycle events. Stop jobs through the native job
   inventory. Test restart in managed server mode with a process-daemon handoff,
   and verify that the same job produces a completion in the session.
+- **Read shell notices one line at a time.** Adjacent whitespace and value
+  matches backtracked on arbitrary shell output. Use literal field prefixes
+  and line boundaries, and cover incomplete headers and paths with spaces
+  (`test/shell-timeout.test.ts`).
 
 - **The launcher's process group belongs to the host.** OpenCode 2.3.0's daemon
   kept an exited command's group reserved and SIGKILLed it 25 commands later,
