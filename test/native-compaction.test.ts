@@ -430,6 +430,72 @@ describe("native compaction", () => {
     expect(text).toContain("Next")
     expect(text).not.toContain("CURSOR SUMMARY")
   })
+
+  const summaryCopy = () => user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+
+  it("still leaves out OpenCode 2's summary copy when the first turn after it failed before a Run took it", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    const failed = await read({ prompt: [summaryCopy()], tools, providerOptions: { cursor: { cursorVariantParameters: "malformed" } } })
+      .then(() => undefined, (error: unknown) => error)
+    expect(failed).toBeInstanceOf(Error)
+    expect(runs).toHaveLength(2)
+    await read({ prompt: [summaryCopy()], tools })
+    const text = runs[2]!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain(COMPACTION_CONTINUE_TEXT)
+    expect(text).not.toContain("CURSOR SUMMARY")
+  })
+
+  it("still leaves out OpenCode 2's summary copy when Cursor failed the first turn after it before a new checkpoint", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) === 2 && message.run_request) {
+        rejectRun(run, "resource_exhausted")
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({ prompt: [summaryCopy()], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+    expect(runs).toHaveLength(3)
+    await read({ prompt: [summaryCopy()], tools })
+    const retry = runs[3]!.request
+    expect(retry.conversation_id).toBe(runs[2]!.request.conversation_id)
+    expect(Array.from(retry.conversation_state)).toEqual(Array.from(runs[2]!.request.conversation_state))
+    const text = retry.action.user_message_action.user_message.text as string
+    expect(text).toContain(COMPACTION_CONTINUE_TEXT)
+    expect(text).not.toContain("CURSOR SUMMARY")
+  })
+
+  it("does not add the continue text to a turn without OpenCode 2's summary copy", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({ prompt: [user("<system-update>\nTools updated.\n</system-update>")], tools })
+    expect(runs[2]!.request.action.user_message_action.user_message.text).not.toContain(COMPACTION_CONTINUE_TEXT)
+  })
+
+  it("does not import the continue text as a user request after the Run that carried it was lost", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) === 2 && message.run_request) {
+        rejectRun(run, "resource_exhausted")
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({ prompt: [summaryCopy()], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toContain(COMPACTION_CONTINUE_TEXT)
+
+    await compaction([summaryCopy()], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs.slice(3).map((run) => seedText(run.request.action.user_message_action)).join("\n")).not.toContain(COMPACTION_CONTINUE_TEXT)
+    expect(runs).toHaveLength(4)
+    expect(runs[3]!.request.action.summarize_action).toEqual({})
+    expect(runs[3]!.request.conversation_id).toBe(liveId)
+  })
 })
 
 describe("compaction when the checkpoint is missing host history", () => {

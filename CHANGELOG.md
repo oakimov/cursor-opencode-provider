@@ -17,6 +17,7 @@
 - A failed or stopped compaction import no longer makes the next turn repeat host notes that the conversation's checkpoint already holds ([#228](https://github.com/oakimov/cursor-opencode-provider/issues/228), [@nkoynov](https://github.com/nkoynov)).
 - After a compaction imports a history whose latest answer is only tool calls and the summary then fails, the next turn or compaction continues on the import instead of sending the whole history again ([#229](https://github.com/oakimov/cursor-opencode-provider/issues/229), [@nkoynov](https://github.com/nkoynov)).
 - A history rebuild or compaction import on a model with a measured context limit counts the system prompt once. It was counted twice, so a rebuild that fits failed with "prompt is too long" and an import left out messages it had room for ([#235](https://github.com/oakimov/cursor-opencode-provider/issues/235), [@nkoynov](https://github.com/nkoynov)).
+- OpenCode 2: after a compaction whose next turn fails before Cursor saves it, the following turn still leaves out the host's copy of the summary. The provider's own "continue" text is added only to a turn that held nothing but that copy, and is no longer carried over or imported as a user request ([#236](https://github.com/oakimov/cursor-opencode-provider/issues/236), [@nkoynov](https://github.com/nkoynov)).
 
 ## [0.9.1] - 2026-12-05
 

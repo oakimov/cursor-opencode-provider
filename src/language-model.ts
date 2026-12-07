@@ -477,31 +477,22 @@ const interruptedRunHostNotesBySession = new Map<string, HostNoteBatch>()
 const postCompactionRebaseBySession = new Set<string>()
 /**
  * The summary each session's last compaction returned to the host, with the
- * conversation it summarized in place: sessionKey → { conversationId, summary }.
+ * Cursor checkpoint that holds it: sessionKey → { checkpointKey, summary }.
  * OpenCode 2 opens its next request with that summary as a user message
  * (upstream 2.4.2 `session/runner/to-llm-message.ts`, `<conversation-checkpoint>`);
- * Cursor's checkpoint already holds the summary, so the next Run that resumes
- * it leaves that message out. Plain data shared by every copy of this module,
- * since OpenCode 2 can load one per Location. Held in memory only: after a
- * restart the next turn sends the host's copy, which is redundant, not wrong.
+ * every turn that starts on that checkpoint leaves the message out, also when
+ * an earlier one failed before Cursor saved a newer checkpoint. Plain data
+ * shared by every copy of this module, since OpenCode 2 can load one per
+ * Location. Held in memory only: after a restart the next turn sends the
+ * host's copy, which is redundant, not wrong.
  */
-const answeredSummaryBySession = processShared("answered-compaction-summary.v1",
-  () => new Map<string, { conversationId: string; summary: string }>())
+const answeredSummaryBySession = processShared("answered-compaction-summary.v2",
+  () => new Map<string, { checkpointKey: string; summary: string }>())
 
-function rememberAnsweredSummary(sessionKey: string, conversationId: string, summary: string): void {
-  rememberBounded(answeredSummaryBySession, sessionKey, { conversationId, summary })
-}
-
-/**
- * The summary to leave out of the next Run that resumes `conversationId`'s
- * checkpoint; consumed by that Run. A Run on another conversation (an isolated
- * helper, a rebase) leaves it for the next compaction to replace.
- */
-function takeAnsweredSummary(sessionKey: string, conversationId: string): string | undefined {
+/** The summary `checkpoint` holds, when this session's last compaction saved it there. */
+function checkpointedSummary(sessionKey: string, checkpoint: Uint8Array): string | undefined {
   const answered = answeredSummaryBySession.get(sessionKey)
-  if (answered?.conversationId !== conversationId) return undefined
-  answeredSummaryBySession.delete(sessionKey)
-  return answered.summary.trim() ? answered.summary : undefined
+  return answered?.summary.trim() && answered.checkpointKey === checkpointKey(checkpoint) ? answered.summary : undefined
 }
 
 /** Set `key` as the newest entry and drop the oldest past MAX_TURN_STATE_SESSIONS. */
@@ -1476,7 +1467,8 @@ async function runSummarizeAction(input: {
   if (sessionKey) {
     // A summary update alone gives the host text but leaves Cursor's checkpoint unchanged.
     if (latestCheckpoint && checkpointKey(latestCheckpoint) !== checkpointKey(input.checkpoint)) {
-      rememberAnsweredSummary(sessionKey, conversationId, result.summary)
+      rememberBounded(answeredSummaryBySession, sessionKey,
+        { checkpointKey: checkpointKey(latestCheckpoint), summary: result.summary })
     } else {
       answeredSummaryBySession.delete(sessionKey)
     }
@@ -3124,10 +3116,10 @@ async function startSession(
   const lastUser = [...prompt].reverse().find((message) => message.role === "user")
   const computesLiveTurn = !isCompaction && !ephemeralRun && !resuming
     && (!recovery || checkpointUnusable || unfinishedPriorRun)
-  // The first Run on a checkpoint this provider summarized for the host: the
-  // host's copy of that summary is a user message here, and Cursor holds it.
+  // A turn on a checkpoint this provider summarized for the host: the host's
+  // copy of that summary is a user message here, and Cursor holds it.
   const answeredSummary = computesLiveTurn && sessionKey && !recovery && conversationState?.length
-    ? takeAnsweredSummary(sessionKey, conversationId) : undefined
+    ? checkpointedSummary(sessionKey, conversationState) : undefined
   let omittedSummary = false
   const liveTurn = computesLiveTurn
     ? liveUserTurn(prompt, answeredSummary ? {
@@ -3144,9 +3136,7 @@ async function startSession(
   const continueInterruptedTurn = recovery?.kind === "rebase" && !isCompaction && !checkpointUnusable && !unfinishedPriorRun
   let userText = continueInterruptedTurn
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
-    : answeredSummary && liveTurn?.text === "."
-      ? COMPACTION_CONTINUE_TEXT
-      : (liveTurn?.text || extractUserText(lastUser) || ".")
+    : (liveTurn?.text || extractUserText(lastUser) || ".")
   if (omittedSummary) {
     trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   }
@@ -3174,6 +3164,9 @@ async function startSession(
   } else if (sessionKey && !isCompaction && recovery?.kind === "rebase") {
     dropLostRequest(sessionKey)
   }
+  // The turn held nothing but the summary copy. This text is the provider's
+  // own, never a request to carry over or to import as the user's.
+  if (omittedSummary && userText === ".") userText = COMPACTION_CONTINUE_TEXT
   // After an approved SwitchMode, inject the Cursor CLI-shaped mode reminder
   // (same <system_reminder> contract the CLI uses after flipping unifiedMode).
   const startedWithCheckpoint = !!conversationState
