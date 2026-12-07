@@ -71,6 +71,10 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   uncheckpointed request, an unanswered steer, a history rewrite, or a restart
   with unanswered tool calls): the hook's messages are imported into a fresh
   conversation as earlier turns, then summarized.
+  An uncheckpointed request is imported once among the user's messages; it is
+  not appended again as the latest request when tool media, a host note or
+  another message followed it. If trimming older history to fit the model would
+  drop that request, the import fails even when a tool result quotes it.
   The import carries the compaction agent's system prompt, so the next turn
   replaces that conversation's system rule with the session agent's once,
   instead of resending the agent's prompt as a context update.
@@ -78,6 +82,14 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   retry budget. A credential Cursor rejects is renewed once, as in an ordinary
   turn.
   Stop cancels any retry wait. A failed import keeps the prior checkpoint.
+  After an import whose latest answer is only tool calls, a failed summary still
+  leaves that import in place for the next turn or compaction.
+- **Host notes** the conversation's checkpoint holds, such as nested
+  `AGENTS.md` instructions, stay with that checkpoint across turns. When a
+  summary or a history import replaces it, the next turn sends those notes
+  again (after a restart too), up to the newest 64K characters. A failed or
+  stopped import does not resend notes the prior checkpoint already holds. A
+  failed summary repeats nothing.
 - **Background summaries** (`compaction.background`, on by default) are
   declined without a Run: Cursor summarizes in the background itself. OpenCode
   stops asking after two declines until the next compaction; set
@@ -603,3 +615,4 @@ Then `/connect` → **Cursor** if credentials are missing. Filter the picker by 
 | Picker / auth broke after an upgrade | You are likely still on the next-era `ctx.catalog` build or the dump-era plugin. Follow [Safe transition](#safe-transition) and restart. |
 | `opencode.json` ballooned to thousands of lines | That was the dump-era `providers.cursor.models` map. Remove `providers.cursor` as above. The current plugin will not recreate it. |
 | `401` / "sign in to Cursor again" | A browser login is renewed through Cursor's `/oauth/token` when a request needs a token and less than 1272 h of the 60-day session remain. The credential stores the JWT expiry as `expires`; the 2.x host refreshes it within five minutes of that and persists the renewal the plugin already holds in memory. A daemon that serves no request for the whole 60 days lets the session expire; reconnect (`/connect` → **Cursor**) then. API keys (`/connect` key or `CURSOR_API_KEY`) are re-exchanged within five minutes of the exchanged JWT's expiry. |
+| Content refusal that looks like auth | When the model's provider refuses the request for its content, Cursor can return the same Connect code and login action as a rejected session. The provider reports that as a refused request and records it as a content-filter failure (final, no token renewal), not as a failed login. Do not reconnect for that message. |

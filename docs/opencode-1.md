@@ -153,7 +153,15 @@ history, also after a Run error or a restart. Stop cancels the import, including
 any retry wait, or the summary in progress. A summary Cursor reports as failed, or
 that is empty, model marker tokens or under 100 characters, is asked for once
 more. If the summary still fails, compaction ends and the last checkpoint stays
-available, including any successful history import.
+available, including any successful history import. After an import whose latest
+answer is only tool calls, a failed summary still leaves that import in place for
+the next turn or compaction.
+
+Host notes the conversation's checkpoint holds, such as nested `AGENTS.md`
+instructions, stay with that checkpoint across turns. When a summary or a history
+import replaces it, the next turn sends those notes again (after a restart too),
+up to the newest 64K characters. A failed or stopped import does not resend notes
+the prior checkpoint already holds. A failed summary repeats nothing.
 
 ## Planning and session edit rules
 
@@ -317,3 +325,4 @@ See [retry limits](../README.md#retry-limits) for classification and SDK options
 | Empty or stale model list | Delete `<host-cache>/cursor-models.json` (default `~/.cache/opencode/`) and restart. Existing Cursor auth is enough to refill the cache. |
 | Image save / web search missing | You loaded v2 without the classic `plugin` entry. Keep both. |
 | `401` / "sign in to Cursor again" | A browser login renews itself through Cursor's `/oauth/token` and is saved back to `auth.json`; an API-key login re-exchanges its stored key. Run `opencode auth login` → **cursor** again when the error says the session was ended, the key was rejected, or the login was saved without its key (API-key logins made before the key was kept in `metadata.apiKey`). |
+| Content refusal that looks like auth | When the model's provider refuses the request for its content, Cursor can return the same Connect code and login action as a rejected session. The provider reports that as a refused request (final, no token renewal), not as a failed login. Do not re-authenticate for that message. |

@@ -19,6 +19,10 @@ records each such route's measured input limit. Only listed models are checked:
 - The history-import turn of a compaction cannot refuse, since compaction is
   what has to shrink. It keeps the newest messages that fit and puts
   `[N earlier message(s) omitted: over <model>'s measured context]` before them.
+- Both checks count the host system prompt once. It travels as Cursor's system-
+  instructions rule and is not part of the seeded history; counting it again
+  made rebuilds that fit fail with "prompt is too long" and imports drop
+  messages they still had room for.
 
 ## Finding and recording a route
 

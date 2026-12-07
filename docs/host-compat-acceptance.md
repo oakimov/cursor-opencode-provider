@@ -1,6 +1,6 @@
 # Host compatibility acceptance checklist
 
-Run this checklist for changes to CreatePlan, SwitchMode, file-tool substitution, early steers, tool-catalog caching, or the structural host boundary. Unit/type tests support the result; they are not proof of interactive behavior. This is a reusable procedure, not a record of passed tests.
+Run this checklist for changes to CreatePlan, SwitchMode, file-tool substitution, early steers, native or foreign compaction continuity, tool-catalog caching, or the structural host boundary. Unit/type tests support the result; they are not proof of interactive behavior. This is a reusable procedure, not a record of passed tests.
 
 ## Build/install preflight
 
@@ -64,6 +64,38 @@ state, and debug logs. Configure a compaction model from another provider.
 
 These checks belong to the dedicated OpenCode 2.x entrypoint. Keep classic
 compaction and warm-continuation regressions passing in the full suite.
+
+## Native Cursor compaction continuity
+
+Run on stock OpenCode 1.x and stock OpenCode 2.x with the rebuilt plugin,
+isolated host state, and provider debug logs. Use Cursor's own summary path
+(not a foreign compaction model).
+
+1. Force a history import (for example after another model answered, or after
+   delivering tool results without a covering checkpoint). Drop the connection
+   while the import is still uploading, or reject the credential once. Confirm
+   the import retries under the shared Run budget, renews the credential once,
+   and that Stop cancels any retry wait. A failed import keeps the prior
+   checkpoint.
+2. Deliver host notes (for example from a nested `AGENTS.md`) into a turn, then
+   compact so a summary or import replaces the checkpoint that held them.
+   Confirm the next turn sends those notes once more (after a restart too) and
+   does not exceed the newest 64K characters. Fail or stop an import: notes the
+   prior checkpoint already holds must not be resent. Fail a summary: nothing
+   is repeated from those notes.
+3. Approve a plan just before a mid-turn compaction, and separately compact
+   while a session edit deny is in force. Confirm the session's agent, edit
+   rule and approved plan survive: leaving plan mode still works after an
+   import; the approval switches to build (2.x at once, 1.x when the continued
+   turn ends); an edit deny still blocks that approval. A held turn that does
+   not finish in time must not leave the compaction stuck.
+4. On OpenCode 2.x only: compact after an unanswered promoted steer and after a
+   request Cursor never checkpointed that was followed by a host note or tool
+   media. Confirm the import does not discard the steer, imports the request
+   once, and fails if trimming would drop that request.
+5. Trigger a model-provider content refusal that Cursor shapes like
+   unauthenticated/login. Confirm the host sees a refused / content-filter
+   failure, no token renewal, and no prompt to reconnect.
 
 ## Classic OpenCode — approval without `plan_exit`
 
