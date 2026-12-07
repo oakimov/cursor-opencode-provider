@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
 import { createHash } from "node:crypto"
 import { existsSync, rmSync } from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import {
   ensureOpencodeProjectDir,
@@ -273,12 +274,16 @@ describe("opencodeProjectDir", () => {
   })
 
   it("ensureOpencodeProjectDir creates the metadata root", () => {
-    const cacheRoot = path.join("/tmp", `cursor-project-cache-${process.pid}-${Date.now()}`)
+    const cacheRoot = path.join(os.tmpdir(), `cursor-project-cache-${process.pid}-${Date.now()}`)
     process.env.XDG_CACHE_HOME = cacheRoot
     process.env.XDG_CONFIG_HOME = path.join(cacheRoot, "config")
-    const dir = ensureOpencodeProjectDir("/Users/a/b")
-    expect(dir).toBe(path.join(cacheRoot, "opencode", "projects", "Users-a-b"))
-    expect(existsSync(dir)).toBe(true)
-    rmSync(cacheRoot, { recursive: true, force: true })
+    try {
+      const dir = ensureOpencodeProjectDir("/Users/a/b")
+      // A long temp root shortens the folder. The other cases cover that name.
+      expect(dir).toBe(opencodeProjectDir("/Users/a/b"))
+      expect(existsSync(dir)).toBe(true)
+    } finally {
+      rmSync(cacheRoot, { recursive: true, force: true })
+    }
   })
 })

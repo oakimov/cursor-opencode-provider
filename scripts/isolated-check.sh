@@ -288,6 +288,7 @@ check_run_isolated() {
       cp "$ROOT/scripts/$script" "$isolate_contracts/scripts/$script" || return 2
     done
     cp "$ROOT/test/node-tmpdir.mjs" "$isolate_contracts/test/node-tmpdir.mjs" || return 2
+    cp "$ROOT/scripts/sandbox-tmpdir-preload.ts" "$isolate_contracts/scripts/" || return 2
   fi
   check_supervise --src "${ISOLATE_SRC:-$PWD}" \
     --tool bun --tool node --tool git --tool python3 \
@@ -671,6 +672,16 @@ check_step() {
   return 1
 }
 
+# macOS cannot mount a private /tmp; the preload redirects those paths. It is
+# read from the harness: the subject's tree can hold symlinks to host files.
+check_unit_tests() {
+  if [[ "$(uname -s)" == Darwin ]]; then
+    check_step UNIT_TESTS bun test --preload /opt/harness/scripts/sandbox-tmpdir-preload.ts
+  else
+    check_step UNIT_TESTS bun test
+  fi
+}
+
 check_live_pricing() {
   local head="$1" paths
   if [[ ! "$check_base_commit" =~ ^[0-9a-f]{40}$ ]] ||
@@ -772,7 +783,7 @@ check_main() {
       fi
       if [[ "$checks" -ne 2 ]]; then
         phase=0
-        check_step UNIT_TESTS bun test || phase=$?
+        check_unit_tests || phase=$?
         if [[ "$phase" -gt "$checks" ]]; then checks="$phase"; fi
       fi
     fi
