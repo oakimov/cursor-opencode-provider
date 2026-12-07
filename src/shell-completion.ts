@@ -1,13 +1,13 @@
 /**
  * Completion notices for Cursor-managed background shells (#150).
  *
- * Watches `terminals/<id>.txt` records (not PIDs), batches ready completions as
- * `<background-result>` host notes, and deduplicates against AwaitShell / footer
- * reads / Stop. Persistence is snapshot field 24.
+ * Classic 1.x: watches `terminals/<id>.txt` records (not PIDs), batches ready
+ * completions as `<background-result>` host notes, and deduplicates against
+ * AwaitShell / footer reads / Stop. Persistence is snapshot field 24.
  *
- * OpenCode 2.x native `background: true` jobs already notify via the host; this
- * module covers only Cursor-managed supervisor records. The idle-delivery hook
- * for 2.x is installed separately so a later native-jobs redesign can remove it.
+ * OpenCode 2.x native jobs: the host already emits `<background-result>`; this
+ * module only tracks those shell ids so {@link filterHostBackgroundResultNotes}
+ * can enforce one-report / AwaitShell-final / Stop suppressions. No file poller.
  */
 
 import fs from "node:fs"
@@ -36,9 +36,13 @@ export type ShellCompletionWatch = {
   shellId: number
   command: string
   recordPath: string
+  /** Host shell id string when it differs from the Cursor numeric id (e.g. `shl_13`). */
+  hostShellId?: string
   /** watching → ready (footer seen) → held (AwaitShell) → reported */
   phase: "watching" | "ready" | "held" | "reported"
   completion?: ShellCompletionDetails
+  /** Native OpenCode 2.x job: host owns the notice; we only filter. */
+  nativeHost?: boolean
 }
 
 type Store = {
@@ -187,7 +191,14 @@ export function dropQueuedShellCompletions(sessionKey: string): void {
   const s = store()
   for (const [key, watch] of s.watches) {
     if (watch.sessionKey !== sessionKey) continue
-    if (watch.phase === "ready" || watch.phase === "held") s.watches.delete(key)
+    if (watch.phase === "ready" || watch.phase === "held") {
+      s.watches.delete(key)
+      continue
+    }
+    // Native host notices that have not arrived yet must not notify after Stop.
+    if (watch.nativeHost && watch.phase === "watching") {
+      watch.phase = "reported"
+    }
   }
   s.awaiting.delete(sessionKey)
   for (const [callId, tracked] of s.awaitCalls) {
@@ -217,6 +228,98 @@ export function watchManagedShell(input: {
   ensureTimer(s)
 }
 
+/**
+ * Track a native OpenCode 2.x backgrounded shell so host `<background-result>`
+ * notices can be filtered (#150). Does not start the terminal-file poller.
+ */
+export function trackNativeShellNotice(input: {
+  sessionKey: string
+  shellId: number
+  command: string
+  hostShellId?: string
+}): void {
+  if (!input.sessionKey || !Number.isSafeInteger(input.shellId) || input.shellId < 1) return
+  const s = store()
+  const key = watchKey(input.sessionKey, input.shellId)
+  const existing = s.watches.get(key)
+  if (existing?.phase === "reported") return
+  if (existing && !existing.nativeHost) return
+  if (existing?.phase === "watching" || existing?.phase === "ready" || existing?.phase === "held") {
+    if (input.hostShellId && !existing.hostShellId) existing.hostShellId = input.hostShellId
+    return
+  }
+  s.watches.set(key, {
+    sessionKey: input.sessionKey,
+    shellId: input.shellId,
+    command: input.command,
+    recordPath: "native",
+    ...(input.hostShellId ? { hostShellId: input.hostShellId } : {}),
+    phase: "watching",
+    nativeHost: true,
+  })
+  trimWatches(s)
+}
+
+function shellIdFromBackgroundResultNote(note: string): { shellId: number; hostId: string } | undefined {
+  const match = /<background-result\b[^>]*\bid="([^"]+)"/i.exec(note)
+  if (!match?.[1]) return undefined
+  const hostId = match[1]
+  const asNumber = Number(hostId)
+  if (Number.isSafeInteger(asNumber) && asNumber >= 1) return { shellId: asNumber, hostId }
+  const digits = hostId.match(/(\d+)/)
+  if (!digits) return undefined
+  const n = Number(digits[1])
+  return Number.isSafeInteger(n) && n >= 1 ? { shellId: n, hostId } : undefined
+}
+
+function watchMatchesHostId(watch: ShellCompletionWatch, hostId: string, shellId: number): boolean {
+  if (watch.shellId === shellId) return true
+  if (watch.hostShellId && watch.hostShellId === hostId) return true
+  return false
+}
+
+/**
+ * Apply #150 one-report / AwaitShell-final / Stop rules to host-emitted
+ * background-result notes for tracked native shells. Untracked notes pass.
+ * Allowed notices are marked reported so duplicates are suppressed.
+ */
+export function filterHostBackgroundResultNotes(sessionKey: string, notes: readonly string[]): string[] {
+  if (!sessionKey || notes.length === 0) return [...notes]
+  const s = store()
+  const out: string[] = []
+  for (const note of notes) {
+    const trimmed = note.trim()
+    if (!trimmed.includes("<background-result")) {
+      out.push(note)
+      continue
+    }
+    const parsed = shellIdFromBackgroundResultNote(trimmed)
+    if (!parsed) {
+      out.push(note)
+      continue
+    }
+    const watch = [...s.watches.values()].find(
+      (entry) => entry.sessionKey === sessionKey
+        && entry.nativeHost
+        && watchMatchesHostId(entry, parsed.hostId, parsed.shellId),
+    )
+    if (!watch) {
+      out.push(note)
+      continue
+    }
+    if (watch.phase === "reported") continue
+    if (s.awaiting.get(sessionKey)?.has(watch.shellId)) {
+      // Hold until AwaitShell releases; sawFinal marks reported without forwarding.
+      if (watch.phase === "watching" || watch.phase === "ready") watch.phase = "held"
+      continue
+    }
+    watch.phase = "reported"
+    watch.completion = undefined
+    out.push(note)
+  }
+  return out
+}
+
 function trimWatches(s: Store): void {
   while (s.watches.size > MAX_WATCHES) {
     const oldest = s.watches.keys().next().value
@@ -234,7 +337,9 @@ function ensureTimer(s: Store): void {
 }
 
 function stopTimerIfIdle(s: Store): void {
-  if ([...s.watches.values()].some((watch) => watch.phase === "watching")) return
+  if ([...s.watches.values()].some((watch) =>
+    watch.phase === "watching" && !watch.nativeHost && watch.recordPath && watch.recordPath !== "native"
+  )) return
   if (!s.timer) return
   clearInterval(s.timer)
   s.timer = undefined
@@ -311,6 +416,8 @@ function pollCompletions(): void {
   const sessions = new Set<string>()
   for (const watch of s.watches.values()) {
     if (watch.phase !== "watching") continue
+    // Native host notices are filtered, never polled from a terminal file.
+    if (watch.nativeHost || watch.recordPath === "native" || !watch.recordPath) continue
     finalizeLostTerminal(watch.recordPath)
     const completion = readTerminalCompletion(watch.recordPath)
     if (!completion) continue
@@ -336,7 +443,10 @@ export function takeReadyShellCompletionNotes(sessionKey: string): string[] {
   const s = store()
   if (s.compacting.has(sessionKey)) return []
   const ready = [...s.watches.values()].filter(
-    (watch) => watch.sessionKey === sessionKey && watch.phase === "ready" && watch.completion,
+    (watch) => watch.sessionKey === sessionKey
+      && !watch.nativeHost
+      && watch.phase === "ready"
+      && watch.completion,
   )
   if (ready.length === 0) return []
   const notes = ready.map((watch) => formatShellCompletionNote({
@@ -367,6 +477,8 @@ export type PersistedShellCompletions = {
     recordPath: string
     phase: ShellCompletionWatch["phase"]
     completion?: ShellCompletionDetails
+    hostShellId?: string
+    nativeHost?: boolean
   }>
 }
 
@@ -385,12 +497,16 @@ export function encodeShellCompletions(sessionKey: string): string | undefined {
         recordPath: watch.recordPath,
         phase: watch.phase === "held" ? "ready" as const : watch.phase,
         ...(watch.completion ? { completion: watch.completion } : {}),
+        ...(watch.hostShellId ? { hostShellId: watch.hostShellId } : {}),
+        ...(watch.nativeHost ? { nativeHost: true } : {}),
       })),
       ...reported.map((watch) => ({
         shellId: watch.shellId,
         command: watch.command,
         recordPath: watch.recordPath || ".",
         phase: "reported" as const,
+        ...(watch.hostShellId ? { hostShellId: watch.hostShellId } : {}),
+        ...(watch.nativeHost ? { nativeHost: true } : {}),
       })),
     ],
   }
@@ -422,10 +538,16 @@ export function restoreShellCompletions(sessionKey: string, blob: string | undef
       recordPath: entry.recordPath,
       phase,
       ...(entry.completion ? { completion: entry.completion } : {}),
+      ...(typeof entry.hostShellId === "string" ? { hostShellId: entry.hostShellId } : {}),
+      ...(entry.nativeHost ? { nativeHost: true } : {}),
     })
   }
   trimWatches(s)
-  ensureTimer(s)
+  if ([...s.watches.values()].some((watch) =>
+    watch.sessionKey === sessionKey && watch.phase === "watching" && !watch.nativeHost && watch.recordPath !== "native"
+  )) {
+    ensureTimer(s)
+  }
   // Re-scan watching records that may have finished while the server was down.
   pollCompletions()
 }

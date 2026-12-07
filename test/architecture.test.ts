@@ -163,4 +163,20 @@ describe("provider / compatibility-layer architecture", () => {
     const names = ["mimocode", "kilocode", ".kilo/plans", "checkpoint-writer", "OCP", "ocp-token", "PI_CODING_AGENT_DIR", "OMP", "@earendil-works/pi-ai", "@oh-my-pi/pi-ai", "@deepseek-ai/dsh-llm", "DSH", "Devin", "createDevin"]
     expect(names.filter(name => !FOREIGN_VOCABULARY.test(name))).toEqual([])
   })
+
+  test("OpenCode 2.x native shell adapter never uses HTTP ShellApi or the classic supervisor", () => {
+    expect(importViolations(
+      [path.join(ROOT, "src/shell-native.ts")],
+      /terminal-runner/,
+    )).toEqual([])
+    expect(violations(
+      [path.join(ROOT, "src/shell-native.ts"), path.join(ROOT, "src/plugin-opencode2.ts")],
+      /\/shell\/create|server\.shell\.create|ctx\.client\.shell/,
+    )).toEqual([])
+
+    // Classic supervisor remains reachable only through the 1.x fallback gate.
+    const languageModel = source(path.join(ROOT, "src/language-model.ts"))
+    expect(languageModel).toContain("!shellPolicy.nativeOpenCode2")
+    expect(languageModel).toContain("manageBackgroundShell")
+  })
 })

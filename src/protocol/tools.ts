@@ -1455,16 +1455,23 @@ export function parseExecServerMessage(
   if (!resultField) return undefined
   const execId = (msg.exec_id as string) ?? ""
 
-  // F11: Cursor native background shell → OpenCode bash. Keep the wrapper
-  // self-contained so direct provider / hosts without shell.env still detach
-  // and return a PID. The classic plugin replaces this with its display-safe
-  // env or wrapper-file path before execution.
+  // F11: Cursor native background shell. OpenCode 2.x owns detach via
+  // `background: true`. Classic 1.x keeps a self-contained wrapper so hosts
+  // without shell.env still detach and return a PID.
   if (execVariant === "background_shell_spawn_args") {
     const raw = (msg.background_shell_spawn_args as Record<string, unknown>) ?? {}
     const command = str(raw.command)
     const workingDirectory = str(raw.working_directory) ?? ""
+    const nativeOpenCode2 = dialect.shellTool === "shell"
     const args: Record<string, unknown> = {}
-    if (command) args.command = buildBackgroundShellCommand(command)
+    if (command) {
+      if (nativeOpenCode2) {
+        args.command = command
+        args.background = true
+      } else {
+        args.command = buildBackgroundShellCommand(command)
+      }
+    }
     if (workingDirectory) args.workdir = workingDirectory
     return {
       id,
@@ -1476,6 +1483,7 @@ export function parseExecServerMessage(
         background_shell_spawn: true,
         command: command ?? "",
         working_directory: workingDirectory,
+        ...(nativeOpenCode2 ? { native_opencode2: true } : {}),
         ...(str(raw.description) ? { description: str(raw.description) } : {}),
       },
       localError:
@@ -1587,35 +1595,44 @@ export function parseExecServerMessage(
         : execVariant === "delete_args" || execVariant === "ls_args"
           ? { path: str(rawArgs.path) ?? "" }
         : undefined
+  const softBackground = resultMetadata?.timeout_behavior === 2
+  const nativeOpenCode2 = dialect.shellTool === "shell"
   if (
     resultMetadata
-    && resultMetadata.timeout_behavior !== 2
     && typeof resultMetadata.timeout_ms === "number"
+    && (!softBackground || nativeOpenCode2)
   ) {
     // Cursor's protobuf default (timeout=0) means 30 seconds for an ordinary
     // foreground shell. OpenCode instead treats zero literally, so pass the
     // effective native value rather than the raw protobuf default.
+    // Soft-bg on OpenCode 2.x uses the host's timeout-background path; classic
+    // 1.x still omits timeout so the provider wrapper owns the soft window.
     mapped.args.timeout = resultMetadata.timeout_ms
   }
+  const enrichedMetadata = resultMetadata
+    ? {
+        ...resultMetadata,
+        ...(softBackground && nativeOpenCode2 ? { native_opencode2: true } : {}),
+        ...(mapped.binaryBytes
+          ? {
+              binaryWriteBytes: mapped.binaryBytes,
+              path: str(rawArgs.path) ?? str(rawArgs.file_path) ?? "",
+            }
+          : {}),
+      }
+    : mapped.binaryBytes
+      ? {
+          binaryWriteBytes: mapped.binaryBytes,
+          path: str(rawArgs.path) ?? str(rawArgs.file_path) ?? "",
+        }
+      : undefined
   return {
     id,
     execId,
     toolName: mapped.toolName,
     args: mapped.args,
     resultField,
-    ...(resultMetadata || mapped.binaryBytes
-      ? {
-          resultMetadata: {
-            ...resultMetadata,
-            ...(mapped.binaryBytes
-              ? {
-                  binaryWriteBytes: mapped.binaryBytes,
-                  path: str(rawArgs.path) ?? str(rawArgs.file_path) ?? "",
-                }
-              : {}),
-          },
-        }
-      : {}),
+    ...(enrichedMetadata ? { resultMetadata: enrichedMetadata } : {}),
   }
 }
 

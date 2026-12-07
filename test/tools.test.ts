@@ -933,6 +933,27 @@ describe("parseExecServerMessage", () => {
     expect(result?.localError).toBeUndefined()
   })
 
+  it("maps OpenCode 2.x background spawn to native background:true without the classic wrapper", () => {
+    const esm = decodeMessage<any>("ExecServerMessage", canonicalBackgroundShellExecMessage())
+    const result = parseExecServerMessage(esm, OPENCODE_2_TOOL_DIALECT)
+    expect(result).toMatchObject({
+      toolName: "shell",
+      resultField: "background_shell_spawn_result",
+      resultMetadata: {
+        background_shell_spawn: true,
+        native_opencode2: true,
+        command: "zig translate-c /tmp/tiny.c -lc",
+      },
+      args: {
+        command: "zig translate-c /tmp/tiny.c -lc",
+        background: true,
+        workdir: "/tmp",
+      },
+    })
+    expect(String(result?.args.command)).not.toContain("__CURSOR_BACKGROUND_SHELL__")
+    expect(String(result?.args.command)).not.toContain("cursor_own_group")
+  })
+
   it("rejects interactive background shells with a typed local error", () => {
     const result = parseExecServerMessage({
       id: 49,
@@ -1329,6 +1350,27 @@ describe("parseExecServerMessage", () => {
       timeout_ms: 0,
       timeout_behavior: 2,
       hard_timeout_ms: 120_000,
+    })
+
+    // OpenCode 2.x soft-bg: host timeout owns the soft window; mark native.
+    const nativeSoft = parseExecServerMessage({
+      id: 7,
+      shell_stream_args: {
+        command: "make test",
+        working_directory: "/repo",
+        timeout: 5_000,
+        timeout_behavior: 2,
+        hard_timeout: 120_000,
+      },
+    }, OPENCODE_2_TOOL_DIALECT)
+    expect(nativeSoft!.toolName).toBe("shell")
+    expect(nativeSoft!.args).toMatchObject({ command: "make test", workdir: "/repo", timeout: 5_000 })
+    expect(nativeSoft!.args.background).toBeUndefined()
+    expect(nativeSoft!.resultMetadata).toMatchObject({
+      timeout_ms: 5_000,
+      timeout_behavior: 2,
+      hard_timeout_ms: 120_000,
+      native_opencode2: true,
     })
   })
 

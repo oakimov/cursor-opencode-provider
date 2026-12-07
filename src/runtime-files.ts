@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto"
 import { encodeMessage } from "./protocol/messages.js"
 import { trace } from "./debug.js"
 import { processShared } from "./process-shared.js"
+import { refreshNativeTerminalIfMapped } from "./shell-native.js"
 
 export const MAX_RUNTIME_WRITE_BYTES = 8 * 1024 * 1024
 export const MAX_RUNTIME_READ_BYTES = 1024 * 1024
@@ -425,6 +426,8 @@ export async function runtimeExecMessages(
       result = await writeSpill(layout, target.target, content)
     } else {
       if (target.kind === "terminal") {
+        // Native OpenCode 2.x views mirror the host output file into this record.
+        refreshNativeTerminalIfMapped(target.target)
         finalizeLostTerminal(target.target, Date.now())
       }
       const storageFailed = target.kind === "terminal" && terminalStorageFailed(layout, target.target)

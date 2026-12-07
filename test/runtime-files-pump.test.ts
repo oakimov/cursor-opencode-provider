@@ -17,6 +17,7 @@ import { resetConversationPersistenceForTests } from "../src/protocol/conversati
 import { sessionFixture } from "./session-fixture.js"
 import { sessionManager, type Frame } from "../src/session.js"
 import { prepareCursorShellArgs, cursorShellEnvForCall, captureCursorShellResult, captureCursorShellFailure, resetCursorShellCalls, setCursorShellPath } from "../src/shell-timeout.js"
+import { resetNativeShellViews } from "../src/shell-native.js"
 import { stopProcessesUsing } from "./process-cleanup.js"
 
 let root: string
@@ -37,6 +38,7 @@ afterEach(async () => {
   resetConversationBindingsForTests()
   resetConversationPersistenceForTests()
   resetCursorShellCalls()
+  resetNativeShellViews()
   resetToolRequestsListedSeenForTests()
   setHostCacheDirOverride(oldCache)
   // A managed terminal's supervisor can still write its job files.
@@ -149,10 +151,42 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
     await pump(f.session, f.controller, ids)
     const call = calls(f.parts)[0]!
     const args = JSON.parse(call.input)
+    const envContext = f.session.requestContext.env as Record<string, string>
+    if (host === 2) {
+      // Native OpenCode 2.x: host owns the job; provider synthesizes the AwaitShell view.
+      expect(args).toMatchObject({ command: "sleep 0.2; printf 'fin%s' ished", background: true })
+      expect(args.command).not.toContain("cursor_own_group")
+      const outputFile = path.join(root, "host-shell-91.txt")
+      fs.writeFileSync(outputFile, "finished\n")
+      const hostText = [
+        "Command moved to the background (shell ID: shl_91).",
+        "PID: 4242",
+        `Output is streaming to: ${outputFile}`,
+      ].join("\n")
+      const clean = captureCursorShellResult(call.toolCallId, hostText, {
+        exit: 0,
+        status: "running",
+        shellID: "shl_91",
+        pid: 4242,
+        fullOutputPath: outputFile,
+      })
+      await deliverContinuationResults(f.session, [{ toolCallId: call.toolCallId, sessionId: f.session.sessionId, execId: 1, toolName: call.toolName, output: clean }])
+      const spawned = messages(f.writes).find(m => m.exec_client_message?.background_shell_spawn_result)?.exec_client_message.background_shell_spawn_result.success
+      expect(spawned.shell_id).toBe(91)
+      const terminal = path.join(envContext.terminals_folder!, "91.txt")
+      expect(fs.existsSync(terminal)).toBe(true)
+      f.frames.push(frame({ exec_server_message: { id: 2, read_args: { path: terminal, tool_call_id: "await" } } }), ended())
+      f.parts.length = 0
+      await pump(f.session, f.controller, ids)
+      expect(calls(f.parts)).toHaveLength(0)
+      const read = messages(f.writes).find(m => m.exec_client_message?.read_result)?.exec_client_message.read_result.success
+      expect(read.content).toContain("finished")
+      return
+    }
     const shell = Bun.which("bash") ?? "/bin/sh"
     setCursorShellPath(shell)
-    prepareCursorShellArgs(call.toolCallId, args, { preferWrapperCommand: host === 2 })
-    const env = host === 1 ? cursorShellEnvForCall(call.toolCallId) : undefined
+    prepareCursorShellArgs(call.toolCallId, args, { preferWrapperCommand: false })
+    const env = cursorShellEnvForCall(call.toolCallId)
     const proc = Bun.spawn([shell, "-c", args.command], { cwd: workspace, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" })
     const raw = await new Response(proc.stdout).text()
     expect(await proc.exited).toBe(0)
@@ -161,7 +195,6 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
     const spawned = messages(f.writes).find(m => m.exec_client_message?.background_shell_spawn_result)?.exec_client_message.background_shell_spawn_result.success
     expect(spawned.shell_id).toBeGreaterThan(0)
     expect(spawned.working_directory).toBe(workspace)
-    const envContext = f.session.requestContext.env as Record<string, string>
     const terminal = path.join(envContext.terminals_folder!, `${spawned.shell_id}.txt`)
     const end = Date.now() + 6000
     while (!fs.readFileSync(terminal, "utf8").includes("exit_code:") && Date.now() < end) await Bun.sleep(25)
@@ -189,6 +222,15 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
     const f = fixture(host, [frame({ exec_server_message: { id: 1, background_shell_spawn_args: { command: "touch denied", tool_call_id: "denied-bg" } } })])
     await pump(f.session, f.controller, ids)
     const call = calls(f.parts)[0]!
+    if (host === 2) {
+      expect(f.session.pending.get(1)?.resultMetadata?.managed_job_directory).toBeUndefined()
+      expect(JSON.parse(call.input)).toMatchObject({ command: "touch denied", background: true })
+      await deliverContinuationResults(f.session, [{ toolCallId: call.toolCallId, sessionId: f.session.sessionId, execId: 1, toolName: call.toolName, output: "Denied", error: "Denied" }])
+      const env = f.session.requestContext.env as Record<string, string>
+      expect(fs.readdirSync(env.terminals_folder!).filter(file => file.endsWith(".txt"))).toHaveLength(0)
+      expect(fs.existsSync(path.join(workspace, "denied"))).toBe(false)
+      return
+    }
     const directory = f.session.pending.get(1)!.resultMetadata!.managed_job_directory as string
     expect(fs.existsSync(directory)).toBe(true)
     await deliverContinuationResults(f.session, [{ toolCallId: call.toolCallId, sessionId: f.session.sessionId, execId: 1, toolName: call.toolName, output: "Denied", error: "Denied" }])
@@ -202,6 +244,15 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
     const f = fixture(host, [frame({ exec_server_message: { id: 1, background_shell_spawn_args: { command: "echo denied", tool_call_id: "failed-bg" } } })])
     await pump(f.session, f.controller, ids)
     const call = calls(f.parts)[0]!
+    if (host === 2) {
+      expect(f.session.pending.get(1)?.resultMetadata?.managed_job_directory).toBeUndefined()
+      captureCursorShellFailure(call.toolCallId, new Error("Permission denied: shell"))
+      await deliverContinuationResults(f.session, [{ toolCallId: call.toolCallId, sessionId: f.session.sessionId, execId: 1, toolName: call.toolName, output: '{"error":{"type":"permission.rejected","message":"Permission denied: shell"},"content":[]}' }])
+      const reply = messages(f.writes).find(m => m.exec_client_message?.background_shell_spawn_result)?.exec_client_message.background_shell_spawn_result
+      expect(reply.error.error).toContain("Permission denied")
+      expect(reply.success).toBeUndefined()
+      return
+    }
     const directory = f.session.pending.get(1)!.resultMetadata!.managed_job_directory as string
     captureCursorShellFailure(call.toolCallId, new Error("Permission denied: shell"))
     await deliverContinuationResults(f.session, [{ toolCallId: call.toolCallId, sessionId: f.session.sessionId, execId: 1, toolName: call.toolName, output: '{"error":{"type":"permission.rejected","message":"Permission denied: shell"},"content":[]}' }])
@@ -239,7 +290,12 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
     await pump(f.session, f.controller, ids)
     expect(calls(f.parts)).toHaveLength(1)
     const args = JSON.parse(calls(f.parts)[0]!.input)
-    expect(args.command).toContain("cursor_own_group \"$bg_log\" \"$cursor_payload_shell\" \"$@\" -c 'sleep 1'")
+    if (host === 2) {
+      expect(args).toMatchObject({ command: "sleep 1", background: true })
+      expect(args.command).not.toContain("cursor_own_group")
+    } else {
+      expect(args.command).toContain("cursor_own_group \"$bg_log\" \"$cursor_payload_shell\" \"$@\" -c 'sleep 1'")
+    }
     expect(messages(f.writes).some(m => m.exec_client_message?.background_shell_spawn_result)).toBe(false)
   })
 
@@ -263,18 +319,31 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
     await pump(f.session, f.controller, ids)
     const args = JSON.parse(calls(f.parts)[0]!.input)
     expect(args.command).toBe("npm test")
-    expect(args.workdir).toBe(path.join(workspace, "pkg"))
+    if (host === 2) {
+      // Native soft-bg: host timeout owns the window; workdir stays as Cursor sent it.
+      expect(args.timeout).toBe(1000)
+      expect(args.background).toBeUndefined()
+      expect(args.workdir).toBe("pkg")
+      expect(f.session.pending.get(1)?.resultMetadata?.native_opencode2).toBe(true)
+    } else {
+      expect(args.workdir).toBe(path.join(workspace, "pkg"))
+    }
   })
 
   it("shows a spawned command verbatim in the host command and resolves its directory", async () => {
     const f = fixture(host, [frame({ exec_server_message: { id: 1, background_shell_spawn_args: { command: "npm run dev", tool_call_id: "spawn" } } })])
     await pump(f.session, f.controller, ids)
     const args = JSON.parse(calls(f.parts)[0]!.input)
-    expect(args.command).toContain("\nnpm run dev\n")
-    expect(args.workdir).toBe(workspace)
-    // The launcher reports within its own startup deadline; a host that runs
-    // the command as is keeps its default timeout instead of a short one.
-    expect(args.timeout).toBeUndefined()
+    if (host === 2) {
+      expect(args).toMatchObject({ command: "npm run dev", background: true })
+      expect(args.timeout).toBeUndefined()
+    } else {
+      expect(args.command).toContain("\nnpm run dev\n")
+      expect(args.workdir).toBe(workspace)
+      // The launcher reports within its own startup deadline; a host that runs
+      // the command as is keeps its default timeout instead of a short one.
+      expect(args.timeout).toBeUndefined()
+    }
   })
 
   it("resolves an unmanaged background command's relative directory against the workspace", async () => {
@@ -283,8 +352,13 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
     delete (f.session.requestContext.env as Record<string, unknown>).terminals_folder
     await pump(f.session, f.controller, ids)
     const args = JSON.parse(calls(f.parts)[0]!.input)
-    expect(args.command).toContain("cursor-opencode-bg")
-    expect(args.workdir).toBe(path.join(workspace, "pkg"))
+    if (host === 2) {
+      expect(args).toMatchObject({ command: "npm run dev", background: true, workdir: "pkg" })
+      expect(args.command).not.toContain("cursor-opencode-bg")
+    } else {
+      expect(args.command).toContain("cursor-opencode-bg")
+      expect(args.workdir).toBe(path.join(workspace, "pkg"))
+    }
   })
 
   it("leaves paths that only pass through a runtime folder to the host", async () => {

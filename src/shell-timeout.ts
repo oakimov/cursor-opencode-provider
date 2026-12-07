@@ -3,6 +3,8 @@ import { tmpdir } from "node:os"
 import { basename, delimiter, dirname as pathDirectory, join, resolve } from "node:path"
 import { payloadShellLines, releaseUnstartedTerminal, START_IN_OWN_GROUP, TIMEOUT_EXIT_CODE } from "./terminal-runner.js"
 import { processShared } from "./process-shared.js"
+import { registerNativeBackgroundedShell } from "./shell-native.js"
+import { trackNativeShellNotice } from "./shell-completion.js"
 
 /** Cursor agent.v1 TimeoutBehavior enum values. */
 export const CURSOR_TIMEOUT_CANCEL = 1
@@ -27,6 +29,15 @@ export type CursorShellPolicy = {
   hardTimeoutMs?: number
   /** Immediate nohup detach for Cursor `background_shell_spawn_args`. */
   backgroundSpawn?: boolean
+  /**
+   * OpenCode 2.x expresses soft-bg / spawn via host tool args (`timeout` /
+   * `background: true`). Skip supervisor wrappers and managed terminals.
+   */
+  nativeOpenCode2?: boolean
+  /** Advertised terminals dir for synthesizing AwaitShell views on 2.x. */
+  terminalsFolder?: string
+  /** OpenCode session id for #150 native notice filtering. */
+  sessionKey?: string
   description?: string
   managedCommand?: string
   managedJobDirectory?: string
@@ -219,6 +230,9 @@ export function shellPolicyFromMetadata(
     ...(typeof metadata.managed_shell_path === "string" ? { shellPath: metadata.managed_shell_path } : {}),
   }
   const hardTimeoutMs = finiteNonNegative(metadata.hard_timeout_ms)
+  const nativeOpenCode2 = metadata.native_opencode2 === true
+  const terminalsFolder = typeof metadata.terminals_folder === "string" ? metadata.terminals_folder : undefined
+  const sessionKey = typeof metadata.session_key === "string" ? metadata.session_key : undefined
   if (metadata.background_shell_spawn === true) {
     return {
       command: typeof metadata.command === "string" ? metadata.command : "",
@@ -227,6 +241,9 @@ export function shellPolicyFromMetadata(
       timeoutMs: 0,
       timeoutBehavior: 0,
       backgroundSpawn: true,
+      ...(nativeOpenCode2 ? { nativeOpenCode2: true } : {}),
+      ...(terminalsFolder ? { terminalsFolder } : {}),
+      ...(sessionKey ? { sessionKey } : {}),
       ...(hardTimeoutMs !== undefined && hardTimeoutMs > 0 ? { hardTimeoutMs } : {}),
       ...managed,
     }
@@ -240,6 +257,9 @@ export function shellPolicyFromMetadata(
       typeof metadata.working_directory === "string" ? metadata.working_directory : "",
     timeoutMs,
     timeoutBehavior,
+    ...(nativeOpenCode2 ? { nativeOpenCode2: true } : {}),
+    ...(terminalsFolder ? { terminalsFolder } : {}),
+    ...(sessionKey ? { sessionKey } : {}),
     ...(hardTimeoutMs !== undefined && hardTimeoutMs > 0 ? { hardTimeoutMs } : {}),
     ...managed,
   }
@@ -417,6 +437,13 @@ export function buildCancelTimeoutCommand(policy: CursorShellPolicy): string {
 
 function wrapperBodyForPolicy(policy: CursorShellPolicy): string | undefined {
   if (policy.managedCommand) return policy.managedCommand
+  // OpenCode 2.x: soft-bg / spawn are host-owned. Cancel-on-timeout is a named
+  // temporary wrap until Context exposes a stop API (contracts.md gap list).
+  if (policy.nativeOpenCode2) {
+    if (policy.timeoutBehavior === CURSOR_TIMEOUT_CANCEL) return buildCancelTimeoutCommand(policy)
+    return undefined
+  }
+  // Classic 1.x fallback: no background jobs; wrappers own soft-bg and spawn.
   if (policy.backgroundSpawn) return buildBackgroundShellCommand(policy.command, policy.shellPath)
   if (policy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND) return buildSoftBackgroundCommand(policy)
   if (policy.timeoutBehavior === CURSOR_TIMEOUT_CANCEL) return buildCancelTimeoutCommand(policy)
@@ -432,6 +459,10 @@ function needsShellWrap(
   policy: CursorShellPolicy,
   options: { preferWrapperCommand?: boolean; deferToShellHook?: boolean },
 ): boolean {
+  if (policy.nativeOpenCode2) {
+    // Soft-bg and spawn are host-owned; cancel-on-timeout still needs a killer.
+    return policy.timeoutBehavior === CURSOR_TIMEOUT_CANCEL && openCode2WrapPath(options)
+  }
   if (policy.backgroundSpawn) return true
   if (policy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND) return true
   // Classic OpenCode 1.x kills cancel-on-timeout itself; only 2.x needs a wrap.
@@ -908,6 +939,7 @@ function parseHostBackgroundOutcome(
   const pid = hostBackgroundPid(output, metadata) ?? shellId
   if (shellId === undefined || pid === undefined) return undefined
   const outputFile = hostBackgroundOutputFile(output, metadata)
+  const softMs = policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND ? policy.timeoutMs : 0
   return {
     output,
     outcome: {
@@ -916,7 +948,7 @@ function parseHostBackgroundOutcome(
       pid,
       command: policy?.command ?? "",
       workingDirectory: policy?.workingDirectory ?? "",
-      msToWait: 0,
+      msToWait: softMs,
       reason: 1,
       ...(outputFile ? { outputFile } : {}),
     },
@@ -1018,21 +1050,27 @@ export function captureCursorShellResult(
     return timeout ? formatShellOutcomeDisplay(timeout.output, outcome) : output
   }
   if (policy?.backgroundSpawn) {
-    const spawn = parseBackgroundSpawnOutcome(output, policy)
-    if (spawn) {
-      remember(outcomes, toolCallId, spawn.outcome)
-      return formatShellOutcomeDisplay(spawn.output, spawn.outcome)
+    if (!policy.nativeOpenCode2) {
+      const spawn = parseBackgroundSpawnOutcome(output, policy)
+      if (spawn) {
+        remember(outcomes, toolCallId, spawn.outcome)
+        return formatShellOutcomeDisplay(spawn.output, spawn.outcome)
+      }
+      const finished = parseSoftBackgroundOutcome(output, policy)
+      if (finished) {
+        remember(outcomes, toolCallId, finished.outcome)
+        return formatShellOutcomeDisplay(finished.output, finished.outcome)
+      }
     }
-    const finished = parseSoftBackgroundOutcome(output, policy)
-    if (finished) {
-      remember(outcomes, toolCallId, finished.outcome)
-      return formatShellOutcomeDisplay(finished.output, finished.outcome)
-    }
+    // Native OpenCode 2.x `background: true` uses the host background notice.
   }
   // Private wrapper sentinels are meaningful only for calls we transformed.
   // A normal foreground command is allowed to print the same text verbatim.
-  const wrapper = policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND
+  // Native 2.x soft-bg uses host background notices, not soft-wrapper markers.
+  const wrapper = (
+    (!policy?.nativeOpenCode2 && policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND)
     || policy?.timeoutBehavior === CURSOR_TIMEOUT_CANCEL
+  )
     ? parseSoftBackgroundOutcome(output, policy)
     : undefined
   if (wrapper) {
@@ -1044,6 +1082,31 @@ export function captureCursorShellResult(
   const hostBackground = parseHostBackgroundOutcome(output, policy, metadata)
   if (hostBackground) {
     remember(outcomes, toolCallId, hostBackground.outcome)
+    if (hostBackground.outcome.kind === "backgrounded" && policy?.nativeOpenCode2) {
+      const hostShellId = typeof metadata?.shellID === "string"
+        ? metadata.shellID
+        : typeof metadata?.shellId === "string"
+          ? metadata.shellId
+          : undefined
+      registerNativeBackgroundedShell({
+        shellId: hostBackground.outcome.shellId,
+        outputFile: hostBackground.outcome.outputFile
+          ?? (typeof metadata?.fullOutputPath === "string" ? metadata.fullOutputPath : ""),
+        command: hostBackground.outcome.command,
+        workingDirectory: hostBackground.outcome.workingDirectory,
+        pid: hostBackground.outcome.pid,
+        ...(policy.hardTimeoutMs ? { hardTimeoutMs: policy.hardTimeoutMs } : {}),
+        ...(policy.terminalsFolder ? { terminalsRoot: policy.terminalsFolder } : {}),
+      })
+      if (policy.sessionKey) {
+        trackNativeShellNotice({
+          sessionKey: policy.sessionKey,
+          shellId: hostBackground.outcome.shellId,
+          command: hostBackground.outcome.command,
+          ...(hostShellId ? { hostShellId } : {}),
+        })
+      }
+    }
     // Host text already names the background shell; only append a timeout notice.
     return hostBackground.outcome.kind === "timeout"
       ? formatShellOutcomeDisplay(hostBackground.output, hostBackground.outcome)

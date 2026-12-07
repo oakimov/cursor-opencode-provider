@@ -400,6 +400,7 @@ import {
   deliverIdleShellCompletions,
   dropQueuedShellCompletions,
   endShellCompletionCompaction,
+  filterHostBackgroundResultNotes,
   markShellCompletionSeen,
   readTerminalCompletion,
   rememberAwaitShell,
@@ -4958,7 +4959,11 @@ async function deliverContinuationResultsNow(
       `pending={${[...session.pending.keys()].join(",")}}`,
   )
   // Host notes that trailed this step: injected once, after its results.
-  const stepNotes = collectHostNoteBodies(trailingToolResults.flatMap((r) => r.notes ?? []))
+  // Native 2.x background-result notices are filtered for #150 one-report rules.
+  const rawStepNotes = collectHostNoteBodies(trailingToolResults.flatMap((r) => r.notes ?? []))
+  const stepNotes = session.openCodeSessionId
+    ? filterHostBackgroundResultNotes(session.openCodeSessionId, rawStepNotes)
+    : rawStepNotes
   const approvedModeUpdates: Array<{ target: string; emulated?: boolean }> = []
   let deliveredResults = 0
   for (const original of pendingResults) {
@@ -5714,11 +5719,14 @@ export function prepareUserTurnHostNotes(input: {
   // user-role entries and carries tool observations as user text, so a note
   // can sit inside a larger entry: match its text, not whole entries.
   const seededText = startedWithCheckpoint ? "" : seededUserText(input.seedHistory ?? extractPromptHistory(input.prompt))
-  const turnBoundary = !isCompaction && !ephemeralRun && !resuming
+  const turnBoundaryRaw = !isCompaction && !ephemeralRun && !resuming
     ? input.liveTurnStart !== undefined
       ? collectHostNoteBodies(input.prompt.slice(input.liveTurnStart).map((message) => hostTailNote(message)?.text))
       : startedWithCheckpoint ? hostNotesBeforeUserTurn(input.prompt) : []
     : []
+  const turnBoundary = sessionKey
+    ? filterHostBackgroundResultNotes(sessionKey, turnBoundaryRaw)
+    : turnBoundaryRaw
   // The host still holds a failed turn's notes before this message.
   const waiting = (undelivered ?? []).flatMap((batch) => {
     const notes = batch.notes.filter((note) => !turnBoundary.some((text) => text.includes(note.trim())))
@@ -6018,7 +6026,10 @@ async function leaveOutAnsweredEarlySteers(
   }
   const run = steerAnsweringRuns.get(sessionKey)
   // Host notes in this step reach Cursor with the next user turn instead.
-  const noteTexts = collectHostNoteBodies(notes.map((note) => note?.text))
+  const noteTexts = filterHostBackgroundResultNotes(
+    sessionKey,
+    collectHostNoteBodies(notes.map((note) => note?.text)),
+  )
   if (firstCopy && noteTexts.length > 0) {
     appendUndeliveredHostNotes(sessionKey, [{ notes: noteTexts, order: nextHostNoteOrder++ }])
   }
@@ -6253,10 +6264,11 @@ async function nextFrameWithSemanticDeadline(
 }
 
 /**
- * Hand a background or soft-background shell to a supervised terminal record.
- * Where that is unavailable (native Windows, runtime storage this conversation
- * never advertised or cannot create), the request keeps the unmanaged
- * background wrappers it already carries.
+ * Classic OpenCode 1.x fallback: hand a background or soft-background shell to
+ * a supervised terminal record. OpenCode 2.x uses native tool args instead
+ * (`nativeOpenCode2`); callers must skip this when that flag is set.
+ * Where supervised storage is unavailable (native Windows, missing
+ * terminals_folder), the request keeps the unmanaged background wrappers.
  */
 function manageBackgroundShell(
   parsed: ParsedExecRequest,
@@ -8360,7 +8372,12 @@ export async function pump(
             continue
           }
           const shellPolicy = shellPolicyFromMetadata(parsed.resultMetadata)
-          if (shellPolicy && (shellPolicy.backgroundSpawn || shellPolicy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND)) {
+          // OpenCode 2.x soft-bg / spawn use native tool args; skip the supervisor.
+          if (
+            shellPolicy
+            && !shellPolicy.nativeOpenCode2
+            && (shellPolicy.backgroundSpawn || shellPolicy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND)
+          ) {
             manageBackgroundShell(parsed, shellPolicy, session.requestContext, session.openCodeSessionId)
           }
           if (displayCallId) {
@@ -8392,7 +8409,17 @@ export async function pump(
             || parsed.resultField === "background_shell_spawn_result"
             || shellPolicy !== undefined
           ) {
-            registerCursorShellCall(tc.toolCallId, parsed.resultMetadata)
+            const root = runtimeRootFromContext(session.requestContext)
+            const terminalsFolder = root ? path.join(root, "terminals") : undefined
+            const shellMeta = shellPolicy?.nativeOpenCode2
+              ? {
+                  ...parsed.resultMetadata,
+                  ...(terminalsFolder ? { terminals_folder: terminalsFolder } : {}),
+                  ...(session.openCodeSessionId ? { session_key: session.openCodeSessionId } : {}),
+                }
+              : parsed.resultMetadata
+            registerCursorShellCall(tc.toolCallId, shellMeta)
+            if (shellMeta) parsed.resultMetadata = shellMeta
           }
           // Keep the stream open; the result arrives on the next doStream call.
           sessionManager.registerPending(

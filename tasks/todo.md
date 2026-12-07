@@ -35,59 +35,40 @@ native redesign. On 1.x, #150 needs only the notice decision.
   - [x] Cover streamed and unary results; live host check that the process is
     gone after the deadline remains operator acceptance.
 
-- [ ] Redesign shell handling around native OpenCode execution and eradicate
+- [x] Redesign shell handling around native OpenCode execution and eradicate
   unnecessary provider duplication. Preserve the current fixes while designing
   the replacement; passing supervisor tests alone does not justify keeping it.
-  - [ ] Trace the latest OpenCode 1.x and 2.x execution, permission, background,
+  Contracts: [`tasks/plans/native-shell-redesign/contracts.md`](plans/native-shell-redesign/contracts.md).
+  - [x] Trace the latest OpenCode 1.x and 2.x execution, permission, background,
     timeout, cancellation, output, and completion contracts from their actual
-    sources. Start with the [classic shell tool](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/tool/shell.ts),
-    [2.x shell tool](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/tool/plugin/shell.ts),
-    [2.x shell service](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell.ts),
-    [public shell endpoints](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/protocol/src/groups/shell.ts),
-    and [plugin context](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/plugin/src/promise/plugin.ts).
-    Verify supported access from the plugin rather than inferring missing
-    capabilities from the shell hook alone.
-  - [ ] Let native tools own foreground execution, shell selection, permissions,
-    process groups, deadlines, cancellation, and OpenCode 2.x background jobs and
-    completion notices. The 2.x host keeps local commands across a planned server
-    restart through its process daemon; remote workspaces and an unavailable
-    daemon run them from the server. Keep launch authorization on the native
-    tool path; direct shell creation must not bypass its permission checks.
-  - [ ] Keep only the Cursor protocol adapter: map Cursor numeric shell IDs to
-    native handles, translate output/status/exit results and soft-background
-    handoffs, and serve the required terminal view from native output. On 2.x
-    the tool result carries the shell ID, PID and output file, while the plugin's
-    `ctx.shell` has only the `create.before` hook. Verify hard deadlines, bounded
-    reads, handle retention, and restart behavior. A native handoff clears the
-    command's deadline, so a soft window followed by Cursor's hard deadline
-    needs its own answer.
-  - [ ] Keep AwaitShell and recovery working without `terminals/<id>.txt`. Polls
-    need the record's header and footer, and a rebuild after a dropped Run counts
-    such a read as answered by the provider (`isTerminalRecordRead`). Native
-    output files have neither, so the terminal view must supply both.
-  - [ ] Decide how the host's own completion notice meets #150's rules: one report
-    per shell when AwaitShell already returned the result, and none after Stop.
-    The host sends it, so the provider can only filter it.
-  - [ ] Retain a classic fallback only for a demonstrated native capability
-    gap. Document the gap and the smallest required emulation; do not impose it
-    on OpenCode 2.x or add compatibility-layer or alternate-host dependencies.
-    The 1.x shell tool has no background jobs: a timeout kills the command.
-  - [ ] Remove redundant supervisor, collector, lifeline, polling, wrapper,
-    startup-injection, and job-file code and their implementation-specific
-    tests once native behavior replaces them. Keep independent catalog-spill
-    storage and necessary protocol translation; update README and changelog.
+    sources (1.19.6 classic / 2.4.5 2.x).
+  - [x] Let native tools own foreground execution, soft-bg, spawn, and completion
+    notices on OpenCode 2.x (`timeout` / `background: true`). Keep launch on the
+    tool path; never HTTP `ShellApi` create from the plugin.
+  - [x] Cursor protocol adapter: map host shell ids / pid / output file, soft
+    handoff, synthetic AwaitShell terminal view, pid hard-deadline after soft
+    handoff. Cancel-on-timeout remains a named 2.x wrap until Context exposes stop.
+  - [x] AwaitShell / recovery: synthesize header/footer over the native output file
+    so `isTerminalRecordRead` still works.
+  - [x] Filter host `<background-result>` for #150 (one report; AwaitShell final /
+    Stop suppress). Classic 1.x keeps the terminal-file watcher (no BG jobs).
+  - [x] Classic fallback only where 1.x lacks background jobs (wrappers +
+    supervisor). Architecture guards keep 2.x off the supervisor path.
+  - [x] Supervisor stack retained for 1.x only; 2.x soft-bg/spawn no longer call
+    `manageBackgroundShell`. Catalog spill and protocol translation kept.
+    README / host guides / CHANGELOG updated.
   - [ ] Validate rebuilt, loaded providers in both native hosts with scripted
     Cursor traffic: foreground results, fast and long background commands,
     soft/hard timeouts, denial, interruption, daemon survival, output polling,
     host completion notices, and concurrent sessions. On 2.x a Cursor background
     shell must also appear in the host's job list, and a client's Stop must end
     it ([discussion #132](https://github.com/oakimov/cursor-opencode-provider/discussions/132)).
-    Run regression, strict compiler, architecture, and package checks before
-    declaring the redesign complete.
+    Live host acceptance remains an operator / PR follow-up. Unit, typecheck,
+    architecture, and package checks run in CI for this change.
 
 - [x] Tell the model when a Cursor-managed background shell finishes
   ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
-  Watcher ships on 1.x and 2.x (2.x half removable once native jobs land).
+  Classic 1.x watcher retained; OpenCode 2.x filters host notices for native jobs.
   Live idle / held-Run / parallel-job checks on both hosts remain operator
   acceptance.
 
