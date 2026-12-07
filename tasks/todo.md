@@ -88,11 +88,14 @@ native redesign. On 1.x, #150 needs only the notice decision.
     is not proof that Cursor never read the request. The turn-level retry also
     reopens an interrupted Run, but it never replays an upload that failed while
     waiting for drain; the transport resend does, before any response.
-  - [ ] Decide whether to add Cursor CLI's background ping of idle connections
-    (`pingIdleConnection: true`, `pingIntervalMs: 10000` in connect-node). Do
-    not add it from inspection alone: it would periodically ref idle sessions
-    and fight the current unref-when-idle model. Decide after the live reuse
-    and resend counts above.
+  - [x] Decide whether to add Cursor CLI's background ping of idle connections
+    (`pingIdleConnection: true`, `pingIntervalMs: 10000` in connect-node): **no**.
+    connect-node documents that verify-on-reuse (our 10 s direct ping before a
+    Run) already covers correctness and defaults `pingIdleConnection` to false;
+    Cursor CLI opts in for warm keep-alive in a long-lived process. Periodic
+    idle pings are not required for our unref-idle + one-shot resend model.
+    Live reuse/resend counts above can still revisit this later as an optional
+    latency trade, not a correctness gap.
 
 - [x] Check whether changed host instructions survive a summary in place. A
   changed system prompt or agent reaches Cursor once, as an update after the
@@ -119,7 +122,10 @@ native redesign. On 1.x, #150 needs only the notice decision.
   reminder, persisted epoch snapshot, or both.
   - [ ] Measure first: uncached input and cache reads on the first turn after a
     restart, with and without the reminder, on both hosts and on several models
-    (Claude, GPT, Grok, composer).
+    (Claude, GPT, Grok, composer). Arm B omits the reminder via
+    `CURSOR_PROVIDER_AB_OMIT_RECOVERY_REMINDER=1` (or
+    `setOmitRecoveryReminderForAbForTests`); procedure in the private
+    `tasks/plans/context-epoch-ab/` run report.
   - [ ] A/B the behavior: after a restart, does the model still follow the host
     instructions without the reminder? Cover unchanged instructions, an
     AGENTS.md or MCP instruction change before the restart, an agent switch

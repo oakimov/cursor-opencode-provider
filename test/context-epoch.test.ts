@@ -10,6 +10,7 @@ import {
   MAX_CONTEXT_EPOCHS,
   reopenContextAdmissionAfterSummary,
   resetContextEpochsForTests,
+  setOmitRecoveryReminderForAbForTests,
 } from "../src/context/epoch.js"
 import { transferFrozenRequestContext, resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 
@@ -188,6 +189,22 @@ describe("context epoch (V2-style)", () => {
     })
     expect(recovered.midConversationMessage).toContain("baseline\n\nguidance")
     expect(recovered.epoch.baselineSystemPrompt).toBe("baseline\n\nguidance")
+  })
+
+  it("can omit the recovery reminder for live A/B measurement", () => {
+    setOmitRecoveryReminderForAbForTests(true)
+    const recovered = admitContextEpoch({
+      conversationId: "conv-ab-omit",
+      hasCheckpoint: true,
+      hostSystem: "live host",
+      guidance: "guidance",
+      workspaceRoot: "/workspace",
+      recoveredBaseline: "baseline\n\nguidance",
+    })
+    expect(recovered.action).toBe("recovered")
+    expect(recovered.midConversationMessage).toBeUndefined()
+    expect(recovered.epoch.baselineSystemPrompt).toBe("baseline\n\nguidance")
+    expect(recovered.epoch.snapshot.hostAgent).toBe("")
   })
 
   it("reopens admitted sources after an in-place summary so live diffs are sent again", () => {

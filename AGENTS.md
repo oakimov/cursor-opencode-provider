@@ -185,7 +185,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   connection, only if Cursor sent no response headers and refused the stream,
   sent a GOAWAY that excludes it, or the transport was lost (decided at the
   stream's first terminal event). Compaction Runs always ping, through a proxy
-  too, and never resend.
+  too, and never resend. Do not background-ping idle connections
+  (`pingIdleConnection`): connect-node's verify-on-reuse path is what we already
+  do, its default for idle ping is off, and a periodic ping would keep warm
+  sockets the unref-idle model deliberately drops.
 - Decode Cursor's error title/detail and retry verdict like Cursor CLI: required
   actions, final error codes, `isRetryable: false` and bare `permission_denied`
   end the turn. Final and auth failures reach both hosts as `APICallError` with

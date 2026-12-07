@@ -80,6 +80,23 @@ export type AdmitContextEpochResult = {
 const byConversationId = new Map<string, ContextEpoch>()
 /** Provisional baselines restored from a snapshot, before their epoch exists again. */
 const provisionalRestored = new Set<string>()
+/**
+ * Live A/B only: skip the chronological recovery reminder so cache/behavior can
+ * be compared with and without it. Not an operator setting.
+ * `CURSOR_PROVIDER_AB_OMIT_RECOVERY_REMINDER=1` or the test setter.
+ */
+let omitRecoveryReminderForAb = false
+
+function shouldOmitRecoveryReminder(): boolean {
+  if (omitRecoveryReminderForAb) return true
+  const env = process.env.CURSOR_PROVIDER_AB_OMIT_RECOVERY_REMINDER
+  return env === "1" || env === "true"
+}
+
+/** Test / live A/B: omit the restart recovery reminder on the next admits. */
+export function setOmitRecoveryReminderForAbForTests(omit: boolean): void {
+  omitRecoveryReminderForAb = omit
+}
 
 function sha(text: string): string {
   return createHash("sha256").update(text).digest("hex")
@@ -243,13 +260,15 @@ export function admitContextEpoch(input: AdmitContextEpochInput): AdmitContextEp
       // Even equality with the original baseline needs an update: the last
       // checkpoint may contain an intervening mode/instruction change.
       const liveBaseline = buildBaseline(input)
-      const recoveryUpdate = baselineSystemPrompt && liveBaseline
+      const omitReminder = shouldOmitRecoveryReminder()
+      const recoveryUpdate = !omitReminder && baselineSystemPrompt && liveBaseline
         ? wrapReminder("Current host system instructions after session recovery:\n\n" + liveBaseline)
         : ""
       const midConversationMessage = combineMessages([recoveryUpdate, ...oneShots])
       trace(
         `context epoch: recovered conversationId=${conversationId} ` +
-          `oneShots=${oneShots.length}`,
+          `oneShots=${oneShots.length}` +
+          (omitReminder ? " omitRecoveryReminder=1" : ""),
       )
       return { action: "recovered", midConversationMessage, epoch }
     }
@@ -419,6 +438,7 @@ export function endContextEpoch(previousConversationId: string, nextConversation
 export function resetContextEpochsForTests(): void {
   byConversationId.clear()
   provisionalRestored.clear()
+  omitRecoveryReminderForAb = false
 }
 
 /** Append a mid-conversation message after user text (V2: user precedes update). */
