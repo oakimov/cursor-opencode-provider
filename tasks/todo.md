@@ -88,7 +88,11 @@ native redesign. On 1.x, #150 needs only the notice decision.
     is not proof that Cursor never read the request. The turn-level retry also
     reopens an interrupted Run, but it never replays an upload that failed while
     waiting for drain; the transport resend does, before any response.
-  - [ ] Decide whether to add Cursor CLI's background ping of idle connections.
+  - [ ] Decide whether to add Cursor CLI's background ping of idle connections
+    (`pingIdleConnection: true`, `pingIntervalMs: 10000` in connect-node). Do
+    not add it from inspection alone: it would periodically ref idle sessions
+    and fight the current unref-when-idle model. Decide after the live reuse
+    and resend counts above.
 
 - [x] Check whether changed host instructions survive a summary in place. A
   changed system prompt or agent reaches Cursor once, as an update after the
@@ -98,9 +102,11 @@ native redesign. On 1.x, #150 needs only the notice decision.
   diffs vs that baseline. Host notes already use `deferCheckpointHostNotes`.
   A history import is not affected: its first ordinary Run sets a new baseline.
   - [ ] Check live on both hosts whether the model follows the reasserted
-    instructions after `summarize_action` (fixture covers reopen; behavior A/B
-    still open). Persist an owed flag across restart only if A/B with the
-    restart item shows the in-memory reopen is lost or repeated.
+    instructions after `summarize_action` (unit + native-compaction fixtures
+    cover reopen; behavior A/B still open). Same-process reopen is enough for
+    the next turn; a restart after the summary already takes the recovery path
+    below, which reasserts live instructions — so an owed-persistence flag is
+    only useful if that recovery reminder is later narrowed or removed.
   - [ ] Decide owed persistence together with the restart item below: both need
     the snapshot of what the checkpoint really holds.
 
@@ -108,6 +114,9 @@ native redesign. On 1.x, #150 needs only the notice decision.
   from A/B results. Compare the frozen system-instructions rule with the
   recovered context-epoch reminder (`admitContextEpoch`, `src/context/epoch.ts`).
   Do not remove or narrow the reminder solely from code inspection.
+  Couple with the summary item: a restart right after in-place summarize must
+  keep following a pre-summary instruction/agent change whether via recovery
+  reminder, persisted epoch snapshot, or both.
   - [ ] Measure first: uncached input and cache reads on the first turn after a
     restart, with and without the reminder, on both hosts and on several models
     (Claude, GPT, Grok, composer).
