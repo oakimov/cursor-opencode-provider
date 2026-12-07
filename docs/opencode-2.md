@@ -60,8 +60,10 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   for the summary, the first Run leaves that message out and continues the task.
   Otherwise it sends the host's summary. If the drain ends without a checkpoint
   covering the delivered replies, the provider imports the hook's messages.
-  It remembers a stopped turn's incomplete checkpoint across restarts,
-  including when the assistant had started replying after the tool result.
+  It remembers an incomplete checkpoint across restarts, including when the
+  assistant had started replying after the tool result. If that turn never
+  ended (a Run error, a shutdown, a failed or stopped import), the next turn
+  rebuilds from the host history.
 - The summary runs with the session's model variant: the plugin adds the
   model's and the variant's settings, as OpenCode's own model call would.
 - **History Cursor does not hold** (another model answered, no checkpoint, an
@@ -392,7 +394,8 @@ and Cursor is told they did not run. See [tool call order](../README.md#tool-cal
 OpenCode retries a transient failure after only text or reasoning when the
 turn has no new checkpoint. An unfinished tool display row also permits retry
 if no exec or started tool lifecycle arrived; it closes without execution.
-Stateful activity stays a replay barrier. Like Cursor CLI, an active Run with no
+Stateful activity stays a replay barrier; Cursor summarizing an oversized
+history inside the turn is not one. Like Cursor CLI, an active Run with no
 pending host work fails after 30 s without an inbound frame; heartbeats and
 partial inputs renew that deadline, while client heartbeats do not. The 120 s
 transport read-idle watchdog remains a backstop. A drop immediately after

@@ -430,11 +430,14 @@ function appendedEcho(topLevel: StrictRawField | undefined): AppendedUserMessage
 // `tool_call_delta` #15 (argument stream, like `partial_tool_call` #7),
 // `context_injection_state` #23 (status of a client injection, which Cursor
 // CLI only shows for queued steers), `routed_model` #24 (display name) and
-// `tool_requests_listed` #27 (count) carry no output and no state. Other
+// `tool_requests_listed` #27 (count) carry no output and no state. Cursor's
+// in-turn summary of an input over the model's window (`summary` #9,
+// `summary_started` #10, `summary_completed` #11) changes the conversation only
+// through a later checkpoint; a replay without one summarizes again. Other
 // members stay barriers. `user_message_appended` #6 is recognized but stateful:
 // the shipped CLI commits its pending turn and starts one from the user message.
 // An echo of this client's own injection can still be rebuilt from host history.
-const INTERACTION_UPDATE_FIELDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15, 16, 17, 23, 24, 27])
+const INTERACTION_UPDATE_FIELDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 23, 24, 27])
 /** `InteractionUpdate.message_started_at_ms` #25: a timestamp beside the oneof member. */
 const INTERACTION_UPDATE_STARTED_AT = 25
 const INTERACTION_QUERY_FIELDS = new Set([2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14])

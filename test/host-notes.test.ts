@@ -612,7 +612,7 @@ describe("host notes on a new Run's user turn", () => {
     expect(stored("ses_seeded")).toEqual([])
   })
 
-  it("re-delivers an interrupted Run's own notes only to a later main Run without its checkpoint, or after a compaction", () => {
+  it("re-delivers an interrupted Run's own notes only to a later main Run without its checkpoint", () => {
     restoreInterruptedRunHostNotes("ses_interrupted_checkpoint", encodePersistedHostNotes([NOTE]), undefined)
     // The checkpoint holds them; ownership transfers to the Run only after upload.
     const checkpointed = prepareUserTurnHostNotes({ sessionKey: "ses_interrupted_checkpoint", prompt, ...flags })
@@ -627,8 +627,8 @@ describe("host notes on a new Run's user turn", () => {
     expect(prepareUserTurnHostNotes({
       sessionKey: "ses_interrupted_seed", prompt, ...flags, startedWithCheckpoint: false, isCompaction: true,
     }).reminders).toEqual([])
-    // The compaction's own snapshot saves them for the rebased main Run.
-    expect(stored("ses_interrupted_seed")).toEqual([NOTE])
+    // A history import that fails leaves the conversation on the checkpoint that holds them.
+    expect(stored("ses_interrupted_seed")).toEqual([])
     const rebuilt = prepareUserTurnHostNotes({ sessionKey: "ses_interrupted_seed", prompt, ...flags, startedWithCheckpoint: false })
     expect(rebuilt.reminders).toEqual([wrapHostNoteForCursor(NOTE)])
     rebuilt.sent()

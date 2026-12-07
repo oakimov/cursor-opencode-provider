@@ -275,6 +275,13 @@ describe("interaction update analysis", () => {
       .toEqual({ barrier: undefined })
   })
 
+  it("accepts Cursor's in-turn summary of an oversized input", () => {
+    // summary_started #10, summary{summary} #9, summary_completed #11.
+    expect(analyzeReplayFrame(updateFrame(10, []), { interactionUpdate: { summary_started: {} } }).barrier).toBeUndefined()
+    expect(analyzeReplayFrame(updateFrame(9, text), { interactionUpdate: { summary: { summary: "hm" } } }).barrier).toBeUndefined()
+    expect(analyzeReplayFrame(updateFrame(11, []), { interactionUpdate: { summary_completed: {} } }).barrier).toBeUndefined()
+  })
+
   it("keeps the barrier for undeclared updates and unknown delta fields", () => {
     // shell_output_delta #12 is not a member this client declares.
     expect(analyzeReplayFrame(updateFrame(12, text), { interactionUpdate: {} }).barrier).toBe("unknown-or-malformed-frame")
