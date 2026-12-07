@@ -145,6 +145,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   after assuming an expired session can be recovered. Inspect `shouldLogout`
   even on HTTP 200; latch final rejection, back off transient errors while the
   credential is valid, and persist only if the stored credential is unchanged.
+  Every Run resolves its own token; one host call, a compaction included,
+  force-renews a rejected one once (`callCredential`).
 - Plugins pass `getAccessToken`, not serializable tokens/keys. A raw `crsr_` or `grok_`
   key is never a Bearer token. Preserve stable OS-derived device identity.
 - `apiBaseURL` owns auth/models/GetServerConfig; `agentBaseURL` owns Run.
@@ -152,7 +154,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   once per process in memory, validate HTTPS `*.cursor.sh`, and fail closed;
   no disk memo or legacy-host fallback. GetServerConfig telemetry defaults off.
 - Serialize every response-required write and await drain. A buffered failure
-  is ambiguous delivery and cannot be replayed. There is no upload deadline;
+  is ambiguous delivery and cannot be replayed, except a compaction import,
+  whose attempts each seed their own conversation. An answer Cursor sent before
+  reading the whole request is the failure to report. There is no upload deadline;
   errors, Run termination and the 120 s inbound read-idle watchdog settle waits.
 - Run messages of 1 KiB or more are gzipped like Cursor CLI's, with async
   `zlib.gzip` and in write order: a Run stream's `write` returns a promise
@@ -216,6 +220,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   host cache: checkpoint, reachable blobs, baseline, catalogs, provenance, notes,
   lost requests and steer receipts. Keep all blobs if reachability is uncertain.
   A >100 MiB or incomplete transfer graph warns and warm-reuses; it never remints.
+  Track the host notes the checkpoint holds (field 22), across turns, deduplicated
+  and bounded, and send them again when it is replaced. A note counts as held once
+  Cursor took it and a changed checkpoint followed; until then its Run owns it. A reset saves steer receipts and waiting notes
+  with the new conversation before its Run opens.
 - Skip a history image only when the checkpoint being sent is known to hold it
   (`sent-history-images.ts`; hashes per conversation id + checkpoint SHA-256,
   snapshot fields 16/17). A Run's own images count once its turn ends with
@@ -363,7 +371,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   the user switches agents.
 - SwitchMode never spawns a subagent. Apply native primary-agent switches only
   after the owning Run is terminal; lifecycle turns soft-ack without mutating
-  mode. Same-mode switches auto-approve. Entering plan needs no execution gate.
+  mode. A compaction that ends the owning Run applies that turn's permission
+  rules and hands its switch over: 2.x selects at once, 1.x after the turn it
+  continues. Same-mode switches auto-approve. Entering plan needs no execution gate.
 - Advertise image input only where `src/image-input-data.ts` records that the
   model's Run read the probe image; anything else is text-only. Never use
   Cursor's `supports_images` or a hardcoded model id. Send Cursor every image

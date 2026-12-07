@@ -57,7 +57,8 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   conversation in place once. OpenCode does not resume the
   waiting Run after a compaction: its next request opens with the summary as a
   `<conversation-checkpoint>` user message. If Cursor updated its checkpoint
-  for the summary, the first Run leaves that message out and continues the task.
+  for the summary, every turn that starts on that checkpoint leaves the message
+  out and continues the task.
   Otherwise it sends the host's summary. If the drain ends without a checkpoint
   covering the delivered replies, the provider imports the hook's messages.
   It remembers an incomplete checkpoint across restarts, including when the
@@ -73,7 +74,9 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   The import carries the compaction agent's system prompt, so the next turn
   replaces that conversation's system rule with the session agent's once,
   instead of resending the agent's prompt as a context update.
-  History-import setup and stream failures share the provider's Run retry budget.
+  History-import setup, upload and stream failures share the provider's Run
+  retry budget. A credential Cursor rejects is renewed once, as in an ordinary
+  turn.
   Stop cancels any retry wait. A failed import keeps the prior checkpoint.
 - **Background summaries** (`compaction.background`, on by default) are
   declined without a Run: Cursor summarizes in the background itself. OpenCode
@@ -456,7 +459,8 @@ Answered copies are deduplicated across restart/retry, while later identical
 requests, unmatched messages and attachments remain intact. If a Run fails after
 an unanswered steer was promoted or checkpointed and recovery cannot preserve
 it, the provider saves the receipt with the checkpoint. The next attempt or
-compaction rebuilds from host history, including after a restart. Compaction fails
+compaction rebuilds from host history, including after a restart and when that
+rebuilt turn itself failed before its Run opened. Compaction fails
 if the import would lose a promoted steer. The next turn sends any answered
 steer's host copy that arrives after the import. Stop
 notifies the Cursor Run and saves recoverable state; the next turn preserves the checkpoint
@@ -492,7 +496,9 @@ each context request and retries a failed lookup once. If the rules remain
 unreadable, CreatePlan and implementing mode switches are blocked; ordinary
 requests and native tool permission checks remain usable. Unknown rules are
 never treated as an empty ruleset. Saving a plan under an edit deny ends that
-turn before queued tools can run. Compaction reads no rules.
+turn before queued tools can run. Compaction reads no rules; a plan approval it
+delivers for a waiting turn follows that turn's rules, and the session continues
+under the build agent.
 Current rule reminders also reach held tool continuations. Lifting a deny
 supersedes its earlier reminder while preserving normal plan approval, including
 when a deferred note restores an older deny. Ordinary tool steps without a deny

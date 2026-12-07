@@ -145,7 +145,8 @@ conversation the session agent's system rule once, instead of resending the
 agent's prompt as a context update. The plugin reads the session's
 messages to see whether another model gave the latest answer; if it cannot
 read them, the provider imports too. Only completed compaction summaries count.
-History-import setup and stream failures share the provider's Run retry budget.
+History-import setup, upload and stream failures share the provider's Run retry
+budget. A credential Cursor rejects is renewed once, as in an ordinary turn.
 A failed import keeps the prior checkpoint. If that checkpoint lacks tool results
 Cursor received in a turn that never ended, the next turn rebuilds from the host
 history, also after a Run error or a restart. Stop cancels the import, including
@@ -179,7 +180,10 @@ classic plugin reads native `permission` rules, retries a failed session lookup
 once, and blocks CreatePlan and implementing mode switches if the rules remain
 unreadable. Ordinary requests and native tool permission checks still work;
 lookup failure is not treated as an empty ruleset. A saved plan held by an edit
-deny ends its turn before any queued tool can execute. Compaction reads no rules.
+deny ends its turn before any queued tool can execute. Compaction reads no
+rules; a plan approval it delivers for a waiting turn follows that turn's rules.
+OpenCode continues a compacted turn under its old agent, so the approved switch
+to build applies when that turn ends.
 Rule changes reach held tool continuations too; lifting a deny replaces its
 earlier reminder without bypassing the normal plan review, including when a
 deferred note restores an older deny. Ordinary tool steps without a deny to
