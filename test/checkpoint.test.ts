@@ -121,7 +121,6 @@ describe("buildRunRequest checkpoint echo", () => {
       modelId: "m",
       conversationId: "c",
       history: [
-        { role: "system", content: "Be brief." },
         { role: "user", content: "earlier" },
         { role: "assistant", content: "noted" },
       ],

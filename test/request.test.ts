@@ -269,7 +269,6 @@ describe("buildRunRequest", () => {
       text: "Hi",
       modelId: "test-model",
       conversationId: "conv-3",
-      history: [{ role: "system", content: "You are a helpful assistant." }],
       requestContext: { rules: [systemInstructionsRule("You are a helpful assistant.")] },
     })
 

@@ -179,6 +179,7 @@ import {
   isCursorPlanModeActive,
   SESSION_EDITS_DENIED_SWITCH_REASON,
   SESSION_EDITS_DENIED_REMINDER,
+  isSessionEditsReminder,
   setActiveCursorMode,
   switchModeRejectedResult,
   switchModeResultFromToolOutput,
@@ -220,6 +221,7 @@ import {
 import { hostPlanFileFor } from "./host-plan-file.js"
 import {
   flushHostAgentModeSwitch,
+  handOverHostAgentModeSwitch,
   hostAgentModeSwitchKind,
   isHostAgentHandoffPending,
   isHostPlanEntryPending,
@@ -454,22 +456,25 @@ const toolCatalogBySession = new Map<string, OpencodeToolDef[]>()
 let nextHostNoteOrder = 0
 const undeliveredHostNotesBySession = new Map<string, HostNoteBatch[]>()
 /**
- * Host notes injected into a Run and not yet in a checkpoint it stored, per
- * OpenCode session and injection id. `delivered` marks an entry; the Run's next
- * stored checkpoint clears it, since Cursor stores the checkpoint holding the
- * note after the ack. Anything else returns the notes to
+ * Host notes a Run's request carried or that were injected into it, not yet in
+ * a checkpoint it stored, per OpenCode session and injection id. `delivered`
+ * marks an entry; the Run's next changed checkpoint moves it to
+ * `checkpointHostNotesBySession`, since Cursor stores the checkpoint holding an
+ * injected note after the ack. Anything else returns the notes to
  * `undeliveredHostNotesBySession`, as Cursor SDK `Run.steer` reverts to a
  * follow-up. The owning Run is kept so notes are released only once it can no
  * longer deliver them.
  */
 const hostNoteInjectionsBySession = new Map<string, Map<string, HostNoteBatch & { session: CursorSession; delivered?: boolean }>>()
 /**
- * Notes an interrupted Run delivered with its own request, restored from its
- * in-progress save. Its checkpoint holds them; a next Run that starts without
- * that checkpoint (a host history rewrite, a late tool result rebuilt from
- * host history) delivers them again.
+ * Notes the session's checkpoint holds: those its turns delivered and those a
+ * compaction's history import seeded. Runs on that checkpoint do not send them
+ * again; one without it (a host history rewrite, a late tool result rebuilt
+ * from host history, a summary in its place) does.
  */
-const interruptedRunHostNotesBySession = new Map<string, HostNoteBatch>()
+const checkpointHostNotesBySession = new Map<string, HostNoteBatch[]>()
+/** The newest notes kept per checkpoint: a long session must not refill its next context with old ones. */
+export const MAX_CHECKPOINT_HOST_NOTE_CHARS = 64 * 1024
 // A compaction Run uses its own summary-agent system prompt. Its opaque Cursor
 // checkpoint must never become the base for the resumed normal agent: doing so
 // suppresses OpenCode's compacted prompt/system seed and makes Cursor narrate
@@ -477,31 +482,22 @@ const interruptedRunHostNotesBySession = new Map<string, HostNoteBatch>()
 const postCompactionRebaseBySession = new Set<string>()
 /**
  * The summary each session's last compaction returned to the host, with the
- * conversation it summarized in place: sessionKey → { conversationId, summary }.
+ * Cursor checkpoint that holds it: sessionKey → { checkpointKey, summary }.
  * OpenCode 2 opens its next request with that summary as a user message
  * (upstream 2.4.2 `session/runner/to-llm-message.ts`, `<conversation-checkpoint>`);
- * Cursor's checkpoint already holds the summary, so the next Run that resumes
- * it leaves that message out. Plain data shared by every copy of this module,
- * since OpenCode 2 can load one per Location. Held in memory only: after a
- * restart the next turn sends the host's copy, which is redundant, not wrong.
+ * every turn that starts on that checkpoint leaves the message out, also when
+ * an earlier one failed before Cursor saved a newer checkpoint. Plain data
+ * shared by every copy of this module, since OpenCode 2 can load one per
+ * Location. Held in memory only: after a restart the next turn sends the
+ * host's copy, which is redundant, not wrong.
  */
-const answeredSummaryBySession = processShared("answered-compaction-summary.v1",
-  () => new Map<string, { conversationId: string; summary: string }>())
+const answeredSummaryBySession = processShared("answered-compaction-summary.v2",
+  () => new Map<string, { checkpointKey: string; summary: string }>())
 
-function rememberAnsweredSummary(sessionKey: string, conversationId: string, summary: string): void {
-  rememberBounded(answeredSummaryBySession, sessionKey, { conversationId, summary })
-}
-
-/**
- * The summary to leave out of the next Run that resumes `conversationId`'s
- * checkpoint; consumed by that Run. A Run on another conversation (an isolated
- * helper, a rebase) leaves it for the next compaction to replace.
- */
-function takeAnsweredSummary(sessionKey: string, conversationId: string): string | undefined {
+/** The summary `checkpoint` holds, when this session's last compaction saved it there. */
+function checkpointedSummary(sessionKey: string, checkpoint: Uint8Array): string | undefined {
   const answered = answeredSummaryBySession.get(sessionKey)
-  if (answered?.conversationId !== conversationId) return undefined
-  answeredSummaryBySession.delete(sessionKey)
-  return answered.summary.trim() ? answered.summary : undefined
+  return answered?.summary.trim() && answered.checkpointKey === checkpointKey(checkpoint) ? answered.summary : undefined
 }
 
 /** Set `key` as the newest entry and drop the oldest past MAX_TURN_STATE_SESSIONS. */
@@ -1274,6 +1270,36 @@ function resolveRunBearerToken(options: CreateCursorOptions, forceRefresh = fals
   })
 }
 
+/**
+ * The credential of one host call. Each Run the call opens asks it for a token,
+ * so a Run never starts on one that expired while an earlier Run or a held tool
+ * was in progress: a host `getAccessToken` (or the apiKey exchange) renews it.
+ */
+type CallCredential = {
+  token: () => Promise<string>
+  /** Cursor rejected the last token: the next one is force-renewed. False when the source cannot renew, or already did in this call. */
+  renewRejected: () => boolean
+}
+
+function callCredential(options: CreateCursorOptions): CallCredential {
+  let renewable = Boolean(options.getAccessToken)
+    || (!options.accessToken && options.apiKey !== undefined && isExchangeableApiKey(options.apiKey))
+  let forceRefresh = false
+  return {
+    async token() {
+      const token = await resolveRunBearerToken(options, forceRefresh)
+      forceRefresh = false
+      return token
+    },
+    renewRejected() {
+      if (!renewable) return false
+      renewable = false
+      forceRefresh = true
+      return true
+    },
+  }
+}
+
 // ── Native compaction (Cursor CLI `/summarize`) ──
 //
 // Cursor summarizes the session's own conversation with `summarize_action`
@@ -1310,7 +1336,6 @@ export const COMPACTION_CONTINUE_TEXT =
   "Continue the task from the conversation summary. Do not repeat completed work."
 
 type CompactionTarget = {
-  token: string
   agentBaseUrl: string
   cursorModelId: string
   parameterValues: ModelParameterValue[]
@@ -1321,9 +1346,9 @@ async function resolveCompactionTarget(
   modelId: string,
   options: CreateCursorOptions,
   callOptions: LanguageModelV3CallOptions,
+  credential: CallCredential,
 ): Promise<CompactionTarget> {
-  const token = await resolveRunBearerToken(options)
-  const agentBaseUrl = await resolveRunAgentBaseUrl(token, options)
+  const agentBaseUrl = await resolveRunAgentBaseUrl(await credential.token(), options)
   const providerOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
   const picked = extractCursorVariantParameters(providerOptions)
   const cursorModelId = resolveCursorWireModelId(providerOptions, modelId)
@@ -1335,7 +1360,7 @@ async function resolveCompactionTarget(
     picked,
   })
   const maxMode = resolveVariantMaxMode(parameterValues, { picked, maxMode: hintMaxMode, model: modelInfo })
-  return { token, agentBaseUrl, cursorModelId, parameterValues, maxMode }
+  return { agentBaseUrl, cursorModelId, parameterValues, maxMode }
 }
 
 /**
@@ -1358,6 +1383,7 @@ export function setSummarizeReadIdleMsForTests(ms: number | undefined): void {
  */
 async function runSummarizeAction(input: {
   target: CompactionTarget
+  credential: CallCredential
   options: CreateCursorOptions
   sessionKey: string | undefined
   conversationId: string
@@ -1406,20 +1432,20 @@ async function runSummarizeAction(input: {
   try {
     // An unusable summary (issue #208: `[toxicity=0]<bos>`) is asked for once
     // more; a second one fails the compaction and the checkpoint stays.
-    for (let attempt = 1; !result; attempt++) {
+    for (let attempt = 1; !result;) {
       if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
       latestCheckpoint = undefined
-      const stream = await openRunWithRequest(target.token, {
-        baseURL: target.agentBaseUrl,
-        headers: input.options.headers,
-      }, request(), "summarize", {
-        signal: stop.signal,
-        stoppedWithSessionId: sessionKey,
-        requestedAt: input.requestedAt,
-        preserveLostRequest: true,
-        ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
-      })
       try {
+        const stream = await openRunWithRequest(await input.credential.token(), {
+          baseURL: target.agentBaseUrl,
+          headers: input.options.headers,
+        }, request(), "summarize", {
+          signal: stop.signal,
+          stoppedWithSessionId: sessionKey,
+          requestedAt: input.requestedAt,
+          preserveLostRequest: true,
+          ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
+        })
         result = await pumpSummarizeRun(stream, {
           conversationId,
           blobs: { conversationId },
@@ -1430,8 +1456,14 @@ async function runSummarizeAction(input: {
           onCheckpoint: (bytes) => { latestCheckpoint = bytes },
         }, { endStreamError: connectFrameError })
       } catch (error) {
-        if (!(error instanceof CursorUnusableSummaryError) || attempt >= MAX_SUMMARY_ATTEMPTS || stop.signal.aborted) throw error
+        if (stop.signal.aborted) throw error
+        if (isRejectedCredentialError(error) && input.credential.renewRejected()) {
+          trace(`summarize: credential rejected conversationId=${conversationId} err=${error.message} — renewing the token and asking again`)
+          continue
+        }
+        if (!(error instanceof CursorUnusableSummaryError) || attempt >= MAX_SUMMARY_ATTEMPTS) throw error
         trace(`summarize: unusable summary conversationId=${conversationId} attempt=${attempt}: ${error.message}; asking again`)
+        attempt++
       }
       if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
     }
@@ -1476,7 +1508,10 @@ async function runSummarizeAction(input: {
   if (sessionKey) {
     // A summary update alone gives the host text but leaves Cursor's checkpoint unchanged.
     if (latestCheckpoint && checkpointKey(latestCheckpoint) !== checkpointKey(input.checkpoint)) {
-      rememberAnsweredSummary(sessionKey, conversationId, result.summary)
+      rememberBounded(answeredSummaryBySession, sessionKey,
+        { checkpointKey: checkpointKey(latestCheckpoint), summary: result.summary })
+      // The replaced checkpoint held these notes, and the summary need not.
+      deferCheckpointHostNotes(sessionKey)
     } else {
       answeredSummaryBySession.delete(sessionKey)
     }
@@ -1490,7 +1525,7 @@ async function runSummarizeAction(input: {
       toolCatalog: snapshotToolCatalog(sessionKey),
       hostAgent: identity?.hostAgent,
       systemPromptHash: identity?.systemPromptHash,
-      hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
+      ...sessionHostNotes(sessionKey),
     }).catch((error) => {
       trace(`summarize: snapshot save failed sessionKey=${sessionKey}: ${String(error)}`)
     })
@@ -1498,7 +1533,7 @@ async function runSummarizeAction(input: {
   return result.summary
 }
 
-type CompactionImport = { answer?: ImportedStep; answeredSteers?: Set<EarlySteer> }
+type CompactionImport = { answer?: ImportedStep; answeredSteers?: Set<EarlySteer>; seededText?: string }
 
 /**
  * Summarize the session's Cursor conversation for a host compaction. `history`
@@ -1517,7 +1552,8 @@ export async function summarizeForHostCompaction(input: {
   const { modelId, options, callOptions, requestedAt } = input
   const sessionKey = opencodeSessionKey(callOptions)
   const cacheDir = opencodeGlobalCacheDir()
-  const target = await resolveCompactionTarget(modelId, options, callOptions)
+  const credential = callCredential(options)
+  const target = await resolveCompactionTarget(modelId, options, callOptions, credential)
   const signal = callOptions.abortSignal
   const assertNotStopped = () => {
     const stop = sessionKey ? hostInterrupts.get(sessionKey) : undefined
@@ -1569,10 +1605,7 @@ export async function summarizeForHostCompaction(input: {
         throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy")
       }
       for (const open of superseded) {
-        appendUndeliveredHostNotes(sessionKey, [
-          ...(open.userTurnHostNotes ?? []),
-          ...takeHostNoteInjections(open),
-        ])
+        appendUndeliveredHostNotes(sessionKey, takeHostNoteInjections(open))
         sessionManager.close(open, "superseded-by-new-run")
       }
     } else if (held && !held.closed) {
@@ -1584,8 +1617,9 @@ export async function summarizeForHostCompaction(input: {
       const prepared = await preparePriorSessionForFreshTurn(sessionKey, {
         toolResults: compactionToolResults(callOptions, input.history),
         cancelReason: COMPACTION_PENDING_CANCEL_REASON,
-        sessionEditsDenied: sessionEditsDeniedFromCallOptions(callOptions),
-        sessionPermissionsUnavailable: sessionPermissionsUnavailableFromCallOptions(callOptions),
+        // Neither plugin reads session permissions for a compaction call; the held turn's still apply.
+        sessionEditsDenied: held.sessionEditsDenied,
+        sessionPermissionsUnavailable: held.sessionPermissionsUnavailable,
       })
       trace(`summarize: ended the held turn sessionKey=${sessionKey} outcome=${prepared}`)
       if (prepared === "busy") {
@@ -1600,8 +1634,15 @@ export async function summarizeForHostCompaction(input: {
         // stopped, the next turn rebuilds from host history, after a restart too.
         markCheckpointMissingToolResults(held, true)
         await persistRunInProgress(held, "unfinished held turn")
+        // A Run that did not end stays open. The import does not supersede it
+        // as a new turn's Run would, and is refused beside it.
+        sessionManager.close(held, "superseded-by-new-run")
       }
+      if (prepared !== "none") await handOverHostAgentModeSwitch(sessionKey, held.sessionId)
     }
+    // Every Run of this session is closed now. Notes one took but never
+    // checkpointed wait for the next turn, and this compaction's save keeps them.
+    releaseHostNoteInjections(sessionKey, "run-closed")
     assertNotStopped()
     const liveId = peekConversationId(sessionKey)
     const checkpoint = getCheckpoint(liveId)
@@ -1640,7 +1681,7 @@ export async function summarizeForHostCompaction(input: {
     if (checkpoint?.length && !historyReplaced && !unfinished && !checkpointIncomplete
       && !foreign && !owesResults && !hostSaysForeign && !lostRequest && !unansweredSteer) {
       const summary = await runSummarizeAction({
-        target, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
+        target, credential, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         expectedLostRequest: lost,
         ...(input.recordStep ? { recordStepFor: liveId } : {}),
       })
@@ -1671,14 +1712,21 @@ export async function summarizeForHostCompaction(input: {
     toolChoice: { type: "none" },
     providerOptions: {
       ...callOptions.providerOptions,
-      cursor: { ...cursorOptions, [CURSOR_COMPACTION_OPTION]: false, [CURSOR_COMPACTION_HOOK_OPTION]: undefined },
+      cursor: {
+        ...cursorOptions,
+        [CURSOR_COMPACTION_OPTION]: false,
+        [CURSOR_COMPACTION_HOOK_OPTION]: undefined,
+        // The imported conversation is the session's. A compaction call names the
+        // host's `compaction` agent (1.x) or none (2.x), never the session's own.
+        [CURSOR_HOST_AGENT_OPTION]: sessionKey ? promptIdentityBySession.get(sessionKey)?.hostAgent : undefined,
+      },
     },
   }
   const imports = new Map<string, CompactionImport>()
   let importRun: CursorSession | undefined
   const openImport = async (recovery?: CursorRunRecovery) => {
     assertNotStopped()
-    const session = await startSession(modelId, await resolveRunBearerToken(options), importCall, options, {
+    const session = await startSession(modelId, await credential.token(), credential, importCall, options, {
       recovery,
       importHistory: {
         conversations: imports,
@@ -1688,6 +1736,12 @@ export async function summarizeForHostCompaction(input: {
         hostMessageCount: input.history.length,
       },
       requestedAt,
+    }).catch((error: unknown) => {
+      // A turn cannot send a request again that Cursor may have received. Each
+      // import attempt seeds a conversation of its own, so a cut upload can.
+      const cut = error instanceof StreamWriteDrainError && error.cause instanceof CursorTransportError ? error.cause : undefined
+      if (cut?.transient) cut.replaySafe = true
+      throw cut ?? error
     })
     importRun = session
     cancelIfHostStoppedSince(session)
@@ -1725,6 +1779,7 @@ export async function summarizeForHostCompaction(input: {
       retryPolicy,
       retryBudget,
       recover: openImport,
+      renewRejectedCredential: credential.renewRejected,
     })
     if (!session.closed) {
       sessionManager.close(session)
@@ -1748,9 +1803,8 @@ export async function summarizeForHostCompaction(input: {
         throw new CursorSummarizeError("Cursor compaction: this session changed during the history import")
       }
       restoreConversationBinding(sessionKey, conversationId)
-      // The replaced checkpoint held these notes, and the summary need not.
-      deferInterruptedRunHostNotes(sessionKey)
       const imported = imports.get(conversationId)
+      moveHostNotesToImport(sessionKey, imported?.seededText ?? "")
       imports.delete(conversationId)
       clearCompactionConversation(previous.conversationId)
       acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
@@ -1764,14 +1818,11 @@ export async function summarizeForHostCompaction(input: {
       }
       forgetHeldHistoryImages(sessionKey)
       trackTurnProvenance(sessionKey, conversationId, imported?.answer)
-      rememberPromptIdentity(sessionKey, {
-        hostAgent: session.hostAgent || promptIdentityBySession.get(sessionKey)?.hostAgent,
-        systemPromptHash: session.stableSystemPromptHash,
-      })
+      rememberPromptIdentity(sessionKey, { hostAgent: session.hostAgent, systemPromptHash: session.stableSystemPromptHash })
       await persistTerminalCheckpoint({ ...session, openCodeSessionId: sessionKey })
     }
     const summary = await runSummarizeAction({
-      target, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
+      target, credential, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
       ...(input.recordStep ? { recordStepFor: conversationId } : {}),
     })
     return { summary, mode: "import", conversationId }
@@ -1963,11 +2014,8 @@ async function doStreamImpl(
     // A held exec belongs to the history the host just replaced. Its results
     // must seed the compacted prompt, never continue the old server Run.
     for (const held of sessionManager.openSessionsStoppedWith(rewriteSessionKey)) {
-      // Notes its user turn carried live only on this Run; the rebased seed
-      // carries them again unless its history already holds them.
-      if (held.openCodeSessionId) {
-        appendUndeliveredHostNotes(held.openCodeSessionId, [...(held.userTurnHostNotes ?? []), ...takeHostNoteInjections(held)])
-      }
+      // The rebased seed carries its notes again unless its history already holds them.
+      if (held.openCodeSessionId) appendUndeliveredHostNotes(held.openCodeSessionId, takeHostNoteInjections(held))
       sessionManager.close(held, "superseded-by-new-run")
     }
   }
@@ -1975,15 +2023,10 @@ async function doStreamImpl(
   if (withoutAnswered === "all") return { stream: finishedHostStepStream() }
   if (withoutAnswered) callOptions = { ...callOptions, prompt: withoutAnswered }
   const prompt = callOptions.prompt
-  // The Bearer token is resolved for every Run this call opens, including
-  // recovery Runs after a long-held tool: a host `getAccessToken` (or the
-  // apiKey exchange) renews it, so a Run never starts on a token that expired
-  // while the turn was in progress. A held Run being continued keeps the
-  // token it was opened with. After Cursor rejects the credential, the next
-  // open asks the source for a forced renewal.
-  let forceCredentialRefresh = false
-  const credentialRenewable = Boolean(options.getAccessToken)
-    || (!options.accessToken && options.apiKey !== undefined && isExchangeableApiKey(options.apiKey))
+  // Every Run this call opens resolves its own token, recovery Runs after a
+  // long-held tool included. A held Run being continued keeps the token it was
+  // opened with.
+  const credential = callCredential(options)
   let prefetchedToken: string | undefined
   const recoveryStop = new AbortController()
   const runSignal = callOptions.abortSignal
@@ -1993,14 +2036,9 @@ async function doStreamImpl(
   // replacement session here must be a single attempt; otherwise setup retry
   // loops nest inside recovery and `maxAttempts` no longer caps total Runs.
   const openSession = async (startOptions?: { recovery?: CursorRunRecovery; isolate?: boolean }) => {
-    const forceRefresh = forceCredentialRefresh
-    forceCredentialRefresh = false
-    const prefetched = prefetchedToken
+    const token = prefetchedToken ?? await credential.token()
     prefetchedToken = undefined
-    const token = prefetched !== undefined && !forceRefresh
-      ? prefetched
-      : await resolveRunBearerToken(options, forceRefresh)
-    const opened = await startSession(modelId, token, { ...callOptions, abortSignal: runSignal }, options, { ...startOptions, requestedAt })
+    const opened = await startSession(modelId, token, credential, { ...callOptions, abortSignal: runSignal }, options, { ...startOptions, requestedAt })
     cancelIfHostStoppedSince(opened)
     return opened
   }
@@ -2059,7 +2097,7 @@ async function doStreamImpl(
   // A call that must open a Run gets its credential before it changes any
   // session state (plan mode, finishing the prior held Run), so a login that
   // cannot be renewed fails the turn without side effects.
-  if (!session) prefetchedToken = await resolveRunBearerToken(options)
+  if (!session) prefetchedToken = await credential.token()
   // A host may submit an already rendered plan through its canonical stage
   // tool after the Cursor Run has ended. The next call carries that tool result
   // without a Cursor exec id; reconcile the approved mode before a fresh Run.
@@ -2212,8 +2250,11 @@ async function doStreamImpl(
           : undefined)
         // A helper Run (title, lifecycle) or a compaction Run is not the user's next turn.
         if (session.openCodeSessionId && !session.postCompactionRebase) {
+          const takenOver = needsHostHistory(sessionKey, undefined)
           clearUnansweredEarlySteers(sessionKey)
           steerAnsweringRuns.delete(session.openCodeSessionId)
+          // The reset saved these receipts in case this Run did not open.
+          if (takenOver) await persistRunInProgress(session, "rebuilt Run")
         }
       }
     }
@@ -2273,9 +2314,7 @@ async function doStreamImpl(
               },
               recover: (recovery) => openSession({ recovery }),
               onSession: (next) => { activeSession = next },
-              ...(credentialRenewable
-                ? { renewRejectedCredential: () => { forceCredentialRefresh = true } }
-                : {}),
+              renewRejectedCredential: credential.renewRejected,
             })
           } finally {
             pumpingThisStream = false
@@ -2362,12 +2401,12 @@ export async function pumpWithRecovery(input: {
   onSession?: (session: CursorSession) => void
   maxRecoveries?: number
   /**
-   * Set when the credential source can renew: called once per turn after
-   * Cursor rejects the token (401 / unauthenticated) before the attempt did
-   * anything, so the reopened Run uses a force-renewed token. This retry does
-   * not count against the transient-failure budget.
+   * Called after Cursor rejects the token (401 / unauthenticated) before the
+   * attempt did anything; true when the reopened Run gets a force-renewed one
+   * (`CallCredential.renewRejected`). This retry does not count against the
+   * transient-failure budget.
    */
-  renewRejectedCredential?: () => void
+  renewRejectedCredential?: () => boolean
 }): Promise<CursorSession> {
   let session = input.initialSession
   const retryPolicy = input.retryPolicy ?? {
@@ -2376,7 +2415,6 @@ export async function pumpWithRecovery(input: {
   }
   const retryBudget = input.retryBudget ?? newRetryBudget()
   const maxRecoveries = retryPolicy.maxAttempts === undefined ? 13 : retryPolicy.maxAttempts - 1
-  let credentialRenewed = false
   // As in Cursor CLI's Run retry loop: an attempt without a checkpoint of its
   // own resumes the latest one this turn received, and two resumed attempts
   // that streamed without saving a new checkpoint stop the automatic retries.
@@ -2409,17 +2447,14 @@ export async function pumpWithRecovery(input: {
       turnCheckpoint = undefined
       turnCheckpointImages = undefined
     }
-    // Host notes the failed Run never acknowledged belong to this turn.
+    // Host notes the failed Run never checkpointed belong to this turn.
     const unackedNotes = takeHostNoteInjections(pumpedSession)
     const unackedNoteCount = unackedNotes.reduce((count, batch) => count + batch.notes.length, 0)
     if (recovery.kind === "rebase" && pumpedSession.openCodeSessionId) {
       // A replacement seed may omit old read outputs or have rewritten history.
       // Restore notes before opening it; startSession removes only notes its
-      // actual seed contains. Initial user-action notes also need this transfer
-      // when the attempt failed before obtaining a checkpoint.
-      appendUndeliveredHostNotes(pumpedSession.openCodeSessionId, [
-        ...(pumpedSession.userTurnHostNotes ?? []), ...unackedNotes,
-      ])
+      // actual seed contains.
+      appendUndeliveredHostNotes(pumpedSession.openCodeSessionId, unackedNotes)
     }
     let next: CursorSession
     try {
@@ -2447,7 +2482,6 @@ export async function pumpWithRecovery(input: {
           && Object.assign(Object.create(null), pumpedSession.replaySafety.waitCalls),
         appendedInjections: pumpedSession.replaySafety?.appendedInjections?.slice(),
       }
-      next.userTurnHostNotes = pumpedSession.userTurnHostNotes
       next.usageEstimate = { ...pumpedSession.usageEstimate }
       // The resumed Run sends no images; the cut Run's are in the checkpoint it resumes.
       if (next.historyImages && turnCheckpointImages?.length && checkpoint === turnCheckpoint) {
@@ -2585,18 +2619,15 @@ export async function pumpWithRecovery(input: {
       const untouchedCheckpointResume = resumedAttempt && checkpoint !== undefined
         && failure.replayBarrier === undefined && !failure.checkpointUnusable
       if (
-        input.renewRejectedCredential
-        && !credentialRenewed
-        && isRejectedCredentialError(failure)
+        isRejectedCredentialError(failure)
         && (failure.replaySafe || untouchedCheckpointResume)
+        && input.renewRejectedCredential?.()
       ) {
-        credentialRenewed = true
         trace(
           `Run credential rejected: sessionId=${pumpedSession.sessionId} err=${failure.message} ` +
             `— renewing the token and reopening once`,
         )
         sessionManager.close(pumpedSession, "remote-error", failure)
-        input.renewRejectedCredential()
         await reopenAttempt(
           pumpedSession,
           failure,
@@ -2829,7 +2860,7 @@ async function writeExecHeartbeats(session: CursorSession, generation: number): 
 onCopyStateReplaced((sessionKey) => {
   postCompactionRebaseBySession.delete(sessionKey)
   undeliveredHostNotesBySession.delete(sessionKey)
-  interruptedRunHostNotesBySession.delete(sessionKey)
+  checkpointHostNotesBySession.delete(sessionKey)
   steerAnsweringRuns.delete(sessionKey)
   promptIdentityBySession.delete(sessionKey)
   toolCatalogBySession.delete(sessionKey)
@@ -2874,7 +2905,7 @@ async function restoreSessionState(sessionKey: string | undefined, cacheDir: str
       })
     }
     if (restored?.postCompactionRebase) rememberPostCompactionRebase(sessionKey)
-    if (restored) restoreInterruptedRunHostNotes(sessionKey, restored.runHostNote, restored.hostNote)
+    if (restored) restoreCheckpointHostNotes(sessionKey, restored.runHostNote, restored.hostNote)
     restorePersistedHostNotes(sessionKey, restored?.hostNote)
     if (restored?.toolCatalog.length) restoreTurnToolCatalog(sessionKey, restored.toolCatalog)
     if (restored?.hostAgent || restored?.systemPromptHash) {
@@ -2923,7 +2954,7 @@ async function openRunWithRequest(
       await writeWithBackpressure(stream, request, operation)
     } catch (error) {
       // A server without gzip can refuse before reading the body, which fails a large upload.
-      if (cancelled || !stream.compressionRejected?.()) throw error
+      if (cancelled || !stream.compressionRejected?.()) throw await uploadFailure(stream, error)
       trace(`Run compression: ${operation} refused while uploading; sending it once more uncompressed`)
       stream.destroy()
       stream = await bidiRunStream(token, { ...options, readIdleMs: owner.readIdleMs })
@@ -2942,9 +2973,57 @@ async function openRunWithRequest(
   }
 }
 
+/**
+ * A reset replaces the saved conversation too. Steer receipts and waiting host
+ * notes belong to the session, not to the replaced checkpoint, and this turn can
+ * still fail before its Run opens: save them with the new conversation, which a
+ * restart then seeds from host history. With none of them, nothing is kept.
+ */
+async function replaceSavedConversation(
+  cacheDir: string, sessionKey: string, bound: { conversationId: string; previousId?: string },
+): Promise<void> {
+  releaseHostNoteInjections(sessionKey, "run-closed")
+  deferCheckpointHostNotes(sessionKey)
+  const requestContext = getFrozenRequestContext(bound.conversationId)
+  const keeps = serializeEarlySteers(sessionKey) || undeliveredHostNotes(sessionKey).length > 0
+  await (requestContext && keeps
+    ? persistConversationState(cacheDir, {
+        sessionKey,
+        conversationId: bound.conversationId,
+        requestContext,
+        toolCatalog: snapshotToolCatalog(sessionKey),
+        hostAgent: promptIdentityBySession.get(sessionKey)?.hostAgent,
+        ...sessionHostNotes(sessionKey),
+      })
+    : clearPersistedConversationState(cacheDir, sessionKey, bound.previousId)
+  ).catch((error) => {
+    trace(`conversation persistence: reset save failed sessionKey=${sessionKey}: ${String(error)}`)
+  })
+}
+
+/**
+ * Cursor can answer before it has read the whole request, and that answer is
+ * then the failure: an HTTP or gRPC status, or a Connect error as the only
+ * frame of the response. Without one, the buffered request's fate is unknown.
+ */
+async function uploadFailure(stream: BidiStream, error: unknown): Promise<unknown> {
+  if (!(error instanceof StreamWriteDrainError) || !(error.cause instanceof CursorProviderError)) return error
+  const { cause } = error
+  if (cause instanceof CursorLocalCancellationError) return error
+  if (cause.origin !== "transport") return cause
+  try {
+    for await (const frame of stream.frames()) {
+      if (!(frame.flags & 0x02) || frame.payload.length === 0) break
+      return connectFrameError(new TextDecoder().decode(decodeFramePayload(frame)))
+    }
+  } catch { /* the connection broke without an answer */ }
+  return error
+}
+
 async function startSession(
   modelId: string,
   token: string,
+  credential: CallCredential,
   callOptions: LanguageModelV3CallOptions,
   options: CreateCursorOptions,
   startOptions?: {
@@ -3110,9 +3189,7 @@ async function startSession(
   if (bound.reset) {
     if (sessionKey && !isCompaction) {
       forgetHeldHistoryImages(sessionKey)
-      await clearPersistedConversationState(cacheDir, sessionKey, bound.previousId).catch((error) => {
-        trace(`conversation persistence: reset cleanup failed sessionKey=${sessionKey}: ${String(error)}`)
-      })
+      await replaceSavedConversation(cacheDir, sessionKey, bound)
     }
     trace(
       `conversation reset: reason=${resetReason} ` +
@@ -3124,10 +3201,10 @@ async function startSession(
   const lastUser = [...prompt].reverse().find((message) => message.role === "user")
   const computesLiveTurn = !isCompaction && !ephemeralRun && !resuming
     && (!recovery || checkpointUnusable || unfinishedPriorRun)
-  // The first Run on a checkpoint this provider summarized for the host: the
-  // host's copy of that summary is a user message here, and Cursor holds it.
+  // A turn on a checkpoint this provider summarized for the host: the host's
+  // copy of that summary is a user message here, and Cursor holds it.
   const answeredSummary = computesLiveTurn && sessionKey && !recovery && conversationState?.length
-    ? takeAnsweredSummary(sessionKey, conversationId) : undefined
+    ? checkpointedSummary(sessionKey, conversationState) : undefined
   let omittedSummary = false
   const liveTurn = computesLiveTurn
     ? liveUserTurn(prompt, answeredSummary ? {
@@ -3144,9 +3221,7 @@ async function startSession(
   const continueInterruptedTurn = recovery?.kind === "rebase" && !isCompaction && !checkpointUnusable && !unfinishedPriorRun
   let userText = continueInterruptedTurn
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
-    : answeredSummary && liveTurn?.text === "."
-      ? COMPACTION_CONTINUE_TEXT
-      : (liveTurn?.text || extractUserText(lastUser) || ".")
+    : (liveTurn?.text || extractUserText(lastUser) || ".")
   if (omittedSummary) {
     trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   }
@@ -3174,6 +3249,9 @@ async function startSession(
   } else if (sessionKey && !isCompaction && recovery?.kind === "rebase") {
     dropLostRequest(sessionKey)
   }
+  // The turn held nothing but the summary copy. This text is the provider's
+  // own, never a request to carry over or to import as the user's.
+  if (omittedSummary && userText === ".") userText = COMPACTION_CONTINUE_TEXT
   // After an approved SwitchMode, inject the Cursor CLI-shaped mode reminder
   // (same <system_reminder> contract the CLI uses after flipping unifiedMode).
   const startedWithCheckpoint = !!conversationState
@@ -3350,7 +3428,7 @@ async function startSession(
     model: modelInfo,
   })
 
-  if (!conversationState?.length && history.length > 0) {
+  if (!conversationState?.length) {
     if (isCompaction) {
       const trimmed = trimHistoryToMeasuredContext(cursorModelId, history, (systemPrompt?.length ?? 0) + userText.length)
       if (historyImport.lostRequestMessages?.some((index) => {
@@ -3372,6 +3450,7 @@ async function startSession(
       )
     }
     imported.answer = importedAnswer(prompt, seeds, history)
+    imported.seededText = seededUserText(history)
   }
 
   // Freeze RequestContext per conversation_id (CLI parity). Rebuilding every
@@ -3487,15 +3566,22 @@ async function startSession(
   // Cursor may send checkpoints while the opening upload waits for drain.
   // Capture the receipt boundary before opening, rather than after the wait.
   const requestAfterFrame = lastFrameArrival()
-  const stream = await openRunWithRequest(token, {
+  const requestedAt = startOptions?.requestedAt ?? Date.now()
+  const openRun = (bearer: string) => openRunWithRequest(bearer, {
     baseURL: agentBaseUrl, headers: options.headers,
   }, reqBytes, "initial Run request", {
     signal: callOptions.abortSignal,
     stoppedWithSessionId: lifecycle ? undefined : sessionKey,
-    requestedAt: startOptions?.requestedAt ?? Date.now(),
+    requestedAt,
     preserveLostRequest: isCompaction,
   })
-  userTurnHostNotes.sent()
+  const stream = await openRun(token).catch(async (error: unknown) => {
+    // Cursor refused the token while the request uploaded, so it acted on none of it.
+    if (!isRejectedCredentialError(error) || !credential.renewRejected()) throw error
+    trace(`outbound Run: credential rejected while uploading err=${error.message} — renewing the token and sending the request again`)
+    token = await credential.token()
+    return openRun(token)
+  })
   if (!isCompaction && !lifecycle && !resuming) recordSessionEditsGuidance(conversationId, sessionEditsDenied)
   const historyImages = sessionKey && !ephemeralRun ? runHistoryImages(heldImages) : undefined
   if (historyImages) noteHistoryImagesSent(historyImages, imageExtraction.hashes, requestAfterFrame)
@@ -3548,7 +3634,6 @@ async function startSession(
     },
     openCodeSessionId: ephemeralRun || isCompaction ? undefined : sessionKey,
     stoppedWithSessionId: lifecycle ? undefined : sessionKey,
-    userTurnHostNotes: userTurnHostNotes.carriedNotes,
     checkpointRebaseEligible: !ephemeralRun && !resuming && !recovery && !!conversationState,
     hostAgent,
     ...(sessionEditsDenied ? { sessionEditsDenied: true } : {}),
@@ -3595,6 +3680,7 @@ async function startSession(
     closeError: null,
     closed: false,
   }
+  userTurnHostNotes.sent(session)
   sessionManager.registerSession(session)
 
   attachSessionHeartbeat(session)
@@ -3758,7 +3844,7 @@ async function persistTerminalCheckpoint(session: Pick<CursorSession,
     postCompactionRebase: session.postCompactionRebase,
     hostAgent: session.hostAgent,
     systemPromptHash: session.stableSystemPromptHash,
-    hostNote: encodePersistedHostNotes(undeliveredHostNotes(session.openCodeSessionId)),
+    ...sessionHostNotes(session.openCodeSessionId),
   }).catch((error) => {
     trace(`conversation persistence: terminal save failed sessionKey=${session.openCodeSessionId}: ${String(error)}`)
   })
@@ -4449,11 +4535,11 @@ export async function drainSessionUntilTurnEnded(
           cancellationCheckpoint = true
           if (session.cacheDiagnostics) session.cacheDiagnostics.checkpointUpdates++
           const observation = checkpointObservation(session, frame)
+          recordCheckpointedHostNotes(session, bytes)
           setCheckpoint(session.conversationId, bytes, observation)
           noteCheckpoint(session.openCodeSessionId, bytes)
           acceptResumeCheckpoint(session, bytes, frame)
           markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
-          forgetCheckpointedHostNotes(session)
           noteRunImageCheckpoint(session, bytes, frame)
           const rawTokenDetails = decodeConversationTokenDetails(bytes)
           if (observation.bypass && rawTokenDetails) session.occupancyMediaAfterFrame = undefined
@@ -5336,9 +5422,10 @@ function trackHostNoteInjection(
   notes: string[],
   session: CursorSession,
   order: number,
+  delivered = false,
 ): void {
   const entries = hostNoteInjectionsBySession.get(sessionKey) ?? new Map()
-  entries.set(injectionId, { notes, session, order })
+  entries.set(injectionId, { notes, session, order, delivered })
   hostNoteInjectionsBySession.delete(sessionKey)
   hostNoteInjectionsBySession.set(sessionKey, entries)
   while (hostNoteInjectionsBySession.size > MAX_TURN_STATE_SESSIONS) {
@@ -5354,7 +5441,7 @@ function trackHostNoteInjection(
  * the notes to the turn; `queued` waits; `queued_for_next_turn`, `cancelled`
  * and `rejected` keep them for the session's next user turn.
  * A delivered note stays tracked until the Run stores a checkpoint after the
- * ack (`forgetCheckpointedHostNotes`): the checkpoint stored before it lacks
+ * ack (`recordCheckpointedHostNotes`): the checkpoint stored before it lacks
  * the note, and while the Run waits on a host tool the next one sits unread in
  * `heldFrames`, so a restart saves the note with the deferred ones (#153).
  * Returns true when Cursor delivered an early steer: the model answers it next.
@@ -5384,17 +5471,49 @@ function applyContextInjectionState(session: CursorSession, value: unknown): boo
   return false
 }
 
-/** A checkpoint `session` stored after a delivery ack holds that note. */
-function forgetCheckpointedHostNotes(session: CursorSession): void {
+/**
+ * `checkpoint`, about to be stored, holds the notes `session` delivered before
+ * it, unless it only repeats the stored one.
+ */
+function recordCheckpointedHostNotes(session: CursorSession, checkpoint: Uint8Array): void {
   const sessionKey = session.openCodeSessionId
   const entries = sessionKey ? hostNoteInjectionsBySession.get(sessionKey) : undefined
   if (!sessionKey || !entries) return
+  const stored = getCheckpoint(session.conversationId)
+  if (stored && Buffer.compare(stored, checkpoint) === 0) return
+  const held: HostNoteBatch[] = []
   for (const [injectionId, entry] of entries) {
     if (entry.session !== session || !entry.delivered) continue
     entries.delete(injectionId)
-    trace(`continuation: delivered host note injection checkpointed id=${injectionId}`)
+    held.push({ notes: entry.notes, order: entry.order })
+    trace(`continuation: delivered host notes checkpointed id=${injectionId}`)
   }
   if (entries.size === 0) hostNoteInjectionsBySession.delete(sessionKey)
+  if (held.length > 0) {
+    rememberCheckpointHostNotes(sessionKey, [...(checkpointHostNotesBySession.get(sessionKey) ?? []), ...held])
+  }
+}
+
+/**
+ * Keep the newest notes, and of a repeated note its latest place, so an older
+ * state never follows a newer one. The provider states the session's edit rule
+ * itself on each turn that needs it; an old statement must not come back.
+ */
+function rememberCheckpointHostNotes(sessionKey: string, batches: readonly HostNoteBatch[]): void {
+  const notes = [...batches].sort((a, b) => a.order - b.order)
+    .flatMap(({ notes, order }) => notes.map((note) => ({ note, order })))
+  const seen = new Set<string>()
+  const kept: HostNoteBatch[] = []
+  let chars = 0
+  for (const { note, order } of notes.reverse()) {
+    if (seen.has(note) || isSessionEditsReminder(note)) continue
+    chars += note.length
+    if (kept.length > 0 && chars > MAX_CHECKPOINT_HOST_NOTE_CHARS) break
+    seen.add(note)
+    kept.unshift({ notes: [note], order })
+  }
+  if (kept.length > 0) rememberBounded(checkpointHostNotesBySession, sessionKey, kept)
+  else checkpointHostNotesBySession.delete(sessionKey)
 }
 
 /**
@@ -5428,26 +5547,44 @@ function takeHostNoteInjections(owner: CursorSession): HostNoteBatch[] {
   return notes.sort((a, b) => a.order - b.order)
 }
 
-/** Notes the interrupted Run's own request delivered, older than the deferred ones. */
-export function restoreInterruptedRunHostNotes(sessionKey: string, persisted: string | undefined, deferred: string | undefined): void {
+/** Notes the saved checkpoint holds, older than the deferred ones. */
+export function restoreCheckpointHostNotes(sessionKey: string, persisted: string | undefined, deferred: string | undefined): void {
   const later = new Set(decodePersistedHostNotes(deferred))
   const notes = decodePersistedHostNotes(persisted).filter((note) => !later.has(note))
-  interruptedRunHostNotesBySession.delete(sessionKey)
-  if (notes.length === 0) return
-  interruptedRunHostNotesBySession.set(sessionKey, { notes, order: nextHostNoteOrder++ })
-  while (interruptedRunHostNotesBySession.size > MAX_TURN_STATE_SESSIONS) {
-    const oldest = interruptedRunHostNotesBySession.keys().next().value as string | undefined
-    if (!oldest) break
-    interruptedRunHostNotesBySession.delete(oldest)
-  }
+  rememberCheckpointHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
 }
 
-/** Without the interrupted Run's checkpoint, its notes wait with the deferred ones every snapshot saves. */
-function deferInterruptedRunHostNotes(sessionKey: string): void {
-  const interrupted = interruptedRunHostNotesBySession.get(sessionKey)
-  if (!interrupted) return
-  interruptedRunHostNotesBySession.delete(sessionKey)
-  appendUndeliveredHostNotes(sessionKey, [interrupted])
+/** Without the checkpoint that held them, the notes wait with the deferred ones every snapshot saves. */
+function deferCheckpointHostNotes(sessionKey: string): void {
+  const held = checkpointHostNotesBySession.get(sessionKey)
+  if (!held) return
+  checkpointHostNotesBySession.delete(sessionKey)
+  const waiting = new Set(undeliveredHostNotes(sessionKey))
+  appendUndeliveredHostNotes(sessionKey, held.filter((batch) => !batch.notes.every((note) => waiting.has(note))))
+}
+
+/**
+ * A history import replaced the checkpoint that held the session's notes. Its
+ * own checkpoint holds every note its seed carries, deferred ones included; the
+ * others wait for the next user turn.
+ */
+function moveHostNotesToImport(sessionKey: string, seededText: string): void {
+  deferCheckpointHostNotes(sessionKey)
+  const pick = (seeded: boolean) => (undeliveredHostNotesBySession.get(sessionKey) ?? []).flatMap((batch) => {
+    const notes = batch.notes.filter((note) => seededText.includes(note.trim()) === seeded)
+    return notes.length > 0 ? [{ ...batch, notes }] : []
+  })
+  const seeded = pick(true)
+  const missing = pick(false)
+  if (seeded.length === 0) return
+  rememberCheckpointHostNotes(sessionKey, seeded)
+  if (missing.length > 0) rememberUndeliveredHostNotes(sessionKey, missing)
+  else undeliveredHostNotesBySession.delete(sessionKey)
+}
+
+/** The user-role text of a seed, in which a note may sit inside a larger entry. */
+function seededUserText(history: readonly SeedHistoryMessage[]): string {
+  return history.filter((message) => message.role === "user").map((message) => message.content).join("\n\n")
 }
 
 /** Notes the restart snapshot kept for this session's next user turn. */
@@ -5460,7 +5597,8 @@ export function restorePersistedHostNotes(sessionKey: string, persisted: string 
  * Host notes a new Run's user turn carries, as `<system_reminder>` blocks:
  * notes no earlier Run delivered, then notes OpenCode placed before this user
  * message (they exist only in host history, which a checkpointed Run does not
- * resend). Call `sent()` once the Run request is written.
+ * resend). Call `sent()` with the Run once its request is written: the Run then
+ * owns the carried notes until its checkpoint holds them.
  */
 export function prepareUserTurnHostNotes(input: {
   sessionKey?: string
@@ -5473,17 +5611,15 @@ export function prepareUserTurnHostNotes(input: {
   seedHistory?: readonly SeedHistoryMessage[]
   /** Messages carried as the live action, rather than replayed in seed history. */
   liveTurnStart?: number
-}): { reminders: string[]; carriedNotes: HostNoteBatch[]; sent: () => void } {
+}): { reminders: string[]; carriedNotes: HostNoteBatch[]; sent: (run: CursorSession) => void } {
   const { sessionKey, startedWithCheckpoint, isCompaction, ephemeralRun, resuming } = input
   // Notes injected into a Run that closed without acknowledging them can no
   // longer be delivered there; a still-open Run keeps its own.
   if (sessionKey && !isCompaction && !ephemeralRun) releaseHostNoteInjections(sessionKey, "run-closed")
-  // A compaction's history import leaves that Run's checkpoint in place until it
-  // replaces the conversation, so only its adoption defers the notes.
-  const interrupted = sessionKey && !ephemeralRun && !isCompaction ? interruptedRunHostNotesBySession.get(sessionKey) : undefined
-  // A Run on the interrupted Run's checkpoint already holds them.
-  const checkpointedNotes = interrupted && (startedWithCheckpoint || resuming) ? [interrupted] : []
-  if (interrupted && checkpointedNotes.length === 0) deferInterruptedRunHostNotes(sessionKey!)
+  // A Run on the checkpoint already holds its notes. A compaction's history
+  // import leaves that checkpoint in place until it replaces the conversation,
+  // so only its adoption moves them.
+  if (sessionKey && !ephemeralRun && !isCompaction && !startedWithCheckpoint && !resuming) deferCheckpointHostNotes(sessionKey)
   // An interrupted-turn resume carries no user message; notes wait for the next one.
   const undelivered = isCompaction || ephemeralRun || resuming || !sessionKey
     ? undefined
@@ -5493,35 +5629,34 @@ export function prepareUserTurnHostNotes(input: {
   // text really reaches Cursor in this Run's seed. The seed merges adjacent
   // user-role entries and carries tool observations as user text, so a note
   // can sit inside a larger entry: match its text, not whole entries.
-  const seededText = startedWithCheckpoint ? "" : (input.seedHistory ?? extractPromptHistory(input.prompt))
-    .filter((message) => message.role === "user")
-    .map((message) => message.content)
-    .join("\n\n")
+  const seededText = startedWithCheckpoint ? "" : seededUserText(input.seedHistory ?? extractPromptHistory(input.prompt))
   const turnBoundary = !isCompaction && !ephemeralRun && !resuming
     ? input.liveTurnStart !== undefined
       ? collectHostNoteBodies(input.prompt.slice(input.liveTurnStart).map((message) => hostTailNote(message)?.text))
       : startedWithCheckpoint ? hostNotesBeforeUserTurn(input.prompt) : []
     : []
-  const deferred = undelivered?.flatMap((batch) => batch.notes)
-    .filter((note) => !seededText.includes(note.trim()) && !turnBoundary.some((text) => text.includes(note.trim()))) ?? []
+  // The host still holds a failed turn's notes before this message.
+  const waiting = (undelivered ?? []).flatMap((batch) => {
+    const notes = batch.notes.filter((note) => !turnBoundary.some((text) => text.includes(note.trim())))
+    return notes.length > 0 ? [{ ...batch, notes }] : []
+  })
+  const deferred = waiting.flatMap((batch) => batch.notes).filter((note) => !seededText.includes(note.trim()))
   if (turnBoundary.length > 0) {
     trace(`fresh turn: ${turnBoundary.length} host note(s) before the user message ride with it`)
   }
+  const carriedNotes = [
+    ...waiting,
+    ...(turnBoundary.length ? [{ notes: turnBoundary, order: nextHostNoteOrder++ }] : []),
+  ]
   return {
-    carriedNotes: [
-      // Its checkpoint holds these notes, but a later recovery may have to
-      // rebuild without that checkpoint. Transfer their ownership to the Run.
-      ...checkpointedNotes,
-      ...(undelivered ?? []),
-      ...(turnBoundary.length ? [{ notes: turnBoundary, order: nextHostNoteOrder++ }] : []),
-    ],
+    carriedNotes,
     reminders: [
       ...wrapHostNotesForCursor(deferred),
       ...wrapHostNotesForCursor(turnBoundary),
     ],
-    sent: () => {
-      if (sessionKey && interruptedRunHostNotesBySession.get(sessionKey) === interrupted) {
-        interruptedRunHostNotesBySession.delete(sessionKey)
+    sent: (run) => {
+      if (sessionKey) {
+        for (const { notes, order } of carriedNotes) trackHostNoteInjection(sessionKey, crypto.randomUUID(), notes, run, order, true)
       }
       if (sessionKey && undelivered?.length) {
         forgetUndeliveredHostNotes(sessionKey, undelivered, startedWithCheckpoint ? "user-turn" : "seed-history")
@@ -5531,17 +5666,23 @@ export function prepareUserTurnHostNotes(input: {
 }
 
 /**
- * An in-progress save's notes. Only those the Run's own request delivered are
- * known to be in its checkpoint; an injection not yet in a stored checkpoint,
- * acknowledged or not, may not be, so it is deferred like one released from a
- * closed Run.
+ * An in-progress save's notes. One not yet in a stored checkpoint, acknowledged
+ * or not, is deferred like one released from a closed Run.
  */
 function heldRunHostNotes(session: CursorSession, sessionKey: string): { hostNote?: string; runHostNote?: string } {
   const injected = [...(hostNoteInjectionsBySession.get(sessionKey)?.values() ?? [])].filter((entry) => entry.session === session)
   const deferred = [...(undeliveredHostNotesBySession.get(sessionKey) ?? []), ...injected].sort((a, b) => a.order - b.order)
   return {
+    ...sessionHostNotes(sessionKey),
     hostNote: encodePersistedHostNotes(deferred.flatMap((batch) => batch.notes)),
-    runHostNote: encodePersistedHostNotes((session.userTurnHostNotes ?? []).flatMap((batch) => batch.notes)),
+  }
+}
+
+/** The notes a save between Runs keeps. */
+function sessionHostNotes(sessionKey: string): { hostNote?: string; runHostNote?: string } {
+  return {
+    hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
+    runHostNote: encodePersistedHostNotes((checkpointHostNotesBySession.get(sessionKey) ?? []).flatMap((batch) => batch.notes)),
   }
 }
 
@@ -5940,10 +6081,7 @@ function appendedInjectionsInRebuild(failed: CursorSession, prompt: LanguageMode
     if (tracked?.get(injection.injectionId)?.session === failed) continue
     if (injection.notes.every((note) => deferred.includes(note))) continue
     // The seed `startSession` builds for a completed-tool-results rebase.
-    seeded ??= extractPromptHistory(prompt, { preserveTrailingUser: true, toolResults: "all" })
-      .filter((message) => message.role === "user")
-      .map((message) => message.content)
-      .join("\n\n")
+    seeded ??= seededUserText(extractPromptHistory(prompt, { preserveTrailingUser: true, toolResults: "all" }))
     if (!injection.notes.every((note) => seeded!.includes(note.trim()))) {
       trace(`recovery: appended-not-in-history kind=note injectionId=${injection.injectionId} ` +
         `sessionId=${failed.sessionId}`)
@@ -7260,11 +7398,11 @@ export async function pump(
       if (bytes && bytes.length > 0) {
         cacheDiagnostics.checkpointUpdates++
         const observation = checkpointObservation(session, frame)
+        recordCheckpointedHostNotes(session, bytes)
         setCheckpoint(session.conversationId, bytes, observation)
         noteCheckpoint(session.openCodeSessionId, bytes)
         if (!isPlanTurnEnding()) acceptResumeCheckpoint(session, bytes, frame)
         markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
-        forgetCheckpointedHostNotes(session)
         noteRunImageCheckpoint(session, bytes, frame)
         const rawTokenDetails = decodeConversationTokenDetails(bytes)
         // A zero reading leaves the reset on the guard until the next positive one.
@@ -9447,12 +9585,7 @@ export function extractPromptHistory(
   for (let messageIndex = 0; messageIndex < prompt.length; messageIndex++) {
     if (!options?.preserveTrailingUser && options?.liveTurnStart !== undefined && messageIndex >= options.liveTurnStart) break
     const m = prompt[messageIndex]!
-    if (m.role === "system") {
-      if (typeof m.content === "string" && m.content.length > 0) {
-        out.push({ role: "system", content: m.content })
-      }
-      continue
-    }
+    // System messages travel as the system-instructions rule, never as history.
     if (m.role === "user") {
       const text = extractUserText(m as unknown as Record<string, unknown>)
       if (text && text !== ".") {
@@ -9549,8 +9682,9 @@ function appendSeedHistory(
 
 /** The seed budget of a route with a measured silent cutoff, or undefined (no check, like Cursor CLI). */
 export function measuredContextBudget(cursorModelId: string): number | undefined {
-  const limit = CURSOR_EFFECTIVE_CONTEXT[cursorModelId]
-  return limit === undefined ? undefined : Math.floor(limit * MEASURED_CONTEXT_SHARE)
+  return Object.hasOwn(CURSOR_EFFECTIVE_CONTEXT, cursorModelId)
+    ? Math.floor(CURSOR_EFFECTIVE_CONTEXT[cursorModelId]! * MEASURED_CONTEXT_SHARE)
+    : undefined
 }
 
 function seedTokens(history: readonly SeedHistoryMessage[], extraChars: number): number {
@@ -9599,7 +9733,7 @@ export function trimHistoryToMeasuredContext(
   extraChars: number,
 ): SeedHistoryMessage[] {
   const budget = measuredContextBudget(cursorModelId)
-  if (budget === undefined || seedTokens(history, extraChars) <= budget) return [...history]
+  if (budget === undefined || history.length === 0 || seedTokens(history, extraChars) <= budget) return [...history]
   const kept: SeedHistoryMessage[] = []
   let chars = extraChars
   for (let index = history.length - 1; index >= 0; index--) {
@@ -9951,7 +10085,7 @@ export function resetTurnStateForTests(): void {
   mirroredTodosBySession.clear()
   resetHeldHistoryImagesForTests()
   undeliveredHostNotesBySession.clear()
-  interruptedRunHostNotesBySession.clear()
+  checkpointHostNotesBySession.clear()
   steerAnsweringRuns.clear()
   resetHostSteersForTests()
   hostNoteInjectionsBySession.clear()

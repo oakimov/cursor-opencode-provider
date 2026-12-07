@@ -179,16 +179,21 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `test/host-history-rewrite.test.ts`, `test/run-error-host.test.ts`).
   Closing the held Run for that rebase dropped the host notes only it carried,
   and a restart lost them too, even without a rewrite: a late tool result
-  rebuilds from host history. Save a held Run's own notes in its in-progress
+  rebuilds from host history. Save the notes the checkpoint holds in every
   snapshot and deliver them only to a Run without that checkpoint. A warm
-  request must still own the restored notes: a missing-blob recovery can rebase
-  that same request without its checkpoint. Transfer ownership only after the
-  opening upload succeeds (`keeps restored request notes` in
-  `test/run-error-host.test.ts`). An
-  unacknowledged injection may be missing from the checkpoint, so it is
-  deferred. A compaction defers the restored notes when it adopts its import, or
+  request must leave them recorded: a missing-blob recovery can rebase
+  that same request without its checkpoint (`keeps restored request notes` in
+  `test/run-error-host.test.ts`). A note no changed checkpoint followed, sent
+  with the request or injected, may be missing from it, so it is
+  deferred. A compaction moves the notes when it adopts its import, or
   the snapshot drops them; deferring them when the import opened sent them twice
-  once it failed, because the old checkpoint still held them (#228). Decide
+  once it failed, because the old checkpoint still held them (#228). The same
+  holds for every note only a checkpoint has: an import's seed holds some until
+  the summary replaces it, and the others wait for the next turn. Handing the
+  record to each new Run lost it when that turn ended, so a later summary in
+  place had nothing to send: the record belongs to the checkpoint, not a Run.
+  Keep a repeated note's latest place, and never the provider's own edit-rule
+  reminder, or an old state comes back (#238, `checkpointHostNotesBySession`). Decide
   helper isolation before closing held Runs, or a helper takes the rebase.
   Keep consumed receipts as bounded tombstones: another copy can deliver the
   same event late (#131, `foreign compaction follow-ups`).
@@ -245,4 +250,7 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   reach Cursor (`test/native-compaction.test.ts`). A host history rewrite ends
   the conversation the steers waited in: clear them when the turn consumes it,
   not after its Run opens. A turn that then failed with 413 left receipts whose
-  copies no longer existed, and compaction refused to discard them (#232).
+  copies no longer existed, and compaction refused to discard them (#232). Any
+  other reset keeps receipts and waiting notes until its Run opens: deleting
+  the old snapshot deleted them too, and a restart after a 413 lost them (#242,
+  `replaceSavedConversation`).

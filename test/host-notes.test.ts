@@ -4,6 +4,7 @@ import path from "node:path"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { sessionManager, type CursorSession } from "../src/session.js"
 import {
+  MAX_CHECKPOINT_HOST_NOTE_CHARS,
   MAX_TURN_STATE_SESSIONS,
   deliverContinuationResults,
   describePromptTail,
@@ -16,7 +17,7 @@ import {
   pumpWithRecovery,
   releaseHostNoteInjectionsForTests,
   resetTurnStateForTests,
-  restoreInterruptedRunHostNotes,
+  restoreCheckpointHostNotes,
   restorePersistedHostNotes,
 } from "../src/language-model.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
@@ -29,6 +30,7 @@ import {
   wrapHostNotesForCursor,
 } from "../src/protocol/host-notes.js"
 import { attachHookAdditionalContexts, buildExecClientMessages } from "../src/protocol/tools.js"
+import { takeActiveCursorModeReminder } from "../src/protocol/switch-mode.js"
 import { resetCursorShellCalls } from "../src/shell-timeout.js"
 import { resetConversationBindingsForTests, restoreConversationBinding } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
@@ -536,7 +538,7 @@ describe("host notes on held-Run results", () => {
     ), { preserveTrailingUser: true, toolResults: "trailing" })
 
     expect(JSON.stringify(history)).toContain("Wrote file successfully.")
-    expect(history.slice(-2)).toEqual([{ role: "user", content: NOTE }, { role: "system", content: laterNote }])
+    expect(history.at(-1)).toEqual({ role: "user", content: NOTE })
   })
 })
 
@@ -576,6 +578,7 @@ describe("host notes on a new Run's user turn", () => {
   const prompt = [system, hostNote("go"), reply, ask] as Prompt
   const flags = { startedWithCheckpoint: true, isCompaction: false, ephemeralRun: false, resuming: false }
   const stored = (sessionKey: string) => releaseHostNoteInjectionsForTests(sessionKey).undelivered
+  const run = liveSession([])
 
   it("sends undelivered notes on a checkpointed turn and forgets them once the Run is written", () => {
     restorePersistedHostNotes("ses_turn", encodePersistedHostNotes([NOTE]))
@@ -583,7 +586,7 @@ describe("host notes on a new Run's user turn", () => {
 
     expect(notes.reminders).toEqual([wrapHostNoteForCursor(NOTE)])
     expect(stored("ses_turn")).toEqual([NOTE])
-    notes.sent()
+    notes.sent(run)
     expect(stored("ses_turn")).toEqual([])
   })
 
@@ -598,6 +601,17 @@ describe("host notes on a new Run's user turn", () => {
     expect(notes.reminders).toEqual([wrapHostNoteForCursor(NOTE), wrapHostNoteForCursor(mcpUpdate)])
   })
 
+  it("tracks a failed turn's note once when the host still holds it before the next message", () => {
+    const failed = { ...liveSession([]), closed: true } as CursorSession
+    const withUpdate = [system, hostNote("go"), reply, hostNote(mcpUpdate), ask] as Prompt
+    prepareUserTurnHostNotes({ sessionKey: "ses_failed_turn", prompt: withUpdate, ...flags }).sent(failed)
+    const retry = prepareUserTurnHostNotes({ sessionKey: "ses_failed_turn", prompt: withUpdate, ...flags })
+    expect(retry.reminders).toEqual([wrapHostNoteForCursor(mcpUpdate)])
+    retry.sent(failed)
+    expect(prepareUserTurnHostNotes({ sessionKey: "ses_failed_turn", prompt, ...flags }).reminders)
+      .toEqual([wrapHostNoteForCursor(mcpUpdate)])
+  })
+
   it("forgets without duplicating a note actually present in the seeded host history", () => {
     restorePersistedHostNotes("ses_seeded", encodePersistedHostNotes([NOTE]))
     const notes = prepareUserTurnHostNotes({
@@ -608,22 +622,23 @@ describe("host notes on a new Run's user turn", () => {
     })
 
     expect(notes.reminders).toEqual([])
-    notes.sent()
+    notes.sent(run)
     expect(stored("ses_seeded")).toEqual([])
   })
 
-  it("re-delivers an interrupted Run's own notes only to a later main Run without its checkpoint", () => {
-    restoreInterruptedRunHostNotes("ses_interrupted_checkpoint", encodePersistedHostNotes([NOTE]), undefined)
-    // The checkpoint holds them; ownership transfers to the Run only after upload.
-    const checkpointed = prepareUserTurnHostNotes({ sessionKey: "ses_interrupted_checkpoint", prompt, ...flags })
-    expect(checkpointed.reminders).toEqual([])
-    expect(checkpointed.carriedNotes.flatMap(batch => batch.notes)).toEqual([NOTE])
-    checkpointed.sent()
+  it("re-delivers a checkpoint's notes only to a later main Run without that checkpoint", () => {
+    restoreCheckpointHostNotes("ses_interrupted_checkpoint", encodePersistedHostNotes([NOTE]), undefined)
+    for (const overrides of [{}, {}, { resuming: true }]) {
+      const checkpointed = prepareUserTurnHostNotes({ sessionKey: "ses_interrupted_checkpoint", prompt, ...flags, ...overrides })
+      expect(checkpointed.reminders).toEqual([])
+      expect(checkpointed.carriedNotes).toEqual([])
+      checkpointed.sent(run)
+    }
     expect(prepareUserTurnHostNotes({
       sessionKey: "ses_interrupted_checkpoint", prompt, ...flags, startedWithCheckpoint: false,
-    }).reminders).toEqual([])
+    }).reminders).toEqual([wrapHostNoteForCursor(NOTE)])
 
-    restoreInterruptedRunHostNotes("ses_interrupted_seed", encodePersistedHostNotes([NOTE]), undefined)
+    restoreCheckpointHostNotes("ses_interrupted_seed", encodePersistedHostNotes([NOTE]), undefined)
     expect(prepareUserTurnHostNotes({
       sessionKey: "ses_interrupted_seed", prompt, ...flags, startedWithCheckpoint: false, isCompaction: true,
     }).reminders).toEqual([])
@@ -631,23 +646,13 @@ describe("host notes on a new Run's user turn", () => {
     expect(stored("ses_interrupted_seed")).toEqual([])
     const rebuilt = prepareUserTurnHostNotes({ sessionKey: "ses_interrupted_seed", prompt, ...flags, startedWithCheckpoint: false })
     expect(rebuilt.reminders).toEqual([wrapHostNoteForCursor(NOTE)])
-    rebuilt.sent()
+    rebuilt.sent(run)
     expect(stored("ses_interrupted_seed")).toEqual([])
-  })
-
-  it("keeps restored checkpoint notes available when a prepared Run never uploads", () => {
-    const sessionKey = "ses_interrupted_upload_failed"
-    restoreInterruptedRunHostNotes(sessionKey, encodePersistedHostNotes([NOTE]), undefined)
-    const unsent = prepareUserTurnHostNotes({ sessionKey, prompt, ...flags })
-    expect(unsent.reminders).toEqual([])
-    expect(unsent.carriedNotes.flatMap(batch => batch.notes)).toEqual([NOTE])
-    expect(prepareUserTurnHostNotes({ sessionKey, prompt, ...flags, startedWithCheckpoint: false }).reminders)
-      .toEqual([wrapHostNoteForCursor(NOTE)])
   })
 
   it("keeps interrupted-Run notes for a bounded number of sessions", () => {
     for (let i = 0; i <= MAX_TURN_STATE_SESSIONS; i++) {
-      restoreInterruptedRunHostNotes(`ses_interrupted_${i}`, encodePersistedHostNotes([NOTE]), undefined)
+      restoreCheckpointHostNotes(`ses_interrupted_${i}`, encodePersistedHostNotes([NOTE]), undefined)
     }
     const rebuild = (sessionKey: string) =>
       prepareUserTurnHostNotes({ sessionKey, prompt, ...flags, startedWithCheckpoint: false }).reminders
@@ -658,11 +663,42 @@ describe("host notes on a new Run's user turn", () => {
   it("orders an interrupted Run's notes before notes deferred later, without duplicates", () => {
     const later = "<system-update>Background job finished.</system-update>"
     const deferred = encodePersistedHostNotes([later])
-    restoreInterruptedRunHostNotes("ses_interrupted_order", encodePersistedHostNotes([NOTE, later]), deferred)
+    restoreCheckpointHostNotes("ses_interrupted_order", encodePersistedHostNotes([NOTE, later]), deferred)
     restorePersistedHostNotes("ses_interrupted_order", deferred)
     expect(prepareUserTurnHostNotes({
       sessionKey: "ses_interrupted_order", prompt, ...flags, startedWithCheckpoint: false,
     }).reminders).toEqual([wrapHostNoteForCursor(NOTE), wrapHostNoteForCursor(later)])
+  })
+
+  const resentAfterCheckpoint = (sessionKey: string, notes: string[]) => {
+    restoreCheckpointHostNotes(sessionKey, encodePersistedHostNotes(notes), undefined)
+    return prepareUserTurnHostNotes({ sessionKey, prompt, ...flags, startedWithCheckpoint: false })
+      .carriedNotes.flatMap((batch) => batch.notes)
+  }
+
+  it("keeps a repeated checkpoint note once, at its latest place", () => {
+    expect(resentAfterCheckpoint("ses_held_repeat", ["Use make.", "Use bazel.", "Use make."])).toEqual(["Use bazel.", "Use make."])
+  })
+
+  it("keeps a checkpoint's newest notes within the size limit, and always the last one", () => {
+    const half = "x".repeat(MAX_CHECKPOINT_HOST_NOTE_CHARS / 2 - 1)
+    expect(resentAfterCheckpoint("ses_held_bound", ["oldest", `a${half}`, `b${half}`])).toEqual([`a${half}`, `b${half}`])
+    const large = "y".repeat(MAX_CHECKPOINT_HOST_NOTE_CHARS + 1)
+    expect(resentAfterCheckpoint("ses_held_large", ["older", large])).toEqual([large])
+  })
+
+  it.each([true, false])("leaves an old statement of the edit rule with the checkpoint (denied: %p)", (sessionEditsDenied) => {
+    const reminder = takeActiveCursorModeReminder(undefined, { sessionEditsDenied })!
+    expect(resentAfterCheckpoint(`ses_held_edits_${sessionEditsDenied}`, [NOTE, reminder])).toEqual([NOTE])
+    expect(resentAfterCheckpoint(`ses_held_only_edits_${sessionEditsDenied}`, [reminder])).toEqual([])
+  })
+
+  it("does not send a checkpoint's note twice when it also waits for the next turn", () => {
+    restoreCheckpointHostNotes("ses_held_waiting", encodePersistedHostNotes([NOTE]), undefined)
+    restorePersistedHostNotes("ses_held_waiting", encodePersistedHostNotes([NOTE]))
+    expect(prepareUserTurnHostNotes({
+      sessionKey: "ses_held_waiting", prompt, ...flags, startedWithCheckpoint: false,
+    }).reminders).toEqual([wrapHostNoteForCursor(NOTE)])
   })
 
   it("carries deferred notes missing from compacted or rewritten seed history", () => {
@@ -672,7 +708,7 @@ describe("host notes on a new Run's user turn", () => {
     })
     expect(notes.reminders).toEqual([wrapHostNoteForCursor(NOTE)])
     expect(stored("ses_rewritten")).toEqual([NOTE])
-    notes.sent()
+    notes.sent(run)
     expect(stored("ses_rewritten")).toEqual([])
   })
 
@@ -712,7 +748,7 @@ describe("host notes on a new Run's user turn", () => {
       })
 
       expect(notes.reminders).toEqual([])
-      notes.sent()
+      notes.sent(run)
       expect(stored(sessionKey)).toEqual([NOTE])
     })
   }
@@ -721,18 +757,18 @@ describe("host notes on a new Run's user turn", () => {
     restorePersistedHostNotes("ses_changed", encodePersistedHostNotes([NOTE]))
     const notes = prepareUserTurnHostNotes({ sessionKey: "ses_changed", prompt, ...flags })
     restorePersistedHostNotes("ses_changed", encodePersistedHostNotes(["other"]))
-    notes.sent()
+    notes.sent(run)
     expect(stored("ses_changed")).toEqual(["other"])
 
     restorePersistedHostNotes("ses_changed", encodePersistedHostNotes([NOTE, "other"]))
-    notes.sent()
+    notes.sent(run)
     expect(stored("ses_changed")).toEqual([NOTE, "other"])
   })
 
   it("needs a session key to keep or send undelivered notes", () => {
     const notes = prepareUserTurnHostNotes({ prompt: [system, hostNote("go"), reply, hostNote(mcpUpdate), ask] as Prompt, ...flags })
     expect(notes.reminders).toEqual([wrapHostNoteForCursor(mcpUpdate)])
-    notes.sent()
+    notes.sent(run)
   })
 
   it("restores nothing from an empty snapshot field", () => {
@@ -755,7 +791,7 @@ describe("host notes on a new Run's user turn", () => {
 
       const first = prepareUserTurnHostNotes({ sessionKey: "ses_next_turn", prompt, ...flags })
       expect(first.reminders).toEqual([wrapHostNoteForCursor(NOTE)])
-      first.sent()
+      first.sent(run)
       expect(prepareUserTurnHostNotes({ sessionKey: "ses_next_turn", prompt, ...flags }).reminders).toEqual([])
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
@@ -902,9 +938,9 @@ describe("host note injection outcomes", () => {
     })
     await pump(serverSends(live, injectionState(injectionId, { rejected: { reason: "run ended" } })),
       controller, { textId: "t", reasoningId: "r" })
-    prepared.sent()
+    prepared.sent(liveSession([]))
     expect(releaseHostNoteInjectionsForTests("ses_user_write_race"))
-      .toEqual({ inFlight: [], undelivered: [NOTE] })
+      .toEqual({ inFlight: [["earlier note"]], undelivered: [NOTE] })
   })
 
   it("keeps a delivered note until the Run stores a checkpoint after the ack", async () => {
@@ -1054,8 +1090,9 @@ describe("host note injection outcomes", () => {
           startedWithCheckpoint: false, isCompaction: false, ephemeralRun: false, resuming: false,
         })
         expect(seeded.reminders).toEqual([])
-        seeded.sent()
-        return serverSends(ownedSession(rebasedWrites, root, "ses_rebased"))
+        const rebased = serverSends(ownedSession(rebasedWrites, root, "ses_rebased"))
+        seeded.sent(rebased)
+        return rebased
       },
     })
 

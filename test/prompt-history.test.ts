@@ -415,7 +415,7 @@ describe("buildOpenCodeInteractionGuidance", () => {
 })
 
 describe("extractPromptHistory", () => {
-  it("keeps prior turns and drops the trailing live user message", () => {
+  it("keeps prior turns without system messages and drops the trailing live user message", () => {
     const history = extractPromptHistory([
       { role: "system", content: "Be brief." },
       { role: "user", content: "hi" },
@@ -423,7 +423,6 @@ describe("extractPromptHistory", () => {
       { role: "user", content: "Update the anchored summary" },
     ] as LanguageModelV3CallOptions["prompt"])
     expect(history).toEqual([
-      { role: "system", content: "Be brief." },
       { role: "user", content: "hi" },
       { role: "assistant", content: "hello" },
     ])
@@ -522,9 +521,8 @@ describe("seed history", () => {
     expect(cs.turns ?? []).toEqual([])
   })
 
-  it("renders history as earlier user turns and drops system entries", () => {
+  it("renders history as earlier user turns", () => {
     expect(seedHistoryParts([
-      { role: "system", content: "sys" },
       { role: "user", content: "hi" },
       { role: "assistant", content: "hello" },
     ])).toEqual([
@@ -535,7 +533,7 @@ describe("seed history", () => {
 
   it("returns no parts without usable history", () => {
     expect(seedHistoryParts(undefined)).toEqual([])
-    expect(seedHistoryParts([{ role: "system", content: "sys" }, { role: "user", content: "" }])).toEqual([])
+    expect(seedHistoryParts([{ role: "user", content: "" }])).toEqual([])
   })
 
   it("escapes closing tags so a message cannot end its block", () => {

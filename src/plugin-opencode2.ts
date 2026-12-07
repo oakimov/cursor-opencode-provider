@@ -276,6 +276,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         },
         {
           ...(continueTurn ? { resumesTurn: true } : {}),
+          select: async ({ sessionID, agent }) => { await switchAgent({ sessionID, agent }) },
           accepts: ({ hostAgent, agent }) => hostAgent !== agent,
         },
       )
@@ -619,8 +620,9 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         }
         delete event.options[CURSOR_SESSION_EDITS_DENIED_OPTION]
         delete event.options[CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION]
-        // Compaction cannot approve a plan; its session read stays best effort,
-        // like the classic plugin, which reads no rules for it.
+        // A compaction that delivers a plan approval applies the held turn's
+        // rules. Its own session read stays best effort and reads none, like
+        // the classic plugin.
         if (event.agent === "compaction") {
           await rememberSessionDirectory(event.sessionID)
           return

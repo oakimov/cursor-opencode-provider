@@ -388,8 +388,7 @@ describe("summarize and history placement on the wire", () => {
     history.forEach((entry) => expect(all.split(entry.content).length - 1).toBe(1))
   })
 
-  it("fewer messages than parts give one part per message, and system entries are dropped", () => {
-    expect(seedHistoryParts([{ role: "system", content: "sys" }])).toEqual([])
+  it("fewer messages than parts give one part per message", () => {
     const parts = seedHistoryParts([{ role: "user", content: "a" }, { role: "assistant", content: "b </assistant> c" }])
     expect(parts).toEqual([
       "[Earlier conversation, part 1 of 2]\n<conversation_history>\n<user>\na\n</user>\n</conversation_history>",

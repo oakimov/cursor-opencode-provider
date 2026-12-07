@@ -876,6 +876,44 @@ describe("checkpoint eligibility across host results", () => {
     }
   }, 30_000)
 
+  it("counts the system prompt once when it checks a rebase against a measured route's context", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-rebase-system-"))
+    let requests = 0
+    scripted = (stream, message) => {
+      if (!message.run_request) return
+      requests++
+      const send = (value: Record<string, unknown>) => stream.write(frame(encodeMessage("AgentServerMessage", value)))
+      send({ interaction_update: { text_delta: { text: "Cursor answer" } } })
+      send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 7) })
+      send({ interaction_update: { turn_ended: {} } })
+      stream.end()
+    }
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN,
+        workspaceRoot: root, cacheDir: root }).languageModel("gpt-5.4-mini")
+      const headers = { "x-opencode-session-id": "ses_rebase_system_once" }
+      const tools = [{ type: "function" as const, name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+      const system = { role: "system" as const, content: `Host system prompt ${"s".repeat(60_000)}` }
+      const first = await model.doStream({ headers, tools, prompt: [system, { role: "user", content: [{ type: "text", text: "Hello" }] }] })
+      for (const reader = first.stream.getReader(); !(await reader.read()).done;) { /* drain */ }
+      // ~36k tokens with the system prompt once, ~51k counted twice; the route keeps 44,800.
+      const rebased = await model.doStream({ headers, tools, prompt: [
+        system,
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+        { role: "assistant", content: [{ type: "text", text: `Other model ${"x".repeat(80_000)}` }] },
+        { role: "user", content: [{ type: "text", text: "Continue" }] },
+      ] })
+      for (const reader = rebased.stream.getReader(); !(await reader.read()).done;) { /* drain */ }
+      expect(requests).toBe(2)
+    } finally {
+      sessionManager.dispose()
+      await settleRunSavesForTests()
+      setHostCacheDirOverride(undefined)
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
   for (const [afterResult, rejectReplacement] of [[false, false], [true, false], [true, true]] as const) {
     it(`only resumes a checkpoint received after the result (after: ${afterResult}, expired replacement: ${rejectReplacement})`, async () => {
       const checkpoint = Uint8Array.of(10, 1, 7)

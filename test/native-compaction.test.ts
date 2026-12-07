@@ -5,6 +5,7 @@
  * 2026-11-28: summary updates, a checkpoint, an empty `turn_ended`.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test"
+import crypto from "node:crypto"
 import fs from "node:fs"
 import http2 from "node:http2"
 import net from "node:net"
@@ -16,6 +17,7 @@ import { CursorLocalCancellationError } from "../src/errors.js"
 import { createCursor, type CursorRetryOptions } from "../src/index.js"
 import { CURSOR_WIRE_MODEL_ID_KEY } from "../src/models.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
+import { encodePersistedHostNotes } from "../src/protocol/host-notes.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
 import { sessionManager } from "../src/session.js"
@@ -26,6 +28,7 @@ import {
   HELD_RUN_SAVE_DELAY_MS,
   HISTORY_IMPORT_ACK,
   resetTurnStateForTests,
+  restorePersistedHostNotes,
   settleRunSavesForTests,
   steerHostTurn,
 } from "../src/language-model.js"
@@ -47,7 +50,11 @@ import {
   CURSOR_COMPACTION_OPTION,
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
   CURSOR_HISTORY_REWRITE_OPTION,
+  CURSOR_HOST_AGENT_OPTION,
+  CURSOR_SESSION_EDITS_DENIED_OPTION,
 } from "../src/shared.js"
+import { getActiveCursorMode, resetActiveCursorModesForTests, SESSION_EDITS_DENIED_REMINDER } from "../src/protocol/switch-mode.js"
+import { resetHostAgentModeSwitchForTests, setHostAgentModeSwitch } from "../src/host-agent-mode.js"
 import { getCheckpoint } from "../src/protocol/checkpoint.js"
 import { decodeConversationTokenDetails } from "../src/protocol/token-details.js"
 import { emptyLanguageModelV3Usage } from "../src/usage.js"
@@ -66,6 +73,7 @@ const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as con
 
 type Run = {
   request: Record<string, any>
+  authorization: string
   received: Array<Record<string, any>>
   send: (message: Record<string, unknown>) => void
   raw: (bytes: Buffer) => void
@@ -76,6 +84,9 @@ let server: http2.Http2Server
 let client: http2.ClientHttp2Session
 let runs: Run[] = []
 let script: (run: Run, message: Record<string, any>) => void = () => {}
+/** The next streams stop reading their request: cut off, or ended with a Connect end-stream error. */
+let cutUploads: Array<"reset" | "disconnect" | "end" | { code: string }> = []
+let streams = 0
 const savedProxy: Record<string, string | undefined> = {}
 
 function frame(payload: Uint8Array): Buffer {
@@ -97,9 +108,23 @@ beforeAll(async () => {
     delete process.env[key]
   }
   server = http2.createServer()
-  server.on("stream", (stream) => {
+  server.on("stream", (stream, headers) => {
     stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
     stream.on("error", () => {})
+    streams++
+    const cut = cutUploads.shift()
+    if (cut) {
+      setTimeout(() => {
+        if (stream.closed) return
+        if (cut === "reset") return stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR)
+        if (cut === "disconnect") return stream.session?.destroy()
+        if (cut === "end") return stream.end()
+        const failure = frame(Buffer.from(JSON.stringify({ error: { code: cut.code } })))
+        failure[0] = 2
+        stream.end(failure)
+      }, 100)
+      return
+    }
     let pending = Buffer.alloc(0)
     let run: Run | undefined
     stream.on("data", (chunk: Buffer) => {
@@ -112,6 +137,7 @@ beforeAll(async () => {
         if (message.run_request) {
           run = {
             request: message.run_request,
+            authorization: String(headers.authorization ?? ""),
             received: [],
             send: (value) => { if (!stream.closed) stream.write(frame(encodeMessage("AgentServerMessage", value))) },
             raw: (bytes) => { if (!stream.closed) stream.write(bytes) },
@@ -185,9 +211,13 @@ afterEach(async () => {
   resetLostRequestsForTests()
   resetHostHistoryRewritesForTests()
   resetHostSteersForTests()
+  resetActiveCursorModesForTests()
+  resetHostAgentModeSwitchForTests()
   fs.rmSync(root, { recursive: true, force: true })
   runs = []
   script = () => {}
+  cutUploads = []
+  streams = 0
 })
 
 const checkpoint = (n: number) => Uint8Array.from([0x2a, 5, 8, 42, 16, 0x80, n])
@@ -430,6 +460,215 @@ describe("native compaction", () => {
     expect(text).toContain("Next")
     expect(text).not.toContain("CURSOR SUMMARY")
   })
+
+  const summaryCopy = () => user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+
+  it("still leaves out OpenCode 2's summary copy when the first turn after it failed before a Run took it", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    const failed = await read({ prompt: [summaryCopy()], tools, providerOptions: { cursor: { cursorVariantParameters: "malformed" } } })
+      .then(() => undefined, (error: unknown) => error)
+    expect(failed).toBeInstanceOf(Error)
+    expect(runs).toHaveLength(2)
+    await read({ prompt: [summaryCopy()], tools })
+    const text = runs[2]!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain(COMPACTION_CONTINUE_TEXT)
+    expect(text).not.toContain("CURSOR SUMMARY")
+  })
+
+  it("still leaves out OpenCode 2's summary copy when Cursor failed the first turn after it before a new checkpoint", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) === 2 && message.run_request) {
+        rejectRun(run, "resource_exhausted")
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({ prompt: [summaryCopy()], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+    expect(runs).toHaveLength(3)
+    await read({ prompt: [summaryCopy()], tools })
+    const retry = runs[3]!.request
+    expect(retry.conversation_id).toBe(runs[2]!.request.conversation_id)
+    expect(Array.from(retry.conversation_state)).toEqual(Array.from(runs[2]!.request.conversation_state))
+    const text = retry.action.user_message_action.user_message.text as string
+    expect(text).toContain(COMPACTION_CONTINUE_TEXT)
+    expect(text).not.toContain("CURSOR SUMMARY")
+  })
+
+  it("does not add the continue text to a turn without OpenCode 2's summary copy", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({ prompt: [user("<system-update>\nTools updated.\n</system-update>")], tools })
+    expect(runs[2]!.request.action.user_message_action.user_message.text).not.toContain(COMPACTION_CONTINUE_TEXT)
+  })
+
+  it("does not import the continue text as a user request after the Run that carried it was lost", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) === 2 && message.run_request) {
+        rejectRun(run, "resource_exhausted")
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({ prompt: [summaryCopy()], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toContain(COMPACTION_CONTINUE_TEXT)
+
+    await compaction([summaryCopy()], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs.slice(3).map((run) => seedText(run.request.action.user_message_action)).join("\n")).not.toContain(COMPACTION_CONTINUE_TEXT)
+    expect(runs).toHaveLength(4)
+    expect(runs[3]!.request.action.summarize_action).toEqual({})
+    expect(runs[3]!.request.conversation_id).toBe(liveId)
+  })
+
+  it.each([true, false])("keeps the session's own agent across a history import, so leaving plan mode still works (OpenCode 1.x: %p)", async (classic) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Plan it")], tools, providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan" } } })
+    expect(getActiveCursorMode(SESSION)).toBe("plan")
+    // OpenCode 1.x reports its `compaction` agent with a compaction call; OpenCode 2's compaction hook reports none.
+    if (classic) {
+      await compaction([user("<conversation>\n[User]: Plan it\n</conversation>\n\nSummarize.")],
+        { [CURSOR_HOST_AGENT_OPTION]: "compaction", [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "other" })
+    } else {
+      await compaction([user("Plan it"), assistant("OTHER MODEL PLAN")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    }
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await settleRunSavesForTests()
+    const saved = await getPersistedConversation(root, SESSION)
+    const next = classic
+      ? [user("Summarize."), assistant("CURSOR SUMMARY"), user("Build it")]
+      : [user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>"), user("Build it")]
+    await read({ prompt: next, tools, providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "build" } } })
+    const text = runs.at(-1)!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain("Build it")
+    expect(text).not.toContain("Plan mode is active")
+    expect(getActiveCursorMode(SESSION)).toBe("agent")
+    // The snapshot saved after the summary keeps the session's agent too.
+    expect(saved?.hostAgent).toBe("plan")
+  })
+
+  it.each([true, false])("applies the held turn's edit rule to a staged plan a compaction delivers (edits denied: %p)", async (denied) => {
+    const stageTools = [...tools, { type: "function" as const, name: "cursor_plan_stage", description: "Stage the plan", inputSchema: { type: "object", properties: {} } }]
+    script = (run, message) => {
+      if (runs.indexOf(run) === 0) {
+        if (message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(1) })
+          run.send({ exec_server_message: { id: 1, mcp_args: { name: "opencode-cursor_plan_stage", args: [], tool_call_id: "stage" } } })
+        } else if (message.exec_client_message) {
+          run.send({ conversation_checkpoint_update: checkpoint(2) })
+          run.send({ interaction_update: { turn_ended: {} } })
+          run.end()
+        }
+        return
+      }
+      answer(run, message)
+    }
+    const first = await read({ prompt: [user("Plan the change")], tools: stageTools,
+      providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan", [CURSOR_SESSION_EDITS_DENIED_OPTION]: denied } } })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    expect(getActiveCursorMode(SESSION)).toBe("plan")
+    // Neither plugin reads session permissions for a compaction call.
+    await compaction([
+      user("Plan the change"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "cursor_plan_stage", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "cursor_plan_stage", output: { type: "text", value: "Approved" } }] },
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook", [CURSOR_HOST_AGENT_OPTION]: "compaction" })
+    const delivered = JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))
+    expect(delivered.includes("Execution remains blocked by the session's edit rule")).toBe(denied)
+    expect(getActiveCursorMode(SESSION)).toBe(denied ? "plan" : "agent")
+  })
+
+  it.each([true, false])("hands a plan approval a compaction delivers to the host agent switch (switch selects without a turn: %p)", async (selects) => {
+    const applied: string[] = []
+    setHostAgentModeSwitch(async ({ agent }) => { applied.push(`turn:${agent}`) }, {
+      resumesTurn: true,
+      ...(selects ? { select: async ({ agent }) => { applied.push(`select:${agent}`) } } : {}),
+      accepts: ({ hostAgent, agent }) => hostAgent !== agent,
+    })
+    script = heldFirst()
+    const plan = { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan" } }
+    const first = await read({ prompt: [user("Plan it")], tools, providerOptions: plan })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const held = sessionManager.findOpenByOpenCodeSessionId(SESSION)!
+    sessionManager.registerPending(900, held, "create_plan_request_response", "question", false, {
+      interactionId: 7, createPlanBridgeKind: "approve", planUri: "file:///plans/review.md", createPlanQuestion: "Approve?",
+    })
+    const reviewId = `cursor_${held.sessionId}_900`
+    await compaction([
+      user("Plan it"),
+      { role: "assistant", content: [
+        { type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } },
+        { type: "tool-call", toolCallId: reviewId, toolName: "question", input: {} },
+      ] },
+      { role: "tool", content: [
+        { type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } },
+        { type: "tool-result", toolCallId: reviewId, toolName: "question",
+          output: { type: "text", value: "User has answered your questions: \"Approve?\"=\"Yes\". You can now continue." } },
+      ] },
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook", [CURSOR_HOST_AGENT_OPTION]: "compaction" })
+    const reply = runs[0]!.received.find((message) => message.interaction_response)
+      ?.interaction_response.create_plan_request_response.result
+    expect(reply?.success).toBeDefined()
+    expect(getActiveCursorMode(SESSION)).toBe("agent")
+    // OpenCode goes on with the turn after its compaction: a switch that can, only selects the agent here.
+    expect(applied).toEqual(selects ? ["select:build"] : [])
+    // Otherwise the turn the host continues applies it once it ends.
+    await read({ prompt: [user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")], tools, providerOptions: plan })
+    expect(applied).toEqual([selects ? "select:build" : "turn:build"])
+  })
+
+  it("closes a held Run that would not end before it imports the history and switches the agent", async () => {
+    let openAtSwitch: boolean | undefined
+    setHostAgentModeSwitch(async () => {}, {
+      resumesTurn: true,
+      select: async () => { openAtSwitch = !!sessionManager.findOpenByOpenCodeSessionId(SESSION) },
+      accepts: ({ hostAgent, agent }) => hostAgent !== agent,
+    })
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 0) return answer(run, message)
+      if (message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(1) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      } else if (message.exec_client_message) {
+        run.send({ interaction_update: { text_delta: { text: "Going on" } } })
+      } else if (message.conversation_action?.cancel_action) {
+        // No checkpoint acknowledges the cancellation, and the stream stays open.
+        run.send({ interaction_update: { turn_ended: {} } })
+      }
+    }
+    const first = await read({ prompt: [user("Plan it")], tools, providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan" } } })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const held = sessionManager.findOpenByOpenCodeSessionId(SESSION)!
+    sessionManager.registerPending(900, held, "create_plan_request_response", "question", false, {
+      interactionId: 7, createPlanBridgeKind: "approve", planUri: "file:///plans/review.md", createPlanQuestion: "Approve?",
+    })
+    const reviewId = `cursor_${held.sessionId}_900`
+    expect(textOf(await compaction([
+      user("Plan it"),
+      { role: "assistant", content: [
+        { type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } },
+        { type: "tool-call", toolCallId: reviewId, toolName: "question", input: {} },
+      ] },
+      { role: "tool", content: [
+        { type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } },
+        { type: "tool-result", toolCallId: reviewId, toolName: "question",
+          output: { type: "text", value: "User has answered your questions: \"Approve?\"=\"Yes\". You can now continue." } },
+      ] },
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook", [CURSOR_HOST_AGENT_OPTION]: "compaction" }))).toBe("CURSOR SUMMARY")
+    expect(runs[0]!.received.some((message) => message.conversation_action?.cancel_action)).toBe(true)
+    expect(held.closed).toBe(true)
+    expect(openAtSwitch).toBe(false)
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+  })
 })
 
 describe("compaction when the checkpoint is missing host history", () => {
@@ -548,13 +787,131 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(runs).toHaveLength(1)
   })
 
+  // Random text stays larger than the stream window once gzipped, so the upload is still waiting for drain.
+  const largeText = () => crypto.randomBytes(300_000).toString("base64")
+
+  /** A cut closes the HTTP/2 session too; each Run resolves a token first, so reconnect to the stub there. */
+  const reconnecting = (renewals?: { count: number }, maxAttempts = 2) => createCursor({
+    name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+    retry: { maxAttempts, baseDelayMs: 1 },
+    getAccessToken: async (request?: { forceRefresh?: boolean }) => {
+      if (request?.forceRefresh && renewals) renewals.count++
+      await ensureClient()
+      return "example-token"
+    },
+  }).languageModel("composer-2.5")
+  const largeHistory = () => [user(largeText()), assistant("Reply from another model")]
+
+  it.each([
+    { cut: "reset" as const, viaHook: false },
+    { cut: "reset" as const, viaHook: true },
+    { cut: "disconnect" as const, viaHook: true },
+    { cut: "end" as const, viaHook: true },
+    { cut: { code: "unavailable" }, viaHook: true },
+  ])("sends a history import again after its upload was cut (%p)", async ({ cut, viaHook }) => {
+    script = (run, message) => answer(run, message)
+    cutUploads = [cut]
+    const history = viaHook ? largeHistory() : [user(`<conversation>\n[User]: ${largeText()}\n</conversation>\n\nSummarize.`)]
+
+    expect(textOf(await read(importCall(history, viaHook), SESSION, reconnecting()))).toBe("CURSOR SUMMARY")
+    expect(streams).toBe(3)
+    expect(runs).toHaveLength(2)
+    expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+  })
+
+  it.each([2, 3])("sends a replacement import again under the same retry budget (%p attempts)", async (maxAttempts) => {
+    script = (run, message) => {
+      if (runs.length > 1 || !message.run_request) return answer(run, message)
+      cutUploads = ["reset"]
+      rejectRun(run, "unavailable")
+    }
+    const result = read(importCall(largeHistory()), SESSION, reconnecting(undefined, maxAttempts))
+    if (maxAttempts === 2) {
+      await expect(result).rejects.toMatchObject({ isRetryable: false })
+      expect(streams).toBe(2)
+    } else {
+      expect(textOf(await result)).toBe("CURSOR SUMMARY")
+      expect(streams).toBe(4)
+    }
+  })
+
+  it("reports why Cursor refused a history import it had not read yet, without sending it again", async () => {
+    script = (run, message) => answer(run, message)
+    cutUploads = Array.from({ length: 12 }, () => ({ code: "permission_denied" }))
+
+    await expect(read(importCall(largeHistory()), SESSION, reconnecting()))
+      .rejects.toMatchObject({ isRetryable: false, message: expect.stringContaining("permission_denied") })
+    expect(streams).toBe(1)
+  })
+
+  it("renews a credential Cursor rejects while the history import uploads", async () => {
+    script = (run, message) => answer(run, message)
+    cutUploads = [{ code: "unauthenticated" }]
+    const renewals = { count: 0 }
+
+    expect(textOf(await read(importCall(largeHistory()), SESSION, reconnecting(renewals)))).toBe("CURSOR SUMMARY")
+    expect(renewals.count).toBe(1)
+    expect(streams).toBe(3)
+  })
+
+  it.each(["permission_denied", "unauthenticated"])("renews only a rejected credential while a replacement import uploads (%p)", async (code) => {
+    script = (run, message) => {
+      if (runs.length > 1 || !message.run_request) return answer(run, message)
+      cutUploads = [{ code }]
+      rejectRun(run, "unavailable")
+    }
+    const renewals = { count: 0 }
+    const result = read(importCall(largeHistory()), SESSION, reconnecting(renewals))
+    if (code === "unauthenticated") expect(textOf(await result)).toBe("CURSOR SUMMARY")
+    else await expect(result).rejects.toMatchObject({ isRetryable: false, message: expect.stringContaining(code) })
+    expect(renewals.count).toBe(code === "unauthenticated" ? 1 : 0)
+    expect(streams).toBe(code === "unauthenticated" ? 4 : 2)
+  })
+
+  it.each([false, true])("renews a credential Cursor rejects while an ordinary turn uploads (replacement: %p)", async (replacement) => {
+    script = (run, message) => {
+      if (!replacement || runs.length > 1 || !message.run_request) return answer(run, message)
+      cutUploads = [{ code: "unauthenticated" }]
+      rejectRun(run, "unavailable")
+    }
+    if (!replacement) cutUploads = [{ code: "unauthenticated" }]
+    const renewals = { count: 0 }
+
+    expect(textOf(await read({ prompt: [user(largeText())], tools }, SESSION, reconnecting(renewals)))).toBe("Cursor answer")
+    expect(renewals.count).toBe(1)
+    expect(streams).toBe(replacement ? 3 : 2)
+  })
+
+  it("ends the turn when the renewed credential is rejected while uploading too", async () => {
+    script = (run, message) => answer(run, message)
+    cutUploads = [{ code: "unauthenticated" }, { code: "unauthenticated" }]
+    const renewals = { count: 0 }
+
+    await expect(read({ prompt: [user(largeText())], tools }, SESSION, reconnecting(renewals))).rejects.toThrow("reauthenticate")
+    expect(renewals.count).toBe(1)
+    expect(streams).toBe(2)
+  })
+
+  it.each([
+    { cut: "reset" as const, reason: "automatic retry unsafe" },
+    { cut: { code: "permission_denied" }, reason: "permission_denied" },
+  ])("never replays an ordinary turn whose upload was cut (%p)", async ({ cut, reason }) => {
+    script = (run, message) => answer(run, message)
+    cutUploads = [cut]
+
+    await expect(read({ prompt: [user(largeText())], tools }, SESSION, reconnecting()))
+      .rejects.toMatchObject({ isRetryable: false, message: expect.stringContaining(reason) })
+    expect(streams).toBe(1)
+  })
+
   it.each([false, true])("shares the import retry budget with setup failures (dropped Run: %p)", async (drop) => {
     let tokenRequests = 0
     const language = createCursor({
       name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
       retry: { maxAttempts: 2, baseDelayMs: 1 },
       getAccessToken: async () => {
-        // The first resolution supplies the summary target. The import needs its own token.
+        // The first resolution finds the agent host. Each Run then needs its own token.
         if (++tokenRequests === 2) throw Object.assign(new Error("Connection refused"), { code: "ECONNREFUSED" })
         return "example-token"
       },
@@ -573,7 +930,7 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(runs).toHaveLength(2)
       expect(runs[1]!.request.action.summarize_action).toEqual({})
     }
-    expect(tokenRequests).toBe(3)
+    expect(tokenRequests).toBe(drop ? 3 : 4)
     expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
   })
 
@@ -609,7 +966,7 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(runs).toHaveLength(0)
     } else {
       expect(textOf(await result)).toBe("CURSOR SUMMARY")
-      expect(tokenRequests).toBe(14)
+      expect(tokenRequests).toBe(15)
       expect(waits).toBe(12)
       expect(runs).toHaveLength(2)
       expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
@@ -1278,6 +1635,41 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(JSON.stringify(next.action.user_message_action)).not.toContain("NOTE-99")
   })
 
+  it("does not send a restored held Run's note again on the import's checkpoint after its summary failed", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) === 1) {
+        if (message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(2) })
+          run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+        }
+        return
+      }
+      if (message.run_request?.action.summarize_action) return rejectRun(run, "resource_exhausted")
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const turn = [user("Hello"), assistant("Cursor answer"), user("<system-update>NOTE-99 shell finished</system-update>"), user("Run make")]
+    const call = (await read({ prompt: turn, tools })).find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    await notifyHostInterrupt(SESSION, "shutdown")
+    await restart()
+    resetTurnProvenanceForTests()
+    resetFrozenRequestContextsForTests()
+    const history: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    const imported = runs[2]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action)).toContain("NOTE-99")
+    await read({ prompt: [...history, user("Next step")], tools })
+    const next = runs.at(-1)!.request
+    expect(next.conversation_id).toBe(imported.conversation_id)
+    expect(next.conversation_state?.length).toBeGreaterThan(0)
+    expect(JSON.stringify(next.action.user_message_action)).not.toContain("NOTE-99")
+  })
+
   it("discards an in-flight summary when a newer request failed on the same checkpoint", async () => {
     let acknowledgeSummary: () => void = () => {}
     const summaryPumping = new Promise<void>((resolve) => { acknowledgeSummary = resolve })
@@ -1437,6 +1829,174 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
       expect(runs[2]!.request.action.summarize_action).toEqual({})
     })
+
+  it.each(["none", "before the turn", "after the turn"])("still refuses to drop a steer Cursor never answered when the rebuilt next turn fails before its Run (restart: %s)",
+    async (restarted) => {
+      script = (run, message) => answer(run, message)
+      await read({ prompt: [user("Hello")], tools })
+      unansweredSteer({ promoted: true, checkpointed: false })
+      await settleRunSavesForTests()
+      const saved = (await getPersistedConversation(root, SESSION))!
+      await persistConversation(root, { ...saved, earlySteers: serializeEarlySteers(SESSION) })
+      const restartHost = async () => {
+        await restart()
+        resetHostSteersForTests()
+      }
+      if (restarted === "before the turn") await restartHost()
+      const history: LanguageModelV3Prompt = [
+        { role: "system", content: "Additional context. ".repeat(12_000) },
+        ...steerHistory,
+        user("Next"),
+      ]
+      const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+      const turn = await read({ prompt: history, tools, providerOptions: { cursor: settings } })
+        .then(() => undefined, (error: unknown) => error)
+      expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
+      expect(runs).toHaveLength(1)
+      if (restarted === "after the turn") await restartHost()
+
+      await expect(compaction(history, { ...hook, ...settings })).rejects.toThrow("would discard a promoted steer")
+      expect(runs).toHaveLength(1)
+    })
+
+  it("forgets the replaced conversation's steer receipts once the rebuilt turn's Run opens", async () => {
+    script = (run, message) => {
+      if (!message.run_request) return
+      if (runs.length === 1) return answer(run, message)
+      rejectRun(run, "permission_denied")
+    }
+    await read({ prompt: [user("Hello")], tools })
+    unansweredSteer({ promoted: true, checkpointed: false })
+    await settleRunSavesForTests()
+    const saved = (await getPersistedConversation(root, SESSION))!
+    await persistConversation(root, { ...saved, earlySteers: serializeEarlySteers(SESSION) })
+    await expect(read({ prompt: [...steerHistory, user("Next")], tools })).rejects.toBeInstanceOf(Error)
+    expect(runs).toHaveLength(2)
+    await restart()
+    resetHostSteersForTests()
+    expect((await getPersistedConversation(root, SESSION))?.earlySteers).toBeUndefined()
+  })
+
+  it.each(["opens its Run", "takes over a host history rewrite"])(
+    "forgets receipts kept by a rebuilt turn that failed before its Run once the next turn %s", async (next) => {
+      script = (run, message) => {
+        if (!message.run_request) return
+        if (runs.length === 2 && next === "opens its Run") return rejectRun(run, "permission_denied")
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      unansweredSteer({ promoted: true, checkpointed: false })
+      await settleRunSavesForTests()
+      const saved = (await getPersistedConversation(root, SESSION))!
+      await persistConversation(root, { ...saved, earlySteers: serializeEarlySteers(SESSION) })
+      const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+      const oversized: LanguageModelV3Prompt = [
+        { role: "system", content: "Additional context. ".repeat(12_000) },
+        ...steerHistory,
+        user("Next"),
+      ]
+      const tooLarge = async () => {
+        const turn = await read({ prompt: oversized, tools, providerOptions: { cursor: settings } })
+          .then(() => undefined, (error: unknown) => error)
+        expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
+      }
+      await tooLarge()
+      if (next === "opens its Run") {
+        await expect(read({ prompt: [...steerHistory, user("Next")], tools })).rejects.toBeInstanceOf(Error)
+        expect(runs).toHaveLength(2)
+      } else {
+        await noteHostHistoryRewrite(root, SESSION, "evt_compacted_after_413")
+        await tooLarge()
+        expect(runs).toHaveLength(1)
+      }
+      await restart()
+      resetHostSteersForTests()
+      expect((await getPersistedConversation(root, SESSION))?.earlySteers).toBeUndefined()
+      expect(textOf(await compaction([user("Hello"), assistant("Hi"), user("Next")], hook))).toBe("CURSOR SUMMARY")
+    })
+
+  it("keeps a waiting host note over a restart when the rebuilt turn failed before its Run", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const note = "Instructions from: /repo/AGENTS.md\nUse BAZEL-77."
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes([note]))
+    const rebuilt = [user("Hello"), assistant("Reply from another model"), user("Next")]
+    const turn = await read({
+      prompt: [{ role: "system", content: "Additional context. ".repeat(12_000) }, ...rebuilt], tools,
+      providerOptions: { cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" } },
+    }).then(() => undefined, (error: unknown) => error)
+    expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
+    expect(runs).toHaveLength(1)
+    await restart()
+    resetFrozenRequestContextsForTests()
+
+    await read({ prompt: rebuilt, tools })
+    const next = runs[1]!.request
+    // The replaced checkpoint is gone; the turn seeds from host history.
+    expect(next.conversation_state?.length ?? 0).toBe(0)
+    expect(seedText(next.action.user_message_action)).toContain("Reply from another model")
+    expect(JSON.stringify(next.action.user_message_action).split("BAZEL-77")).toHaveLength(2)
+  })
+
+  it("still rebuilds the turn, with its waiting note, when saving the reset conversation fails", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await settleRunSavesForTests()
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["Instructions from: /repo/AGENTS.md\nUse BAZEL-77."]))
+    let failedSaves = 0
+    setConversationPersistenceHookForTests((phase) => {
+      if (phase !== "before-write" || runs.length > 1) return
+      failedSaves++
+      throw new Error("disk full")
+    })
+    try {
+      const turn = [user("Hello"), assistant("Reply from another model"), user("Next")]
+      expect(textOf(await read({ prompt: turn, tools }))).toBe("Cursor answer")
+    } finally {
+      setConversationPersistenceHookForTests(undefined)
+    }
+    expect(failedSaves).toBe(1)
+    const rebuilt = runs[1]!.request
+    expect(rebuilt.conversation_id).not.toBe(runs[0]!.request.conversation_id)
+    expect(JSON.stringify(rebuilt.action.user_message_action).split("BAZEL-77")).toHaveLength(2)
+    expect((await getPersistedConversation(root, SESSION))?.conversationId).toBe(rebuilt.conversation_id)
+  })
+
+  it("forgets receipts one module copy kept once another copy's next turn opens its Run", async () => {
+    const stopListeners = (globalThis as unknown as Record<symbol, Set<unknown>>)[
+      Symbol.for("cursor-opencode-provider.host-interrupt-listeners")]!
+    const own = new Set(stopListeners)
+    const copy = await import(`../src/language-model.js?copy=${crypto.randomUUID()}`) as typeof import("../src/language-model.js")
+    // This copy shares the session list. Its stop listener would save later tests' Runs without their notes.
+    for (const listener of stopListeners) if (!own.has(listener)) stopListeners.delete(listener)
+    const otherCopy = copy.createCursorLanguageModel("composer-2.5", "cursor",
+      { name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root } as never)
+    script = (run, message) => {
+      if (!message.run_request) return
+      if (runs.length === 2) return rejectRun(run, "permission_denied")
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    unansweredSteer({ promoted: true, checkpointed: false })
+    await settleRunSavesForTests()
+    const saved = (await getPersistedConversation(root, SESSION))!
+    await persistConversation(root, { ...saved, earlySteers: serializeEarlySteers(SESSION) })
+    const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+    const oversized: LanguageModelV3Prompt = [
+      { role: "system", content: "Additional context. ".repeat(12_000) },
+      ...steerHistory,
+      user("Next"),
+    ]
+    const turn = await read({ prompt: oversized, tools, providerOptions: { cursor: settings } })
+      .then(() => undefined, (error: unknown) => error)
+    expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
+    await expect(read({ prompt: [...steerHistory, user("Next")], tools }, SESSION, otherCopy as never)).rejects.toBeInstanceOf(Error)
+    expect(runs).toHaveLength(2)
+    await restart()
+    resetHostSteersForTests()
+    expect((await getPersistedConversation(root, SESSION))?.earlySteers).toBeUndefined()
+    expect(textOf(await compaction([user("Hello"), assistant("Hi"), user("Next")], hook))).toBe("CURSOR SUMMARY")
+  })
 
   it("imports when the call carries opencodeHistoryRewrite, and again only while the call still carries it", async () => {
     script = (run, message) => answer(run, message)
@@ -1839,6 +2399,66 @@ describe("native compaction with an unusable summary", () => {
   })
 })
 
+describe("native compaction with a credential Cursor rejects", () => {
+  let renewals = 0
+  const renewing = () => createCursor({
+    name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+    retry: { maxAttempts: 2, baseDelayMs: 1 },
+    getAccessToken: async (request?: { forceRefresh?: boolean }) => {
+      if (request?.forceRefresh) renewals++
+      return renewals ? "renewed-token" : "example-token"
+    },
+  }).languageModel("composer-2.5")
+  const hookCompaction = (prompt: LanguageModelV3Prompt) => read({
+    prompt, tools: [], providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" } },
+  }, SESSION, renewing())
+  const rejectFirst = (action: "user_message_action" | "summarize_action") => {
+    let rejected = false
+    return (run: Run, message: Record<string, any>) => {
+      if (!rejected && message.run_request?.action?.[action]) {
+        rejected = true
+        return rejectRun(run, "unauthenticated")
+      }
+      answer(run, message)
+    }
+  }
+  beforeEach(() => { renewals = 0 })
+
+  it("renews it once on the summary Run", async () => {
+    script = rejectFirst("summarize_action")
+    await read({ prompt: [user("Hello")], tools }, SESSION, renewing())
+
+    expect(textOf(await hookCompaction([user("Hello"), assistant("Cursor answer")]))).toBe("CURSOR SUMMARY")
+    expect(renewals).toBe(1)
+    expect(runs).toHaveLength(3)
+    expect(runs.slice(1).map((run) => Object.keys(run.request.action))).toEqual([["summarize_action"], ["summarize_action"]])
+    expect(runs[2]!.authorization).toBe("Bearer renewed-token")
+  })
+
+  it("renews it once on the history-import Run, and the summary uses the renewed token", async () => {
+    script = rejectFirst("user_message_action")
+
+    expect(textOf(await hookCompaction([user("Build it"), assistant("Reply from another model")]))).toBe("CURSOR SUMMARY")
+    expect(renewals).toBe(1)
+    expect(runs).toHaveLength(3)
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs.map((run) => run.authorization)).toEqual(["Bearer example-token", "Bearer renewed-token", "Bearer renewed-token"])
+  })
+
+  it("renews it only once per compaction", async () => {
+    const rejectImport = rejectFirst("user_message_action")
+    const rejectSummary = rejectFirst("summarize_action")
+    script = (run, message) => message.run_request?.action?.summarize_action ? rejectSummary(run, message) : rejectImport(run, message)
+
+    await expect(hookCompaction([user("Build it"), assistant("Reply from another model")]))
+      .rejects.toThrow("reauthenticate")
+    expect(renewals).toBe(1)
+    expect(runs).toHaveLength(3)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+  })
+})
+
 describe("native compaction guards", () => {
   it("imports the 1.x transcript when another model gave the latest answer after Cursor's checkpoint", async () => {
     script = (run, message) => answer(run, message, "IMPORTED SUMMARY")
@@ -1947,6 +2567,213 @@ describe("native compaction edge cases", () => {
     expect(runs[2]!.request.action.summarize_action).toEqual({})
     expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
     expect(runs).toHaveLength(3)
+  })
+
+  it("sends the held turn's note again after a history import replaced the checkpoint that held it", async () => {
+    script = heldFirst({ checkpointBeforeCompletion: true })
+    const turn = [user("<system-update>NOTE-77 shell finished</system-update>"), user("Run make")]
+    const first = await read({ prompt: turn, tools })
+    expect(JSON.stringify(runs[0]!.request.action.user_message_action)).toContain("NOTE-77")
+    const call = first.find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    const history: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    expect(textOf(await compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await read({ prompt: [user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")], tools })
+    const next = runs.at(-1)!.request
+    expect(next.conversation_id).toBe(runs[1]!.request.conversation_id)
+    expect(next.action.user_message_action.user_message.text).toContain("NOTE-77")
+  })
+
+  it("does not send the held turn's note again on the import's checkpoint after its summary failed", async () => {
+    const held = heldFirst({ checkpointBeforeCompletion: true })
+    let summaryFailed = false
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action && !summaryFailed) {
+        summaryFailed = true
+        return rejectRun(run, "resource_exhausted")
+      }
+      held(run, message)
+    }
+    const turn = [user("<system-update>NOTE-77 shell finished</system-update>"), user("Run make")]
+    const first = await read({ prompt: turn, tools })
+    const call = first.find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    const history: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    const failure = await compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(Error)
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action)).toContain("NOTE-77")
+    await read({ prompt: [...history, user("Next")], tools })
+    const next = runs.at(-1)!.request
+    expect(next.conversation_id).toBe(imported.conversation_id)
+    expect(next.conversation_state?.length).toBeGreaterThan(0)
+    expect(JSON.stringify(next.action.user_message_action)).not.toContain("NOTE-77")
+  })
+
+  it.each([false, true])("sends the held turn's note once after a retried compaction replaced the import's checkpoint (restart: %p)", async (restarted) => {
+    const held = heldFirst({ checkpointBeforeCompletion: true })
+    let summaryFailed = false
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action && !summaryFailed) {
+        summaryFailed = true
+        return rejectRun(run, "resource_exhausted")
+      }
+      held(run, message)
+    }
+    const turn = [user("<system-update>NOTE-77 shell finished</system-update>"), user("Run make")]
+    const call = (await read({ prompt: turn, tools })).find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    const history: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    const hook = { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }
+    expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    if (restarted) await restartProcess()
+
+    const opened = runs.length
+    expect(textOf(await compaction(history, hook))).toBe("CURSOR SUMMARY")
+    // The import still holds the history, so the retry only summarizes it.
+    expect(runs.slice(opened).map((run) => Object.keys(run.request.action))).toEqual([["summarize_action"]])
+    const copy = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+    await read({ prompt: [copy], tools })
+    expect(runs.at(-1)!.request.action.user_message_action.user_message.text).toContain("NOTE-77")
+    await read({ prompt: [copy, assistant("Cursor answer"), user("Next")], tools })
+    expect(JSON.stringify(runs.at(-1)!.request.action.user_message_action)).not.toContain("NOTE-77")
+  })
+
+  const summaryCopy = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+  const noteTurn = [user("Hello"), assistant("Cursor answer"), user("<system-update>NOTE-55 shell finished</system-update>"), user("Run make")]
+  const timesSent = (run: Run, text: string) => JSON.stringify(run.request.action).split(text).length - 1
+
+  it.each(["never", "before the summary", "after the summary"])("sends a completed turn's note once more after a summary in place (restart: %s)", async (restarted) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await read({ prompt: noteTurn, tools })
+    expect(timesSent(runs[1]!, "NOTE-55")).toBe(1)
+    if (restarted === "before the summary") await restartProcess()
+    const history = [...noteTurn, assistant("Cursor answer")]
+    expect(textOf(await compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    expect(runs.slice(2).map((run) => Object.keys(run.request.action))).toEqual([["summarize_action"]])
+    if (restarted === "after the summary") await restartProcess()
+    await read({ prompt: [summaryCopy, user("Next")], tools })
+    expect(runs[3]!.request.conversation_state?.length).toBeGreaterThan(0)
+    expect(timesSent(runs[3]!, "NOTE-55")).toBe(1)
+    await read({ prompt: [summaryCopy, user("Next"), assistant("Cursor answer"), user("More")], tools })
+    expect(timesSent(runs[4]!, "NOTE-55")).toBe(0)
+  })
+
+  it.each([false, true])("keeps a checkpoint's note through ordinary turns until a summary replaces it (restart: %p)", async (restarted) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await read({ prompt: noteTurn, tools })
+    if (restarted) await restartProcess()
+    const later = [...noteTurn, assistant("Cursor answer"), user("And test")]
+    await read({ prompt: later, tools })
+    expect(timesSent(runs[2]!, "NOTE-55")).toBe(0)
+    await compaction([...later, assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs[3]!.request.action.summarize_action).toEqual({})
+    await read({ prompt: [summaryCopy, user("Next")], tools })
+    expect(timesSent(runs[4]!, "NOTE-55")).toBe(1)
+  })
+
+  it("sends the notes of a held turn once more when the compaction ends that turn and summarizes in place", async () => {
+    script = heldFirst()
+    const turn = [user("<system-update>NOTE-77 shell finished</system-update>"), user("Run make")]
+    const call = (await read({ prompt: turn, tools })).find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    await compaction([...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs.slice(1).map((run) => Object.keys(run.request.action))).toEqual([["summarize_action"]])
+    await read({ prompt: [summaryCopy, user("Next")], tools })
+    expect(timesSent(runs[2]!, "NOTE-77")).toBe(1)
+  })
+
+  it.each([false, true])("sends a note injected into a completed turn once more after a summary in place, without its old edit rule (restart: %p)", async (restarted) => {
+    script = (run, message) => {
+      const injected = message.conversation_action?.inject_context_action
+      if (runs.indexOf(run) !== 0) return answer(run, message)
+      if (message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(1) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      } else if (injected) {
+        run.send({ interaction_update: { tool_call_completed: {
+          call_id: "call-make", tool_call: { shell_tool_call: { args: { command: "make" } } },
+        } } })
+        run.send({ interaction_update: { context_injection_state: { injection_id: injected.injection_id, state: { delivered: { step: 1 } } } } })
+        run.send({ interaction_update: { text_delta: { text: "Cursor answer" } } })
+        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+      }
+    }
+    const edits = (denied: boolean) => ({ cursor: { [CURSOR_SESSION_EDITS_DENIED_OPTION]: denied } })
+    const call = (await read({ prompt: [user("Run make")], tools, providerOptions: edits(true) })).find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the shell call")
+    const step: LanguageModelV3Prompt = [user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+      user("Instructions from: /repo/AGENTS.md\nUse BAZEL-77."),
+    ]
+    await read({ prompt: step, tools, providerOptions: edits(true) })
+    const injection = JSON.stringify(runs[0]!.received.find((message) => message.conversation_action))
+    expect(injection).toContain("BAZEL-77")
+    expect(injection).toContain(SESSION_EDITS_DENIED_REMINDER)
+    if (restarted) await restartProcess()
+    await compaction([...step, assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs.slice(1).map((run) => Object.keys(run.request.action))).toEqual([["summarize_action"]])
+    await read({ prompt: [summaryCopy, user("Next")], tools, providerOptions: edits(false) })
+    expect(timesSent(runs[2]!, "BAZEL-77")).toBe(1)
+    expect(timesSent(runs[2]!, SESSION_EDITS_DENIED_REMINDER)).toBe(0)
+  })
+
+  it.each(["fails", "leaves the checkpoint unchanged"])("does not repeat a completed turn's note when the summary %s", async (outcome) => {
+    script = (run, message) => {
+      if (!message.run_request?.action.summarize_action) return answer(run, message)
+      if (outcome === "fails") return rejectRun(run, "resource_exhausted")
+      run.send({ interaction_update: { summary: { summary: "CURSOR SUMMARY" } } })
+      run.send({ interaction_update: { turn_ended: {} } })
+      run.end()
+    }
+    await read({ prompt: [user("Hello")], tools })
+    await read({ prompt: noteTurn, tools })
+    const history = [...noteTurn, assistant("Cursor answer")]
+    const failure = await compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error)
+    expect(failure instanceof Error).toBe(outcome === "fails")
+    await read({ prompt: [...history, user("Next")], tools })
+    expect(Array.from(runs[3]!.request.conversation_state)).toEqual(Array.from(checkpoint(2)))
+    expect(timesSent(runs[3]!, "NOTE-55")).toBe(0)
+  })
+
+  it.each([false, true])("sends a deferred note again when its turn ended on the checkpoint it started from (restart: %p)", async (restarted) => {
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 1) return answer(run, message)
+      if (!message.run_request) return
+      run.send({ interaction_update: { text_delta: { text: "Cursor answer" } } })
+      run.send({ conversation_checkpoint_update: checkpoint(1) })
+      run.send({ interaction_update: { turn_ended: {} } })
+      run.end()
+    }
+    await read({ prompt: [user("Hello")], tools })
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["Instructions from: /repo/AGENTS.md\nUse BAZEL-77."]))
+    const turn = [user("Hello"), assistant("Cursor answer"), user("Build it")]
+    await read({ prompt: turn, tools })
+    expect(timesSent(runs[1]!, "BAZEL-77")).toBe(1)
+    if (restarted) await restartProcess()
+    await read({ prompt: [...turn, assistant("Cursor answer"), user("Next")], tools })
+    expect(timesSent(runs[2]!, "BAZEL-77")).toBe(1)
+    await read({ prompt: [...turn, assistant("Cursor answer"), user("Next"), assistant("Cursor answer"), user("More")], tools })
+    expect(timesSent(runs[3]!, "BAZEL-77")).toBe(0)
   })
 
   it("imports the host history when the held turn ends without turn_ended", async () => {

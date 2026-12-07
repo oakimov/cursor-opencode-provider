@@ -638,23 +638,29 @@ describe("interrupted Cursor Run handling", () => {
         recoveries.push(recovery)
         return fakeSession("renewed-token", [turnEnded()])
       },
-      renewRejectedCredential: () => { renewals++ },
+      renewRejectedCredential: () => ++renewals === 1,
     })
     expect(finalSession.sessionId).toBe("renewed-token")
     expect(renewals).toBe(1)
     expect(recoveries).toEqual([{ kind: "rebase" }])
   })
 
-  it("renews a rejected credential only once per turn", async () => {
-    let renewals = 0
+  it("ends the turn when the renewed credential is rejected too", async () => {
+    let asked = 0
+    let opened = 0
     const failure = await pumpWithRecovery({
       initialSession: fakeSession("expired-1", [endStreamError("unauthenticated")]),
       controller: controller([]),
-      recover: async () => fakeSession("expired-2", [endStreamError("unauthenticated")]),
-      renewRejectedCredential: () => { renewals++ },
+      recover: async () => {
+        opened++
+        return fakeSession("expired-2", [endStreamError("unauthenticated")])
+      },
+      // The call's credential grants one renewal.
+      renewRejectedCredential: () => ++asked === 1,
     }).catch((e: unknown) => e)
     expect(failure).toBeInstanceOf(CursorAuthError)
-    expect(renewals).toBe(1)
+    expect(asked).toBe(2)
+    expect(opened).toBe(1)
   })
 
   it("honors a final Cursor verdict before treating unauthenticated as a renewable login", async () => {
@@ -670,7 +676,7 @@ describe("interrupted Cursor Run handling", () => {
       }]),
       controller: controller([]),
       recover: async () => { throw new Error("A final verdict must not reopen the Run") },
-      renewRejectedCredential: () => { renewals++ },
+      renewRejectedCredential: () => ++renewals === 1,
     }).catch((error: unknown) => error)
 
     expect(failure).toBeInstanceOf(CursorServerError)
@@ -688,7 +694,7 @@ describe("interrupted Cursor Run handling", () => {
       ]),
       controller: controller([]),
       retryPolicy: { maxAttempts: 2, baseDelayMs: 0, maxDelayMs: 0 },
-      renewRejectedCredential: () => {},
+      renewRejectedCredential: () => true,
       recover: async (recovery) => {
         recoveries.push(recovery)
         return recoveries.length === 1
@@ -725,7 +731,7 @@ describe("interrupted Cursor Run handling", () => {
       initialSession: initial,
       controller: controller([]),
       retryPolicy: { maxAttempts: 2, baseDelayMs: 0, maxDelayMs: 0 },
-      renewRejectedCredential: () => { renewals++ },
+      renewRejectedCredential: () => ++renewals === 1,
       recover: async recovery => {
         recoveries.push(recovery)
         return recoveries.length === 1 ? rejected : renewed
@@ -757,7 +763,7 @@ describe("interrupted Cursor Run handling", () => {
       initialSession: initial,
       controller: controller([]),
       retryPolicy: { maxAttempts: 2, baseDelayMs: 0, maxDelayMs: 0 },
-      renewRejectedCredential: () => { renewals++ },
+      renewRejectedCredential: () => ++renewals === 1,
       recover: async () => { recoveries++; return rejected },
     }).catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(CursorAuthError)
@@ -776,12 +782,13 @@ describe("interrupted Cursor Run handling", () => {
       initialSession: initial,
       controller: controller([]),
       retryPolicy: { maxAttempts: 2, baseDelayMs: 0, maxDelayMs: 0 },
-      renewRejectedCredential: () => { renewals++ },
+      renewRejectedCredential: () => ++renewals === 1,
       recover: async () => { recoveries++; return fakeSession(`rejection-${recoveries}`, [endStreamError("unauthenticated")]) },
     }).catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(CursorAuthError)
+    // The second rejection asked again and was refused.
+    expect(renewals).toBe(2)
     expect(recoveries).toBe(2)
-    expect(renewals).toBe(1)
   })
 
   it("does not renew when the source cannot, after visible output, or on permission_denied", async () => {
@@ -807,7 +814,7 @@ describe("interrupted Cursor Run handling", () => {
           recoveries++
           return fakeSession("unexpected", [turnEnded()])
         },
-        ...(renew ? { renewRejectedCredential: () => { renewals++ } } : {}),
+        ...(renew ? { renewRejectedCredential: () => ++renewals === 1 } : {}),
       }).catch((e: unknown) => e)
       expect(failure).toBeInstanceOf(error)
       expect(renewals).toBe(0)
@@ -881,7 +888,7 @@ describe("interrupted Cursor Run handling", () => {
                 ...(renewal ? [endStreamError("unauthenticated")] : []),
               ]),
               controller: controller([]), retryPolicy: { baseDelayMs: 0, maxDelayMs: 0 },
-              renewRejectedCredential: () => { renewals++ },
+              renewRejectedCredential: () => ++renewals === 1,
               recover: async recovery => {
                 openings++
                 expect(recovery).toMatchObject({ kind: "resume", checkpoint })
@@ -1541,9 +1548,8 @@ describe("interrupted Cursor Run handling", () => {
       { role: "user", content: [{ type: "text", text: "finish the migration" }] },
     ] as LanguageModelV3CallOptions["prompt"]
 
-    expect(extractPromptHistory(prompt)).toEqual([{ role: "system", content: "system" }])
+    expect(extractPromptHistory(prompt)).toEqual([])
     expect(extractPromptHistory(prompt, { preserveTrailingUser: true })).toEqual([
-      { role: "system", content: "system" },
       { role: "user", content: "finish the migration" },
     ])
   })

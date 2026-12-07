@@ -42,9 +42,9 @@ export type PersistedConversation = {
    */
   hostNote?: string
   /**
-   * Host notes the in-progress Run delivered with its own request (encoded like
-   * `hostNote`). Its checkpoint holds them; a rebase after a host history
-   * rewrite does not, so only that rebase delivers them again.
+   * Host notes the saved checkpoint holds (encoded like `hostNote`): those its
+   * turns delivered, or a compaction's history import seeded. Only a Run
+   * without that checkpoint delivers them again.
    */
   runHostNote?: string
   /** Bounded early-steer delivery receipts for the saved checkpoint. */

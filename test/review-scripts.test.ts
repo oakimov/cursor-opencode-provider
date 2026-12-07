@@ -980,6 +980,7 @@ exit 0
             shift
           done
           [[ -n "$dest" ]]
+          cat >/dev/null # git archive, the other end of this pipe, is done
           local obj
           obj="$(cat "$ARCHIVE_ARG")"
           if [[ "$obj" == FETCH_HEAD ]]; then obj="$OTHER"; fi

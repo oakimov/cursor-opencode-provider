@@ -392,6 +392,23 @@ These are failure lessons shared by both hosts, not a replacement for
   must reject the import even without a host stream, so a partial checkpoint
   cannot replace the prior conversation. Keep the checkpoint progress cutoff
   and stateful replay barriers (`test/native-compaction.test.ts`).
+- **A compaction opens Runs of its own; give them what an ordinary turn has.**
+  It resolved one token up front, so a summary after a long import used an
+  expired one and a rejected one was never renewed (#237): each Run asks the
+  host call's credential, which renews once (`callCredential`). It named no
+  session agent, so the imported conversation forgot plan mode (#240). Ending
+  the held turn queued the approved agent switch behind a Run that never
+  finished (#241): 2.x can select the agent at once, 1.x only after the turn it
+  continues (`handOverHostAgentModeSwitch`). A cut import upload was final like
+  a turn's, though each attempt seeds a conversation of its own and can be sent
+  again (#239). When Cursor answers before reading the whole request, its answer
+  is the failure, not the write (`uploadFailure`, `test/native-compaction.test.ts`,
+  `test/run-interruption.test.ts`).
+- **Bind a "Cursor already has this" record to the checkpoint that has it.** The
+  returned summary was keyed by conversation and consumed on first use, so a
+  turn that failed before a newer checkpoint made the next one resend the host's
+  copy. The provider's "continue" text was then carried over as a user request
+  (#236): substitute it after lost-request tracking (`checkpointedSummary`).
 - **A held Run is not proof the compaction ended its turn.** Compaction skipped
   the import whenever a held Run existed when it started. A 2.x Stop still
   cancelling that Run ended it without the host's results, so the summary came
@@ -560,9 +577,10 @@ These are failure lessons shared by both hosts, not a replacement for
   a deny Cursor may hold: stating it on every request injected it after each
   tool step of a session that never had a deny (`sessionEditsGuidance`).
   Persist whether a deny was ever sent: treating every restart as unknown
-  history repeated the no-deny note on each conversation. Compaction cannot
-  approve a plan, so its 2.x session read stays best effort and must not abort
-  the compaction (`test/plugin-opencode2.test.ts`). Place current permission guidance after all
+  history repeated the no-deny note on each conversation. A compaction's 2.x session
+  read stays best effort and must not abort it (`test/plugin-opencode2.test.ts`),
+  but ending a held turn can deliver a plan approval: apply the rules that turn
+  already had, not the compaction call's missing ones (#241). Place current permission guidance after all
   carried notes too, even when this process already recorded no deny: queued
   or unacknowledged injections can restore an older deny. Record suppression
   state only after writing a real delivery, never on a skipped duplicate or

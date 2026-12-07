@@ -21,7 +21,6 @@ import type {
   ToolAliasRegistry,
 } from "./protocol/tools.js"
 import type { CursorConversationTokenDetails } from "./protocol/token-details.js"
-import type { HostNoteBatch } from "./protocol/host-notes.js"
 import type { RunHistoryImages } from "./protocol/sent-history-images.js"
 import type { ParallelStepState } from "./parallel-step.js"
 import type { StepOrderState } from "./step-order.js"
@@ -218,8 +217,6 @@ export type CursorSession = {
   sessionId: string
   /** AgentRunRequest.run_id, for context injections bound to this Run. */
   runId?: string
-  /** Host notes consumed by this Run's initial user action, retained for a rebase. */
-  userTurnHostNotes?: HostNoteBatch[]
   /**
    * Cursor conversation_id for this Run — used to store/echo
    * conversation_checkpoint_update (CLI parity).
