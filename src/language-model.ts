@@ -7937,9 +7937,8 @@ export async function pump(
           failRunProtocol("Cursor MCP-state reply failed", RUN_REPLY_FAILED)
         }
       } else if (esm.list_mcp_resources_exec_args) {
-        // Native Cursor exec (agent.v1 field 17), no OpenCode route under
-        // Option B — see tasks/plans/fix-cursor-mcp-resource-exec.md. Answer
-        // with Cursor's own no-client-qualifies shape and keep pumping.
+        // Native Cursor exec (agent.v1 field 17). OpenCode's resource tools
+        // use the ordinary MCP path. Answer with Cursor's empty-list fallback.
         const args = esm.list_mcp_resources_exec_args as Record<string, unknown>
         const server = typeof args.server === "string" ? args.server : ""
         try {

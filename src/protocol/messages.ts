@@ -1306,12 +1306,9 @@ export function createMessageTypes(): protobuf.Root {
 
   // ── MCP resource exec (fields 17/18) ──
   // agent.v1 ListMcpResourcesExecArgs/Result, ReadMcpResourceExecArgs/Result.
-  // Native Cursor exec variants: no descriptor, no advertisement, and Cursor
-  // may emit either unsolicited regardless of what this provider advertises
-  // (tasks/plans/fix-cursor-mcp-resource-exec.md, Correction 2). Under Option
-  // B, list_mcp_resources/read_mcp_resource execute through the ordinary
-  // field-11 MCP path via the alias rules below, so any 17/18 that still
-  // reaches this provider gets the total fallback built in tools.ts.
+  // Cursor may emit these native exec variants without advertisement.
+  // OpenCode's resource tools use the ordinary MCP path via the alias rules.
+  // Fields 17/18 use the fallback replies in tools.ts.
   addType(root, "SmartModeApproval", [
     { id: 1, name: "request_id", type: "string" },
     { id: 2, name: "reason", type: "string" },

@@ -38,7 +38,6 @@ native redesign. On 1.x, #150 needs only the notice decision.
 - [x] Redesign shell handling around native OpenCode execution and eradicate
   unnecessary provider duplication. Preserve the current fixes while designing
   the replacement; passing supervisor tests alone does not justify keeping it.
-  Contracts: [`tasks/plans/native-shell-redesign/contracts.md`](plans/native-shell-redesign/contracts.md).
   - [x] Trace the latest OpenCode 1.x and 2.x execution, permission, background,
     timeout, cancellation, output, and completion contracts from their actual
     sources (1.19.6 classic / 2.4.5 2.x).
@@ -58,11 +57,10 @@ native redesign. On 1.x, #150 needs only the notice decision.
     `manageBackgroundShell`. Catalog spill and protocol translation kept.
     README / host guides / CHANGELOG updated.
   - [x] Validate rebuilt, loaded providers in both native hosts with scripted
-    Cursor traffic. Private live matrix 2026-12-07
-    (`tasks/plans/native-shell-live/report.md`, OpenCode 1.19.6 + 2.4.5,
-    `composer-2.5`): foreground proofs, background spawn (1.x supervisor /
-    2.x `background: true` + `<background-result>`), and soft-timeout handoff
-    all passed (`summary.json` pass=true). Hard pid-kill / client Stop / job
+    Cursor traffic. The 2026-12-07 live run on OpenCode 1.19.6 and 2.4.5 with
+    `composer-2.5` covered foreground execution, background spawn (1.x
+    supervisor / 2.x `background: true` + `<background-result>`), and
+    soft-timeout handoff. Hard pid-kill / client Stop / job
     list / denial / interruption / concurrent / daemon survival stay on
     [`docs/host-compat-acceptance.md`](../docs/host-compat-acceptance.md) and
     [discussion #132](https://github.com/oakimov/cursor-opencode-provider/discussions/132)
@@ -82,17 +80,16 @@ native redesign. On 1.x, #150 needs only the notice decision.
   ([the fork's commit](https://github.com/nkoynov/cursor-opencode-provider/commit/c1643f7009a575350dc95f1a1ba299938efdda9e)
   and [follow-up](https://github.com/nkoynov/cursor-opencode-provider/commit/e498c9e45b002ca469a0ca793b20555ca6bfea60),
   merged over the gzip queue, unref holds and `maxSessionMemory`). Compaction
-  Runs keep the ping and never resend. Fixtures cover Bun and Node. Private
-  direct live run 2026-12-07 (`tasks/plans/http2-ping-live/report.md`): hot
-  reuse skipped ping (`idleMs=64`); after 12 s idle, ping ok; no resend.
+  Runs keep the ping and never resend. Fixtures cover Bun and Node. In direct
+  live testing on 2026-12-07, hot reuse skipped the ping (`idleMs=64`). After
+  12 s idle, the ping succeeded and no resend was needed.
   - [x] Direct path: skip and verify-on-reuse both completed held conversations.
     Wall times are model-dominated (T2 skip 2270 ms, T3 ping 1037 ms); ping RTT
     not isolated. Cached session was available for both follow-ups.
   - [x] Proxy arm: local CONNECT → live agent; hot and post-idle reuse both
-    skipped ping with `proxied` (`tasks/plans/http2-ping-live/proxy-summary.json`).
+    skipped ping with `proxied`.
   - [x] Lost-connection resend: cut upstream under an in-flight unpinged Run;
-    provider resent once; marker answered once, no double-process
-    (`tasks/plans/http2-ping-live/resend-summary.json`).
+    provider resent once and the marker was answered once.
   - [x] Decide whether to add Cursor CLI's background ping of idle connections
     (`pingIdleConnection: true`, `pingIntervalMs: 10000` in connect-node): **no**.
     connect-node documents that verify-on-reuse (our 10 s direct ping before a
@@ -112,15 +109,15 @@ native redesign. On 1.x, #150 needs only the notice decision.
   - [x] Live check (provider `doStream`, `composer-2.5`, 2026-12-07): after a
     system/agent change and in-place `summarize_action` (`compactionMode=live`),
     the next turn recalled a vault PIN that lived only in the changed system
-    text (`tasks/plans/context-epoch-ab/summary-live.json`). Fixtures already
-    covered reopen. Both-host OpenCode process acceptance still optional.
+    text. Fixtures already covered reopen. Both-host OpenCode process
+    acceptance still optional.
   - [x] Owed persistence for post-summary updates: not needed while the restart
     recovery reminder is kept (A/B decision below).
 
 - [x] Investigate the system prompt resent after a restart, and decide only
-  from A/B results. **Keep the recovery reminder.** Private live A/B
-  2026-12-07 on `composer-2.5` (`tasks/plans/context-epoch-ab/report.md`): a
-  post-restart system-instruction change absent from the checkpoint is
+  from A/B results. **Keep the recovery reminder.** In the live A/B on
+  2026-12-07 with `composer-2.5`, a post-restart system-instruction change
+  absent from the checkpoint is
   recalled with the reminder and refused without it; omit saves ~2k uncached
   tokens but fails behavior. A change already checkpointed before restart is
   recalled on both arms.
@@ -133,6 +130,6 @@ native redesign. On 1.x, #150 needs only the notice decision.
     latency/product experiment, not a correctness gate.
   - [x] Optional: restart immediately after in-place summarize on a real host
     process. **Closed as not required** — same-process reopen is covered by
-    fixtures + `summary-live.json`; restart-without-checkpointed-change is
-    covered by the recovery-reminder A/B. Combining both in one host process
+    fixtures and the live summarize check. The recovery-reminder A/B covers
+    restart without a checkpointed change. Combining both in one host process
     adds no new correctness requirement.

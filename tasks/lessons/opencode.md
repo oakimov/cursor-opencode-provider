@@ -637,8 +637,7 @@ These are failure lessons shared by both hosts, not a replacement for
   the reminder saved ~2k uncached tokens and failed the vault-PIN check. A
   change already checkpointed before restart was recalled on both arms. Do not
   drop the reminder for cache alone; a “send only what changed vs checkpoint”
-  path would need a persisted source snapshot first (private
-  `tasks/plans/context-epoch-ab/report.md`).
+  path would need a persisted source snapshot first.
 - **Freeze bytes, not just a map entry.** Concurrent builds mutated the prefix;
   recursively freeze, deduplicate first builds and compare encoded bytes
   (`test/frozen-request-context.test.ts`).
@@ -976,7 +975,8 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Publication checks must stop publication.** A failed history scan did not
   stop later pushes in the same shell sequence. Require successful exit before
   publishing, and scan commit bodies and coauthor trailers as well as author /
-  committer identities. A clean file diff alone does not establish privacy.
+  committer identities. Also check Markdown links and source comments for
+  references to private plans or reports, including repository-relative paths.
 - **Keep task lists actionable.** Completed fix checklists and review summaries
   accumulated in `tasks/todo.md`, obscuring future work. The storage rule belongs
   in [working conventions](../../AGENTS.md#working-conventions).

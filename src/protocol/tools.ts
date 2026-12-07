@@ -298,10 +298,8 @@ type WebAliasRule = {
   suffixes: readonly string[]
 }
 
-// Despite the name, these rules cover any advertised OpenCode tool whose bare
-// name collides with a Cursor-native capability, not only web search/fetch —
-// see the MCP resource entries below and
-// tasks/plans/fix-cursor-mcp-resource-exec.md Phase 0/2.
+// These aliases cover OpenCode tool names that collide with Cursor-native
+// capabilities, including web tools and MCP resource tools.
 const WEB_ALIAS_RULES: readonly WebAliasRule[] = [
   {
     alias: CUSTOM_WEBSEARCH_TOOL,
@@ -4085,9 +4083,8 @@ export function buildMcpStateResult(
 }
 
 /**
- * Total fallback for Cursor's native MCP-resource exec channel (agent.v1
- * fields #17/#18, tasks/plans/fix-cursor-mcp-resource-exec.md). Under Option B
- * `list_mcp_resources`/`read_mcp_resource` execute through the ordinary
+ * Fallback for Cursor's native MCP-resource exec channel (agent.v1 fields
+ * #17/#18). OpenCode's `list_mcp_resources`/`read_mcp_resource` use the ordinary
  * field-11 MCP path via the alias rules above, so any 17/18 that still reaches
  * this provider is Cursor emitting the native variant unsolicited (its own
  * client owns both executors unconditionally — there is no descriptor to
