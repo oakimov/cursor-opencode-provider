@@ -1607,12 +1607,17 @@ export function parseExecServerMessage(
     // effective native value rather than the raw protobuf default.
     // Soft-bg on OpenCode 2.x uses the host's timeout-background path; classic
     // 1.x still omits timeout so the provider wrapper owns the soft window.
-    mapped.args.timeout = resultMetadata.timeout_ms
+    if (softBackground && nativeOpenCode2 && resultMetadata.timeout_ms === 0) {
+      mapped.args.background = true
+      mapped.args.timeout = typeof resultMetadata.hard_timeout_ms === "number" ? resultMetadata.hard_timeout_ms : 0
+    } else {
+      mapped.args.timeout = resultMetadata.timeout_ms
+    }
   }
   const enrichedMetadata = resultMetadata
     ? {
         ...resultMetadata,
-        ...(softBackground && nativeOpenCode2 ? { native_opencode2: true } : {}),
+        ...(resultMetadata.shell_stream === true && nativeOpenCode2 ? { native_opencode2: true } : {}),
         ...(mapped.binaryBytes
           ? {
               binaryWriteBytes: mapped.binaryBytes,

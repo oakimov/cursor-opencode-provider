@@ -2,11 +2,13 @@ import { afterEach, describe, expect, it } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import {
-  getNativeShellView,
+  nativeShellView,
+  nativeShellNumber,
+  recordNativeShellExit,
   refreshNativeTerminalIfMapped,
   registerNativeBackgroundedShell,
   resetNativeShellViews,
-  syncNativeTerminalView,
+  restoreNativeShellView,
 } from "../src/shell-native.js"
 import {
   dropQueuedShellCompletions,
@@ -16,6 +18,7 @@ import {
   releaseAwaitShell,
   resetShellCompletionsForTests,
   trackNativeShellNotice,
+  takeReadyShellCompletionNotes,
 } from "../src/shell-completion.js"
 import {
   captureCursorShellResult,
@@ -37,49 +40,58 @@ describe("shell-native synthetic terminal view", () => {
       const outputFile = path.join(root, "host-out.txt")
       fs.writeFileSync(outputFile, "line1\nline2\n")
       const terminals = path.join(root, "terminals")
+      fs.mkdirSync(terminals)
       registerNativeBackgroundedShell({
-        shellId: 42,
+        sessionKey: "session-a",
+        hostShellId: "sh_abcdef",
         outputFile,
         command: "sleep 1",
         workingDirectory: root,
         pid: process.pid,
         terminalsRoot: terminals,
       })
-      const record = path.join(terminals, "42.txt")
+      const record = path.join(terminals, `${nativeShellNumber("sh_abcdef")}.txt`)
       expect(fs.existsSync(record)).toBe(true)
       const text = fs.readFileSync(record, "utf8")
       expect(text).toContain("pid:")
       expect(text).toContain("command:")
       expect(text).toContain("status: running")
       expect(text).toContain("line1\nline2\n")
-      expect(getNativeShellView(42)?.outputFile).toBe(outputFile)
+      expect(nativeShellView(record)?.outputFile).toBe(outputFile)
 
-      refreshNativeTerminalIfMapped(record)
+      expect(refreshNativeTerminalIfMapped(record, "session-b")).toBe("foreign")
+      expect(refreshNativeTerminalIfMapped(record, "session-a")).toBe("owned")
       expect(fs.readFileSync(record, "utf8")).toContain("line1")
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
   })
 
-  it("refreshes the footer when the process is gone", () => {
+  it("restores the exact handle and writes the actual nonzero exit from the host", () => {
     const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-shell-native-"))
     try {
       const outputFile = path.join(root, "done.txt")
       fs.writeFileSync(outputFile, "done\n")
-      const terminals = path.join(root, "terminals")
-      const view = {
-        shellId: 7,
+      const view = registerNativeBackgroundedShell({
+        sessionKey: "session-a",
+        hostShellId: "sh_019abc",
         outputFile,
-        command: "true",
+        command: "exit 7",
         workingDirectory: root,
         pid: 0xffff_fffe,
-        startedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
-      }
-      const record = syncNativeTerminalView(view, terminals)
-      const text = fs.readFileSync(record, "utf8")
-      expect(text).toContain("status: succeeded")
-      expect(text).toContain("exit_code: 0")
+        terminalsRoot: root,
+      })!
+      expect(fs.readFileSync(view.recordPath, "utf8")).not.toContain("exit_code:")
+      resetNativeShellViews()
+      expect(refreshNativeTerminalIfMapped(view.recordPath, "session-b")).toBe("foreign")
+      recordNativeShellExit(view.hostShellId, "exited", 7)
+      restoreNativeShellView(view)
+      expect(refreshNativeTerminalIfMapped(view.recordPath, "session-a")).toBe("owned")
+      const text = fs.readFileSync(view.recordPath, "utf8")
+      expect(text).toContain("status: failed")
+      expect(text).toContain("exit_code: 7")
       expect(text).toContain("ended_at:")
+      expect(nativeShellNumber("sh_019abc")).not.toBe(nativeShellNumber("sh_019xyz"))
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -93,6 +105,7 @@ describe("native soft-bg capture + notice filter", () => {
       const outputFile = path.join(root, "shell-9.txt")
       fs.writeFileSync(outputFile, "partial\n")
       const terminals = path.join(root, "terminals")
+      fs.mkdirSync(terminals)
       const id = "cursor_native_soft_bg"
       registerCursorShellCall(id, {
         shell_stream: true,
@@ -106,7 +119,7 @@ describe("native soft-bg capture + notice filter", () => {
         session_key: "ses_native",
       })
       const raw = [
-        "Command moved to the background (shell ID: shl_9).",
+        "Command moved to the background (shell ID: sh_019aa).",
         "The command did not finish within its timeout of 1 seconds and was moved to the background.",
         "PID: 12345",
         `Output is streaming to: ${outputFile}`,
@@ -114,19 +127,19 @@ describe("native soft-bg capture + notice filter", () => {
       captureCursorShellResult(id, raw, {
         exit: 0,
         status: "running",
-        shellID: "shl_9",
+        shellID: "sh_019aa",
         pid: 12345,
         fullOutputPath: outputFile,
       })
       const { outcome } = consumeCursorShellResult(id, raw)
       expect(outcome?.kind).toBe("backgrounded")
       if (outcome?.kind === "backgrounded") {
-        expect(outcome.shellId).toBe(9)
+        expect(outcome.shellId).toBe(nativeShellNumber("sh_019aa"))
         expect(outcome.pid).toBe(12345)
       }
-      expect(fs.existsSync(path.join(terminals, "9.txt"))).toBe(true)
+      expect(fs.existsSync(path.join(terminals, `${nativeShellNumber("sh_019aa")}.txt`))).toBe(true)
 
-      const note = '<background-result kind="shell" id="shl_9" state="completed" command="sleep 99">\nok\n</background-result>'
+      const note = '<background-result kind="shell" id="sh_019aa" state="completed" command="sleep 99">\nok\n</background-result>'
       expect(filterHostBackgroundResultNotes("ses_native", [note])).toEqual([note])
       expect(filterHostBackgroundResultNotes("ses_native", [note])).toEqual([])
     } finally {
@@ -148,6 +161,21 @@ describe("native soft-bg capture + notice filter", () => {
     expect(filterHostBackgroundResultNotes("ses_await", [note])).toEqual([])
   })
 
+  it("holds the exact host notice through parallel waits and releases it after both time out", () => {
+    trackNativeShellNotice({ sessionKey: "session", shellId: 11, command: "sleep 1", hostShellId: "sh_11a" })
+    rememberAwaitShell("session", 11, "first")
+    rememberAwaitShell("session", 11, "second")
+    const note = '<background-result kind="shell" id="sh_11a" state="completed" command="sleep 1">\ndone\n</background-result>'
+    const other = note.replace("sh_11a", "sh_11b")
+    const subagent = note.replace('kind="shell"', 'kind="subagent"')
+    expect(filterHostBackgroundResultNotes("session", [note, other, subagent])).toEqual([other, subagent])
+    releaseAwaitShell("session", 11, false, "first")
+    expect(takeReadyShellCompletionNotes("session")).toEqual([])
+    releaseAwaitShell("session", 11, false, "second")
+    expect(takeReadyShellCompletionNotes("session")).toEqual([note])
+    expect(filterHostBackgroundResultNotes("session", [note])).toEqual([])
+  })
+
   it("suppresses host notices after Stop", () => {
     trackNativeShellNotice({
       sessionKey: "ses_stop",
@@ -155,8 +183,10 @@ describe("native soft-bg capture + notice filter", () => {
       command: "sleep 1",
       hostShellId: "shl_3",
     })
-    dropQueuedShellCompletions("ses_stop")
+    rememberAwaitShell("ses_stop", 3)
     const note = '<background-result kind="shell" id="shl_3" state="completed" command="sleep 1">\nx\n</background-result>'
+    expect(filterHostBackgroundResultNotes("ses_stop", [note])).toEqual([])
+    dropQueuedShellCompletions("ses_stop")
     expect(filterHostBackgroundResultNotes("ses_stop", [note])).toEqual([])
   })
 

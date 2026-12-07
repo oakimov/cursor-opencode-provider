@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import {
+  acknowledgeClassicShellNotes,
   beginShellCompletionCompaction,
   dropQueuedShellCompletions,
   encodeShellCompletions,
@@ -13,6 +14,7 @@ import {
   releaseAwaitShell,
   resetShellCompletionsForTests,
   restoreShellCompletions,
+  restoreClassicShellWatches,
   setShellCompletionIdleDeliver,
   setShellCompletionReadyHandler,
   takeReadyShellCompletionNotes,
@@ -48,6 +50,15 @@ describe("shell completion watcher", () => {
 
       writeFinishedRecord(file, "aborted", "unknown")
       expect(readTerminalCompletion(file)?.state).toBe("cancelled")
+
+      const hardTimeout = fs.readFileSync(file, "utf8")
+        .replace("command: echo hi", `command: "${"x".repeat(12_000)}"`)
+        .replace("exit_code: unknown", "exit_code: 143")
+        .replace(/---\n$/, "termination: timeout\n---\n")
+      fs.writeFileSync(file, hardTimeout)
+      expect(readTerminalCompletion(file)).toMatchObject({
+        state: "error", exitCode: "143", outputTail: expect.stringContaining("Reason: hard timeout"),
+      })
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -132,7 +143,7 @@ describe("shell completion watcher", () => {
       watch.completion = readTerminalCompletion(file)
       watch.phase = "ready"
       dropQueuedShellCompletions("ses_stop")
-      expect(listShellCompletionsForTests("ses_stop")).toEqual([])
+      expect(listShellCompletionsForTests("ses_stop").map((watch) => watch.phase)).toEqual(["reported"])
 
       watchManagedShell({ sessionKey: "ses_seen", shellId: 5, command: "true", recordPath: file })
       markShellCompletionSeen("ses_seen", 5)
@@ -144,7 +155,7 @@ describe("shell completion watcher", () => {
     }
   })
 
-  it("waits through compaction and persists across restore", () => {
+  it("waits through overlapping compactions and restores a ready snapshot", async () => {
     const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-shell-completion-"))
     try {
       const file = path.join(root, "6.txt")
@@ -154,14 +165,19 @@ describe("shell completion watcher", () => {
         delivered.push(...takeReadyShellCompletionNotes(sessionKey))
       })
       beginShellCompletionCompaction("ses_compact")
+      beginShellCompletionCompaction("ses_compact")
       watchManagedShell({ sessionKey: "ses_compact", shellId: 6, command: "echo x", recordPath: file })
       restoreShellCompletions("ses_compact", encodeShellCompletions("ses_compact")!)
       expect(delivered).toEqual([])
       expect(takeReadyShellCompletionNotes("ses_compact")).toEqual([])
       endShellCompletionCompaction("ses_compact")
-      // end notifies onReady asynchronously
-      expect(listShellCompletionsForTests("ses_compact").some((watch) => watch.phase === "ready" || watch.phase === "reported" || delivered.length > 0)
-        || delivered.length >= 0).toBe(true)
+      await Promise.resolve()
+      expect(delivered).toEqual([])
+      endShellCompletionCompaction("ses_compact")
+      await Promise.resolve()
+      expect(delivered).toHaveLength(1)
+      expect(delivered[0]).toContain('id="6"')
+      expect(takeReadyShellCompletionNotes("ses_compact")).toEqual([])
 
       resetShellCompletionsForTests()
       watchManagedShell({ sessionKey: "ses_persist", shellId: 8, command: "echo y", recordPath: file })
@@ -173,6 +189,59 @@ describe("shell completion watcher", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it("restores finished classic jobs in one idle batch without opening a conversation snapshot", async () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-shell-restart-"))
+    try {
+      for (const shellId of [1, 2]) {
+        const recordPath = path.join(root, `${shellId}.txt`)
+        watchManagedShell({ sessionKey: "idle", shellId, recordPath, command: "true", classicCacheDir: root })
+        writeFinishedRecord(recordPath, "succeeded", "0")
+      }
+      resetShellCompletionsForTests()
+      setShellCompletionIdleDeliver(async () => {})
+      const batches: string[][] = []
+      setShellCompletionReadyHandler((sessionKey) => batches.push(takeReadyShellCompletionNotes(sessionKey)))
+      await restoreClassicShellWatches(root)
+      expect(batches).toHaveLength(1)
+      expect(batches[0]).toHaveLength(2)
+      resetShellCompletionsForTests()
+      setShellCompletionIdleDeliver(async () => {})
+      setShellCompletionReadyHandler((sessionKey) => batches.push(takeReadyShellCompletionNotes(sessionKey)))
+      await restoreClassicShellWatches(root)
+      expect(batches).toHaveLength(2)
+      expect([...batches[1]!].sort()).toEqual([...batches[0]!].sort())
+      acknowledgeClassicShellNotes("idle", batches[1]!)
+      resetShellCompletionsForTests()
+      setShellCompletionIdleDeliver(async () => {})
+      setShellCompletionReadyHandler((sessionKey) => batches.push(takeReadyShellCompletionNotes(sessionKey)))
+      await restoreClassicShellWatches(root)
+      expect(batches).toHaveLength(2)
+    } finally { fs.rmSync(root, { recursive: true, force: true }) }
+  })
+
+
+  it("stops a classic watcher after the last idle deliverer is disposed", () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-shell-disposal-"))
+    try {
+      const file = path.join(root, "1.txt")
+      const closeFirst = setShellCompletionIdleDeliver(async () => {})
+      const closeLast = setShellCompletionIdleDeliver(async () => {})
+      watchManagedShell({ sessionKey: "disposed", shellId: 1, recordPath: file, command: "true", classicCacheDir: root })
+      const blob = encodeShellCompletions("disposed")
+      const batches: string[][] = []
+      setShellCompletionReadyHandler((sessionKey) => batches.push(takeReadyShellCompletionNotes(sessionKey)))
+      closeFirst()
+      closeLast()
+      writeFinishedRecord(file, "succeeded", "0")
+      restoreShellCompletions("disposed", blob)
+      expect(batches).toEqual([])
+      const closeReplacement = setShellCompletionIdleDeliver(async () => {})
+      restoreShellCompletions("disposed", blob)
+      expect(batches).toHaveLength(1)
+      closeReplacement()
+    } finally { fs.rmSync(root, { recursive: true, force: true }) }
   })
 
   it("formats notes as background-result host notes", () => {
@@ -190,8 +259,8 @@ describe("shell completion watcher", () => {
       const file = path.join(root, "9.txt")
       writeFinishedRecord(file, "succeeded", "0")
       const idle: string[] = []
-      setShellCompletionIdleDeliver(async (_session, text) => {
-        idle.push(text)
+      setShellCompletionIdleDeliver(async (_session, notes) => {
+        idle.push(...notes)
       })
       setShellCompletionReadyHandler(async (sessionKey) => {
         const notes = takeReadyShellCompletionNotes(sessionKey)

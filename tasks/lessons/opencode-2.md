@@ -149,6 +149,13 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   payload those options. The payload shell rode in `CURSOR_SHELL_EXECUTABLE`,
   which every payload inherited; pass it and the options as wrapper arguments
   (`payloadShellLines`, `shell create adapter argv` in `test/shell-timeout.test.ts`).
+- **Native job identity and completion come from OpenCode.** Distinct shell
+  handles can share a numeric prefix, and a disappearing PID does not establish
+  exit status. Preserve the full handle across the session snapshot and project
+  the final status from host lifecycle events. Stop jobs through the native job
+  inventory. Test restart in managed server mode with a process-daemon handoff,
+  and verify that the same job produces a completion in the session.
+
 - **The launcher's process group belongs to the host.** OpenCode 2.3.0's daemon
   kept an exited command's group reserved and SIGKILLed it 25 commands later,
   taking a supervisor that still shared it (#191; 2.3.1 reaps at exit and

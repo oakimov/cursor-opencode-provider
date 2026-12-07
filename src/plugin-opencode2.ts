@@ -65,7 +65,8 @@ import {
   hostAgentSwitchPromptText,
   setHostAgentModeSwitch,
 } from "./host-agent-mode.js"
-import { setShellCompletionIdleDeliver } from "./shell-completion.js"
+import { forgetShellCompletions } from "./shell-completion.js"
+import { recordNativeShellExit } from "./shell-native.js"
 import {
   clearActiveCursorMode,
 } from "./protocol/switch-mode.js"
@@ -238,19 +239,6 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     // Set once the host event stream is open; a switch waits on it below.
     let hostEventsObserved = false
-    // Capability-gated idle delivery for Cursor-managed background-shell completions (#150).
-    // Kept isolated here so a later native-jobs redesign can remove the 2.x half.
-    if (typeof ctx.session.synthetic === "function") {
-      const synthetic = ctx.session.synthetic
-      setShellCompletionIdleDeliver(async (sessionID, text) => {
-        await synthetic({ sessionID, text })
-      })
-    } else if (typeof ctx.session.prompt === "function") {
-      const prompt = ctx.session.prompt
-      setShellCompletionIdleDeliver(async (sessionID, text) => {
-        await prompt({ sessionID, text })
-      })
-    }
     if (typeof ctx.session.switchAgent === "function") {
       const switchAgent = ctx.session.switchAgent
       const continueTurn =
@@ -861,7 +849,6 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       releasePermissionCalls()
       await saveOpenTurnsForShutdown()
       disposeHostAgentModeSwitch?.()
-      setShellCompletionIdleDeliver(undefined)
       disposeNativePlansDir()
       trace(`opencode2 plugin: cleanup directory=${workspaceRoot}`)
       for (const registration of registrations.reverse()) {
@@ -950,6 +937,9 @@ function subscribeSessionActivity(
             trace(`host compaction: persistence failed: ${String(error)}`)
           })
         }
+        if (event.type === "shell.exited" && typeof payload?.id === "string") {
+          recordNativeShellExit(payload.id, payload.status, payload.exit)
+        }
         applySessionActivity(event, onCredentialSwitch)
         onToolEvent?.(event)
         onEvent?.()
@@ -992,6 +982,7 @@ function applySessionActivity(event: any, onCredentialSwitch?: () => void): void
     case "session.deleted": {
       const id = payload?.sessionID ?? info?.id
       if (id) {
+        forgetShellCompletions(id)
         sessionActivity.removeSession(id)
         clearSessionTodos(id)
         forgetEarlySteers(id)

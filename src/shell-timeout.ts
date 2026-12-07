@@ -3,8 +3,8 @@ import { tmpdir } from "node:os"
 import { basename, delimiter, dirname as pathDirectory, join, resolve } from "node:path"
 import { payloadShellLines, releaseUnstartedTerminal, START_IN_OWN_GROUP, TIMEOUT_EXIT_CODE } from "./terminal-runner.js"
 import { processShared } from "./process-shared.js"
-import { registerNativeBackgroundedShell } from "./shell-native.js"
-import { trackNativeShellNotice } from "./shell-completion.js"
+import { nativeShellNumber, registerNativeBackgroundedShell } from "./shell-native.js"
+import { trackNativeShellNotice, watchManagedShell } from "./shell-completion.js"
 
 /** Cursor agent.v1 TimeoutBehavior enum values. */
 export const CURSOR_TIMEOUT_CANCEL = 1
@@ -39,6 +39,8 @@ export type CursorShellPolicy = {
   /** OpenCode session id for #150 native notice filtering. */
   sessionKey?: string
   description?: string
+  classicWatchCacheDir?: string
+  managedTerminalFile?: string
   managedCommand?: string
   managedJobDirectory?: string
   shellPath?: string
@@ -224,7 +226,9 @@ export function shellPolicyFromMetadata(
 ): CursorShellPolicy | undefined {
   if (!metadata) return undefined
   const managed = {
+    ...(typeof metadata.classic_watch_cache === "string" ? { classicWatchCacheDir: metadata.classic_watch_cache } : {}),
     ...(typeof metadata.description === "string" ? { description: metadata.description } : {}),
+    ...(typeof metadata.managed_terminal_file === "string" ? { managedTerminalFile: metadata.managed_terminal_file } : {}),
     ...(typeof metadata.managed_command === "string" ? { managedCommand: metadata.managed_command } : {}),
     ...(typeof metadata.managed_job_directory === "string" ? { managedJobDirectory: metadata.managed_job_directory } : {}),
     ...(typeof metadata.managed_shell_path === "string" ? { shellPath: metadata.managed_shell_path } : {}),
@@ -435,12 +439,46 @@ export function buildCancelTimeoutCommand(policy: CursorShellPolicy): string {
   ].join("\n")
 }
 
+/**
+ * OpenCode's POSIX shell owns the command's process group. Its process daemon
+ * kills that group before reaping a failed leader. Keep the payload and timer
+ * in that group so client Stop and a planned handoff still belong to OpenCode.
+ */
+function buildNativeHardDeadlineCommand(policy: CursorShellPolicy, deadlineMs: number): string {
+  return [
+    ...payloadShellLines("cursor_payload_shell", policy.shellPath ?? resolveCursorShellPath()),
+    `cursor_deadline_expired() { printf '\n${TIMEOUT_MARKER}%s\n' ${deadlineMs}; exit ${TIMEOUT_EXIT_CODE}; }`,
+    "trap cursor_deadline_expired USR1",
+    'cursor_leader=$$',
+    "(",
+    '  cursor_sleep=""; cursor_stopping=0',
+    '  cursor_stop_sleep() { cursor_stopping=1; if [ -n "$cursor_sleep" ]; then kill -TERM "$cursor_sleep" 2>/dev/null; wait "$cursor_sleep" 2>/dev/null; fi; }',
+    "  trap cursor_stop_sleep TERM HUP INT",
+    `  sleep ${deadlineMs / 1000} & cursor_sleep=$!`,
+    '  if [ "$cursor_stopping" = 1 ]; then cursor_stop_sleep; exit 0; fi',
+    '  wait "$cursor_sleep" && kill -USR1 "$cursor_leader" 2>/dev/null',
+    ") &",
+    "cursor_watchdog=$!",
+    `"$cursor_payload_shell" "$@" -c ${shellQuote(policy.command)} &`,
+    "cursor_payload=$!",
+    'wait "$cursor_payload"',
+    "cursor_result=$?",
+    'kill -TERM "$cursor_watchdog" 2>/dev/null',
+    'wait "$cursor_watchdog" 2>/dev/null',
+    `printf '\n${EXIT_MARKER}%s\n' "$cursor_result"`,
+    'exit "$cursor_result"',
+  ].join("\n")
+}
+
 function wrapperBodyForPolicy(policy: CursorShellPolicy): string | undefined {
   if (policy.managedCommand) return policy.managedCommand
   // OpenCode 2.x: soft-bg / spawn are host-owned. Cancel-on-timeout is a named
   // temporary wrap until Context exposes a stop API (contracts.md gap list).
   if (policy.nativeOpenCode2) {
-    if (policy.timeoutBehavior === CURSOR_TIMEOUT_CANCEL) return buildCancelTimeoutCommand(policy)
+    if (policy.timeoutBehavior === CURSOR_TIMEOUT_CANCEL) return buildNativeHardDeadlineCommand(policy, policy.timeoutMs)
+    if (policy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND && policy.timeoutMs > 0 && policy.hardTimeoutMs) {
+      return buildNativeHardDeadlineCommand(policy, policy.hardTimeoutMs)
+    }
     return undefined
   }
   // Classic 1.x fallback: no background jobs; wrappers own soft-bg and spawn.
@@ -460,8 +498,8 @@ function needsShellWrap(
   options: { preferWrapperCommand?: boolean; deferToShellHook?: boolean },
 ): boolean {
   if (policy.nativeOpenCode2) {
-    // Soft-bg and spawn are host-owned; cancel-on-timeout still needs a killer.
-    return policy.timeoutBehavior === CURSOR_TIMEOUT_CANCEL && openCode2WrapPath(options)
+    return openCode2WrapPath(options) && (policy.timeoutBehavior === CURSOR_TIMEOUT_CANCEL
+      || (policy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND && policy.timeoutMs > 0 && !!policy.hardTimeoutMs))
   }
   if (policy.backgroundSpawn) return true
   if (policy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND) return true
@@ -541,7 +579,7 @@ export function prepareCursorShellArgs(
   if (!needsShellWrap(policy, options)) return
 
   pendingEnvWraps.add(toolCallId)
-  if (!policy.backgroundSpawn) {
+  if (!policy.backgroundSpawn && !(policy.nativeOpenCode2 && policy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND)) {
     // The wrapper returns just after Cursor's foreground window (or kill).
     // OpenCode's own timeout is only an outer safety net and must not win the race.
     args.timeout = Math.max(OPENCODE_TIMEOUT_GRACE_MS, policy.timeoutMs + OPENCODE_TIMEOUT_GRACE_MS)
@@ -857,7 +895,7 @@ const HOST_BACKGROUND_MOVED =
 const HOST_BACKGROUND_TIMEOUT =
   /The command did not finish within its timeout of (\d+(?:\.\d+)?) seconds and was moved to the background/
 const HOST_BACKGROUND_PID = /(?:^|\n)PID:\s*(\d+)\s*(?:\n|$)/
-const HOST_BACKGROUND_OUTPUT = /(?:^|\n)Output is streaming to:\s*(\S+)\s*(?:\n|$)/
+const HOST_BACKGROUND_OUTPUT = /(?:^|\n)Output is streaming to:[ \t]*([^\r\n]+)(?:\n|$)/
 
 function hostBackgroundShellId(text: string, metadata?: Record<string, unknown>): number | undefined {
   const fromMeta = metadata?.shellID ?? metadata?.shellId
@@ -901,17 +939,9 @@ function hostBackgroundTimeoutMs(text: string, policy?: CursorShellPolicy): numb
   return Math.round(seconds * 1000)
 }
 
-/** Best-effort stop of a process the host left running after a cancel timeout. */
-export function killHostBackgroundPid(pid: number | undefined): void {
-  if (pid === undefined || process.platform === "win32") return
-  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffff_ffff) return
-  try { process.kill(pid, "SIGTERM") } catch { /* ESRCH / EPERM */ }
-  try { process.kill(pid, "SIGKILL") } catch { /* ESRCH / EPERM */ }
-}
-
 /**
  * OpenCode 2.x moved a command to the background. Cancel policies that hit
- * the host deadline become timeouts (and we try to stop the pid). Explicit
+ * the host deadline become timeouts. Explicit
  * user / `background: true` moves stay backgrounded — never exit 0.
  */
 function parseHostBackgroundOutcome(
@@ -923,11 +953,10 @@ function parseHostBackgroundOutcome(
   const runningMeta = metadata?.status === "running"
     && (typeof metadata.shellID === "string" || typeof metadata.shellId === "string"
       || typeof metadata.shellID === "number" || typeof metadata.shellId === "number")
-  if (!moved && !runningMeta) return undefined
+  if (!runningMeta && (!moved || metadata?.exit !== undefined || typeof metadata?.shellID !== "string")) return undefined
 
   const timeoutMs = hostBackgroundTimeoutMs(output, policy)
   if (policy?.timeoutBehavior === CURSOR_TIMEOUT_CANCEL && timeoutMs !== undefined) {
-    killHostBackgroundPid(hostBackgroundPid(output, metadata))
     return {
       // Keep host text so the model sees why the call ended; display adds the timeout notice.
       output,
@@ -935,9 +964,12 @@ function parseHostBackgroundOutcome(
     }
   }
 
-  const shellId = hostBackgroundShellId(output, metadata)
-  const pid = hostBackgroundPid(output, metadata) ?? shellId
-  if (shellId === undefined || pid === undefined) return undefined
+  const hostId = metadata?.shellID
+  const shellId = typeof hostId === "string" && hostId.startsWith("sh_")
+    ? nativeShellNumber(hostId)
+    : hostBackgroundShellId(output, metadata)
+  if (shellId === undefined) return undefined
+  const pid = hostBackgroundPid(output, metadata) ?? 0
   const outputFile = hostBackgroundOutputFile(output, metadata)
   const softMs = policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND ? policy.timeoutMs : 0
   return {
@@ -966,7 +998,7 @@ export function mergeShellCaptureMetadata(
   if (!metadata && !structured) return undefined
   const merged: Record<string, unknown> = { ...metadata }
   if (!structured) return merged
-  for (const key of ["exit", "status", "shellID", "shellId", "pid", "fullOutputPath", "outputFile", "truncated", "timeout"] as const) {
+  for (const key of ["exit", "status", "shellID", "shellId", "pid", "fullOutputPath", "outputFile", "truncated", "timeout", "wallTimeSeconds"] as const) {
     if (structured[key] !== undefined && merged[key] === undefined) merged[key] = structured[key]
   }
   return merged
@@ -1025,6 +1057,18 @@ export function sanitizeRegisteredCursorShellOutput(toolCallId: string, output: 
   return sanitizeCursorShellDisplayOutput(output, policies.get(toolCallId), outcomes.get(toolCallId))
 }
 
+function watchClassicHandoff(policy: CursorShellPolicy | undefined, outcome: CursorShellOutcome): void {
+  if (outcome.kind !== "backgrounded" || !policy?.sessionKey || !policy.managedTerminalFile
+    || outcome.outputFile !== policy.managedTerminalFile) return
+  watchManagedShell({
+    sessionKey: policy.sessionKey,
+    shellId: outcome.shellId,
+    recordPath: policy.managedTerminalFile,
+    ...(policy.classicWatchCacheDir ? { classicCacheDir: policy.classicWatchCacheDir } : {}),
+    command: policy.command,
+  })
+}
+
 /**
  * Capture Bash completion in the classic plugin's after hook. Returns the
  * sanitized output that OpenCode should store and render.
@@ -1054,6 +1098,7 @@ export function captureCursorShellResult(
       const spawn = parseBackgroundSpawnOutcome(output, policy)
       if (spawn) {
         remember(outcomes, toolCallId, spawn.outcome)
+        watchClassicHandoff(policy, spawn.outcome)
         return formatShellOutcomeDisplay(spawn.output, spawn.outcome)
       }
       const finished = parseSoftBackgroundOutcome(output, policy)
@@ -1068,13 +1113,15 @@ export function captureCursorShellResult(
   // A normal foreground command is allowed to print the same text verbatim.
   // Native 2.x soft-bg uses host background notices, not soft-wrapper markers.
   const wrapper = (
-    (!policy?.nativeOpenCode2 && policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND)
+    (policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND
+      && (!policy.nativeOpenCode2 || (policy.timeoutMs > 0 && !!policy.hardTimeoutMs)))
     || policy?.timeoutBehavior === CURSOR_TIMEOUT_CANCEL
   )
     ? parseSoftBackgroundOutcome(output, policy)
     : undefined
   if (wrapper) {
     remember(outcomes, toolCallId, wrapper.outcome)
+    watchClassicHandoff(policy, wrapper.outcome)
     return formatShellOutcomeDisplay(wrapper.output, wrapper.outcome)
   }
   // OpenCode 2.x may background at its timeout (or via the user) instead of
@@ -1088,22 +1135,25 @@ export function captureCursorShellResult(
         : typeof metadata?.shellId === "string"
           ? metadata.shellId
           : undefined
-      registerNativeBackgroundedShell({
-        shellId: hostBackground.outcome.shellId,
-        outputFile: hostBackground.outcome.outputFile
-          ?? (typeof metadata?.fullOutputPath === "string" ? metadata.fullOutputPath : ""),
-        command: hostBackground.outcome.command,
-        workingDirectory: hostBackground.outcome.workingDirectory,
-        pid: hostBackground.outcome.pid,
-        ...(policy.hardTimeoutMs ? { hardTimeoutMs: policy.hardTimeoutMs } : {}),
-        ...(policy.terminalsFolder ? { terminalsRoot: policy.terminalsFolder } : {}),
-      })
-      if (policy.sessionKey) {
+      if (hostShellId && policy.sessionKey) {
+        const outcome = hostBackground.outcome
+        const view = registerNativeBackgroundedShell({
+          hostShellId,
+          sessionKey: policy.sessionKey,
+          outputFile: outcome.outputFile ?? "",
+          command: outcome.command,
+          workingDirectory: outcome.workingDirectory,
+          pid: outcome.pid,
+          elapsedSeconds: finiteNonNegative(metadata?.wallTimeSeconds),
+          terminalsRoot: policy.terminalsFolder,
+        })
+        if (view) outcome.shellId = view.shellId
         trackNativeShellNotice({
           sessionKey: policy.sessionKey,
-          shellId: hostBackground.outcome.shellId,
-          command: hostBackground.outcome.command,
-          ...(hostShellId ? { hostShellId } : {}),
+          shellId: outcome.shellId,
+          command: outcome.command,
+          hostShellId,
+          ...(view ? { view } : {}),
         })
       }
     }

@@ -251,6 +251,7 @@ when the session is idle. An AwaitShell that already returned the final state,
 or a read of the terminal record that includes its footer, suppresses the
 notice; Stop drops queued completions. Unmanaged wrappers (native Windows, or
 when runtime storage was never advertised) still have no completion notice.
+An idle session can also receive these completions after the server restarts.
 
 Shell output keeps path-like text, whitespace and successful timeout-shaped
 text unchanged. Internal wrapper markers are removed without trimming command

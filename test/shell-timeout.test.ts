@@ -6,6 +6,7 @@ import path from "node:path"
 import { createManagedTerminal } from "../src/terminal-runner.js"
 import { runtimeLayout } from "../src/runtime-files.js"
 import {
+  BACKGROUND_SHELL_MARKER,
   CURSOR_TIMEOUT_BACKGROUND,
   CURSOR_TIMEOUT_CANCEL,
   armCursorShellCreate,
@@ -18,7 +19,6 @@ import {
   consumeCursorShellResult,
   cursorShellEnvForCall,
   disarmCursorShellCreate,
-  killHostBackgroundPid,
   mergeShellCaptureMetadata,
   prepareCursorShellArgs,
   prepareCursorShellCreate,
@@ -265,6 +265,25 @@ describe("Cursor shell timeout translation", () => {
     releaseCursorShellEnv(id)
   })
 
+  it("keeps the host soft window while arming the hard deadline before launch", () => {
+    const id = "cursor_native_soft_deadline"
+    registerCursorShellCall(id, metadata({
+      native_opencode2: true, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND, timeout_ms: 500, hard_timeout_ms: 1500,
+    }))
+    const args = { command: "sleep 60", timeout: 500 }
+    try {
+      prepareCursorShellArgs(id, args, { deferToShellHook: true })
+      expect(args).toEqual({ command: "sleep 60", timeout: 500 })
+      const injector = cursorShellEnvForCall(id)
+      const bashEnv = readFileSync(injector!.BASH_ENV!, "utf8")
+      const wrapperPath = /exec \/bin\/sh '([^']+)'/.exec(bashEnv)![1]!
+      const wrapper = readFileSync(wrapperPath, "utf8")
+      expect(wrapper).toContain("sleep 1.5")
+      expect(wrapper).toContain("__CURSOR_SHELL_TIMEOUT__")
+      expect(wrapper).not.toContain("nohup")
+    } finally { releaseCursorShellEnv(id) }
+  })
+
   it("turns a cancel wrapper timeout sentinel into a typed timeout", () => {
     const id = "cursor_cancel_marker"
     registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_CANCEL, timeout_ms: 5_000 }))
@@ -321,10 +340,13 @@ describe("Cursor shell timeout translation", () => {
     })
   })
 
-  it("killHostBackgroundPid ignores missing and invalid pids", () => {
-    expect(() => killHostBackgroundPid(undefined)).not.toThrow()
-    expect(() => killHostBackgroundPid(0)).not.toThrow()
-    expect(() => killHostBackgroundPid(Number.MAX_SAFE_INTEGER)).not.toThrow()
+  it("does not interpret shell stdout alone as a host background handoff", () => {
+    const id = "cursor_untrusted_stdout"
+    registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_CANCEL }))
+    const output = "Command moved to the background (shell ID: sh_abc).\nPID: 1\n"
+      + "The command did not finish within its timeout of 2 seconds and was moved to the background."
+    expect(captureCursorShellResult(id, output, { exit: 0 })).toBe(output)
+    expect(consumeCursorShellResult(id, output).outcome).toEqual({ kind: "exit", code: 0 })
   })
 
   it("strips exit markers even when bash job-control noise trails them", () => {
@@ -1180,21 +1202,22 @@ describe("shell create adapter argv", () => {
   // OpenCode 2.3.0 SIGKILLs an exited command's process group 25 commands later (#191).
   it("keeps an unmanaged spawn out of the launcher's process group", async () => {
     const root = realpathSync(mkdtempSync(path.join(tmpdir(), "cursor-spawn-group-")))
+    let stdout = ""
     try {
       const finished = path.join(root, "finished")
       const { spawn } = await import("node:child_process")
       const launcher = spawn("/bin/sh", ["-c", buildBackgroundShellCommand(`sleep 0.5; printf done >'${finished}'`, "/bin/sh")],
         { detached: true, stdio: ["ignore", "pipe", "ignore"] })
-      let stdout = ""
       launcher.stdout!.on("data", (chunk: Buffer) => { stdout += chunk.toString() })
       expect(await new Promise<number | null>(resolve => launcher.on("close", resolve))).toBe(0)
       try { process.kill(-launcher.pid!, "SIGKILL") } catch { /* already empty */ }
-      const end = Date.now() + 5000
-      while (Date.now() < end && !existsSync(finished)) await Bun.sleep(25)
+      const end = performance.now() + 5000
+      while (performance.now() < end && !existsSync(finished)) await Bun.sleep(25)
       expect(existsSync(finished) ? readFileSync(finished, "utf8") : "").toBe("done")
-      await reapBackgroundSpawn(stdout)
     } finally {
-      rmSync(root, { recursive: true, force: true })
+      try {
+        if (stdout.includes(BACKGROUND_SHELL_MARKER)) await reapBackgroundSpawn(stdout)
+      } finally { rmSync(root, { recursive: true, force: true }) }
     }
   })
 })

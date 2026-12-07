@@ -1372,6 +1372,17 @@ describe("parseExecServerMessage", () => {
       hard_timeout_ms: 120_000,
       native_opencode2: true,
     })
+    const immediateNative = parseExecServerMessage({
+      id: 8,
+      shell_stream_args: {
+        command: "make test",
+        timeout: 0,
+        timeout_behavior: 2,
+        hard_timeout: 120_000,
+      },
+    }, OPENCODE_2_TOOL_DIALECT)
+    expect(immediateNative!.args).toMatchObject({ command: "make test", background: true, timeout: 120_000 })
+
   })
 
   it("resolves the real MCP tool name and replies with mcp_result", () => {

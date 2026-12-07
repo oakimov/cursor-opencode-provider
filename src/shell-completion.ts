@@ -12,10 +12,12 @@
 
 import fs from "node:fs"
 import path from "node:path"
+import { createHash, randomUUID } from "node:crypto"
 import { processShared } from "./process-shared.js"
-import { formatShellCompletionNote } from "./protocol/host-notes.js"
-import { finalizeLostTerminal } from "./runtime-files.js"
+import { formatShellCompletionNote, hostNoteBody, isBackgroundResultHostNote } from "./protocol/host-notes.js"
+import { finalizeLostTerminal, readTerminalHeader } from "./runtime-files.js"
 import { trace } from "./debug.js"
+import { nativeShellView, restoreNativeShellView, type NativeShellView } from "./shell-native.js"
 
 const POLL_MS = 1_000
 const OUTPUT_TAIL_CHARS = 4_000
@@ -43,28 +45,33 @@ export type ShellCompletionWatch = {
   completion?: ShellCompletionDetails
   /** Native OpenCode 2.x job: host owns the notice; we only filter. */
   nativeHost?: boolean
+  view?: NativeShellView
+  pendingNote?: string
+  classicCacheDir?: string
 }
+
+type IdleDeliverer = (sessionKey: string, notes: string[]) => Promise<void>
 
 type Store = {
   watches: Map<string, ShellCompletionWatch>
   /** Shell IDs with an in-flight AwaitShell (`task_id`), keyed by session. */
-  awaiting: Map<string, Set<number>>
+  awaiting: Map<string, Map<number, Set<string>>>
   /** AwaitShell display call id → shell, so a finished await without waitArgs still suppresses. */
-  awaitCalls: Map<string, { sessionKey: string; shellId: number }>
+  awaitCalls: Map<string, { sessionKey: string; shellId: number; runId: string }>
   /** Sessions currently inside summarizeForHostCompaction. */
-  compacting: Set<string>
+  compacting: Map<string, number>
   timer: ReturnType<typeof setInterval> | undefined
-  idleDeliver: ((sessionKey: string, note: string) => Promise<void>) | undefined
+  idleDeliverers: Map<symbol, IdleDeliverer>
   onReady: ((sessionKey: string) => void) | undefined
 }
 
-const store = (): Store => processShared("shell-completions.v1", () => ({
+const store = (): Store => processShared("shell-completions.v2", () => ({
   watches: new Map(),
   awaiting: new Map(),
   awaitCalls: new Map(),
-  compacting: new Set(),
+  compacting: new Map(),
   timer: undefined,
-  idleDeliver: undefined,
+  idleDeliverers: new Map(),
   onReady: undefined,
 }))
 
@@ -72,11 +79,73 @@ function watchKey(sessionKey: string, shellId: number): string {
   return `${sessionKey}:${shellId}`
 }
 
-/** Install idle-session delivery (1.x `promptAsync` / 2.x `session.synthetic`). */
-export function setShellCompletionIdleDeliver(
-  deliver: ((sessionKey: string, note: string) => Promise<void>) | undefined,
-): void {
-  store().idleDeliver = deliver
+function classicWatchPath(cacheDir: string, sessionKey: string, shellId: number): string {
+  const name = createHash("sha256").update(watchKey(sessionKey, shellId)).digest("hex")
+  return path.join(cacheDir, "shell-notices", `${name}.json`)
+}
+
+/** A small index lets an idle classic server restore watches without decoding every snapshot. */
+export async function restoreClassicShellWatches(cacheDir: string): Promise<void> {
+  const directory = path.join(cacheDir, "shell-notices")
+  const sessions = new Map<string, ShellCompletionWatch[]>()
+  try {
+    const files = await fs.promises.readdir(directory, { withFileTypes: true })
+    for (const file of files) {
+      if (!file.isFile() || !/^[0-9a-f]{64}\.json$/.test(file.name)) continue
+      const filename = path.join(directory, file.name)
+      try {
+        const handle = await fs.promises.open(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+        let entry: ShellCompletionWatch
+        try {
+          const stat = await handle.stat()
+          if (!stat.isFile() || stat.nlink !== 1 || stat.size > 256 * 1024) continue
+          // The runtime's terminal retention bounds the useful life of the index.
+          if (Date.now() - stat.mtimeMs > 7 * 24 * 60 * 60_000) {
+            await fs.promises.unlink(filename)
+            continue
+          }
+          entry = JSON.parse(await handle.readFile("utf8")) as ShellCompletionWatch
+        } finally { await handle.close() }
+        if (typeof entry?.sessionKey !== "string" || !Number.isSafeInteger(entry.shellId)
+          || typeof entry.recordPath !== "string" || !path.isAbsolute(entry.recordPath)
+          || path.basename(entry.recordPath) !== `${entry.shellId}.txt`
+          || filename !== classicWatchPath(cacheDir, entry.sessionKey, entry.shellId)) continue
+        const watches = sessions.get(entry.sessionKey) ?? []
+        watches.push({ ...entry, classicCacheDir: cacheDir })
+        sessions.set(entry.sessionKey, watches)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") trace("shell-completion: could not restore classic watch")
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") trace("shell-completion: could not read classic watch index")
+  }
+  for (const [sessionKey, watches] of sessions) restoreShellCompletions(sessionKey, JSON.stringify({ watches }))
+}
+
+function saveClassicWatch(watch: ShellCompletionWatch): void {
+  if (!watch.classicCacheDir) return
+  const file = classicWatchPath(watch.classicCacheDir, watch.sessionKey, watch.shellId)
+  const temporary = `${file}.${randomUUID()}.tmp`
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(temporary, JSON.stringify(watch), { flag: "wx", mode: 0o600 })
+    fs.renameSync(temporary, file)
+  } catch {
+    trace("shell-completion: could not save classic watch")
+  } finally { try { fs.rmSync(temporary, { force: true }) } catch { /* best effort */ } }
+}
+
+/** Install classic idle delivery and unregister it when this host instance disposes. */
+export function setShellCompletionIdleDeliver(deliver: IdleDeliverer): () => void {
+  const s = store()
+  const owner = Symbol()
+  s.idleDeliverers.set(owner, deliver)
+  if ([...s.watches.values()].some((watch) => watch.phase === "watching" && canPoll(s, watch))) ensureTimer(s)
+  return () => {
+    s.idleDeliverers.delete(owner)
+    stopTimerIfIdle(s)
+  }
 }
 
 /**
@@ -88,11 +157,17 @@ export function setShellCompletionReadyHandler(handler: ((sessionKey: string) =>
 }
 
 export function beginShellCompletionCompaction(sessionKey: string): void {
-  store().compacting.add(sessionKey)
+  const compacting = store().compacting
+  compacting.set(sessionKey, (compacting.get(sessionKey) ?? 0) + 1)
 }
 
 export function endShellCompletionCompaction(sessionKey: string): void {
   const s = store()
+  const depth = s.compacting.get(sessionKey) ?? 0
+  if (depth > 1) {
+    s.compacting.set(sessionKey, depth - 1)
+    return
+  }
   s.compacting.delete(sessionKey)
   queueMicrotask(() => {
     if ([...s.watches.values()].some((watch) => watch.sessionKey === sessionKey && watch.phase === "ready")) {
@@ -114,16 +189,19 @@ export function shellIdFromWaitArgs(waitArgs: string): number | undefined {
   }
 }
 
-export function rememberAwaitShell(sessionKey: string, shellId: number, callId?: string): void {
+export function rememberAwaitShell(sessionKey: string, shellId: number, callId?: string, runId = ""): void {
   if (!Number.isSafeInteger(shellId) || shellId < 1) return
   const s = store()
   let set = s.awaiting.get(sessionKey)
   if (!set) {
-    set = new Set()
+    set = new Map()
     s.awaiting.set(sessionKey, set)
   }
-  set.add(shellId)
-  if (callId) s.awaitCalls.set(callId, { sessionKey, shellId })
+  const calls = set.get(shellId) ?? new Set<string>()
+  const key = callId ? JSON.stringify([runId, callId]) : ""
+  calls.add(key)
+  set.set(shellId, calls)
+  if (callId) s.awaitCalls.set(key, { sessionKey, shellId, runId })
   const watch = s.watches.get(watchKey(sessionKey, shellId))
   if (watch?.phase === "ready") watch.phase = "held"
 }
@@ -133,21 +211,28 @@ export function rememberAwaitShell(sessionKey: string, shellId: number, callId?:
  * model already saw the finished state). A still-running wait only unholds.
  */
 export function releaseAwaitShell(sessionKey: string, shellId: number, sawFinal: boolean, callId?: string): void {
+  releaseWait(sessionKey, shellId, sawFinal, callId ? JSON.stringify(["", callId]) : "")
+}
+
+function releaseWait(sessionKey: string, shellId: number, sawFinal: boolean, key: string): void {
   const s = store()
-  if (callId) s.awaitCalls.delete(callId)
+  s.awaitCalls.delete(key)
   const set = s.awaiting.get(sessionKey)
-  set?.delete(shellId)
+  const calls = set?.get(shellId)
+  calls?.delete(key)
+  if (calls?.size === 0) set?.delete(shellId)
   if (set && set.size === 0) s.awaiting.delete(sessionKey)
-  const key = watchKey(sessionKey, shellId)
-  const watch = s.watches.get(key)
+  const watch = s.watches.get(watchKey(sessionKey, shellId))
   if (!watch || watch.phase === "reported") return
   if (sawFinal) {
     watch.phase = "reported"
     watch.completion = undefined
+    watch.pendingNote = undefined
+    saveClassicWatch(watch)
     return
   }
-  if (watch.phase === "held") {
-    watch.phase = watch.completion ? "ready" : "watching"
+  if (watch.phase === "held" && !set?.has(shellId)) {
+    watch.phase = watch.completion || watch.pendingNote ? "ready" : "watching"
     if (watch.phase === "ready") {
       queueMicrotask(() => {
         if ([...store().watches.values()].some((entry) => entry.sessionKey === sessionKey && entry.phase === "ready")) {
@@ -159,10 +244,17 @@ export function releaseAwaitShell(sessionKey: string, shellId: number, sawFinal:
 }
 
 /** Resolve a completed AwaitShell display call to its shell hold. */
-export function releaseAwaitShellCall(callId: string, stillRunning: boolean): void {
-  const tracked = store().awaitCalls.get(callId)
+export function releaseAwaitShellCall(runId: string, callId: string, finalShellId?: number): void {
+  const key = JSON.stringify([runId, callId])
+  const tracked = store().awaitCalls.get(key)
   if (!tracked) return
-  releaseAwaitShell(tracked.sessionKey, tracked.shellId, !stillRunning, callId)
+  releaseWait(tracked.sessionKey, tracked.shellId, finalShellId === tracked.shellId, key)
+}
+
+export function releaseRunAwaitShellCalls(runId: string): void {
+  for (const [key, tracked] of store().awaitCalls) {
+    if (tracked.runId === runId) releaseWait(tracked.sessionKey, tracked.shellId, false, key)
+  }
 }
 
 /** Provider-answered terminal read that included a completion footer. */
@@ -184,21 +276,27 @@ export function markShellCompletionSeen(sessionKey: string, shellId: number): vo
   }
   watch.phase = "reported"
   watch.completion = undefined
+  watch.pendingNote = undefined
+  saveClassicWatch(watch)
 }
 
 /** Drop queued (not yet delivered) completions for a session after Stop. */
 export function dropQueuedShellCompletions(sessionKey: string): void {
   const s = store()
-  for (const [key, watch] of s.watches) {
+  for (const watch of s.watches.values()) {
     if (watch.sessionKey !== sessionKey) continue
-    if (watch.phase === "ready" || watch.phase === "held") {
-      s.watches.delete(key)
+    if (watch.phase === "ready" || watch.phase === "held"
+      || (!watch.nativeHost && watch.phase === "watching" && readTerminalCompletion(watch.recordPath))) {
+      watch.phase = "reported"
+      watch.completion = undefined
+      watch.pendingNote = undefined
+      saveClassicWatch(watch)
       continue
     }
-    // Native host notices that have not arrived yet must not notify after Stop.
-    if (watch.nativeHost && watch.phase === "watching") {
-      watch.phase = "reported"
-    }
+    // A native job still running at Stop remains the host's job. Drop only
+    // the completion already queued on its way from the host.
+    if (watch.nativeHost && watch.phase === "watching" && watch.view
+      && nativeShellView(watch.view.recordPath)?.final) watch.phase = "reported"
   }
   s.awaiting.delete(sessionKey)
   for (const [callId, tracked] of s.awaitCalls) {
@@ -211,21 +309,18 @@ export function watchManagedShell(input: {
   shellId: number
   command: string
   recordPath: string
+  classicCacheDir?: string
 }): void {
   const s = store()
   const key = watchKey(input.sessionKey, input.shellId)
   const existing = s.watches.get(key)
   if (existing?.phase === "reported") return
   if (existing?.phase === "watching" || existing?.phase === "ready" || existing?.phase === "held") return
-  s.watches.set(key, {
-    sessionKey: input.sessionKey,
-    shellId: input.shellId,
-    command: input.command,
-    recordPath: input.recordPath,
-    phase: "watching",
-  })
+  const watch = { ...input, phase: "watching" as const }
+  s.watches.set(key, watch)
+  saveClassicWatch(watch)
   trimWatches(s)
-  ensureTimer(s)
+  if (canPoll(s, watch)) ensureTimer(s)
 }
 
 /**
@@ -237,6 +332,7 @@ export function trackNativeShellNotice(input: {
   shellId: number
   command: string
   hostShellId?: string
+  view?: NativeShellView
 }): void {
   if (!input.sessionKey || !Number.isSafeInteger(input.shellId) || input.shellId < 1) return
   const s = store()
@@ -246,6 +342,7 @@ export function trackNativeShellNotice(input: {
   if (existing && !existing.nativeHost) return
   if (existing?.phase === "watching" || existing?.phase === "ready" || existing?.phase === "held") {
     if (input.hostShellId && !existing.hostShellId) existing.hostShellId = input.hostShellId
+    if (input.view) existing.view = input.view
     return
   }
   s.watches.set(key, {
@@ -256,26 +353,16 @@ export function trackNativeShellNotice(input: {
     ...(input.hostShellId ? { hostShellId: input.hostShellId } : {}),
     phase: "watching",
     nativeHost: true,
+    ...(input.view ? { view: input.view } : {}),
   })
   trimWatches(s)
 }
 
-function shellIdFromBackgroundResultNote(note: string): { shellId: number; hostId: string } | undefined {
-  const match = /<background-result\b[^>]*\bid="([^"]+)"/i.exec(note)
-  if (!match?.[1]) return undefined
-  const hostId = match[1]
-  const asNumber = Number(hostId)
-  if (Number.isSafeInteger(asNumber) && asNumber >= 1) return { shellId: asNumber, hostId }
-  const digits = hostId.match(/(\d+)/)
-  if (!digits) return undefined
-  const n = Number(digits[1])
-  return Number.isSafeInteger(n) && n >= 1 ? { shellId: n, hostId } : undefined
-}
-
-function watchMatchesHostId(watch: ShellCompletionWatch, hostId: string, shellId: number): boolean {
-  if (watch.shellId === shellId) return true
-  if (watch.hostShellId && watch.hostShellId === hostId) return true
-  return false
+function hostShellIdFromNote(note: string): string | undefined {
+  const body = hostNoteBody(note)
+  if (!isBackgroundResultHostNote(body)) return undefined
+  // The host emits kind, id and state before the raw command attribute.
+  return /^<background-result kind="shell" id="([^"\r\n]+)" state="(?:completed|cancelled|error)"/.exec(body)?.[1]
 }
 
 /**
@@ -288,43 +375,33 @@ export function filterHostBackgroundResultNotes(sessionKey: string, notes: reado
   const s = store()
   const out: string[] = []
   for (const note of notes) {
-    const trimmed = note.trim()
-    if (!trimmed.includes("<background-result")) {
-      out.push(note)
-      continue
-    }
-    const parsed = shellIdFromBackgroundResultNote(trimmed)
-    if (!parsed) {
-      out.push(note)
-      continue
-    }
-    const watch = [...s.watches.values()].find(
-      (entry) => entry.sessionKey === sessionKey
-        && entry.nativeHost
-        && watchMatchesHostId(entry, parsed.hostId, parsed.shellId),
+    const hostId = hostShellIdFromNote(note)
+    const watch = hostId === undefined ? undefined : [...s.watches.values()].find(
+      (entry) => entry.sessionKey === sessionKey && entry.nativeHost && entry.hostShellId === hostId,
     )
     if (!watch) {
       out.push(note)
       continue
     }
     if (watch.phase === "reported") continue
-    if (s.awaiting.get(sessionKey)?.has(watch.shellId)) {
-      // Hold until AwaitShell releases; sawFinal marks reported without forwarding.
-      if (watch.phase === "watching" || watch.phase === "ready") watch.phase = "held"
+    if (s.awaiting.get(sessionKey)?.has(watch.shellId) || s.compacting.has(sessionKey)) {
+      watch.pendingNote = note
+      watch.phase = s.awaiting.get(sessionKey)?.has(watch.shellId) ? "held" : "ready"
       continue
     }
     watch.phase = "reported"
     watch.completion = undefined
+    watch.pendingNote = undefined
     out.push(note)
   }
   return out
 }
 
 function trimWatches(s: Store): void {
-  while (s.watches.size > MAX_WATCHES) {
-    const oldest = s.watches.keys().next().value
-    if (oldest === undefined) break
-    s.watches.delete(oldest)
+  if (s.watches.size <= MAX_WATCHES) return
+  for (const [key, watch] of s.watches) {
+    if (watch.phase === "reported") s.watches.delete(key)
+    if (s.watches.size <= MAX_WATCHES) break
   }
 }
 
@@ -336,10 +413,12 @@ function ensureTimer(s: Store): void {
   s.timer.unref?.()
 }
 
+function canPoll(s: Store, watch: ShellCompletionWatch): boolean {
+  return !watch.nativeHost && !!watch.recordPath && (!watch.classicCacheDir || s.idleDeliverers.size > 0)
+}
+
 function stopTimerIfIdle(s: Store): void {
-  if ([...s.watches.values()].some((watch) =>
-    watch.phase === "watching" && !watch.nativeHost && watch.recordPath && watch.recordPath !== "native"
-  )) return
+  if ([...s.watches.values()].some((watch) => watch.phase === "watching" && canPoll(s, watch))) return
   if (!s.timer) return
   clearInterval(s.timer)
   s.timer = undefined
@@ -360,17 +439,16 @@ export function readTerminalCompletion(recordPath: string): ShellCompletionDetai
     const tail = Buffer.alloc(tailLen)
     fs.readSync(fd, tail, 0, tailLen, Math.max(0, stat.size - tailLen))
     const text = tail.toString("utf8")
-    const footer = /\n---\nexit_code: ([^\n]+)\n(?:elapsed_ms: ([^\n]+)\n)?ended_at: ([^\n]+)\n(?:output_storage_failed: true\n)?---\n$/.exec(text)
+    const footer = /\n---\nexit_code: ([^\n]+)\n(?:elapsed_ms: ([^\n]+)\n)?ended_at: ([^\n]+)\n(?:termination: timeout\n)?(?:output_storage_failed: true\n)?---\n$/.exec(text)
     if (!footer) return undefined
-    const headLen = Math.min(stat.size, 8 * 1024)
-    const head = Buffer.alloc(headLen)
-    fs.readSync(fd, head, 0, headLen, 0)
-    const header = head.toString("latin1")
+    const header = readTerminalHeader(fd, stat.size)
+    if (!header) return undefined
     const statusMatch = /\nstatus: (\S+)/.exec(header)
     const status = statusMatch?.[1]?.trim()
     if (status !== "succeeded" && status !== "failed" && status !== "aborted") return undefined
     const exitCode = footer[1]!.trim()
-    const state: ShellCompletionState =
+    const timedOut = footer[0].includes("\ntermination: timeout\n")
+    const state: ShellCompletionState = timedOut ? "error" :
       status === "aborted" || exitCode === "unknown" ? "cancelled"
         : status === "succeeded" && (exitCode === "0" || exitCode === "") ? "completed"
           : "error"
@@ -378,7 +456,7 @@ export function readTerminalCompletion(recordPath: string): ShellCompletionDetai
     let output = ""
     if (bodyStart >= 0 && stat.size > bodyStart + 5) {
       const outStart = bodyStart + 5
-      const outEnd = Math.max(outStart, stat.size - (footer[0]?.length ?? 0))
+      const outEnd = Math.max(outStart, stat.size - Buffer.byteLength(footer[0]))
       const outLen = Math.min(outEnd - outStart, OUTPUT_TAIL_CHARS + 1)
       if (outLen > 0) {
         const outBuf = Buffer.alloc(outLen)
@@ -393,6 +471,7 @@ export function readTerminalCompletion(recordPath: string): ShellCompletionDetai
       output.trimEnd() || "(no output)",
       `Record: ${recordPath}`,
       `Exit code: ${exitCode}`,
+      timedOut ? "Reason: hard timeout" : undefined,
       footer[2] ? `Elapsed: ${footer[2].trim()} ms` : undefined,
       footer[3] ? `Ended at: ${footer[3].trim()}` : undefined,
     ].filter((line): line is string => !!line)
@@ -417,7 +496,11 @@ function pollCompletions(): void {
   for (const watch of s.watches.values()) {
     if (watch.phase !== "watching") continue
     // Native host notices are filtered, never polled from a terminal file.
-    if (watch.nativeHost || watch.recordPath === "native" || !watch.recordPath) continue
+    if (!canPoll(s, watch)) continue
+    if (!fs.existsSync(watch.recordPath)) {
+      s.watches.delete(watchKey(watch.sessionKey, watch.shellId))
+      continue
+    }
     finalizeLostTerminal(watch.recordPath)
     const completion = readTerminalCompletion(watch.recordPath)
     if (!completion) continue
@@ -444,12 +527,11 @@ export function takeReadyShellCompletionNotes(sessionKey: string): string[] {
   if (s.compacting.has(sessionKey)) return []
   const ready = [...s.watches.values()].filter(
     (watch) => watch.sessionKey === sessionKey
-      && !watch.nativeHost
       && watch.phase === "ready"
-      && watch.completion,
+      && (watch.completion || watch.pendingNote),
   )
   if (ready.length === 0) return []
-  const notes = ready.map((watch) => formatShellCompletionNote({
+  const notes = ready.map((watch) => watch.pendingNote ?? formatShellCompletionNote({
     shellId: String(watch.shellId),
     command: watch.command,
     state: watch.completion!.state,
@@ -458,15 +540,27 @@ export function takeReadyShellCompletionNotes(sessionKey: string): string[] {
   for (const watch of ready) {
     watch.phase = "reported"
     watch.completion = undefined
+    watch.pendingNote = undefined
   }
   return notes
 }
 
+/** Persist consumption only when the host accepted the note, Cursor held it, or Stop discarded it. */
+export function acknowledgeClassicShellNotes(sessionKey: string, notes: readonly string[]): void {
+  for (const note of notes) {
+    const hostId = hostShellIdFromNote(note)
+    if (!hostId || !/^[1-9]\d{0,9}$/.test(hostId)) continue
+    const watch = store().watches.get(watchKey(sessionKey, Number(hostId)))
+    if (watch?.phase === "reported" && !watch.nativeHost) saveClassicWatch(watch)
+  }
+}
+
 /** @returns true when an idle deliverer accepted the note. */
 export async function deliverIdleShellCompletions(sessionKey: string, notes: string[]): Promise<boolean> {
-  const deliver = store().idleDeliver
+  const deliver = [...store().idleDeliverers.values()].at(-1)
   if (!deliver || notes.length === 0) return false
-  await deliver(sessionKey, notes.join("\n\n"))
+  await deliver(sessionKey, notes)
+  acknowledgeClassicShellNotes(sessionKey, notes)
   return true
 }
 
@@ -479,36 +573,21 @@ export type PersistedShellCompletions = {
     completion?: ShellCompletionDetails
     hostShellId?: string
     nativeHost?: boolean
+    view?: NativeShellView
+    pendingNote?: string
+    classicCacheDir?: string
   }>
 }
 
 export function encodeShellCompletions(sessionKey: string): string | undefined {
-  const watches = [...store().watches.values()]
-    .filter((watch) => watch.sessionKey === sessionKey && watch.phase !== "reported")
-  // Reported ids are persisted so a restart does not notify again.
-  const reported = [...store().watches.values()]
-    .filter((watch) => watch.sessionKey === sessionKey && watch.phase === "reported")
-  if (watches.length === 0 && reported.length === 0) return undefined
+  const watches = [...store().watches.values()].filter((watch) => watch.sessionKey === sessionKey)
+  if (!watches.length) return undefined
   const payload: PersistedShellCompletions = {
-    watches: [
-      ...watches.map((watch) => ({
-        shellId: watch.shellId,
-        command: watch.command,
-        recordPath: watch.recordPath,
-        phase: watch.phase === "held" ? "ready" as const : watch.phase,
-        ...(watch.completion ? { completion: watch.completion } : {}),
-        ...(watch.hostShellId ? { hostShellId: watch.hostShellId } : {}),
-        ...(watch.nativeHost ? { nativeHost: true } : {}),
-      })),
-      ...reported.map((watch) => ({
-        shellId: watch.shellId,
-        command: watch.command,
-        recordPath: watch.recordPath || ".",
-        phase: "reported" as const,
-        ...(watch.hostShellId ? { hostShellId: watch.hostShellId } : {}),
-        ...(watch.nativeHost ? { nativeHost: true } : {}),
-      })),
-    ],
+    watches: watches.map(({ sessionKey: _sessionKey, view, ...watch }) => ({
+      ...watch,
+      phase: watch.phase === "held" ? "ready" : watch.phase,
+      ...(view ? { view: nativeShellView(view.recordPath) ?? view } : {}),
+    })),
   }
   return JSON.stringify(payload)
 }
@@ -521,13 +600,20 @@ export function restoreShellCompletions(sessionKey: string, blob: string | undef
   } catch {
     return
   }
-  if (!Array.isArray(parsed.watches)) return
+  if (!Array.isArray(parsed?.watches)) return
   const s = store()
   for (const entry of parsed.watches) {
-    if (!Number.isSafeInteger(entry.shellId) || entry.shellId < 1) continue
+    if (!entry || !Number.isSafeInteger(entry.shellId) || entry.shellId < 1) continue
     if (typeof entry.recordPath !== "string" || !entry.recordPath) continue
     const key = watchKey(sessionKey, entry.shellId)
-    if (s.watches.get(key)?.phase === "reported") continue
+    const current = s.watches.get(key)
+    if (current && !(entry.classicCacheDir && entry.phase === "reported" && !current.nativeHost)) continue
+    const view = entry.view
+    if (view?.sessionKey === sessionKey && view.hostShellId === entry.hostShellId
+      && view.shellId === entry.shellId && typeof view.recordPath === "string"
+      && path.basename(view.recordPath) === `${entry.shellId}.txt`
+      && path.isAbsolute(view.recordPath) && typeof view.outputFile === "string"
+      && path.isAbsolute(view.outputFile)) restoreNativeShellView(view)
     const phase = entry.phase === "reported" ? "reported"
       : entry.phase === "ready" || entry.completion ? "ready"
         : "watching"
@@ -540,16 +626,34 @@ export function restoreShellCompletions(sessionKey: string, blob: string | undef
       ...(entry.completion ? { completion: entry.completion } : {}),
       ...(typeof entry.hostShellId === "string" ? { hostShellId: entry.hostShellId } : {}),
       ...(entry.nativeHost ? { nativeHost: true } : {}),
+      ...(typeof entry.pendingNote === "string" ? { pendingNote: entry.pendingNote } : {}),
+      ...(view && nativeShellView(view.recordPath) ? { view } : {}),
+      ...(typeof entry.classicCacheDir === "string" ? { classicCacheDir: entry.classicCacheDir } : {}),
     })
   }
   trimWatches(s)
   if ([...s.watches.values()].some((watch) =>
-    watch.sessionKey === sessionKey && watch.phase === "watching" && !watch.nativeHost && watch.recordPath !== "native"
+    watch.sessionKey === sessionKey && watch.phase === "watching" && canPoll(s, watch)
   )) {
     ensureTimer(s)
   }
   // Re-scan watching records that may have finished while the server was down.
   pollCompletions()
+  if (!s.compacting.has(sessionKey) && [...s.watches.values()].some((watch) =>
+    watch.sessionKey === sessionKey && watch.phase === "ready"
+  )) s.onReady?.(sessionKey)
+}
+
+export function forgetShellCompletions(sessionKey: string): void {
+  const s = store()
+  dropQueuedShellCompletions(sessionKey)
+  for (const [key, watch] of s.watches) {
+    if (watch.sessionKey !== sessionKey) continue
+    watch.phase = "reported"
+    saveClassicWatch(watch)
+    s.watches.delete(key)
+  }
+  stopTimerIfIdle(s)
 }
 
 export function listShellCompletionsForTests(sessionKey?: string): ShellCompletionWatch[] {
@@ -564,7 +668,7 @@ export function resetShellCompletionsForTests(): void {
   s.compacting.clear()
   if (s.timer) clearInterval(s.timer)
   s.timer = undefined
-  s.idleDeliver = undefined
+  s.idleDeliverers.clear()
   s.onReady = undefined
 }
 

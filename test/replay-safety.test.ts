@@ -155,6 +155,14 @@ describe("Cursor-side waits", () => {
       .toMatchObject({ replaySafe: false, replayBarrier: "stateful" })
   })
 
+  it("only identifies an AwaitShell final result for the task it named", () => {
+    const final = bytes(4, bytes(1, [...task, ...number(7, 0)]))
+    const wrongTask = bytes(4, bytes(1, text(1, "17")))
+    expect(analyze(true, taskArgs, final)?.finalWaitArgs).toEqual(analyze(false, taskArgs)?.waitArgs)
+    expect(analyze(true, taskArgs, wrongTask)?.finalWaitArgs).toBeUndefined()
+    expect(analyze(true, taskArgs, bytes(3))?.finalWaitArgs).toBeUndefined()
+  })
+
   it.each([
     ["a finished task's exit code", taskArgs, bytes(4, bytes(1, [...task, ...number(7, 0)]))],
     ["a finished task without an exit code", taskArgs, bytes(4, bytes(1, task))],

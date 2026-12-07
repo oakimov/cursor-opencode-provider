@@ -473,6 +473,7 @@ finish_record() {
   write_header "$status" || fail 'Could not finalize terminal record'
   clock
   printf '\n---\nexit_code: %s\nelapsed_ms: %s\nended_at: %s\n' "$code" "$(( (now - started) * 1000 ))" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >>"$terminal" || fail 'Could not finalize terminal record'
+  if [ -f "$job/timedout" ]; then printf 'termination: timeout\n' >>"$terminal"; fi
   if [ -f "$job/error" ]; then printf 'output_storage_failed: true\n' >>"$terminal"; fi
   printf '%s\n' '---' >>"$terminal" || fail 'Could not finalize terminal record'
   printf '%s\n' "$code" >"$job/done"

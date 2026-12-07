@@ -326,7 +326,7 @@ A prompt sent before those servers finish connecting will not see their tools. O
 | `tool` hook (`custom_websearch`, `cursor_image_save`) | `ctx.tool.transform` registers handle-only `cursor_image_save` (`codemode: false`, `permission: "edit"`, output schema) so generated images can be committed. `todowrite`/`todoread` only when `CURSOR_OPENCODE2_TODOS=1` (or `true`) and the host catalog omits them. Off by default. OpenCode 2.x's native `websearch` tool owns permission checks and uses the provider registered through `ctx.websearch.transform`. Plugin tools call the public `ctx.permission.assert` with the executing session, agent, tool source and actual resource before accessing data or saving an image. Image saves assert `external_directory` and `edit`; optional todos assert their own actions. Missing permission APIs fail closed. Web search keeps its native executor. |
 | `event` hook (session activity) | `ctx.event.subscribe` |
 | `tool.execute.before` / `.after` | `ctx.tool.hook(...)` |
-| Post-approval `shell.env` injects soft-bg / spawn wrappers (1.x has no background jobs) | Soft-background and background-spawn use the host `shell` tool (`timeout` without `background`, or `background: true`). `ctx.shell.hook("create.before")` still installs a same-basename adapter for Cursor cancel-on-timeout only. The command stays unchanged for the host's permission scan; the payload uses the selected shell and `-o`/`+o` options before `-c`. Hard deadline after a soft handoff is a pid watchdog (the host clears its timeout on background). Never open shells through HTTP `ShellApi` from the plugin. |
+| Post-approval `shell.env` injects soft-bg / spawn wrappers (1.x has no background jobs) | Soft-background and background-spawn use the host `shell` tool (`timeout` without `background`, or `background: true`). `ctx.shell.hook("create.before")` installs a same-basename adapter for Cursor deadlines the host would otherwise clear. The command stays unchanged for the host's permission scan; the payload uses the selected shell and `-o`/`+o` options before `-c`. A soft-background call with a hard deadline keeps that deadline inside the host-owned process group. Never open shells through HTTP `ShellApi` from the plugin. |
 | `chat.params` flags compaction turns and names the current agent | `session.hook("context")` / `"compaction"` sets `options.opencodeCompaction`, `options.opencodeHostAgent`, and the session marker |
 | `plan_enter` / `plan_exit` | OpenCode 2.x's primary `plan` / `build` agents are selected through `session.switchAgent`. Cursor mode entry is applied after its Run reaches a safe terminal boundary. CreatePlan persists the plan through an advertised host `write` or `patch` into the Plan directory, shows it, and asks through `question` whether to switch to `build` and start implementing; Yes ends the plan Run before selecting `build` and continuing. No or dismissal ends the current turn, keeps `plan`, and requires a new user message before further work. Typed freeform feedback continues the same turn in plan mode with that text as the CreatePlan reply. |
 | Host `todowrite` builtin | OpenCode 2.x dropped host todo tools. Plugin-owned `todowrite`/`todoread` stay **off** unless `CURSOR_OPENCODE2_TODOS=1` (or `true`). When enabled they register as **direct** catalog tools (`codemode: false` + `output` schema, in-memory per session) unless `editor.get`/`list` already owns those names. With the flag unset, no provider todo tools are registered. Cursor TodoWrite/TodoRead mirror into them only when they are advertised. OpenCode 1.x still uses the host builtin and is not gated. |
@@ -356,9 +356,12 @@ command printed nothing and the notice is the whole result. Native signal and
 timeout notices also start on their own line. Other text blocks retain their
 exact bytes.
 
-AwaitShell polls a synthetic `terminals/<id>.txt` view built from the host
-output file (header/footer + body). A soft handoff followed by Cursor's hard
-deadline is enforced with a pid watchdog after the host clears its timeout.
+AwaitShell polls a session-owned `terminals/<id>.txt` backed by the host's shell
+handle and output file. Its footer uses the host's exit status. The native job
+appears in OpenCode's job inventory and its Stop action belongs to OpenCode.
+A managed server restart with a daemon handoff can recover the same job. A
+positive soft window with a hard deadline keeps the deadline inside the native
+shell process group, so restarting the server does not restart the deadline.
 
 OpenCode posts
 [`<background-result kind="shell" …>`](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell/result.ts#L79-L100)

@@ -397,13 +397,13 @@ import {
   type CursorShellPolicy,
 } from "./shell-timeout.js"
 import {
+  acknowledgeClassicShellNotes,
   beginShellCompletionCompaction,
   deliverIdleShellCompletions,
   dropQueuedShellCompletions,
   endShellCompletionCompaction,
   filterHostBackgroundResultNotes,
   markShellCompletionSeen,
-  readTerminalCompletion,
   rememberAwaitShell,
   releaseAwaitShellCall,
   resetShellCompletionsForTests,
@@ -411,7 +411,6 @@ import {
   shellIdFromTerminalPath,
   shellIdFromWaitArgs,
   takeReadyShellCompletionNotes,
-  watchManagedShell,
 } from "./shell-completion.js"
 import {
   type HostNoteBatch,
@@ -421,6 +420,7 @@ import {
   hostNoteText,
   isBackgroundCompletionNote,
   isBackgroundResultHostNote,
+  isShellCompletionNote,
   wrapHostNotesForCursor,
 } from "./protocol/host-notes.js"
 import {
@@ -1576,7 +1576,6 @@ export async function summarizeForHostCompaction(input: {
   const sessionKey = opencodeSessionKey(callOptions)
   const cacheDir = opencodeGlobalCacheDir()
   const credential = callCredential(options)
-  const target = await resolveCompactionTarget(modelId, options, callOptions, credential)
   const signal = callOptions.abortSignal
   const assertNotStopped = () => {
     const stop = sessionKey ? hostInterrupts.get(sessionKey) : undefined
@@ -1584,12 +1583,14 @@ export async function summarizeForHostCompaction(input: {
       throw new CursorLocalCancellationError("Cursor summary cancelled")
     }
   }
-  assertNotStopped()
   if (sessionKey) beginShellCompletionCompaction(sessionKey)
   try {
-  return await summarizeForHostCompactionBody(input, {
-    sessionKey, cacheDir, credential, target, signal, assertNotStopped, requestedAt: input.requestedAt,
-  })
+    assertNotStopped()
+    const target = await resolveCompactionTarget(modelId, options, callOptions, credential)
+    assertNotStopped()
+    return await summarizeForHostCompactionBody(input, {
+      sessionKey, cacheDir, credential, target, signal, assertNotStopped, requestedAt,
+    })
   } finally {
     if (sessionKey) endShellCompletionCompaction(sessionKey)
   }
@@ -2130,7 +2131,9 @@ async function doStreamImpl(
     const settled = trailingToolResults.map(result => sessionManager.settledResult(sessionKey, result))
     const last = settled.at(-1)
     if (sessionKey && last && settled.every(turn => turn !== undefined)) {
-      const replayNotes = collectHostNoteBodies(trailingToolResults.flatMap(result => result.notes ?? []))
+      const replayNotes = filterHostBackgroundResultNotes(
+        sessionKey, collectHostNoteBodies(trailingToolResults.flatMap(result => result.notes ?? [])),
+      )
       await saveSettledToolReplay(sessionKey, last.conversationId, callOptions.abortSignal, () => {
         const seen = new Set(undeliveredHostNotes(sessionKey).map(hostNoteHash))
         for (const turn of new Set(settled)) {
@@ -3304,7 +3307,8 @@ async function startSession(
   if (omittedSummary) {
     trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   }
-  if (sessionKey && liveTurn && recovery?.kind !== "rebase") {
+  if (sessionKey && liveTurn && recovery?.kind !== "rebase"
+    && prompt.slice(liveTurn.start).some((message) => message.role === "user" && !hostTailNote(message))) {
     // A Run without a checkpoint seeds the host history, which already holds
     // the earlier request; only a checkpoint can be missing it.
     const rebuildFromHistory = !conversationState?.length
@@ -4132,13 +4136,27 @@ function applyExecControl(session: CursorSession, control: Record<string, unknow
 
 const ASM_EXEC_SERVER_CONTROL_FIELD = 5
 
+const observedHeldShellWaits = new WeakSet<Frame>()
+
+function applyShellWaitLifecycle(session: CursorSession, life: ReplayToolLifecycle | undefined): void {
+  if (!life || !session.openCodeSessionId) return
+  if (life.kind === "started" && life.waitArgs) {
+    const shellId = shellIdFromWaitArgs(life.waitArgs)
+    if (shellId !== undefined) rememberAwaitShell(session.openCodeSessionId, shellId, life.callId, session.sessionId)
+  } else if (life.kind === "completed") {
+    const finalShellId = life.finalWaitArgs ? shellIdFromWaitArgs(life.finalWaitArgs) : undefined
+    releaseAwaitShellCall(session.sessionId, life.callId, finalShellId)
+  }
+}
+
 type HeldControlFrame =
   | { kind: "heartbeat" }
+  | { kind: "tool-lifecycle"; lifecycle: ReplayToolLifecycle }
   | { kind: "kv"; kv: Record<string, unknown> }
   | { kind: "exec-control"; control: Record<string, unknown> }
 
-/** A frame the held reader may take: a server heartbeat, a KV request or exec control, and nothing else. */
-function heldControlFrame(frame: Frame): HeldControlFrame | undefined {
+/** Held control frames and lifecycle frames that must also reach the pump in order. */
+function heldControlFrame(frame: Frame, observeToolLifecycle = false): HeldControlFrame | undefined {
   if (frame.flags & 0x02) return undefined
   let payload: Uint8Array
   try {
@@ -4154,14 +4172,19 @@ function heldControlFrame(frame: Frame): HeldControlFrame | undefined {
     const heartbeat = update?.length === 1
       && update[0]!.fn === INTERACTION_UPDATE_HEARTBEAT_FIELD
       && update[0]!.wt === 2
-    return heartbeat ? { kind: "heartbeat" } : undefined
-  }
-  if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD && field.fn !== ASM_EXEC_SERVER_CONTROL_FIELD) return undefined
+    if (heartbeat) return { kind: "heartbeat" }
+    if (!observeToolLifecycle || !update?.some(({ fn }) => fn === 2 || fn === 3)) return undefined
+  } else if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD && field.fn !== ASM_EXEC_SERVER_CONTROL_FIELD) return undefined
   let asm: Record<string, unknown>
   try {
     asm = decodeMessage<Record<string, unknown>>("AgentServerMessage", payload)
   } catch {
     return undefined
+  }
+  const interactionUpdate = asm.interaction_update as Record<string, unknown> | undefined
+  if (interactionUpdate) {
+    const lifecycle = analyzeReplayFrame(payload, { interactionUpdate }).toolLifecycle
+    return lifecycle ? { kind: "tool-lifecycle", lifecycle } : undefined
   }
   const kv = asm.kv_server_message as Record<string, unknown> | undefined
   if (kv) return { kind: "kv", kv }
@@ -4248,7 +4271,7 @@ async function readHeldFrames(session: CursorSession, frames: CursorSession["fra
     session.pendingFrameRead = undefined
     sessionManager.recordSemanticProgress(session)
     const frame = result.value
-    const held = heldControlFrame(frame)
+    const held = heldControlFrame(frame, true)
     const kvReply = held?.kind === "kv" ? handleKvServerMessage(held.kv, session) : undefined
     if (held?.kind === "heartbeat") continue
     if (kvReply) {
@@ -4275,6 +4298,12 @@ async function readHeldFrames(session: CursorSession, frames: CursorSession["fra
         trace(`held Run: Cursor aborted every exec it was waiting on sessionId=${session.sessionId}`)
       }
       continue
+    }
+    // Completion polling must see outstanding waits even while the pump is
+    // parked. The pump still receives these frames for display and replay.
+    if (held?.kind === "tool-lifecycle") {
+      applyShellWaitLifecycle(session, held.lifecycle)
+      observedHeldShellWaits.add(frame)
     }
     // Everything else, a KV request this client cannot answer included (the
     // pump fails the Run on it), waits for the next pump in order.
@@ -4381,6 +4410,7 @@ export function cancelRunForHostInterrupt(
 
 async function cancelRun(session: CursorSession, reason: string, opts?: { graceMs?: number }): Promise<void> {
   session.hostInterrupted = reason
+  if (session.openCodeSessionId) discardQueuedShellNotes(session.openCodeSessionId)
   forgetRetryBudget(session.openCodeSessionId)
   dropLostRequest(session.openCodeSessionId)
   // Stopped while its turn end was being saved, the host may have kept only part of the step.
@@ -4426,8 +4456,6 @@ async function cancelRun(session: CursorSession, reason: string, opts?: { graceM
   trace(`host interrupt: Run sessionId=${session.sessionId} outcome=${outcome} afterMs=${Date.now() - startedAt}`)
   const saved = outcome === "turn-ended" || outcome === "cancelled"
   if (!saved) keepUndeliveredHostNotes(session)
-  // Cursor CLI drops background-task completions queued when the user stops.
-  if (session.openCodeSessionId) dropQueuedShellCompletions(session.openCodeSessionId)
   sessionManager.close(session, "host-interrupted")
   // Closing leaves the conversation's checkpoint and blobs in place for this save.
   if (!saved) await persistRunInProgress(session, "host interrupt")
@@ -4484,6 +4512,7 @@ onHostInterrupt(async (openCodeSessionId, reason, at) => {
     if (stop.at < at - HOST_INTERRUPT_MEMORY_MS) hostInterrupts.delete(id)
   }
   forgetRetryBudget(openCodeSessionId)
+  discardQueuedShellNotes(openCodeSessionId)
   hostInterrupts.set(openCodeSessionId, { at, reason })
   for (const session of sessionManager.openSessionsStoppedWith(openCodeSessionId)) {
     if (requestedBefore(session, at)) cancelForHostInterrupt(session, reason)
@@ -5573,6 +5602,7 @@ function recordCheckpointedHostNotes(session: CursorSession, checkpoint: Uint8Ar
     if (entry.session !== session || !entry.delivered) continue
     entries.delete(injectionId)
     held.push({ notes: entry.notes, order: entry.order })
+    acknowledgeClassicShellNotes(sessionKey, entry.notes)
     trace(`continuation: delivered host notes checkpointed id=${injectionId}`)
   }
   if (entries.size === 0) hostNoteInjectionsBySession.delete(sessionKey)
@@ -5594,18 +5624,9 @@ function rememberCheckpointHostNotes(sessionKey: string, batches: readonly HostN
   const kept: HostNoteBatch[] = []
   let chars = 0
   for (const { note, order } of notes.reverse()) {
-    if (seen.has(note) || isSessionEditsReminder(note)) continue
-    if (isBackgroundCompletionNote(note) && chars + note.length > MAX_CHECKPOINT_HOST_NOTE_CHARS && kept.length > 0) {
-      continue
-    }
+    if (seen.has(note) || isSessionEditsReminder(note) || isBackgroundCompletionNote(note)) continue
     chars += note.length
-    if (kept.length > 0 && chars > MAX_CHECKPOINT_HOST_NOTE_CHARS) {
-      if (isBackgroundCompletionNote(note)) {
-        chars -= note.length
-        continue
-      }
-      break
-    }
+    if (kept.length > 0 && chars > MAX_CHECKPOINT_HOST_NOTE_CHARS) break
     seen.add(note)
     kept.unshift({ notes: [note], order })
   }
@@ -5736,7 +5757,7 @@ export function prepareUserTurnHostNotes(input: {
   const seededText = startedWithCheckpoint ? "" : seededUserText(input.seedHistory ?? extractPromptHistory(input.prompt))
   const turnBoundaryRaw = !isCompaction && !ephemeralRun && !resuming
     ? input.liveTurnStart !== undefined
-      ? collectHostNoteBodies(input.prompt.slice(input.liveTurnStart).map((message) => hostTailNote(message)?.text))
+      ? collectHostNoteBodies(input.prompt.slice(input.liveTurnStart).flatMap((message) => hostTailNote(message)?.notes ?? []))
       : startedWithCheckpoint ? hostNotesBeforeUserTurn(input.prompt) : []
     : []
   const turnBoundary = sessionKey
@@ -5811,6 +5832,29 @@ function collectHostNoteBodies(notes: ReadonlyArray<string | undefined>): string
 
 function hostNoteHash(note: string): string {
   return createHash("sha256").update(note).digest("hex")
+}
+
+function discardQueuedShellNotes(sessionKey: string): void {
+  dropQueuedShellCompletions(sessionKey)
+  const batches = undeliveredHostNotesBySession.get(sessionKey)
+  if (batches) {
+    const waiting = batches.flatMap((batch) => {
+      acknowledgeClassicShellNotes(sessionKey, batch.notes)
+      const notes = batch.notes.filter((note) => !isShellCompletionNote(note))
+      return notes.length ? [{ ...batch, notes }] : []
+    })
+    if (waiting.length) rememberUndeliveredHostNotes(sessionKey, waiting)
+    else undeliveredHostNotesBySession.delete(sessionKey)
+  }
+  const inFlight = hostNoteInjectionsBySession.get(sessionKey)
+  if (!inFlight) return
+  for (const [id, batch] of inFlight) {
+    if (batch.delivered) continue
+    acknowledgeClassicShellNotes(sessionKey, batch.notes)
+    batch.notes = batch.notes.filter((note) => !isShellCompletionNote(note))
+    if (batch.notes.length === 0) inFlight.delete(id)
+  }
+  if (inFlight.size === 0) hostNoteInjectionsBySession.delete(sessionKey)
 }
 
 /** At turn_ended, keep this Run's unacknowledged host notes for the next user turn. */
@@ -6043,7 +6087,7 @@ async function leaveOutAnsweredEarlySteers(
   // Host notes in this step reach Cursor with the next user turn instead.
   const noteTexts = filterHostBackgroundResultNotes(
     sessionKey,
-    collectHostNoteBodies(notes.map((note) => note?.text)),
+    collectHostNoteBodies(notes.flatMap((note) => note?.notes ?? [])),
   )
   if (firstCopy && noteTexts.length > 0) {
     appendUndeliveredHostNotes(sessionKey, [{ notes: noteTexts, order: nextHostNoteOrder++ }])
@@ -6290,6 +6334,7 @@ function manageBackgroundShell(
   policy: CursorShellPolicy,
   context: Record<string, unknown> | undefined,
   sessionKey?: string,
+  cacheDir?: string,
 ): void {
   const workspaceRoot = workspaceRootFromRequestContext(context)
   // The host runs the command in the directory its wrapper records, so
@@ -6320,16 +6365,12 @@ function manageBackgroundShell(
     ...parsed.resultMetadata,
     managed_command: managed.command,
     managed_job_directory: managed.directory,
+    managed_terminal_file: managed.file,
+    ...(cacheDir ? { classic_watch_cache: cacheDir } : {}),
+    ...(sessionKey ? { session_key: sessionKey } : {}),
     managed_shell_path: policy.shellPath,
   }
-  if (sessionKey) {
-    watchManagedShell({
-      sessionKey,
-      shellId: managed.shellId,
-      command: policy.command,
-      recordPath: managed.file,
-    })
-  }
+
 }
 
 /**
@@ -7459,16 +7500,7 @@ export async function pump(
     if (replayFrame?.barrier === "display-tool-lifecycle") {
       replaySafety.recordToolLifecycle(replayFrame.toolLifecycle)
       acknowledgeHostResults(session, replayFrame.toolLifecycle, frame)
-      const life = replayFrame.toolLifecycle
-      if (life && session.openCodeSessionId) {
-        if (life.kind === "started" && life.waitArgs) {
-          const shellId = shellIdFromWaitArgs(life.waitArgs)
-          if (shellId !== undefined) rememberAwaitShell(session.openCodeSessionId, shellId, life.callId)
-        } else if (life.kind === "completed") {
-          // waitArgs present ⇒ history-safe still_running / sleep; absent finished task.
-          releaseAwaitShellCall(life.callId, !!life.waitArgs)
-        }
-      }
+      if (!observedHeldShellWaits.delete(frame)) applyShellWaitLifecycle(session, replayFrame.toolLifecycle)
     } else if (iu?.user_message_appended && replayFrame?.barrier === "stateful-interaction") {
       const injection = takeAppendedInjection(session.injections, replayFrame.appendedUserMessage)
       // Field numbers and wire types only, so an unexpected echo shape can be compared.
@@ -7985,21 +8017,19 @@ export async function pump(
             if (attachmentRead) continue
           }
         }
-        const runtimeMessages = await runtimeExecMessages(esm, session.requestContext, session.allowTools)
+        let completedTerminal: string | undefined
+        const runtimeMessages = await runtimeExecMessages(
+          esm, session.requestContext, session.allowTools, session.openCodeSessionId,
+          (record) => { completedTerminal = record },
+        )
         if (runtimeMessages) {
           for (const message of runtimeMessages) {
             await writeWithBackpressure(session.stream, message, `runtime metadata reply id=${esmId}`)
           }
           if (isTerminalRecordRead(esm, session.requestContext)) {
             replaySafety.recordProviderAnswer(esmId, "terminal-read")
-            const shellId = shellIdFromTerminalPath(String(
-              (esm.read_args as { path?: unknown } | undefined)?.path ?? "",
-            ))
-            const root = runtimeRootFromContext(session.requestContext)
-            if (shellId !== undefined && session.openCodeSessionId && root
-              && readTerminalCompletion(path.join(root, "terminals", `${shellId}.txt`))) {
-              markShellCompletionSeen(session.openCodeSessionId, shellId)
-            }
+            const shellId = completedTerminal ? shellIdFromTerminalPath(completedTerminal) : undefined
+            if (shellId !== undefined && session.openCodeSessionId) markShellCompletionSeen(session.openCodeSessionId, shellId)
           }
           if (displayCallId) session.displayToolCalls.delete(displayCallId)
           disposeExecCall()
@@ -8052,10 +8082,12 @@ export async function pump(
           // canonical read over MCP. It still must not ask the host to approve
           // access to provider-owned cache metadata.
           if (parsed.toolName === "read" && parsed.resultField === "mcp_result") {
+            let completedTerminal: string | undefined
             const internalRead = await runtimeExecMessages({
               id: parsed.id,
               read_args: { ...parsed.args, path: opencodePathArg(parsed.args) },
-            }, session.requestContext, session.allowTools)
+            }, session.requestContext, session.allowTools, session.openCodeSessionId,
+              (record) => { completedTerminal = record })
             if (internalRead) {
               const reply = decodeMessage<Record<string, any>>("AgentClientMessage", internalRead[0]!)
               const read = reply.exec_client_message.read_result as Record<string, any>
@@ -8065,6 +8097,8 @@ export async function pump(
                 output: read.success?.content ?? "", error,
               })
               for (const message of frames) await writeWithBackpressure(session.stream, message, `runtime MCP read reply id=${esmId}`)
+              const shellId = completedTerminal ? shellIdFromTerminalPath(completedTerminal) : undefined
+              if (shellId !== undefined && session.openCodeSessionId) markShellCompletionSeen(session.openCodeSessionId, shellId)
               if (displayCallId) session.displayToolCalls.delete(displayCallId)
               disposeExecCall()
               if (closeIfParallelStepComplete()) return
@@ -8393,7 +8427,7 @@ export async function pump(
             && !shellPolicy.nativeOpenCode2
             && (shellPolicy.backgroundSpawn || shellPolicy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND)
           ) {
-            manageBackgroundShell(parsed, shellPolicy, session.requestContext, session.openCodeSessionId)
+            manageBackgroundShell(parsed, shellPolicy, session.requestContext, session.openCodeSessionId, session.cacheDir)
           }
           if (displayCallId) {
             session.displayToolCalls.delete(displayCallId)
@@ -8429,6 +8463,7 @@ export async function pump(
             const shellMeta = shellPolicy?.nativeOpenCode2
               ? {
                   ...parsed.resultMetadata,
+                  working_directory: path.resolve(workspaceRootFromRequestContext(session.requestContext), shellPolicy.workingDirectory || "."),
                   ...(terminalsFolder ? { terminals_folder: terminalsFolder } : {}),
                   ...(session.openCodeSessionId ? { session_key: session.openCodeSessionId } : {}),
                 }
@@ -9070,14 +9105,14 @@ const TOOL_MEDIA_CAPTION = "Attached media from tool result:"
 // of `Instructions from: <absolute path>\n<content>` blocks (the same text
 // OpenCode 1 puts in a read's <system-reminder>). No marker reaches the provider.
 const OPENCODE_INSTRUCTIONS = /^Instructions from: (?:\/|[A-Za-z]:[\\/])/
-type HostTailNote = { text?: string; media?: unknown[] }
+type HostTailNote = { notes?: string[]; media?: unknown[] }
 
 function wrappedHostNote(text: string, open: string, close: string): boolean {
   return text.startsWith(open) && text.endsWith(close)
 }
 
 function hostTailNote(message: LanguageModelV3CallOptions["prompt"][number]): HostTailNote | undefined {
-  if (message.role === "system") return { text: message.content }
+  if (message.role === "system") return { notes: [message.content] }
   if (message.role !== "user" || !Array.isArray(message.content) || message.content.length === 0) return undefined
   const [first, ...media] = message.content
   if (first?.type === "text" && first.text === TOOL_MEDIA_CAPTION) return { media }
@@ -9105,7 +9140,7 @@ function hostTailNote(message: LanguageModelV3CallOptions["prompt"][number]): Ho
   // Plan-mode reminders must not ride onto the tool result: they would tell
   // Cursor to keep planning after the user already approved execution.
   if (!append) return reminderOnly ? {} : undefined
-  return { text: texts.join("\n") }
+  return { notes: texts }
 }
 
 /**
@@ -9122,7 +9157,7 @@ export function hostNotesBeforeUserTurn(prompt: LanguageModelV3CallOptions["prom
   for (let index = last - 1; index > firstNonSystem; index--) {
     const note = hostTailNote(prompt[index]!)
     if (!note) break
-    if (note.text) notes.unshift(note.text)
+    if (note.notes) notes.unshift(...note.notes)
   }
   return notes
 }
@@ -9138,7 +9173,7 @@ function liveTail(prompt: LanguageModelV3CallOptions["prompt"]): { end: number; 
   while (end > 0) {
     const note = hostTailNote(prompt[end - 1])
     if (!note) break
-    if (note.text) notes.unshift(note.text)
+    if (note.notes) notes.unshift(...note.notes)
     if (note.media) media.unshift(...note.media)
     end--
   }
@@ -10257,10 +10292,8 @@ function installShellCompletionReadyHandler(): void {
     const notes = takeReadyShellCompletionNotes(sessionKey)
     if (notes.length === 0) return
     const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
-    if (held && !held.closed && !held.stream.isClosed()) {
-      void injectHostNotes(held, notes).then((ok) => {
-        if (!ok) appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
-      })
+    if (held && !held.closed && !held.hostInterrupted && !endingTurns.has(held) && !held.stream.isClosed()) {
+      void injectHostNotes(held, notes)
       return
     }
     void deliverIdleShellCompletions(sessionKey, notes).then((delivered) => {

@@ -17,7 +17,7 @@ import { resetConversationPersistenceForTests } from "../src/protocol/conversati
 import { sessionFixture } from "./session-fixture.js"
 import { sessionManager, type Frame } from "../src/session.js"
 import { prepareCursorShellArgs, cursorShellEnvForCall, captureCursorShellResult, captureCursorShellFailure, resetCursorShellCalls, setCursorShellPath } from "../src/shell-timeout.js"
-import { resetNativeShellViews } from "../src/shell-native.js"
+import { nativeShellNumber, resetNativeShellViews } from "../src/shell-native.js"
 import { stopProcessesUsing } from "./process-cleanup.js"
 
 let root: string
@@ -59,7 +59,7 @@ function fixture(host: 1 | 2, frames: Frame[]) {
   const iterator: AsyncIterator<Frame> = { next: async () => { const value = frames.shift(); return value ? { done: false, value } : { done: true, value: undefined } } }
   const writes: Uint8Array[] = []
   const session = sessionFixture({
-    sessionId: `runtime-${host}`, conversationId: `runtime-conversation-${host}`,
+    sessionId: `runtime-${host}`, openCodeSessionId: `runtime-host-${host}`, conversationId: `runtime-conversation-${host}`,
     stream: { write(data) { writes.push(data) }, end() {}, destroy() {}, isClosed: () => false, onTerminal: () => () => {}, frames: () => ({ [Symbol.asyncIterator]: () => iterator }) },
     frames: iterator, pending: new Map(), displayToolCalls: new Map(), nextBridgedExecId: 900_000, blobs: new Map(),
     toolCatalog: tools, toolDescriptors: toolsToDescriptors(tools, "opencode"), hostToolDialect: hostToolDialectFromTools(tools),
@@ -159,21 +159,21 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
       const outputFile = path.join(root, "host-shell-91.txt")
       fs.writeFileSync(outputFile, "finished\n")
       const hostText = [
-        "Command moved to the background (shell ID: shl_91).",
+        "Command moved to the background (shell ID: sh_019fake91).",
         "PID: 4242",
         `Output is streaming to: ${outputFile}`,
       ].join("\n")
       const clean = captureCursorShellResult(call.toolCallId, hostText, {
         exit: 0,
         status: "running",
-        shellID: "shl_91",
+        shellID: "sh_019fake91",
         pid: 4242,
         fullOutputPath: outputFile,
       })
       await deliverContinuationResults(f.session, [{ toolCallId: call.toolCallId, sessionId: f.session.sessionId, execId: 1, toolName: call.toolName, output: clean }])
       const spawned = messages(f.writes).find(m => m.exec_client_message?.background_shell_spawn_result)?.exec_client_message.background_shell_spawn_result.success
-      expect(spawned.shell_id).toBe(91)
-      const terminal = path.join(envContext.terminals_folder!, "91.txt")
+      expect(spawned.shell_id).toBe(nativeShellNumber("sh_019fake91"))
+      const terminal = path.join(envContext.terminals_folder!, `${spawned.shell_id}.txt`)
       expect(fs.existsSync(terminal)).toBe(true)
       f.frames.push(frame({ exec_server_message: { id: 2, read_args: { path: terminal, tool_call_id: "await" } } }), ended())
       f.parts.length = 0

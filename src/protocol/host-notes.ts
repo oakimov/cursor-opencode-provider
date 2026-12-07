@@ -76,7 +76,7 @@ export function decodePersistedHostNotes(blob: string | undefined): string[] {
  * linear: host text is untrusted, and a lazy regex rescans from every unclosed
  * opening tag.
  */
-function hostNoteBody(text: string): string {
+export function hostNoteBody(text: string): string {
   const trimmed = text.trim()
   const bodies: string[] = []
   let rest = ""
@@ -116,7 +116,7 @@ function escapeReminderTags(text: string): string {
  * A user-run shell notice prefixes the wrapper and must not match.
  */
 const BACKGROUND_COMPLETION_NOTE =
-  /^<background-result\b[\s\S]*\bstate="(?:completed|cancelled|error)"[\s\S]*>\r?\n[\s\S]*\r?\n<\/background-result>$/
+  /^<background-result (?=[^>\r\n]*\bkind="[^"\r\n]+")(?=[^>\r\n]*\bstate="(?:completed|cancelled|error)"(?: |>|\r?$))[\s\S]*?>\r?\n[\s\S]*\r?\n<\/background-result>$/
 
 /** True when `text` is (or unwraps to) a final OpenCode background-result completion notice. */
 export function isBackgroundCompletionNote(text: string): boolean {
@@ -129,6 +129,11 @@ export function isBackgroundCompletionNote(text: string): boolean {
 /** True when a host message part is a final background-result notice (for `hostTailNote`). */
 export function isBackgroundResultHostNote(text: string): boolean {
   return BACKGROUND_COMPLETION_NOTE.test(text.trim())
+}
+
+export function isShellCompletionNote(text: string): boolean {
+  const body = hostNoteBody(text)
+  return body.startsWith('<background-result kind="shell" ') && isBackgroundResultHostNote(body)
 }
 
 /**
