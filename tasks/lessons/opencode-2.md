@@ -158,6 +158,8 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   isolated run can still list and cancel jobs when the process daemon falls
   back to local spawning. Keep its Unix socket inside a short private path
   and require a daemon handoff ticket (`scripts/live-shell.py`).
+  Bind Stop to the first payload PID and keep later calls from reusing its
+  completion marker. Missing process arguments alone do not prove exit.
 - **Read shell notices one line at a time.** Adjacent whitespace and value
   matches backtracked on arbitrary shell output. Use literal field prefixes
   and line boundaries, and cover incomplete headers and paths with spaces

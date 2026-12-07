@@ -66,7 +66,9 @@ class Probe:
         self.command = "/bin/sh " + shlex.quote(str(self.script))
         self.script.write_text(
             "set -eu\n"
-            f"printf '%s\\n' \"$$\" > {shlex.quote(str(self.started))}\n"
+            # Keep the first PID and its side effects attributable to one
+            # native job, even if the model resubmits after a cancellation.
+            f"(set -C; printf '%s\\n' \"$$\" > {shlex.quote(str(self.started))}) 2>/dev/null || exit 99\n"
             "remaining=120\n"
             f"while [ ! -f {shlex.quote(str(self.release))} ]; do\n"
             "  [ \"$remaining\" -gt 0 ] || exit 98\n"
@@ -83,7 +85,8 @@ class Probe:
         return (
             "Use Cursor's Shell tool to start this exact command as an explicit background shell "
             "(block_until_ms: 0). Do not use an MCP tool or modify the command. Do not wait, "
-            "poll, or run another tool. End this turn immediately after the background handoff.\n"
+            "poll, or run another tool. End this turn immediately after the background handoff. "
+            "If notified later, acknowledge the result without retrying the command.\n"
             + self.command
         )
 
@@ -328,6 +331,17 @@ def running_job(server, session, probe):
     return jobs[0] if jobs else None
 
 
+def payload_stopped(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    process = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], timeout=4,
+                             capture_output=True, text=True)
+    # A zombie is already dead. Empty process arguments alone prove nothing.
+    return process.returncode == 0 and process.stdout.strip().startswith("Z")
+
+
 def classic(server):
     probe = server.probes["restart"]
     session = server.create_session("Classic shell completion after restart")
@@ -351,20 +365,14 @@ def native(server):
     stopped_job = wait_for(lambda: running_job(server, session, probe), 15,
                            "Cursor shell did not appear in the session's native job inventory")
     require(bool(stopped_job.get("shellID")), "Native inventory returned no shell handle")
+    pid = int(wait_for(lambda: probe.started.read_text(encoding="utf-8").strip(), 4,
+                       "The running probe did not record its PID"))
+    require(not payload_stopped(pid), "The probe exited before native Stop")
     print("LIVE_SHELL_2_VISIBILITY=passed", flush=True)
     server.request("POST", f"{JOB_API}/{urllib.parse.quote(stopped_job['id'], safe='')}/cancel")
     wait_for(lambda: not running_job(server, session, probe), 15, "Native Stop left the job running")
-    pid = int(probe.started.read_text(encoding="utf-8").strip())
-
-    def payload_stopped():
-        process = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="], timeout=4,
-                                 capture_output=True, text=True)
-        return str(probe.script) not in process.stdout
-
-    wait_for(payload_stopped, 8, "Native Stop left the fixture shell alive")
+    wait_for(lambda: payload_stopped(pid), 8, "Native Stop left the fixture shell alive")
     probe.release.touch()
-    require(not probe.finished.exists(), "The stopped payload wrote after the native Stop")
-    print("LIVE_SHELL_2_STOP=passed", flush=True)
 
     session = server.create_session("Native shell daemon handoff")
     running = server.probes["restart"]
@@ -381,6 +389,7 @@ def native(server):
     wait_for(running.finished.exists, 10, "Reattached native job did not finish")
     assert_notice(server, session, running, job["shellID"])
     require(not probe.finished.exists(), "The stopped payload wrote after the native Stop")
+    print("LIVE_SHELL_2_STOP=passed", flush=True)
     print("LIVE_SHELL_2_RESTART=passed", flush=True)
 
 

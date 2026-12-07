@@ -331,6 +331,25 @@ else:
     expect(result.status, result.stderr).toBe(0)
   })
 
+  it("keeps a second shell call from rewriting the Stop probe's PID or completion marker", () => {
+    const result = run("python3", ["-B", "-c", `
+from pathlib import Path
+from runpy import run_path
+import subprocess
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as root:
+    probe = run_path("scripts/live-shell.py")["Probe"](Path(root), "stop")
+    probe.started.write_text("123\\n")
+    probe.release.touch()
+    retry = subprocess.run(["/bin/sh", probe.script], timeout=3, capture_output=True)
+    assert retry.returncode == 99
+    assert probe.started.read_text() == "123\\n"
+    assert not probe.finished.exists()
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
   it("skips before configure when the key is unset", () => {
     const result = run("bash", ["scripts/live-test.sh"], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status).toBe(0)
