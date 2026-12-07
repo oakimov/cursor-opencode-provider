@@ -12,6 +12,7 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { createCursor } from "../src/index.js"
+import { CursorPlugin } from "../src/plugin.js"
 import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION, CURSOR_HOST_AGENT_OPTION, CURSOR_SESSION_EDITS_DENIED_OPTION, MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
 import { CURSOR_VARIANT_PARAMETERS_KEY, CURSOR_WIRE_MODEL_ID_KEY, writeCache } from "../src/models.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
@@ -22,7 +23,9 @@ import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../
 import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { sessionManager } from "../src/session.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
-import { HELD_RUN_SAVE_DELAY_MS, resetTurnStateForTests, restorePersistedHostNotes, settleRunSavesForTests } from "../src/language-model.js"
+import {
+  cancelRunForHostInterrupt, HELD_RUN_SAVE_DELAY_MS, resetTurnStateForTests, restorePersistedHostNotes, settleRunSavesForTests,
+} from "../src/language-model.js"
 import { decodePersistedHostNotes, encodePersistedHostNotes } from "../src/protocol/host-notes.js"
 import { seedText } from "./seed-text.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
@@ -37,6 +40,10 @@ import {
 import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
+import {
+  encodeShellCompletions, restoreShellCompletions, setShellCompletionIdleDeliver, watchManagedShell,
+} from "../src/shell-completion.js"
+import { withTempHostCache } from "./host-cache.js"
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
 type ClientMessage = Record<string, any>
@@ -184,6 +191,18 @@ function endTurn(run: FakeRun, text: string): void {
   run.send({ interaction_update: { text_delta: { text } } })
   run.send({ conversation_checkpoint_update: Uint8Array.from([0x0a, 0x00]) })
   run.send({ interaction_update: { turn_ended: { input_tokens: 10, output_tokens: 2 } } })
+}
+
+function finishClassicShell(root: string, sessionKey: string, shellId: number, output: string): void {
+  const recordPath = path.join(root, `${shellId}.txt`)
+  const timestamp = new Date().toISOString()
+  fs.writeFileSync(recordPath, [
+    "---", "pid: 1", `cwd: ${root}`, "command: true", "status: succeeded", `started_at: ${timestamp}`,
+    "running_for_ms: 10", "---", output, "---", "exit_code: 0", "elapsed_ms: 10",
+    `ended_at: ${timestamp}`, "---", "",
+  ].join("\n"))
+  watchManagedShell({ sessionKey, shellId, recordPath, command: "true" })
+  restoreShellCompletions(sessionKey, encodeShellCompletions(sessionKey))
 }
 
 function restartProcess(): void {
@@ -963,6 +982,96 @@ describe("host notes through a full provider Run", () => {
       await abandonReadThenAsk("ses_rejected_read", acknowledgement, refusedRead)
     }, 30_000)
   }
+
+  it("delivers an idle completion through the classic SDK and forgets the watch on session deletion", () => withTempHostCache(async root => {
+    const sessionKey = "ses_classic_idle"
+    const posted: unknown[] = []
+    const hooks = await CursorPlugin({
+      client: { session: { promptAsync: async (args: unknown) => { posted.push(args) } } },
+    } as never)
+    try {
+      finishClassicShell(root, sessionKey, 7, "finished offline")
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(posted).toEqual([{
+        path: { id: sessionKey },
+        body: { parts: [{ type: "text", synthetic: true, text: expect.stringContaining("finished offline") }] },
+        throwOnError: true,
+      }])
+      await hooks.event?.({ event: { type: "session.deleted", properties: { info: { id: sessionKey } } } } as never)
+      expect(encodeShellCompletions(sessionKey)).toBeUndefined()
+    } finally {
+      await hooks.dispose?.()
+    }
+  }))
+
+  it.each([false, true])("carries an idle notice into the next Run if host delivery is unavailable (host rejected=%s)", async rejects => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-shell-idle-fallback-"))
+    const sessionKey = "ses_classic_idle_fallback"
+    cacheHttp2SessionForTests(ORIGIN, client)
+    const dispose = rejects ? setShellCompletionIdleDeliver(async () => { throw new Error("Host is unavailable") }) : undefined
+    try {
+      finishClassicShell(root, sessionKey, 8, "one completion marker")
+      await new Promise<void>(resolve => setImmediate(resolve))
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      onRun = (run, message) => { if (message.run_request) endTurn(run, "Done.") }
+      const ask: Prompt = [{ role: "user", content: [{ type: "text", text: "What finished?" }] }]
+      await collect(model, ask, sessionKey)
+      const text = runs[0]!.received.find(message => message.run_request)!.run_request.action.user_message_action.user_message.text
+      expect(text).toContain('id="8" state="completed"')
+      expect(text).toContain("one completion marker")
+    } finally {
+      dispose?.()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("drops queued and unacknowledged shell notices on Stop and keeps unrelated host instructions", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-shell-stop-"))
+    const sessionKey = "ses_classic_stop"
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      const injected = Promise.withResolvers<string>()
+      const file = path.join(root, "probe.txt")
+      fs.writeFileSync(file, "probe")
+      onRun = (run, message) => {
+        if (message.run_request && runs.indexOf(run) === 0) {
+          run.send({ conversation_checkpoint_update: Uint8Array.from([0x0a, 0x00]) })
+          run.send({ exec_server_message: { id: 1, read_args: { path: file } } })
+        } else if (message.conversation_action?.inject_context_action) {
+          injected.resolve(message.conversation_action.inject_context_action.user_context.user_message.text)
+        } else if (message.conversation_action?.cancel_action) {
+          run.send({ conversation_checkpoint_update: Uint8Array.from([0x0a, 0x00]) })
+          run.end("canceled")
+        } else if (message.run_request) endTurn(run, "Done.")
+      }
+      const first: Prompt = [{ role: "user", content: [{ type: "text", text: "Read a file." }] }]
+      expect((await collect(model, first, sessionKey)).some(part => part.type === "tool-call")).toBe(true)
+      const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+      if (!held) throw new Error("Missing held Run")
+      const deadline = setTimeout(() => injected.reject(new Error("No shell notice reached the held Run")), 2_000)
+      try {
+        finishClassicShell(root, sessionKey, 9, "unacknowledged notice")
+        expect(await injected.promise).toContain("unacknowledged notice")
+      } finally { clearTimeout(deadline) }
+      restorePersistedHostNotes(sessionKey, encodePersistedHostNotes([
+        '<background-result kind="shell" id="10" state="completed" command="true">\nqueued notice\n</background-result>',
+        "Keep the build instructions.",
+      ]))
+      await cancelRunForHostInterrupt(held, "user")
+      await collect(model, [...first, { role: "user", content: [{ type: "text", text: "New request." }] }], sessionKey)
+      expect(runs).toHaveLength(2)
+      const next = runs.at(-1)!.received.find(message => message.run_request)!.run_request.action.user_message_action.user_message.text
+      expect(next).toContain("Keep the build instructions.")
+      expect(next).not.toContain("queued notice")
+      expect(next).not.toContain("unacknowledged notice")
+    } finally {
+      sessionManager.dispose()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
 
   it("continues four pending background launches with completion notices without launching them again", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-background-notes-"))

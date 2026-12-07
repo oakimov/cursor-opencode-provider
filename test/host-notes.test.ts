@@ -581,6 +581,7 @@ describe("background-result host notes", () => {
   })
 
   it("matches final background-result wrappers and rejects user-run or running forms", () => {
+    expect(notice).toBe('<background-result kind="shell" id="sh_1" state="completed" command="sleep 1">\nfinished\n</background-result>')
     expect(isBackgroundResultHostNote(notice)).toBe(true)
     expect(isBackgroundCompletionNote(notice)).toBe(true)
     expect(isBackgroundCompletionNote(`<system-update>\n${notice}\n</system-update>`)).toBe(true)

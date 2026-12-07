@@ -8,15 +8,16 @@ import {
   refreshNativeTerminalIfMapped,
   registerNativeBackgroundedShell,
   resetNativeShellViews,
-  restoreNativeShellView,
 } from "../src/shell-native.js"
 import {
   dropQueuedShellCompletions,
+  encodeShellCompletions,
   filterHostBackgroundResultNotes,
   markShellCompletionSeen,
   rememberAwaitShell,
   releaseAwaitShell,
   resetShellCompletionsForTests,
+  restoreShellCompletions,
   trackNativeShellNotice,
   takeReadyShellCompletionNotes,
 } from "../src/shell-completion.js"
@@ -82,16 +83,47 @@ describe("shell-native synthetic terminal view", () => {
         terminalsRoot: root,
       })!
       expect(fs.readFileSync(view.recordPath, "utf8")).not.toContain("exit_code:")
+      trackNativeShellNotice({ sessionKey: view.sessionKey, shellId: view.shellId, command: view.command, view })
+      trackNativeShellNotice({
+        sessionKey: view.sessionKey, shellId: view.shellId, command: view.command, hostShellId: view.hostShellId, view,
+      })
+      const saved = encodeShellCompletions(view.sessionKey)
+      resetShellCompletionsForTests()
       resetNativeShellViews()
       expect(refreshNativeTerminalIfMapped(view.recordPath, "session-b")).toBe("foreign")
       recordNativeShellExit(view.hostShellId, "exited", 7)
-      restoreNativeShellView(view)
+      restoreShellCompletions(view.sessionKey, saved)
       expect(refreshNativeTerminalIfMapped(view.recordPath, "session-a")).toBe("owned")
       const text = fs.readFileSync(view.recordPath, "utf8")
       expect(text).toContain("status: failed")
       expect(text).toContain("exit_code: 7")
       expect(text).toContain("ended_at:")
       expect(nativeShellNumber("sh_019abc")).not.toBe(nativeShellNumber("sh_019xyz"))
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps a reserved terminal intact and reuses the replacement for the same host job", () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-shell-native-"))
+    try {
+      const job = {
+        sessionKey: "collision",
+        hostShellId: "sh_collision",
+        outputFile: path.join(root, "output"),
+        command: "true",
+        workingDirectory: root,
+        terminalsRoot: root,
+      }
+      const existing = path.join(root, `${nativeShellNumber(job.hostShellId)}.txt`)
+      fs.writeFileSync(existing, "another shell's output")
+      const view = registerNativeBackgroundedShell(job)!
+      expect(view.recordPath).not.toBe(existing)
+      expect(registerNativeBackgroundedShell(job)).toBe(view)
+      expect(fs.readFileSync(existing, "utf8")).toBe("another shell's output")
+      expect(fs.readFileSync(view.recordPath, "utf8")).toContain("[Host shell output unavailable]")
+      expect(refreshNativeTerminalIfMapped(path.join(root, "missing", "123.txt"), job.sessionKey)).toBeUndefined()
+      expect(registerNativeBackgroundedShell({ ...job, terminalsRoot: path.join(root, "missing") })).toBeUndefined()
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -183,11 +215,36 @@ describe("native soft-bg capture + notice filter", () => {
       command: "sleep 1",
       hostShellId: "shl_3",
     })
-    rememberAwaitShell("ses_stop", 3)
+    rememberAwaitShell("ses_stop", 3, "pending-wait", "run-1")
     const note = '<background-result kind="shell" id="shl_3" state="completed" command="sleep 1">\nx\n</background-result>'
     expect(filterHostBackgroundResultNotes("ses_stop", [note])).toEqual([])
     dropQueuedShellCompletions("ses_stop")
     expect(filterHostBackgroundResultNotes("ses_stop", [note])).toEqual([])
+  })
+
+  it("drops the notice for a native job already final at Stop while leaving a running job to the host", () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-shell-native-"))
+    try {
+      const sessionKey = "stop_before_notice"
+      const watched = ["sh_final", "sh_running"].map((hostShellId) => {
+        const view = registerNativeBackgroundedShell({
+          sessionKey, hostShellId, outputFile: path.join(root, hostShellId), command: "true",
+          workingDirectory: root, terminalsRoot: root,
+        })!
+        trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: view.command, hostShellId, view })
+        return view
+      })
+      const [finished] = watched
+      recordNativeShellExit(finished!.hostShellId, "killed", undefined)
+      expect(fs.readFileSync(finished!.recordPath, "utf8")).toContain("status: aborted")
+      expect(fs.readFileSync(finished!.recordPath, "utf8")).toContain("exit_code: unknown")
+      dropQueuedShellCompletions(sessionKey)
+      const notes = watched.map(({ hostShellId }) =>
+        `<background-result kind="shell" id="${hostShellId}" state="cancelled" command="true">\nStopped\n</background-result>`)
+      expect(filterHostBackgroundResultNotes(sessionKey, notes)).toEqual([notes[1]])
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it("markShellCompletionSeen permanently suppresses the host notice", () => {

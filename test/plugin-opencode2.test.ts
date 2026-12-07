@@ -44,6 +44,7 @@ import {
 import { consumeCursorShellResult, CURSOR_TIMEOUT_BACKGROUND, CURSOR_TIMEOUT_CANCEL, registerCursorShellCall, resetCursorShellCalls } from "../src/shell-timeout.js"
 import { createManagedTerminal } from "../src/terminal-runner.js"
 import { listenForHostSteers, matchEarlySteers, recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
+import { nativeShellView, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { toolResultFailure } from "../src/opencode2/tool-results.js"
 import { stageCursorImage } from "../src/image-staging.js"
 import { hostPlansDir, opencode2PlanDir, setHostCacheDirOverride, setNativePlansDir } from "../src/context/paths.js"
@@ -2181,6 +2182,27 @@ describe("opencode2 setup", () => {
       sessionActivity.clear()
     }
   })
+
+  test("projects the host's shell.exited status onto the owning terminal", () => withTempHostCache(async root => {
+    const hostShellId = "sh_exit_event"
+    const outputFile = join(root, "shell-output")
+    writeFileSync(outputFile, "actual output\n")
+    const view = registerNativeBackgroundedShell({
+      sessionKey: "ses_shell_event", hostShellId, outputFile, command: "exit 4", workingDirectory: root, terminalsRoot: root,
+    })!
+    const { ctx } = fakeContext([{ type: "shell.exited", data: { id: hostShellId, status: "exited", exit: 4 } }])
+    const cleanup = await setupPlugin(ctx)
+    try {
+      await until(() => nativeShellView(view.recordPath)?.final?.exit === 4)
+      const record = readFileSync(view.recordPath, "utf8")
+      expect(record).toContain("actual output")
+      expect(record).toContain("status: failed")
+      expect(record).toContain("exit_code: 4")
+    } finally {
+      await cleanup()
+      resetNativeShellViews()
+    }
+  }))
 
   test("reports a stopped execution to the model, and a shutdown again from cleanup", async () => {
     const heard: Array<[string | undefined, string, number | "now"]> = []

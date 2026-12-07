@@ -472,8 +472,8 @@ function buildNativeHardDeadlineCommand(policy: CursorShellPolicy, deadlineMs: n
 
 function wrapperBodyForPolicy(policy: CursorShellPolicy): string | undefined {
   if (policy.managedCommand) return policy.managedCommand
-  // OpenCode 2.x: soft-bg / spawn are host-owned. Cancel-on-timeout is a named
-  // temporary wrap until Context exposes a stop API (contracts.md gap list).
+  // OpenCode 2.x owns background jobs. The wrapper enforces hard deadlines
+  // because the plugin context has no host job-stop API.
   if (policy.nativeOpenCode2) {
     if (policy.timeoutBehavior === CURSOR_TIMEOUT_CANCEL) return buildNativeHardDeadlineCommand(policy, policy.timeoutMs)
     if (policy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND && policy.timeoutMs > 0 && policy.hardTimeoutMs) {

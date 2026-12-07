@@ -306,6 +306,41 @@ describe("Run connection reuse", () => {
     run.end()
   })
 
+  it("tries a new connection when the reused session closes before request returns a stream", async () => {
+    await completedRun()
+    const reused = await getSession(ORIGIN)
+    const request = spyOn(reused, "request").mockImplementationOnce(() => { throw new Error("session closed") })
+    try {
+      const run = await bidiRunStream("token", { baseURL: ORIGIN })
+      run.write(new Uint8Array([8]))
+      expect((await nextFrame(run)).done).toBe(false)
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(fake.streams.map(stream => stream.connection)).toEqual([0, 1])
+      run.end()
+    } finally { request.mockRestore() }
+  })
+
+  it("settles both readers and drain waiters if the replacement connection fails", async () => {
+    await completedRun()
+    fake.dropNextRequest(50)
+    const dial = new Error("replacement unavailable")
+    let attempts = 0
+    routeHttp2ConnectionsForTests(() => {
+      attempts++
+      throw dial
+    })
+    const run = await bidiRunStream("token", { baseURL: ORIGIN })
+    const payload = new Uint8Array(4_000_000)
+    expect(run.write(payload)).toBe(false)
+    const [frameError, drainError] = await Promise.all([
+      failureOf(nextFrame(run)), failureOf(run.waitForDrain!()),
+    ])
+    expect(frameError).toBeInstanceOf(CursorProviderError)
+    expect(drainError).toBeInstanceOf(CursorProviderError)
+    expect(attempts).toBe(1)
+    expect(fake.streams.map(stream => stream.connection)).toEqual([0])
+  })
+
   it.each(["refuse", "goaway-unprocessed"] as const)(
     "sends a Run again on a new connection after Cursor did not take it (%s)",
     async (answer) => {
