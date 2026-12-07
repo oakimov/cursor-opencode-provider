@@ -90,19 +90,19 @@ native redesign. On 1.x, #150 needs only the notice decision.
     waiting for drain; the transport resend does, before any response.
   - [ ] Decide whether to add Cursor CLI's background ping of idle connections.
 
-- [ ] Check whether changed host instructions survive a summary in place. A
+- [x] Check whether changed host instructions survive a summary in place. A
   changed system prompt or agent reaches Cursor once, as an update after the
-  frozen baseline. A summary in place replaces the checkpoint that held it, but
-  nothing resets the context epoch, so the next turn carries the original
-  baseline and no update; only a restart sends the current instructions again.
-  Host notes are already sent again for this reason (`deferCheckpointHostNotes`).
+  frozen baseline. A summary in place replaces the checkpoint that held it;
+  `reopenContextAdmissionAfterSummary` (`src/context/epoch.ts`) restores the
+  admitted source snapshot to the freeze so the next turn re-sends only live
+  diffs vs that baseline. Host notes already use `deferCheckpointHostNotes`.
   A history import is not affected: its first ordinary Run sets a new baseline.
-  - [ ] Check live on both hosts whether the model still follows the changed
-    instructions after `summarize_action`. If not, send the current state once
-    after the summary, only when it differs from the baseline, and save that it
-    is owed so a restart neither loses nor repeats it.
-  - [ ] Decide it together with the restart item below: both need the snapshot of
-    what the checkpoint really holds.
+  - [ ] Check live on both hosts whether the model follows the reasserted
+    instructions after `summarize_action` (fixture covers reopen; behavior A/B
+    still open). Persist an owed flag across restart only if A/B with the
+    restart item shows the in-memory reopen is lost or repeated.
+  - [ ] Decide owed persistence together with the restart item below: both need
+    the snapshot of what the checkpoint really holds.
 
 - [ ] Investigate the system prompt resent after a restart, and decide only
   from A/B results. Compare the frozen system-instructions rule with the

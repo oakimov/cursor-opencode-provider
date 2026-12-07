@@ -204,10 +204,13 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - Freeze the workspace base and baseline rule per conversation. Later agent,
   skill, MCP or prompt changes ride chronological user-context updates; they
   must not remint the conversation or rewrite its baseline. Recover the saved
-  baseline after restart. Deduplicate concurrent builds and reuse equal bytes.
-  One exception: a compaction's history-import Run carries the compaction
-  call's prompt, so its baseline is provisional (snapshot field 23) and the
-  conversation's first ordinary Run replaces it once, with no update.
+  baseline after restart. An in-place `summarize_action` reopens the admitted
+  source snapshot to that freeze (`reopenContextAdmissionAfterSummary`) so the
+  next turn re-sends live diffs the replaced checkpoint no longer holds.
+  Deduplicate concurrent builds and reuse equal bytes. One exception: a
+  compaction's history-import Run carries the compaction call's prompt, so its
+  baseline is provisional (snapshot field 23) and the conversation's first
+  ordinary Run replaces it once, with no update.
 - Rediscover tools, subagents and plugin metadata, then retain epoch order and
   append new ids. Advertisement is separate from current execution permission:
   a shrinking nonempty catalog keeps frozen advertisement but restricts exec;

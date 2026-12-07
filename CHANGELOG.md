@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- After an in-place `summarize_action`, chronological host instruction and agent updates are sent again on the next turn when they still differ from the frozen baseline. The summary replaces the checkpoint that held those updates; the context epoch now reopens its admitted source snapshot the same way host notes are deferred.
 - OpenCode 2: Cursor cancel-on-timeout shells stop at Cursor's deadline and report `timeout` instead of keeping the process running after the host moves it to the background with exit 0. A user-moved background shell is reported as backgrounded, not as a successful exit. OpenCode 1.x still kills cancel-on-timeout natively.
 - OpenCode 1.x and 2.x retry a compaction history import under one Run retry budget for setup and streaming failures, including after discarded output. Stop cancels a pending retry, and discarded finishes leave usage available for the next visible turn ([#223](https://github.com/oakimov/cursor-opencode-provider/issues/223), [@nkoynov](https://github.com/nkoynov)).
 - A compaction history import that cannot send a tool refusal keeps the prior conversation checkpoint.

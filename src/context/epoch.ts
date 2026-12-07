@@ -36,6 +36,12 @@ export type ContextEpoch = {
   recovered: boolean
   /** Set by a history-import Run; the first ordinary Run replaces the baseline. */
   provisional?: boolean
+  /**
+   * Source observation at freeze (or empty components after recovery). Mid-turn
+   * admits advance `snapshot`; an in-place summary drops Cursor's copy of those
+   * updates, so `reopenContextAdmissionAfterSummary` restores this.
+   */
+  baselineSnapshot: ContextSourceSnapshot
   snapshot: ContextSourceSnapshot
 }
 
@@ -90,6 +96,23 @@ function snapshotOf(input: AdmitContextEpochInput): ContextSourceSnapshot {
     hostAgent: input.hostAgent?.trim() || "",
     workspaceRoot: input.workspaceRoot,
   }
+}
+
+/** No host/guidance/agent admitted yet; workspace matches RequestContext at recovery. */
+function unrecoveredSourceSnapshot(workspaceRoot: string): ContextSourceSnapshot {
+  return {
+    hostSystemHash: sha(""),
+    guidanceHash: sha(""),
+    hostAgent: "",
+    workspaceRoot,
+  }
+}
+
+function sameSourceSnapshot(a: ContextSourceSnapshot, b: ContextSourceSnapshot): boolean {
+  return a.hostSystemHash === b.hostSystemHash
+    && a.guidanceHash === b.guidanceHash
+    && a.hostAgent === b.hostAgent
+    && a.workspaceRoot === b.workspaceRoot
 }
 
 function buildBaseline(input: AdmitContextEpochInput): string {
@@ -180,6 +203,7 @@ export function admitContextEpoch(input: AdmitContextEpochInput): AdmitContextEp
       baselineSystemPrompt,
       baselineHash: sha(baselineSystemPrompt),
       recovered: false,
+      baselineSnapshot: nextSnap,
       snapshot: nextSnap,
     }
     touch(epoch)
@@ -200,11 +224,16 @@ export function admitContextEpoch(input: AdmitContextEpochInput): AdmitContextEp
       // Restart / soft-evict recovery: keep the original rule and reassert the
       // live instructions chronologically without changing the cache prefix.
       const baselineSystemPrompt = input.recoveredBaseline ?? ""
+      // Recovery cannot split the persisted rule into host/guidance hashes, so
+      // the frozen observation is "nothing chronological yet"; live sources are
+      // recorded on `snapshot` after the one-shot recovery reminder.
+      const baselineSnapshot = unrecoveredSourceSnapshot(nextSnap.workspaceRoot)
       const epoch: ContextEpoch = {
         conversationId,
         baselineSystemPrompt,
         baselineHash: baselineSystemPrompt ? sha(baselineSystemPrompt) : "",
         recovered: true,
+        baselineSnapshot,
         snapshot: nextSnap,
       }
       touch(epoch)
@@ -233,6 +262,7 @@ export function admitContextEpoch(input: AdmitContextEpochInput): AdmitContextEp
       baselineHash,
       recovered: false,
       ...(input.provisional ? { provisional: true } : {}),
+      baselineSnapshot: nextSnap,
       snapshot: nextSnap,
     }
     touch(epoch)
@@ -328,6 +358,22 @@ export function getContextEpoch(conversationId: string): ContextEpoch | undefine
   if (!epoch) return undefined
   touch(epoch)
   return epoch
+}
+
+/**
+ * An in-place `summarize_action` replaces the checkpoint that held chronological
+ * context updates. Reset the admitted source observation to the frozen baseline
+ * so the next turn re-sends only what still differs from that baseline. No-op
+ * when nothing beyond the freeze was admitted, or the epoch is still provisional.
+ */
+export function reopenContextAdmissionAfterSummary(conversationId: string): void {
+  if (!conversationId) return
+  const epoch = byConversationId.get(conversationId)
+  if (!epoch || epoch.provisional) return
+  if (sameSourceSnapshot(epoch.snapshot, epoch.baselineSnapshot)) return
+  epoch.snapshot = { ...epoch.baselineSnapshot }
+  touch(epoch)
+  trace(`context epoch: reopen after summary conversationId=${conversationId}`)
 }
 
 /** Whether `conversationId`'s baseline is still a history import's, to be replaced. */

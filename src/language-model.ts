@@ -356,6 +356,7 @@ import {
 import {
   admitContextEpoch,
   appendMidConversationMessage,
+  reopenContextAdmissionAfterSummary,
   resetContextEpochsForTests,
 } from "./context/epoch.js"
 import { workspaceRootFromRequestContext } from "./context/env.js"
@@ -1532,6 +1533,8 @@ async function runSummarizeAction(input: {
         { checkpointKey: checkpointKey(latestCheckpoint), summary: result.summary })
       // The replaced checkpoint held these notes, and the summary need not.
       deferCheckpointHostNotes(sessionKey)
+      // Chronological instruction/agent updates lived on that checkpoint too.
+      reopenContextAdmissionAfterSummary(conversationId)
     } else {
       answeredSummaryBySession.delete(sessionKey)
     }
