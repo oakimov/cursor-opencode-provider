@@ -211,7 +211,7 @@ fi
 source "$env_opencode2"
 # The native runtime also extracts libraries and creates scratch directories.
 # Own their whole directory, without deleting anything from another run.
-owned_tmp="$(mktemp -d "$TMPDIR/cursor-live.XXXXXX")"
+owned_tmp="$(mktemp -d "${TMPDIR:-/tmp}/cursor-live.XXXXXX")"
 export TMPDIR="$owned_tmp"
 
 if ! DEADLINE_BIN="$(live_deadline_bin)"; then
@@ -247,7 +247,7 @@ run_major() {
 
   # Own the version process. A fake that ignores the signal is still in this
   # deadline's session, so cancellation can reap it with the other children.
-  version_out="$(mktemp)"
+  version_out="$(mktemp "${TMPDIR:-/tmp}/cursor-live-version.XXXXXX")"
   owned_files+=("$version_out")
   set +e
   run_deadline 30 "$bin" --version >"$version_out" 2>/dev/null
@@ -271,8 +271,8 @@ run_major() {
   cd "$TREE"
   model="${OPENCODE_LIVE_MODEL:-cursor/default}"
   prompt='Reply with exactly the word pong and nothing else.'
-  stdout_file="$(mktemp)"
-  stderr_file="$(mktemp)"
+  stdout_file="$(mktemp "${TMPDIR:-/tmp}/cursor-live-stdout.XXXXXX")"
+  stderr_file="$(mktemp "${TMPDIR:-/tmp}/cursor-live-stderr.XXXXXX")"
   owned_files+=("$stdout_file" "$stderr_file")
 
   set +e

@@ -186,18 +186,24 @@ def write_support(mount: Path) -> str:
 
 
 def git_text(*args: str) -> str:
-    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+    return subprocess.check_output(
+        ["git", *args], cwd=ROOT, text=True, stderr=subprocess.PIPE,
+    ).strip()
 
 
 def harness_metadata() -> dict:
-    # An archived check has no Git metadata. Do not borrow an enclosing
+    # An archived check has no readable Git metadata. Do not borrow an enclosing
     # repository's revision or invent a clean state; the content hashes remain.
+    empty = {"harnessHead": None, "harnessDirty": None}
     if not (ROOT / ".git").exists():
-        return {"harnessHead": None, "harnessDirty": None}
-    return {
-        "harnessHead": git_text("rev-parse", "HEAD"),
-        "harnessDirty": bool(git_text("status", "--porcelain")),
-    }
+        return empty
+    try:
+        return {
+            "harnessHead": git_text("rev-parse", "HEAD"),
+            "harnessDirty": bool(git_text("status", "--porcelain")),
+        }
+    except (subprocess.CalledProcessError, OSError):
+        return empty
 
 
 def write_meta(out: Path, payload: dict) -> None:

@@ -16,6 +16,7 @@
 - Keep tool results Cursor received in a turn that was cut before its next checkpoint. After a final error, a shutdown or a failed or stopped compaction, the next turn rebuilds from the host history and a compaction imports it; both continued on a checkpoint without the results ([#227](https://github.com/oakimov/cursor-opencode-provider/issues/227), [@nkoynov](https://github.com/nkoynov)).
 - A failed or stopped compaction import no longer makes the next turn repeat host notes that the conversation's checkpoint already holds ([#228](https://github.com/oakimov/cursor-opencode-provider/issues/228), [@nkoynov](https://github.com/nkoynov)).
 - After a compaction imports a history whose latest answer is only tool calls and the summary then fails, the next turn or compaction continues on the import instead of sending the whole history again ([#229](https://github.com/oakimov/cursor-opencode-provider/issues/229), [@nkoynov](https://github.com/nkoynov)).
+- Isolated PR checks on macOS can finish their unit tests ([#234](https://github.com/oakimov/cursor-opencode-provider/pull/234)).
 
 ## [0.9.1] - 2026-12-05
 
