@@ -1265,6 +1265,36 @@ function resolveRunBearerToken(options: CreateCursorOptions, forceRefresh = fals
   })
 }
 
+/**
+ * The credential of one host call. Each Run the call opens asks it for a token,
+ * so a Run never starts on one that expired while an earlier Run or a held tool
+ * was in progress: a host `getAccessToken` (or the apiKey exchange) renews it.
+ */
+type CallCredential = {
+  token: () => Promise<string>
+  /** Cursor rejected the last token: the next one is force-renewed. False when the source cannot renew, or already did in this call. */
+  renewRejected: () => boolean
+}
+
+function callCredential(options: CreateCursorOptions): CallCredential {
+  let renewable = Boolean(options.getAccessToken)
+    || (!options.accessToken && options.apiKey !== undefined && isExchangeableApiKey(options.apiKey))
+  let forceRefresh = false
+  return {
+    async token() {
+      const token = await resolveRunBearerToken(options, forceRefresh)
+      forceRefresh = false
+      return token
+    },
+    renewRejected() {
+      if (!renewable) return false
+      renewable = false
+      forceRefresh = true
+      return true
+    },
+  }
+}
+
 // ── Native compaction (Cursor CLI `/summarize`) ──
 //
 // Cursor summarizes the session's own conversation with `summarize_action`
@@ -1301,7 +1331,6 @@ export const COMPACTION_CONTINUE_TEXT =
   "Continue the task from the conversation summary. Do not repeat completed work."
 
 type CompactionTarget = {
-  token: string
   agentBaseUrl: string
   cursorModelId: string
   parameterValues: ModelParameterValue[]
@@ -1312,9 +1341,9 @@ async function resolveCompactionTarget(
   modelId: string,
   options: CreateCursorOptions,
   callOptions: LanguageModelV3CallOptions,
+  credential: CallCredential,
 ): Promise<CompactionTarget> {
-  const token = await resolveRunBearerToken(options)
-  const agentBaseUrl = await resolveRunAgentBaseUrl(token, options)
+  const agentBaseUrl = await resolveRunAgentBaseUrl(await credential.token(), options)
   const providerOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
   const picked = extractCursorVariantParameters(providerOptions)
   const cursorModelId = resolveCursorWireModelId(providerOptions, modelId)
@@ -1326,7 +1355,7 @@ async function resolveCompactionTarget(
     picked,
   })
   const maxMode = resolveVariantMaxMode(parameterValues, { picked, maxMode: hintMaxMode, model: modelInfo })
-  return { token, agentBaseUrl, cursorModelId, parameterValues, maxMode }
+  return { agentBaseUrl, cursorModelId, parameterValues, maxMode }
 }
 
 /**
@@ -1349,6 +1378,7 @@ export function setSummarizeReadIdleMsForTests(ms: number | undefined): void {
  */
 async function runSummarizeAction(input: {
   target: CompactionTarget
+  credential: CallCredential
   options: CreateCursorOptions
   sessionKey: string | undefined
   conversationId: string
@@ -1397,20 +1427,20 @@ async function runSummarizeAction(input: {
   try {
     // An unusable summary (issue #208: `[toxicity=0]<bos>`) is asked for once
     // more; a second one fails the compaction and the checkpoint stays.
-    for (let attempt = 1; !result; attempt++) {
+    for (let attempt = 1; !result;) {
       if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
       latestCheckpoint = undefined
-      const stream = await openRunWithRequest(target.token, {
-        baseURL: target.agentBaseUrl,
-        headers: input.options.headers,
-      }, request(), "summarize", {
-        signal: stop.signal,
-        stoppedWithSessionId: sessionKey,
-        requestedAt: input.requestedAt,
-        preserveLostRequest: true,
-        ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
-      })
       try {
+        const stream = await openRunWithRequest(await input.credential.token(), {
+          baseURL: target.agentBaseUrl,
+          headers: input.options.headers,
+        }, request(), "summarize", {
+          signal: stop.signal,
+          stoppedWithSessionId: sessionKey,
+          requestedAt: input.requestedAt,
+          preserveLostRequest: true,
+          ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
+        })
         result = await pumpSummarizeRun(stream, {
           conversationId,
           blobs: { conversationId },
@@ -1421,8 +1451,14 @@ async function runSummarizeAction(input: {
           onCheckpoint: (bytes) => { latestCheckpoint = bytes },
         }, { endStreamError: connectFrameError })
       } catch (error) {
-        if (!(error instanceof CursorUnusableSummaryError) || attempt >= MAX_SUMMARY_ATTEMPTS || stop.signal.aborted) throw error
+        if (stop.signal.aborted) throw error
+        if (isRejectedCredentialError(error) && input.credential.renewRejected()) {
+          trace(`summarize: credential rejected conversationId=${conversationId} err=${error.message} — renewing the token and asking again`)
+          continue
+        }
+        if (!(error instanceof CursorUnusableSummaryError) || attempt >= MAX_SUMMARY_ATTEMPTS) throw error
         trace(`summarize: unusable summary conversationId=${conversationId} attempt=${attempt}: ${error.message}; asking again`)
+        attempt++
       }
       if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
     }
@@ -1509,7 +1545,8 @@ export async function summarizeForHostCompaction(input: {
   const { modelId, options, callOptions, requestedAt } = input
   const sessionKey = opencodeSessionKey(callOptions)
   const cacheDir = opencodeGlobalCacheDir()
-  const target = await resolveCompactionTarget(modelId, options, callOptions)
+  const credential = callCredential(options)
+  const target = await resolveCompactionTarget(modelId, options, callOptions, credential)
   const signal = callOptions.abortSignal
   const assertNotStopped = () => {
     const stop = sessionKey ? hostInterrupts.get(sessionKey) : undefined
@@ -1632,7 +1669,7 @@ export async function summarizeForHostCompaction(input: {
     if (checkpoint?.length && !historyReplaced && !unfinished && !checkpointIncomplete
       && !foreign && !owesResults && !hostSaysForeign && !lostRequest && !unansweredSteer) {
       const summary = await runSummarizeAction({
-        target, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
+        target, credential, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         expectedLostRequest: lost,
         ...(input.recordStep ? { recordStepFor: liveId } : {}),
       })
@@ -1670,7 +1707,7 @@ export async function summarizeForHostCompaction(input: {
   let importRun: CursorSession | undefined
   const openImport = async (recovery?: CursorRunRecovery) => {
     assertNotStopped()
-    const session = await startSession(modelId, await resolveRunBearerToken(options), importCall, options, {
+    const session = await startSession(modelId, await credential.token(), importCall, options, {
       recovery,
       importHistory: {
         conversations: imports,
@@ -1698,6 +1735,10 @@ export async function summarizeForHostCompaction(input: {
       } catch (error) {
         assertNotStopped()
         const failure = toCursorProviderError(error, { replaySafe: true, fallback: "Cursor import setup failed" })
+        if (isRejectedCredentialError(failure) && credential.renewRejected()) {
+          trace(`summarize: credential rejected while opening the import err=${failure.message} — renewing the token and reopening`)
+          continue
+        }
         if (!failure.transient || !failure.replaySafe) throw error
         if (waitsForNetwork(failure, retryPolicy)) {
           outage ??= startOfflineWait()
@@ -1717,6 +1758,7 @@ export async function summarizeForHostCompaction(input: {
       retryPolicy,
       retryBudget,
       recover: openImport,
+      renewRejectedCredential: credential.renewRejected,
     })
     if (!session.closed) {
       sessionManager.close(session)
@@ -1763,7 +1805,7 @@ export async function summarizeForHostCompaction(input: {
       await persistTerminalCheckpoint({ ...session, openCodeSessionId: sessionKey })
     }
     const summary = await runSummarizeAction({
-      target, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
+      target, credential, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
       ...(input.recordStep ? { recordStepFor: conversationId } : {}),
     })
     return { summary, mode: "import", conversationId }
@@ -1967,15 +2009,10 @@ async function doStreamImpl(
   if (withoutAnswered === "all") return { stream: finishedHostStepStream() }
   if (withoutAnswered) callOptions = { ...callOptions, prompt: withoutAnswered }
   const prompt = callOptions.prompt
-  // The Bearer token is resolved for every Run this call opens, including
-  // recovery Runs after a long-held tool: a host `getAccessToken` (or the
-  // apiKey exchange) renews it, so a Run never starts on a token that expired
-  // while the turn was in progress. A held Run being continued keeps the
-  // token it was opened with. After Cursor rejects the credential, the next
-  // open asks the source for a forced renewal.
-  let forceCredentialRefresh = false
-  const credentialRenewable = Boolean(options.getAccessToken)
-    || (!options.accessToken && options.apiKey !== undefined && isExchangeableApiKey(options.apiKey))
+  // Every Run this call opens resolves its own token, recovery Runs after a
+  // long-held tool included. A held Run being continued keeps the token it was
+  // opened with.
+  const credential = callCredential(options)
   let prefetchedToken: string | undefined
   const recoveryStop = new AbortController()
   const runSignal = callOptions.abortSignal
@@ -1985,13 +2022,8 @@ async function doStreamImpl(
   // replacement session here must be a single attempt; otherwise setup retry
   // loops nest inside recovery and `maxAttempts` no longer caps total Runs.
   const openSession = async (startOptions?: { recovery?: CursorRunRecovery; isolate?: boolean }) => {
-    const forceRefresh = forceCredentialRefresh
-    forceCredentialRefresh = false
-    const prefetched = prefetchedToken
+    const token = prefetchedToken ?? await credential.token()
     prefetchedToken = undefined
-    const token = prefetched !== undefined && !forceRefresh
-      ? prefetched
-      : await resolveRunBearerToken(options, forceRefresh)
     const opened = await startSession(modelId, token, { ...callOptions, abortSignal: runSignal }, options, { ...startOptions, requestedAt })
     cancelIfHostStoppedSince(opened)
     return opened
@@ -2051,7 +2083,7 @@ async function doStreamImpl(
   // A call that must open a Run gets its credential before it changes any
   // session state (plan mode, finishing the prior held Run), so a login that
   // cannot be renewed fails the turn without side effects.
-  if (!session) prefetchedToken = await resolveRunBearerToken(options)
+  if (!session) prefetchedToken = await credential.token()
   // A host may submit an already rendered plan through its canonical stage
   // tool after the Cursor Run has ended. The next call carries that tool result
   // without a Cursor exec id; reconcile the approved mode before a fresh Run.
@@ -2265,9 +2297,7 @@ async function doStreamImpl(
               },
               recover: (recovery) => openSession({ recovery }),
               onSession: (next) => { activeSession = next },
-              ...(credentialRenewable
-                ? { renewRejectedCredential: () => { forceCredentialRefresh = true } }
-                : {}),
+              renewRejectedCredential: credential.renewRejected,
             })
           } finally {
             pumpingThisStream = false
@@ -2354,12 +2384,12 @@ export async function pumpWithRecovery(input: {
   onSession?: (session: CursorSession) => void
   maxRecoveries?: number
   /**
-   * Set when the credential source can renew: called once per turn after
-   * Cursor rejects the token (401 / unauthenticated) before the attempt did
-   * anything, so the reopened Run uses a force-renewed token. This retry does
-   * not count against the transient-failure budget.
+   * Called after Cursor rejects the token (401 / unauthenticated) before the
+   * attempt did anything; true when the reopened Run gets a force-renewed one
+   * (`CallCredential.renewRejected`). This retry does not count against the
+   * transient-failure budget.
    */
-  renewRejectedCredential?: () => void
+  renewRejectedCredential?: () => boolean
 }): Promise<CursorSession> {
   let session = input.initialSession
   const retryPolicy = input.retryPolicy ?? {
@@ -2368,7 +2398,6 @@ export async function pumpWithRecovery(input: {
   }
   const retryBudget = input.retryBudget ?? newRetryBudget()
   const maxRecoveries = retryPolicy.maxAttempts === undefined ? 13 : retryPolicy.maxAttempts - 1
-  let credentialRenewed = false
   // As in Cursor CLI's Run retry loop: an attempt without a checkpoint of its
   // own resumes the latest one this turn received, and two resumed attempts
   // that streamed without saving a new checkpoint stop the automatic retries.
@@ -2577,18 +2606,15 @@ export async function pumpWithRecovery(input: {
       const untouchedCheckpointResume = resumedAttempt && checkpoint !== undefined
         && failure.replayBarrier === undefined && !failure.checkpointUnusable
       if (
-        input.renewRejectedCredential
-        && !credentialRenewed
-        && isRejectedCredentialError(failure)
+        isRejectedCredentialError(failure)
         && (failure.replaySafe || untouchedCheckpointResume)
+        && input.renewRejectedCredential?.()
       ) {
-        credentialRenewed = true
         trace(
           `Run credential rejected: sessionId=${pumpedSession.sessionId} err=${failure.message} ` +
             `— renewing the token and reopening once`,
         )
         sessionManager.close(pumpedSession, "remote-error", failure)
-        input.renewRejectedCredential()
         await reopenAttempt(
           pumpedSession,
           failure,

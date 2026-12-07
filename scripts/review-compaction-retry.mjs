@@ -245,7 +245,8 @@ async function checkCompactionRetries() {
         assert.equal(runs.length, 2)
         assert.deepEqual(runs[1].request.action.summarize_action, {})
       }
-      assert.equal(tokenRequests, 3)
+      // The agent URL lookup, the failed import setup and its retry; then the summary Run asks for its own.
+      assert.equal(tokenRequests, drop ? 3 : 4, "each Run resolves its own token")
       assert.equal(runs[0].request.action.user_message_action.user_message.text, ACK)
     })
   }

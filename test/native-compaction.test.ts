@@ -66,6 +66,7 @@ const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as con
 
 type Run = {
   request: Record<string, any>
+  authorization: string
   received: Array<Record<string, any>>
   send: (message: Record<string, unknown>) => void
   raw: (bytes: Buffer) => void
@@ -97,7 +98,7 @@ beforeAll(async () => {
     delete process.env[key]
   }
   server = http2.createServer()
-  server.on("stream", (stream) => {
+  server.on("stream", (stream, headers) => {
     stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
     stream.on("error", () => {})
     let pending = Buffer.alloc(0)
@@ -112,6 +113,7 @@ beforeAll(async () => {
         if (message.run_request) {
           run = {
             request: message.run_request,
+            authorization: String(headers.authorization ?? ""),
             received: [],
             send: (value) => { if (!stream.closed) stream.write(frame(encodeMessage("AgentServerMessage", value))) },
             raw: (bytes) => { if (!stream.closed) stream.write(bytes) },
@@ -620,7 +622,7 @@ describe("compaction when the checkpoint is missing host history", () => {
       name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
       retry: { maxAttempts: 2, baseDelayMs: 1 },
       getAccessToken: async () => {
-        // The first resolution supplies the summary target. The import needs its own token.
+        // The first resolution finds the agent host. Each Run then needs its own token.
         if (++tokenRequests === 2) throw Object.assign(new Error("Connection refused"), { code: "ECONNREFUSED" })
         return "example-token"
       },
@@ -639,7 +641,7 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(runs).toHaveLength(2)
       expect(runs[1]!.request.action.summarize_action).toEqual({})
     }
-    expect(tokenRequests).toBe(3)
+    expect(tokenRequests).toBe(drop ? 3 : 4)
     expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
   })
 
@@ -675,7 +677,7 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(runs).toHaveLength(0)
     } else {
       expect(textOf(await result)).toBe("CURSOR SUMMARY")
-      expect(tokenRequests).toBe(14)
+      expect(tokenRequests).toBe(15)
       expect(waits).toBe(12)
       expect(runs).toHaveLength(2)
       expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
@@ -1902,6 +1904,66 @@ describe("native compaction with an unusable summary", () => {
     await read({ prompt: [user("Hello")], tools })
     expect(APICallError.isInstance(await failureOf([user("Hello"), assistant("Cursor answer")]))).toBe(true)
     expect(runs).toHaveLength(2)
+  })
+})
+
+describe("native compaction with a credential Cursor rejects", () => {
+  let renewals = 0
+  const renewing = () => createCursor({
+    name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+    retry: { maxAttempts: 2, baseDelayMs: 1 },
+    getAccessToken: async (request?: { forceRefresh?: boolean }) => {
+      if (request?.forceRefresh) renewals++
+      return renewals ? "renewed-token" : "example-token"
+    },
+  }).languageModel("composer-2.5")
+  const hookCompaction = (prompt: LanguageModelV3Prompt) => read({
+    prompt, tools: [], providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" } },
+  }, SESSION, renewing())
+  const rejectFirst = (action: "user_message_action" | "summarize_action") => {
+    let rejected = false
+    return (run: Run, message: Record<string, any>) => {
+      if (!rejected && message.run_request?.action?.[action]) {
+        rejected = true
+        return rejectRun(run, "unauthenticated")
+      }
+      answer(run, message)
+    }
+  }
+  beforeEach(() => { renewals = 0 })
+
+  it("renews it once on the summary Run", async () => {
+    script = rejectFirst("summarize_action")
+    await read({ prompt: [user("Hello")], tools }, SESSION, renewing())
+
+    expect(textOf(await hookCompaction([user("Hello"), assistant("Cursor answer")]))).toBe("CURSOR SUMMARY")
+    expect(renewals).toBe(1)
+    expect(runs).toHaveLength(3)
+    expect(runs.slice(1).map((run) => Object.keys(run.request.action))).toEqual([["summarize_action"], ["summarize_action"]])
+    expect(runs[2]!.authorization).toBe("Bearer renewed-token")
+  })
+
+  it("renews it once on the history-import Run, and the summary uses the renewed token", async () => {
+    script = rejectFirst("user_message_action")
+
+    expect(textOf(await hookCompaction([user("Build it"), assistant("Reply from another model")]))).toBe("CURSOR SUMMARY")
+    expect(renewals).toBe(1)
+    expect(runs).toHaveLength(3)
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs.map((run) => run.authorization)).toEqual(["Bearer example-token", "Bearer renewed-token", "Bearer renewed-token"])
+  })
+
+  it("renews it only once per compaction", async () => {
+    const rejectImport = rejectFirst("user_message_action")
+    const rejectSummary = rejectFirst("summarize_action")
+    script = (run, message) => message.run_request?.action?.summarize_action ? rejectSummary(run, message) : rejectImport(run, message)
+
+    await expect(hookCompaction([user("Build it"), assistant("Reply from another model")]))
+      .rejects.toThrow("reauthenticate")
+    expect(renewals).toBe(1)
+    expect(runs).toHaveLength(3)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
   })
 })
 
