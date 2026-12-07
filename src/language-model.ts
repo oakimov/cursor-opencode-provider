@@ -179,6 +179,7 @@ import {
   isCursorPlanModeActive,
   SESSION_EDITS_DENIED_SWITCH_REASON,
   SESSION_EDITS_DENIED_REMINDER,
+  isSessionEditsReminder,
   setActiveCursorMode,
   switchModeRejectedResult,
   switchModeResultFromToolOutput,
@@ -455,22 +456,25 @@ const toolCatalogBySession = new Map<string, OpencodeToolDef[]>()
 let nextHostNoteOrder = 0
 const undeliveredHostNotesBySession = new Map<string, HostNoteBatch[]>()
 /**
- * Host notes injected into a Run and not yet in a checkpoint it stored, per
- * OpenCode session and injection id. `delivered` marks an entry; the Run's next
- * stored checkpoint clears it, since Cursor stores the checkpoint holding the
- * note after the ack. Anything else returns the notes to
+ * Host notes a Run's request carried or that were injected into it, not yet in
+ * a checkpoint it stored, per OpenCode session and injection id. `delivered`
+ * marks an entry; the Run's next changed checkpoint moves it to
+ * `checkpointHostNotesBySession`, since Cursor stores the checkpoint holding an
+ * injected note after the ack. Anything else returns the notes to
  * `undeliveredHostNotesBySession`, as Cursor SDK `Run.steer` reverts to a
  * follow-up. The owning Run is kept so notes are released only once it can no
  * longer deliver them.
  */
 const hostNoteInjectionsBySession = new Map<string, Map<string, HostNoteBatch & { session: CursorSession; delivered?: boolean }>>()
 /**
- * Notes an interrupted Run delivered with its own request, restored from its
- * in-progress save. Its checkpoint holds them; a next Run that starts without
- * that checkpoint (a host history rewrite, a late tool result rebuilt from
- * host history) delivers them again.
+ * Notes the session's checkpoint holds: those its turns delivered and those a
+ * compaction's history import seeded. Runs on that checkpoint do not send them
+ * again; one without it (a host history rewrite, a late tool result rebuilt
+ * from host history, a summary in its place) does.
  */
-const interruptedRunHostNotesBySession = new Map<string, HostNoteBatch>()
+const checkpointHostNotesBySession = new Map<string, HostNoteBatch[]>()
+/** The newest notes kept per checkpoint: a long session must not refill its next context with old ones. */
+export const MAX_CHECKPOINT_HOST_NOTE_CHARS = 64 * 1024
 // A compaction Run uses its own summary-agent system prompt. Its opaque Cursor
 // checkpoint must never become the base for the resumed normal agent: doing so
 // suppresses OpenCode's compacted prompt/system seed and makes Cursor narrate
@@ -1506,6 +1510,8 @@ async function runSummarizeAction(input: {
     if (latestCheckpoint && checkpointKey(latestCheckpoint) !== checkpointKey(input.checkpoint)) {
       rememberBounded(answeredSummaryBySession, sessionKey,
         { checkpointKey: checkpointKey(latestCheckpoint), summary: result.summary })
+      // The replaced checkpoint held these notes, and the summary need not.
+      deferCheckpointHostNotes(sessionKey)
     } else {
       answeredSummaryBySession.delete(sessionKey)
     }
@@ -1519,7 +1525,7 @@ async function runSummarizeAction(input: {
       toolCatalog: snapshotToolCatalog(sessionKey),
       hostAgent: identity?.hostAgent,
       systemPromptHash: identity?.systemPromptHash,
-      hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
+      ...sessionHostNotes(sessionKey),
     }).catch((error) => {
       trace(`summarize: snapshot save failed sessionKey=${sessionKey}: ${String(error)}`)
     })
@@ -1527,7 +1533,7 @@ async function runSummarizeAction(input: {
   return result.summary
 }
 
-type CompactionImport = { answer?: ImportedStep; answeredSteers?: Set<EarlySteer> }
+type CompactionImport = { answer?: ImportedStep; answeredSteers?: Set<EarlySteer>; seededText?: string }
 
 /**
  * Summarize the session's Cursor conversation for a host compaction. `history`
@@ -1599,10 +1605,7 @@ export async function summarizeForHostCompaction(input: {
         throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy")
       }
       for (const open of superseded) {
-        appendUndeliveredHostNotes(sessionKey, [
-          ...(open.userTurnHostNotes ?? []),
-          ...takeHostNoteInjections(open),
-        ])
+        appendUndeliveredHostNotes(sessionKey, takeHostNoteInjections(open))
         sessionManager.close(open, "superseded-by-new-run")
       }
     } else if (held && !held.closed) {
@@ -1637,6 +1640,9 @@ export async function summarizeForHostCompaction(input: {
       }
       if (prepared !== "none") await handOverHostAgentModeSwitch(sessionKey, held.sessionId)
     }
+    // Every Run of this session is closed now. Notes one took but never
+    // checkpointed wait for the next turn, and this compaction's save keeps them.
+    releaseHostNoteInjections(sessionKey, "run-closed")
     assertNotStopped()
     const liveId = peekConversationId(sessionKey)
     const checkpoint = getCheckpoint(liveId)
@@ -1797,9 +1803,8 @@ export async function summarizeForHostCompaction(input: {
         throw new CursorSummarizeError("Cursor compaction: this session changed during the history import")
       }
       restoreConversationBinding(sessionKey, conversationId)
-      // The replaced checkpoint held these notes, and the summary need not.
-      deferInterruptedRunHostNotes(sessionKey)
       const imported = imports.get(conversationId)
+      moveHostNotesToImport(sessionKey, imported?.seededText ?? "")
       imports.delete(conversationId)
       clearCompactionConversation(previous.conversationId)
       acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
@@ -2009,11 +2014,8 @@ async function doStreamImpl(
     // A held exec belongs to the history the host just replaced. Its results
     // must seed the compacted prompt, never continue the old server Run.
     for (const held of sessionManager.openSessionsStoppedWith(rewriteSessionKey)) {
-      // Notes its user turn carried live only on this Run; the rebased seed
-      // carries them again unless its history already holds them.
-      if (held.openCodeSessionId) {
-        appendUndeliveredHostNotes(held.openCodeSessionId, [...(held.userTurnHostNotes ?? []), ...takeHostNoteInjections(held)])
-      }
+      // The rebased seed carries its notes again unless its history already holds them.
+      if (held.openCodeSessionId) appendUndeliveredHostNotes(held.openCodeSessionId, takeHostNoteInjections(held))
       sessionManager.close(held, "superseded-by-new-run")
     }
   }
@@ -2442,17 +2444,14 @@ export async function pumpWithRecovery(input: {
       turnCheckpoint = undefined
       turnCheckpointImages = undefined
     }
-    // Host notes the failed Run never acknowledged belong to this turn.
+    // Host notes the failed Run never checkpointed belong to this turn.
     const unackedNotes = takeHostNoteInjections(pumpedSession)
     const unackedNoteCount = unackedNotes.reduce((count, batch) => count + batch.notes.length, 0)
     if (recovery.kind === "rebase" && pumpedSession.openCodeSessionId) {
       // A replacement seed may omit old read outputs or have rewritten history.
       // Restore notes before opening it; startSession removes only notes its
-      // actual seed contains. Initial user-action notes also need this transfer
-      // when the attempt failed before obtaining a checkpoint.
-      appendUndeliveredHostNotes(pumpedSession.openCodeSessionId, [
-        ...(pumpedSession.userTurnHostNotes ?? []), ...unackedNotes,
-      ])
+      // actual seed contains.
+      appendUndeliveredHostNotes(pumpedSession.openCodeSessionId, unackedNotes)
     }
     let next: CursorSession
     try {
@@ -2480,7 +2479,6 @@ export async function pumpWithRecovery(input: {
           && Object.assign(Object.create(null), pumpedSession.replaySafety.waitCalls),
         appendedInjections: pumpedSession.replaySafety?.appendedInjections?.slice(),
       }
-      next.userTurnHostNotes = pumpedSession.userTurnHostNotes
       next.usageEstimate = { ...pumpedSession.usageEstimate }
       // The resumed Run sends no images; the cut Run's are in the checkpoint it resumes.
       if (next.historyImages && turnCheckpointImages?.length && checkpoint === turnCheckpoint) {
@@ -2859,7 +2857,7 @@ async function writeExecHeartbeats(session: CursorSession, generation: number): 
 onCopyStateReplaced((sessionKey) => {
   postCompactionRebaseBySession.delete(sessionKey)
   undeliveredHostNotesBySession.delete(sessionKey)
-  interruptedRunHostNotesBySession.delete(sessionKey)
+  checkpointHostNotesBySession.delete(sessionKey)
   steerAnsweringRuns.delete(sessionKey)
   promptIdentityBySession.delete(sessionKey)
   toolCatalogBySession.delete(sessionKey)
@@ -2904,7 +2902,7 @@ async function restoreSessionState(sessionKey: string | undefined, cacheDir: str
       })
     }
     if (restored?.postCompactionRebase) rememberPostCompactionRebase(sessionKey)
-    if (restored) restoreInterruptedRunHostNotes(sessionKey, restored.runHostNote, restored.hostNote)
+    if (restored) restoreCheckpointHostNotes(sessionKey, restored.runHostNote, restored.hostNote)
     restorePersistedHostNotes(sessionKey, restored?.hostNote)
     if (restored?.toolCatalog.length) restoreTurnToolCatalog(sessionKey, restored.toolCatalog)
     if (restored?.hostAgent || restored?.systemPromptHash) {
@@ -3423,6 +3421,7 @@ async function startSession(
       )
     }
     imported.answer = importedAnswer(prompt, seeds, history)
+    imported.seededText = seededUserText(history)
   }
 
   // Freeze RequestContext per conversation_id (CLI parity). Rebuilding every
@@ -3554,7 +3553,6 @@ async function startSession(
     token = await credential.token()
     return openRun(token)
   })
-  userTurnHostNotes.sent()
   if (!isCompaction && !lifecycle && !resuming) recordSessionEditsGuidance(conversationId, sessionEditsDenied)
   const historyImages = sessionKey && !ephemeralRun ? runHistoryImages(heldImages) : undefined
   if (historyImages) noteHistoryImagesSent(historyImages, imageExtraction.hashes, requestAfterFrame)
@@ -3607,7 +3605,6 @@ async function startSession(
     },
     openCodeSessionId: ephemeralRun || isCompaction ? undefined : sessionKey,
     stoppedWithSessionId: lifecycle ? undefined : sessionKey,
-    userTurnHostNotes: userTurnHostNotes.carriedNotes,
     checkpointRebaseEligible: !ephemeralRun && !resuming && !recovery && !!conversationState,
     hostAgent,
     ...(sessionEditsDenied ? { sessionEditsDenied: true } : {}),
@@ -3654,6 +3651,7 @@ async function startSession(
     closeError: null,
     closed: false,
   }
+  userTurnHostNotes.sent(session)
   sessionManager.registerSession(session)
 
   attachSessionHeartbeat(session)
@@ -3817,7 +3815,7 @@ async function persistTerminalCheckpoint(session: Pick<CursorSession,
     postCompactionRebase: session.postCompactionRebase,
     hostAgent: session.hostAgent,
     systemPromptHash: session.stableSystemPromptHash,
-    hostNote: encodePersistedHostNotes(undeliveredHostNotes(session.openCodeSessionId)),
+    ...sessionHostNotes(session.openCodeSessionId),
   }).catch((error) => {
     trace(`conversation persistence: terminal save failed sessionKey=${session.openCodeSessionId}: ${String(error)}`)
   })
@@ -4508,11 +4506,11 @@ export async function drainSessionUntilTurnEnded(
           cancellationCheckpoint = true
           if (session.cacheDiagnostics) session.cacheDiagnostics.checkpointUpdates++
           const observation = checkpointObservation(session, frame)
+          recordCheckpointedHostNotes(session, bytes)
           setCheckpoint(session.conversationId, bytes, observation)
           noteCheckpoint(session.openCodeSessionId, bytes)
           acceptResumeCheckpoint(session, bytes, frame)
           markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
-          forgetCheckpointedHostNotes(session)
           noteRunImageCheckpoint(session, bytes, frame)
           const rawTokenDetails = decodeConversationTokenDetails(bytes)
           if (observation.bypass && rawTokenDetails) session.occupancyMediaAfterFrame = undefined
@@ -5395,9 +5393,10 @@ function trackHostNoteInjection(
   notes: string[],
   session: CursorSession,
   order: number,
+  delivered = false,
 ): void {
   const entries = hostNoteInjectionsBySession.get(sessionKey) ?? new Map()
-  entries.set(injectionId, { notes, session, order })
+  entries.set(injectionId, { notes, session, order, delivered })
   hostNoteInjectionsBySession.delete(sessionKey)
   hostNoteInjectionsBySession.set(sessionKey, entries)
   while (hostNoteInjectionsBySession.size > MAX_TURN_STATE_SESSIONS) {
@@ -5413,7 +5412,7 @@ function trackHostNoteInjection(
  * the notes to the turn; `queued` waits; `queued_for_next_turn`, `cancelled`
  * and `rejected` keep them for the session's next user turn.
  * A delivered note stays tracked until the Run stores a checkpoint after the
- * ack (`forgetCheckpointedHostNotes`): the checkpoint stored before it lacks
+ * ack (`recordCheckpointedHostNotes`): the checkpoint stored before it lacks
  * the note, and while the Run waits on a host tool the next one sits unread in
  * `heldFrames`, so a restart saves the note with the deferred ones (#153).
  * Returns true when Cursor delivered an early steer: the model answers it next.
@@ -5443,17 +5442,49 @@ function applyContextInjectionState(session: CursorSession, value: unknown): boo
   return false
 }
 
-/** A checkpoint `session` stored after a delivery ack holds that note. */
-function forgetCheckpointedHostNotes(session: CursorSession): void {
+/**
+ * `checkpoint`, about to be stored, holds the notes `session` delivered before
+ * it, unless it only repeats the stored one.
+ */
+function recordCheckpointedHostNotes(session: CursorSession, checkpoint: Uint8Array): void {
   const sessionKey = session.openCodeSessionId
   const entries = sessionKey ? hostNoteInjectionsBySession.get(sessionKey) : undefined
   if (!sessionKey || !entries) return
+  const stored = getCheckpoint(session.conversationId)
+  if (stored && Buffer.compare(stored, checkpoint) === 0) return
+  const held: HostNoteBatch[] = []
   for (const [injectionId, entry] of entries) {
     if (entry.session !== session || !entry.delivered) continue
     entries.delete(injectionId)
-    trace(`continuation: delivered host note injection checkpointed id=${injectionId}`)
+    held.push({ notes: entry.notes, order: entry.order })
+    trace(`continuation: delivered host notes checkpointed id=${injectionId}`)
   }
   if (entries.size === 0) hostNoteInjectionsBySession.delete(sessionKey)
+  if (held.length > 0) {
+    rememberCheckpointHostNotes(sessionKey, [...(checkpointHostNotesBySession.get(sessionKey) ?? []), ...held])
+  }
+}
+
+/**
+ * Keep the newest notes, and of a repeated note its latest place, so an older
+ * state never follows a newer one. The provider states the session's edit rule
+ * itself on each turn that needs it; an old statement must not come back.
+ */
+function rememberCheckpointHostNotes(sessionKey: string, batches: readonly HostNoteBatch[]): void {
+  const notes = [...batches].sort((a, b) => a.order - b.order)
+    .flatMap(({ notes, order }) => notes.map((note) => ({ note, order })))
+  const seen = new Set<string>()
+  const kept: HostNoteBatch[] = []
+  let chars = 0
+  for (const { note, order } of notes.reverse()) {
+    if (seen.has(note) || isSessionEditsReminder(note)) continue
+    chars += note.length
+    if (kept.length > 0 && chars > MAX_CHECKPOINT_HOST_NOTE_CHARS) break
+    seen.add(note)
+    kept.unshift({ notes: [note], order })
+  }
+  if (kept.length > 0) rememberBounded(checkpointHostNotesBySession, sessionKey, kept)
+  else checkpointHostNotesBySession.delete(sessionKey)
 }
 
 /**
@@ -5487,26 +5518,44 @@ function takeHostNoteInjections(owner: CursorSession): HostNoteBatch[] {
   return notes.sort((a, b) => a.order - b.order)
 }
 
-/** Notes the interrupted Run's own request delivered, older than the deferred ones. */
-export function restoreInterruptedRunHostNotes(sessionKey: string, persisted: string | undefined, deferred: string | undefined): void {
+/** Notes the saved checkpoint holds, older than the deferred ones. */
+export function restoreCheckpointHostNotes(sessionKey: string, persisted: string | undefined, deferred: string | undefined): void {
   const later = new Set(decodePersistedHostNotes(deferred))
   const notes = decodePersistedHostNotes(persisted).filter((note) => !later.has(note))
-  interruptedRunHostNotesBySession.delete(sessionKey)
-  if (notes.length === 0) return
-  interruptedRunHostNotesBySession.set(sessionKey, { notes, order: nextHostNoteOrder++ })
-  while (interruptedRunHostNotesBySession.size > MAX_TURN_STATE_SESSIONS) {
-    const oldest = interruptedRunHostNotesBySession.keys().next().value as string | undefined
-    if (!oldest) break
-    interruptedRunHostNotesBySession.delete(oldest)
-  }
+  rememberCheckpointHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
 }
 
-/** Without the interrupted Run's checkpoint, its notes wait with the deferred ones every snapshot saves. */
-function deferInterruptedRunHostNotes(sessionKey: string): void {
-  const interrupted = interruptedRunHostNotesBySession.get(sessionKey)
-  if (!interrupted) return
-  interruptedRunHostNotesBySession.delete(sessionKey)
-  appendUndeliveredHostNotes(sessionKey, [interrupted])
+/** Without the checkpoint that held them, the notes wait with the deferred ones every snapshot saves. */
+function deferCheckpointHostNotes(sessionKey: string): void {
+  const held = checkpointHostNotesBySession.get(sessionKey)
+  if (!held) return
+  checkpointHostNotesBySession.delete(sessionKey)
+  const waiting = new Set(undeliveredHostNotes(sessionKey))
+  appendUndeliveredHostNotes(sessionKey, held.filter((batch) => !batch.notes.every((note) => waiting.has(note))))
+}
+
+/**
+ * A history import replaced the checkpoint that held the session's notes. Its
+ * own checkpoint holds every note its seed carries, deferred ones included; the
+ * others wait for the next user turn.
+ */
+function moveHostNotesToImport(sessionKey: string, seededText: string): void {
+  deferCheckpointHostNotes(sessionKey)
+  const pick = (seeded: boolean) => (undeliveredHostNotesBySession.get(sessionKey) ?? []).flatMap((batch) => {
+    const notes = batch.notes.filter((note) => seededText.includes(note.trim()) === seeded)
+    return notes.length > 0 ? [{ ...batch, notes }] : []
+  })
+  const seeded = pick(true)
+  const missing = pick(false)
+  if (seeded.length === 0) return
+  rememberCheckpointHostNotes(sessionKey, seeded)
+  if (missing.length > 0) rememberUndeliveredHostNotes(sessionKey, missing)
+  else undeliveredHostNotesBySession.delete(sessionKey)
+}
+
+/** The user-role text of a seed, in which a note may sit inside a larger entry. */
+function seededUserText(history: readonly SeedHistoryMessage[]): string {
+  return history.filter((message) => message.role === "user").map((message) => message.content).join("\n\n")
 }
 
 /** Notes the restart snapshot kept for this session's next user turn. */
@@ -5519,7 +5568,8 @@ export function restorePersistedHostNotes(sessionKey: string, persisted: string 
  * Host notes a new Run's user turn carries, as `<system_reminder>` blocks:
  * notes no earlier Run delivered, then notes OpenCode placed before this user
  * message (they exist only in host history, which a checkpointed Run does not
- * resend). Call `sent()` once the Run request is written.
+ * resend). Call `sent()` with the Run once its request is written: the Run then
+ * owns the carried notes until its checkpoint holds them.
  */
 export function prepareUserTurnHostNotes(input: {
   sessionKey?: string
@@ -5532,17 +5582,15 @@ export function prepareUserTurnHostNotes(input: {
   seedHistory?: readonly SeedHistoryMessage[]
   /** Messages carried as the live action, rather than replayed in seed history. */
   liveTurnStart?: number
-}): { reminders: string[]; carriedNotes: HostNoteBatch[]; sent: () => void } {
+}): { reminders: string[]; carriedNotes: HostNoteBatch[]; sent: (run: CursorSession) => void } {
   const { sessionKey, startedWithCheckpoint, isCompaction, ephemeralRun, resuming } = input
   // Notes injected into a Run that closed without acknowledging them can no
   // longer be delivered there; a still-open Run keeps its own.
   if (sessionKey && !isCompaction && !ephemeralRun) releaseHostNoteInjections(sessionKey, "run-closed")
-  // A compaction's history import leaves that Run's checkpoint in place until it
-  // replaces the conversation, so only its adoption defers the notes.
-  const interrupted = sessionKey && !ephemeralRun && !isCompaction ? interruptedRunHostNotesBySession.get(sessionKey) : undefined
-  // A Run on the interrupted Run's checkpoint already holds them.
-  const checkpointedNotes = interrupted && (startedWithCheckpoint || resuming) ? [interrupted] : []
-  if (interrupted && checkpointedNotes.length === 0) deferInterruptedRunHostNotes(sessionKey!)
+  // A Run on the checkpoint already holds its notes. A compaction's history
+  // import leaves that checkpoint in place until it replaces the conversation,
+  // so only its adoption moves them.
+  if (sessionKey && !ephemeralRun && !isCompaction && !startedWithCheckpoint && !resuming) deferCheckpointHostNotes(sessionKey)
   // An interrupted-turn resume carries no user message; notes wait for the next one.
   const undelivered = isCompaction || ephemeralRun || resuming || !sessionKey
     ? undefined
@@ -5552,35 +5600,34 @@ export function prepareUserTurnHostNotes(input: {
   // text really reaches Cursor in this Run's seed. The seed merges adjacent
   // user-role entries and carries tool observations as user text, so a note
   // can sit inside a larger entry: match its text, not whole entries.
-  const seededText = startedWithCheckpoint ? "" : (input.seedHistory ?? extractPromptHistory(input.prompt))
-    .filter((message) => message.role === "user")
-    .map((message) => message.content)
-    .join("\n\n")
+  const seededText = startedWithCheckpoint ? "" : seededUserText(input.seedHistory ?? extractPromptHistory(input.prompt))
   const turnBoundary = !isCompaction && !ephemeralRun && !resuming
     ? input.liveTurnStart !== undefined
       ? collectHostNoteBodies(input.prompt.slice(input.liveTurnStart).map((message) => hostTailNote(message)?.text))
       : startedWithCheckpoint ? hostNotesBeforeUserTurn(input.prompt) : []
     : []
-  const deferred = undelivered?.flatMap((batch) => batch.notes)
-    .filter((note) => !seededText.includes(note.trim()) && !turnBoundary.some((text) => text.includes(note.trim()))) ?? []
+  // The host still holds a failed turn's notes before this message.
+  const waiting = (undelivered ?? []).flatMap((batch) => {
+    const notes = batch.notes.filter((note) => !turnBoundary.some((text) => text.includes(note.trim())))
+    return notes.length > 0 ? [{ ...batch, notes }] : []
+  })
+  const deferred = waiting.flatMap((batch) => batch.notes).filter((note) => !seededText.includes(note.trim()))
   if (turnBoundary.length > 0) {
     trace(`fresh turn: ${turnBoundary.length} host note(s) before the user message ride with it`)
   }
+  const carriedNotes = [
+    ...waiting,
+    ...(turnBoundary.length ? [{ notes: turnBoundary, order: nextHostNoteOrder++ }] : []),
+  ]
   return {
-    carriedNotes: [
-      // Its checkpoint holds these notes, but a later recovery may have to
-      // rebuild without that checkpoint. Transfer their ownership to the Run.
-      ...checkpointedNotes,
-      ...(undelivered ?? []),
-      ...(turnBoundary.length ? [{ notes: turnBoundary, order: nextHostNoteOrder++ }] : []),
-    ],
+    carriedNotes,
     reminders: [
       ...wrapHostNotesForCursor(deferred),
       ...wrapHostNotesForCursor(turnBoundary),
     ],
-    sent: () => {
-      if (sessionKey && interruptedRunHostNotesBySession.get(sessionKey) === interrupted) {
-        interruptedRunHostNotesBySession.delete(sessionKey)
+    sent: (run) => {
+      if (sessionKey) {
+        for (const { notes, order } of carriedNotes) trackHostNoteInjection(sessionKey, crypto.randomUUID(), notes, run, order, true)
       }
       if (sessionKey && undelivered?.length) {
         forgetUndeliveredHostNotes(sessionKey, undelivered, startedWithCheckpoint ? "user-turn" : "seed-history")
@@ -5590,17 +5637,23 @@ export function prepareUserTurnHostNotes(input: {
 }
 
 /**
- * An in-progress save's notes. Only those the Run's own request delivered are
- * known to be in its checkpoint; an injection not yet in a stored checkpoint,
- * acknowledged or not, may not be, so it is deferred like one released from a
- * closed Run.
+ * An in-progress save's notes. One not yet in a stored checkpoint, acknowledged
+ * or not, is deferred like one released from a closed Run.
  */
 function heldRunHostNotes(session: CursorSession, sessionKey: string): { hostNote?: string; runHostNote?: string } {
   const injected = [...(hostNoteInjectionsBySession.get(sessionKey)?.values() ?? [])].filter((entry) => entry.session === session)
   const deferred = [...(undeliveredHostNotesBySession.get(sessionKey) ?? []), ...injected].sort((a, b) => a.order - b.order)
   return {
+    ...sessionHostNotes(sessionKey),
     hostNote: encodePersistedHostNotes(deferred.flatMap((batch) => batch.notes)),
-    runHostNote: encodePersistedHostNotes((session.userTurnHostNotes ?? []).flatMap((batch) => batch.notes)),
+  }
+}
+
+/** The notes a save between Runs keeps. */
+function sessionHostNotes(sessionKey: string): { hostNote?: string; runHostNote?: string } {
+  return {
+    hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
+    runHostNote: encodePersistedHostNotes((checkpointHostNotesBySession.get(sessionKey) ?? []).flatMap((batch) => batch.notes)),
   }
 }
 
@@ -5999,10 +6052,7 @@ function appendedInjectionsInRebuild(failed: CursorSession, prompt: LanguageMode
     if (tracked?.get(injection.injectionId)?.session === failed) continue
     if (injection.notes.every((note) => deferred.includes(note))) continue
     // The seed `startSession` builds for a completed-tool-results rebase.
-    seeded ??= extractPromptHistory(prompt, { preserveTrailingUser: true, toolResults: "all" })
-      .filter((message) => message.role === "user")
-      .map((message) => message.content)
-      .join("\n\n")
+    seeded ??= seededUserText(extractPromptHistory(prompt, { preserveTrailingUser: true, toolResults: "all" }))
     if (!injection.notes.every((note) => seeded!.includes(note.trim()))) {
       trace(`recovery: appended-not-in-history kind=note injectionId=${injection.injectionId} ` +
         `sessionId=${failed.sessionId}`)
@@ -7319,11 +7369,11 @@ export async function pump(
       if (bytes && bytes.length > 0) {
         cacheDiagnostics.checkpointUpdates++
         const observation = checkpointObservation(session, frame)
+        recordCheckpointedHostNotes(session, bytes)
         setCheckpoint(session.conversationId, bytes, observation)
         noteCheckpoint(session.openCodeSessionId, bytes)
         if (!isPlanTurnEnding()) acceptResumeCheckpoint(session, bytes, frame)
         markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
-        forgetCheckpointedHostNotes(session)
         noteRunImageCheckpoint(session, bytes, frame)
         const rawTokenDetails = decodeConversationTokenDetails(bytes)
         // A zero reading leaves the reset on the guard until the next positive one.
@@ -10006,7 +10056,7 @@ export function resetTurnStateForTests(): void {
   mirroredTodosBySession.clear()
   resetHeldHistoryImagesForTests()
   undeliveredHostNotesBySession.clear()
-  interruptedRunHostNotesBySession.clear()
+  checkpointHostNotesBySession.clear()
   steerAnsweringRuns.clear()
   resetHostSteersForTests()
   hostNoteInjectionsBySession.clear()

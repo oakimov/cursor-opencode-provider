@@ -12,7 +12,7 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { createCursor } from "../src/index.js"
-import { CURSOR_COMPACTION_OPTION, CURSOR_HOST_AGENT_OPTION, CURSOR_SESSION_EDITS_DENIED_OPTION, MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
+import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION, CURSOR_HOST_AGENT_OPTION, CURSOR_SESSION_EDITS_DENIED_OPTION, MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
 import { CURSOR_VARIANT_PARAMETERS_KEY, CURSOR_WIRE_MODEL_ID_KEY, writeCache } from "../src/models.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
@@ -22,7 +22,7 @@ import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../
 import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { sessionManager } from "../src/session.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
-import { resetTurnStateForTests, restorePersistedHostNotes, settleRunSavesForTests } from "../src/language-model.js"
+import { HELD_RUN_SAVE_DELAY_MS, resetTurnStateForTests, restorePersistedHostNotes, settleRunSavesForTests } from "../src/language-model.js"
 import { decodePersistedHostNotes, encodePersistedHostNotes } from "../src/protocol/host-notes.js"
 import { seedText } from "./seed-text.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
@@ -1050,6 +1050,7 @@ describe("host notes through a full provider Run", () => {
           } } })
           endTurn(run, "Read complete.")
         } else if (message.run_request) {
+          run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x10 + runs.length]) })
           endTurn(run, "Ready.")
         }
       }
@@ -1314,6 +1315,7 @@ describe("host notes through a full provider Run", () => {
       const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
       onRun = (run, message) => {
         if (message.run_request) {
+          run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 1]) })
           run.send({ exec_server_message: { id: 0, exec_id: "exec-0", read_args: { path: file, tool_call_id: "tc-0" } } })
         } else if (message.conversation_action?.inject_context_action) {
           // No acknowledgement: the injection may never reach the checkpoint.
@@ -1410,6 +1412,77 @@ describe("host notes through a full provider Run", () => {
       // The checkpoint from before the delivery ack lacks the note: start after the note, or carry it once.
       const afterNote = Buffer.from(request.conversation_state ?? []).equals(noteCheckpoint)
       expect({ afterNote, notes }).toEqual(afterNote ? { afterNote, notes: 0 } : { afterNote, notes: 1 })
+    } finally {
+      sessionManager.dispose()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it("keeps a delivered note across a restart when a compaction follows its dropped Run", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-host-notes-lost-compact-"))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const file = path.join(root, "data.txt")
+      fs.writeFileSync(file, "payload line\n")
+      const instructions = `Instructions from: ${path.join(root, "sub", "AGENTS.md")}\nThe build tool here is BAZEL-77.`
+      const sessionKey = "ses_note_delivered_lost_compact"
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      onRun = (run, message) => {
+        if (message.run_request?.action?.summarize_action) {
+          run.send({ interaction_update: { summary: { summary: "THE SUMMARY" } } })
+          run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 9]) })
+          run.send({ interaction_update: { turn_ended: {} } })
+        } else if (message.run_request && runs.indexOf(run) === 0) {
+          run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 1]) })
+          run.send({ exec_server_message: { id: 0, exec_id: "exec-0", read_args: { path: file, tool_call_id: "tc-0" } } })
+        } else if (message.conversation_action?.inject_context_action) {
+          const injectionId = message.conversation_action.inject_context_action.injection_id
+          run.send({ interaction_update: { context_injection_state: { injection_id: injectionId, state: { queued: {} } } } })
+          run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 2]) })
+          run.send({ interaction_update: { context_injection_state: { injection_id: injectionId, state: { delivered: { step: 1 } } } } })
+          run.send({ exec_server_message: { id: 1, exec_id: "exec-1", read_args: { path: file, tool_call_id: "tc-1" } } })
+        } else if (message.run_request) endTurn(run, "BAZEL-77")
+      }
+      const system = { role: "system", content: "Host system prompt." } as Prompt[number]
+      const ask = { role: "user", content: [{ type: "text", text: "Read data.txt, then read it again." }] } as Prompt[number]
+      const first = (await collect(model, [system, ask], sessionKey)).find((part) => part.type === "tool-call") as { toolCallId: string; input: string }
+      // The held Run's state reaches disk once its tool has run a while.
+      await Bun.sleep(HELD_RUN_SAVE_DELAY_MS + 200)
+      await settleRunSavesForTests()
+      const step: Prompt = [
+        system, ask,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: first.toolCallId, toolName: "read", input: JSON.parse(first.input) }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: first.toolCallId, toolName: "read", output: { type: "text", value: "payload line" } }] },
+        { role: "user", content: [{ type: "text", text: instructions }] },
+      ] as Prompt
+      const second = (await collect(model, step, sessionKey)).find((part) => part.type === "tool-call") as { toolCallId: string; input: string }
+      const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)!
+      runs[0]!.end("unavailable")
+      for (let i = 0; i < 200 && !held.closed; i++) await new Promise((resolve) => setTimeout(resolve, 5))
+      expect(held.closed).toBe(true)
+
+      const interrupted: Prompt = [
+        ...step,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: second.toolCallId, toolName: "read", input: JSON.parse(second.input) }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: second.toolCallId, toolName: "read",
+          output: { type: "error-text", value: "Tool execution was interrupted" } }] },
+      ] as Prompt
+      expect(textOf(await collect(model, interrupted, sessionKey, [],
+        { cursor: { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" } }))).toBe("THE SUMMARY")
+
+      await notifyHostInterrupt(sessionKey, "shutdown")
+      await settleRunSavesForTests()
+      restartProcess()
+
+      await collect(model, [
+        system,
+        { role: "user", content: [{ type: "text", text: "<conversation-checkpoint>\n<summary>\nTHE SUMMARY\n</summary>\n</conversation-checkpoint>" }] },
+        { role: "user", content: [{ type: "text", text: "Which build tool do the sub/ instructions name?" }] },
+      ] as Prompt, sessionKey)
+      const request = runs.at(-1)!.received[0]!.run_request
+      expect(Array.from(request.conversation_state ?? [])).toEqual([0x98, 0x06, 9])
+      expect(seedText(request.action.user_message_action).split("BAZEL-77").length - 1).toBe(1)
     } finally {
       sessionManager.dispose()
       await settleRunSavesForTests()

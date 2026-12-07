@@ -17,6 +17,7 @@ import { CursorLocalCancellationError } from "../src/errors.js"
 import { createCursor, type CursorRetryOptions } from "../src/index.js"
 import { CURSOR_WIRE_MODEL_ID_KEY } from "../src/models.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
+import { encodePersistedHostNotes } from "../src/protocol/host-notes.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
 import { sessionManager } from "../src/session.js"
@@ -27,6 +28,7 @@ import {
   HELD_RUN_SAVE_DELAY_MS,
   HISTORY_IMPORT_ACK,
   resetTurnStateForTests,
+  restorePersistedHostNotes,
   settleRunSavesForTests,
   steerHostTurn,
 } from "../src/language-model.js"
@@ -51,7 +53,7 @@ import {
   CURSOR_HOST_AGENT_OPTION,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
 } from "../src/shared.js"
-import { getActiveCursorMode, resetActiveCursorModesForTests } from "../src/protocol/switch-mode.js"
+import { getActiveCursorMode, resetActiveCursorModesForTests, SESSION_EDITS_DENIED_REMINDER } from "../src/protocol/switch-mode.js"
 import { resetHostAgentModeSwitchForTests, setHostAgentModeSwitch } from "../src/host-agent-mode.js"
 import { getCheckpoint } from "../src/protocol/checkpoint.js"
 import { decodeConversationTokenDetails } from "../src/protocol/token-details.js"
@@ -1633,6 +1635,41 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(JSON.stringify(next.action.user_message_action)).not.toContain("NOTE-99")
   })
 
+  it("does not send a restored held Run's note again on the import's checkpoint after its summary failed", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) === 1) {
+        if (message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(2) })
+          run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+        }
+        return
+      }
+      if (message.run_request?.action.summarize_action) return rejectRun(run, "resource_exhausted")
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const turn = [user("Hello"), assistant("Cursor answer"), user("<system-update>NOTE-99 shell finished</system-update>"), user("Run make")]
+    const call = (await read({ prompt: turn, tools })).find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    await notifyHostInterrupt(SESSION, "shutdown")
+    await restart()
+    resetTurnProvenanceForTests()
+    resetFrozenRequestContextsForTests()
+    const history: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    const imported = runs[2]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action)).toContain("NOTE-99")
+    await read({ prompt: [...history, user("Next step")], tools })
+    const next = runs.at(-1)!.request
+    expect(next.conversation_id).toBe(imported.conversation_id)
+    expect(next.conversation_state?.length).toBeGreaterThan(0)
+    expect(JSON.stringify(next.action.user_message_action)).not.toContain("NOTE-99")
+  })
+
   it("discards an in-flight summary when a newer request failed on the same checkpoint", async () => {
     let acknowledgeSummary: () => void = () => {}
     const summaryPumping = new Promise<void>((resolve) => { acknowledgeSummary = resolve })
@@ -2362,6 +2399,213 @@ describe("native compaction edge cases", () => {
     expect(runs[2]!.request.action.summarize_action).toEqual({})
     expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
     expect(runs).toHaveLength(3)
+  })
+
+  it("sends the held turn's note again after a history import replaced the checkpoint that held it", async () => {
+    script = heldFirst({ checkpointBeforeCompletion: true })
+    const turn = [user("<system-update>NOTE-77 shell finished</system-update>"), user("Run make")]
+    const first = await read({ prompt: turn, tools })
+    expect(JSON.stringify(runs[0]!.request.action.user_message_action)).toContain("NOTE-77")
+    const call = first.find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    const history: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    expect(textOf(await compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await read({ prompt: [user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")], tools })
+    const next = runs.at(-1)!.request
+    expect(next.conversation_id).toBe(runs[1]!.request.conversation_id)
+    expect(next.action.user_message_action.user_message.text).toContain("NOTE-77")
+  })
+
+  it("does not send the held turn's note again on the import's checkpoint after its summary failed", async () => {
+    const held = heldFirst({ checkpointBeforeCompletion: true })
+    let summaryFailed = false
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action && !summaryFailed) {
+        summaryFailed = true
+        return rejectRun(run, "resource_exhausted")
+      }
+      held(run, message)
+    }
+    const turn = [user("<system-update>NOTE-77 shell finished</system-update>"), user("Run make")]
+    const first = await read({ prompt: turn, tools })
+    const call = first.find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    const history: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    const failure = await compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(Error)
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action)).toContain("NOTE-77")
+    await read({ prompt: [...history, user("Next")], tools })
+    const next = runs.at(-1)!.request
+    expect(next.conversation_id).toBe(imported.conversation_id)
+    expect(next.conversation_state?.length).toBeGreaterThan(0)
+    expect(JSON.stringify(next.action.user_message_action)).not.toContain("NOTE-77")
+  })
+
+  it.each([false, true])("sends the held turn's note once after a retried compaction replaced the import's checkpoint (restart: %p)", async (restarted) => {
+    const held = heldFirst({ checkpointBeforeCompletion: true })
+    let summaryFailed = false
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action && !summaryFailed) {
+        summaryFailed = true
+        return rejectRun(run, "resource_exhausted")
+      }
+      held(run, message)
+    }
+    const turn = [user("<system-update>NOTE-77 shell finished</system-update>"), user("Run make")]
+    const call = (await read({ prompt: turn, tools })).find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    const history: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    const hook = { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }
+    expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    if (restarted) await restartProcess()
+
+    const opened = runs.length
+    expect(textOf(await compaction(history, hook))).toBe("CURSOR SUMMARY")
+    // The import still holds the history, so the retry only summarizes it.
+    expect(runs.slice(opened).map((run) => Object.keys(run.request.action))).toEqual([["summarize_action"]])
+    const copy = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+    await read({ prompt: [copy], tools })
+    expect(runs.at(-1)!.request.action.user_message_action.user_message.text).toContain("NOTE-77")
+    await read({ prompt: [copy, assistant("Cursor answer"), user("Next")], tools })
+    expect(JSON.stringify(runs.at(-1)!.request.action.user_message_action)).not.toContain("NOTE-77")
+  })
+
+  const summaryCopy = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+  const noteTurn = [user("Hello"), assistant("Cursor answer"), user("<system-update>NOTE-55 shell finished</system-update>"), user("Run make")]
+  const timesSent = (run: Run, text: string) => JSON.stringify(run.request.action).split(text).length - 1
+
+  it.each(["never", "before the summary", "after the summary"])("sends a completed turn's note once more after a summary in place (restart: %s)", async (restarted) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await read({ prompt: noteTurn, tools })
+    expect(timesSent(runs[1]!, "NOTE-55")).toBe(1)
+    if (restarted === "before the summary") await restartProcess()
+    const history = [...noteTurn, assistant("Cursor answer")]
+    expect(textOf(await compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    expect(runs.slice(2).map((run) => Object.keys(run.request.action))).toEqual([["summarize_action"]])
+    if (restarted === "after the summary") await restartProcess()
+    await read({ prompt: [summaryCopy, user("Next")], tools })
+    expect(runs[3]!.request.conversation_state?.length).toBeGreaterThan(0)
+    expect(timesSent(runs[3]!, "NOTE-55")).toBe(1)
+    await read({ prompt: [summaryCopy, user("Next"), assistant("Cursor answer"), user("More")], tools })
+    expect(timesSent(runs[4]!, "NOTE-55")).toBe(0)
+  })
+
+  it.each([false, true])("keeps a checkpoint's note through ordinary turns until a summary replaces it (restart: %p)", async (restarted) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await read({ prompt: noteTurn, tools })
+    if (restarted) await restartProcess()
+    const later = [...noteTurn, assistant("Cursor answer"), user("And test")]
+    await read({ prompt: later, tools })
+    expect(timesSent(runs[2]!, "NOTE-55")).toBe(0)
+    await compaction([...later, assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs[3]!.request.action.summarize_action).toEqual({})
+    await read({ prompt: [summaryCopy, user("Next")], tools })
+    expect(timesSent(runs[4]!, "NOTE-55")).toBe(1)
+  })
+
+  it("sends the notes of a held turn once more when the compaction ends that turn and summarizes in place", async () => {
+    script = heldFirst()
+    const turn = [user("<system-update>NOTE-77 shell finished</system-update>"), user("Run make")]
+    const call = (await read({ prompt: turn, tools })).find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    await compaction([...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs.slice(1).map((run) => Object.keys(run.request.action))).toEqual([["summarize_action"]])
+    await read({ prompt: [summaryCopy, user("Next")], tools })
+    expect(timesSent(runs[2]!, "NOTE-77")).toBe(1)
+  })
+
+  it.each([false, true])("sends a note injected into a completed turn once more after a summary in place, without its old edit rule (restart: %p)", async (restarted) => {
+    script = (run, message) => {
+      const injected = message.conversation_action?.inject_context_action
+      if (runs.indexOf(run) !== 0) return answer(run, message)
+      if (message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(1) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      } else if (injected) {
+        run.send({ interaction_update: { tool_call_completed: {
+          call_id: "call-make", tool_call: { shell_tool_call: { args: { command: "make" } } },
+        } } })
+        run.send({ interaction_update: { context_injection_state: { injection_id: injected.injection_id, state: { delivered: { step: 1 } } } } })
+        run.send({ interaction_update: { text_delta: { text: "Cursor answer" } } })
+        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+      }
+    }
+    const edits = (denied: boolean) => ({ cursor: { [CURSOR_SESSION_EDITS_DENIED_OPTION]: denied } })
+    const call = (await read({ prompt: [user("Run make")], tools, providerOptions: edits(true) })).find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the shell call")
+    const step: LanguageModelV3Prompt = [user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+      user("Instructions from: /repo/AGENTS.md\nUse BAZEL-77."),
+    ]
+    await read({ prompt: step, tools, providerOptions: edits(true) })
+    const injection = JSON.stringify(runs[0]!.received.find((message) => message.conversation_action))
+    expect(injection).toContain("BAZEL-77")
+    expect(injection).toContain(SESSION_EDITS_DENIED_REMINDER)
+    if (restarted) await restartProcess()
+    await compaction([...step, assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs.slice(1).map((run) => Object.keys(run.request.action))).toEqual([["summarize_action"]])
+    await read({ prompt: [summaryCopy, user("Next")], tools, providerOptions: edits(false) })
+    expect(timesSent(runs[2]!, "BAZEL-77")).toBe(1)
+    expect(timesSent(runs[2]!, SESSION_EDITS_DENIED_REMINDER)).toBe(0)
+  })
+
+  it.each(["fails", "leaves the checkpoint unchanged"])("does not repeat a completed turn's note when the summary %s", async (outcome) => {
+    script = (run, message) => {
+      if (!message.run_request?.action.summarize_action) return answer(run, message)
+      if (outcome === "fails") return rejectRun(run, "resource_exhausted")
+      run.send({ interaction_update: { summary: { summary: "CURSOR SUMMARY" } } })
+      run.send({ interaction_update: { turn_ended: {} } })
+      run.end()
+    }
+    await read({ prompt: [user("Hello")], tools })
+    await read({ prompt: noteTurn, tools })
+    const history = [...noteTurn, assistant("Cursor answer")]
+    const failure = await compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error)
+    expect(failure instanceof Error).toBe(outcome === "fails")
+    await read({ prompt: [...history, user("Next")], tools })
+    expect(Array.from(runs[3]!.request.conversation_state)).toEqual(Array.from(checkpoint(2)))
+    expect(timesSent(runs[3]!, "NOTE-55")).toBe(0)
+  })
+
+  it.each([false, true])("sends a deferred note again when its turn ended on the checkpoint it started from (restart: %p)", async (restarted) => {
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 1) return answer(run, message)
+      if (!message.run_request) return
+      run.send({ interaction_update: { text_delta: { text: "Cursor answer" } } })
+      run.send({ conversation_checkpoint_update: checkpoint(1) })
+      run.send({ interaction_update: { turn_ended: {} } })
+      run.end()
+    }
+    await read({ prompt: [user("Hello")], tools })
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["Instructions from: /repo/AGENTS.md\nUse BAZEL-77."]))
+    const turn = [user("Hello"), assistant("Cursor answer"), user("Build it")]
+    await read({ prompt: turn, tools })
+    expect(timesSent(runs[1]!, "BAZEL-77")).toBe(1)
+    if (restarted) await restartProcess()
+    await read({ prompt: [...turn, assistant("Cursor answer"), user("Next")], tools })
+    expect(timesSent(runs[2]!, "BAZEL-77")).toBe(1)
+    await read({ prompt: [...turn, assistant("Cursor answer"), user("Next"), assistant("Cursor answer"), user("More")], tools })
+    expect(timesSent(runs[3]!, "BAZEL-77")).toBe(0)
   })
 
   it("imports the host history when the held turn ends without turn_ended", async () => {

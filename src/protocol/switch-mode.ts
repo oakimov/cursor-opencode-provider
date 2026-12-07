@@ -106,6 +106,11 @@ export const SESSION_EDITS_ALLOWED_REMINDER =
   "The session has no global edit deny. This supersedes earlier session-edit-deny reminders only; "
   + "follow the current agent's permissions and required plan approval."
 
+/** A host note that only states the session's edit rule, allowed or denied. */
+export function isSessionEditsReminder(note: string): boolean {
+  return note === wrapReminder(SESSION_EDITS_DENIED_REMINDER) || note === wrapReminder(SESSION_EDITS_ALLOWED_REMINDER)
+}
+
 export type SwitchModeHostTool = "plan_enter" | "plan_exit"
 
 /**
