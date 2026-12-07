@@ -188,7 +188,7 @@ test.each([
         *review-model-contracts.mjs*) return "$PROBE_MODEL" ;;
         *review-model-cache-contract.mjs*) return "$PROBE_CACHE" ;;
         *review-retention-contracts.mjs*) return "$PROBE_RETENTION" ;;
-        'bun test') return "$PROBE_UNITS" ;;
+        'bun test'*) return "$PROBE_UNITS" ;;
       esac
       return 0
     }
@@ -306,7 +306,7 @@ test("a pricing diff checks the archived generator and a failed refresh blocks t
         echo "upstream pricing unavailable"
         return 1
       fi
-      if [[ "$*" == "bun test" ]]; then echo "unit tests ran"; fi
+      if [[ "$*" == "bun test"* ]]; then echo "unit tests ran"; fi
       return 0
     }
     check_run_live() { echo UNEXPECTED_LIVE; }
@@ -545,7 +545,7 @@ test.each(["bun run build", "bun run typecheck", "bun test"])("%s failure still 
     const result = spawnSync("bash", ["-c", gateScript(`
       check_prepare_base() { echo prepared > "$PROBE_PREPARED"; return 1; }
       fixture_run_isolated() {
-        if [[ "$*" == "$BLOCK_COMMAND" ]]; then return 1; fi
+        if [[ "$*" == "$BLOCK_COMMAND"* ]]; then return 1; fi
         return 0
       }
       check_run_live() { echo UNEXPECTED_LIVE; }
@@ -578,7 +578,7 @@ test("compaction retry failures compare by scenario and registered contracts nee
       base_tree="$(mktemp -d "\${TMPDIR:-/tmp}/cursor-pr-base.XXXXXX")"
     }
     fixture_run_isolated() {
-      if [[ "$*" == "bun test" ]]; then
+      if [[ "$*" == "bun test"* ]]; then
         printf 'UNIT_LABEL=%s\\n' "\${CHECK_CONTRACT_LABEL:-none}"
         return 0
       fi

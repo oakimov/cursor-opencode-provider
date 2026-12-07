@@ -589,6 +589,7 @@ describe("isolated check", () => {
     fs.writeFileSync(secret, "SECRET\n", { mode: 0o600 })
     fs.symlinkSync(real, path.join(bin, "opencode"))
     const env = { PATH: `${bin}:/usr/bin:/bin` }
+    fs.symlinkSync(selectedPython(), path.join(bin, "python3"))
     try {
       const decision = bashHere(`
         set -euo pipefail
@@ -613,7 +614,8 @@ describe("isolated check", () => {
     }
   })
 
-  it("runs a native runtime binary without exposing its install directory", () => {
+  // Needs its own sandbox profile, which cannot be applied inside another.
+  it.skipIf(process.env.CURSOR_ISOLATE_SANDBOX === "1")("runs a native runtime binary without exposing its install directory", () => {
     const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "review-native-runtime-"))
     const src = path.join(directory, "src")
     const bin = path.join(directory, "bin")
@@ -767,9 +769,11 @@ exit 1
 `,
     )
     fs.chmodSync(path.join(bin, "opencode1"), 0o755)
+    fs.symlinkSync(python, path.join(bin, "python3"))
     const env = {
       HOME: tree,
       PATH: `${bin}:/usr/bin:/bin`,
+      TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
       CURSOR_API_KEY: secret,
       OPENCODE_CONFIG_ROOT: tree,
       OPENCODE_REVIEW_HOME: reviewHome,
@@ -1035,6 +1039,7 @@ exit 0
     fs.chmodSync(path.join(outsideBin, "other"), 0o755)
     fs.writeFileSync(path.join(directory, "outside", "secret"), "SECRET\n", { mode: 0o600 })
     fs.symlinkSync(path.join(outsideBin, "other"), path.join(toolDir, "other"))
+    fs.symlinkSync(selectedPython(), path.join(toolDir, "python3"))
       const result = bashHere(`
         set -euo pipefail
         source scripts/isolate-run.sh
@@ -1083,7 +1088,8 @@ exit 0
       const profile = result.stdout.split("---PROFILE---\n")[1]?.split("---COMMAND---\n")[0] ?? ""
       if (linked !== directory) expect(profile).not.toContain(`"${linked}`)
       for (const scratch of ["home", "tmp", "tools"]) {
-        const rule = profile.match(new RegExp(`"([^"]*/cursor-isolate-${scratch}\\.[^"/]+)"`))?.[1]
+        const scratchName = scratch === "tmp" ? "cursor-review-tmp" : `cursor-isolate-${scratch}`
+        const rule = profile.match(new RegExp(`"([^"]*/${scratchName}\\.[^"/]+)"`))?.[1]
         expect(rule, scratch).toBeDefined()
         expect(fs.realpathSync.native(path.dirname(rule!))).toBe(path.dirname(rule!))
       }
@@ -1096,6 +1102,7 @@ exit 0
       expect(profile).toContain("(allow file-map-executable")
       expect(profile).toContain("/System/Volumes/Preboot/Cryptexes/OS")
       expect(profile).toContain("/private/var/db/dyld")
+      expect(profile).toContain("/private/var/db/timezone")
       expect(profile).toContain("/private/etc")
       expect(profile).toContain(harness)
       expect(profile).not.toContain(secretDir)
@@ -1121,6 +1128,349 @@ exit 0
     }
   })
 
+  it("allows the resolved library file and not the symlink or its directory", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-lib-")))
+    const src = path.join(directory, "src")
+    const bin = path.join(directory, "bin")
+    const libDir = path.join(directory, "libs")
+    const realLib = path.join(libDir, "libfoo.1.dylib")
+    const link = path.join(libDir, "libfoo.dylib")
+    const relative = path.join(libDir, "librelative.dylib")
+    const secret = path.join(libDir, "credential")
+    fs.mkdirSync(src)
+    fs.mkdirSync(bin)
+    fs.mkdirSync(libDir)
+    fs.writeFileSync(realLib, "library\n")
+    fs.symlinkSync("libfoo.1.dylib", link)
+    fs.writeFileSync(relative, "library\n")
+    fs.writeFileSync(secret, "SECRET\n", { mode: 0o600 })
+    fs.writeFileSync(path.join(bin, "mytool"), "#!/bin/sh\nexit 0\n")
+    fs.chmodSync(path.join(bin, "mytool"), 0o755)
+    fs.writeFileSync(
+      path.join(bin, "otool"),
+      `#!/bin/sh\nprintf '%s\\n' "$1:" "\t${link} (compatibility version 1.0.0, current version 1.0.0)" "\t@executable_path/../libs/librelative.dylib (compatibility version 1.0.0)"\n`,
+    )
+    fs.chmodSync(path.join(bin, "otool"), 0o755)
+    const script = `
+      set -euo pipefail
+      source scripts/isolate-run.sh
+      darwin_home=""
+      darwin_tmp=""
+      darwin_tools=""
+      darwin_profile=""
+      cleanup() {
+        [[ -z "$darwin_home" ]] || rm -rf "$darwin_home"
+        [[ -z "$darwin_tmp" ]] || rm -rf "$darwin_tmp"
+        [[ -z "$darwin_tools" ]] || rm -rf "$darwin_tools"
+        [[ -z "$darwin_profile" ]] || rm -f "$darwin_profile"
+      }
+      trap cleanup EXIT
+      src="$SRC"
+      tools=(mytool)
+      ro_binds=()
+      env_names=()
+      set_pairs=()
+      command=(true)
+      isolate_darwin_prepare "$src"
+      cat "$darwin_profile"
+    `
+    try {
+      const result = run("bash", ["-c", script], { env: { SRC: src, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` } })
+      expect(result.status, result.stderr).toBe(0)
+      const real = fs.realpathSync(realLib)
+      expect(result.stdout).toContain(`(literal "${real}")`)
+      expect(result.stdout).toContain(`(literal "${relative}")`)
+      expect(result.stdout).not.toContain(`(literal "${link}")`)
+      expect(result.stdout).not.toContain(`(subpath "${libDir}")`)
+      expect(result.stdout).not.toContain(secret)
+      expect(result.stdout).not.toContain("SECRET")
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("allows Python's standard library without its install prefix", () => {
+    // The host's own Python can be under /usr, which the profile always allows.
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-py-")))
+    const src = path.join(directory, "src")
+    const prefix = path.join(directory, "python")
+    const bin = path.join(prefix, "bin")
+    const stdlib = path.join(prefix, "lib", "python3.99")
+    const extension = path.join(stdlib, "lib-dynload", "_fake.so")
+    const library = path.join(directory, "libs", "libfake.1.dylib")
+    for (const dir of [src, bin, path.dirname(extension), path.dirname(library)]) fs.mkdirSync(dir, { recursive: true })
+    for (const file of [extension, library, path.join(prefix, "credential")]) fs.writeFileSync(file, "data\n")
+    // The selected interpreter runs the script's own probes against this prefix.
+    fs.writeFileSync(path.join(bin, "python3"),
+      `#!/bin/sh\ncode="import sysconfig\nsysconfig.get_path = lambda name: '${stdlib}'\n$2"\nshift 2\nexec "${selectedPython()}" -c "$code" "$@"\n`)
+    fs.writeFileSync(path.join(bin, "otool"),
+      `#!/bin/sh\necho "$2:"\ncase "$2" in *_fake.so) printf '\\t%s (compatibility version 1.0.0)\\n' '${library}' ;; esac\n`)
+    for (const tool of ["python3", "otool"]) fs.chmodSync(path.join(bin, tool), 0o755)
+    const script = `
+      set -euo pipefail
+      source scripts/isolate-run.sh
+      darwin_home=""
+      darwin_tmp=""
+      darwin_tools=""
+      darwin_profile=""
+      cleanup() {
+        [[ -z "$darwin_home" ]] || rm -rf "$darwin_home"
+        [[ -z "$darwin_tmp" ]] || rm -rf "$darwin_tmp"
+        [[ -z "$darwin_tools" ]] || rm -rf "$darwin_tools"
+        [[ -z "$darwin_profile" ]] || rm -f "$darwin_profile"
+      }
+      trap cleanup EXIT
+      src="$SRC"
+      tools=(python3)
+      ro_binds=()
+      env_names=()
+      set_pairs=()
+      command=(true)
+      isolate_darwin_prepare "$src"
+      cat "$darwin_profile"
+    `
+    try {
+      const result = run("bash", ["-c", script], {
+        env: { ...process.env, SRC: src, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+      })
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout).toContain(`(subpath "${stdlib}")`)
+      expect(result.stdout).not.toContain(`(subpath "${prefix}")`)
+      expect(result.stdout).not.toContain(`(subpath "${bin}")`)
+      expect(result.stdout).toContain(`(literal "${library}")`)
+      expect(result.stdout).not.toContain(`(subpath "${path.dirname(library)}")`)
+      expect(result.stdout).not.toContain("credential")
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("links the interpreter a system python3 launches and writes ps for it", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-syspy-")))
+    const src = path.join(directory, "src")
+    const bin = path.join(directory, "bin")
+    fs.mkdirSync(src)
+    fs.mkdirSync(bin)
+    const python = fs.realpathSync(selectedPython())
+    fs.writeFileSync(path.join(bin, "python3"), `#!/bin/sh\nexec "${python}" "$@"\n`, { mode: 0o755 })
+    // isolate_tool_file returns nothing for a tool in a system directory.
+    const script = `
+      set -euo pipefail
+      source scripts/isolate-run.sh
+      darwin_home=""
+      darwin_tmp=""
+      darwin_tools=""
+      darwin_profile=""
+      trap isolate_darwin_cleanup EXIT
+      isolate_tool_file() { return 1; }
+      tools=(python3 git)
+      ro_binds=()
+      command=(true)
+      isolate_darwin_prepare "$SRC"
+      readlink "$darwin_tools/python3"
+      head -n 1 "$darwin_tools/ps"
+      test -x "$darwin_tools/ps"
+      test ! -e "$darwin_tools/git"
+    `
+    try {
+      const result = run("bash", ["-c", script], {
+        env: { ...process.env, SRC: src, PATH: `${bin}:${process.env.PATH ?? ""}` },
+      })
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout.trim().split("\n")).toEqual([python, `#!${python}`])
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("runs the macOS temp preload from the harness and writes nothing into the subject's tree", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-preload-")))
+    const tree = path.join(directory, "tree")
+    const victim = path.join(directory, "victim")
+    const bunfig = path.join(tree, "bunfig.toml")
+    const planted = path.join(tree, "test", "sandbox-tmpdir-preload.ts")
+    fs.mkdirSync(path.dirname(planted), { recursive: true })
+    fs.writeFileSync(victim, "keep\n")
+    fs.copyFileSync(path.join(root, "bunfig.toml"), bunfig)
+    fs.symlinkSync(victim, planted)
+    try {
+      const result = run("bash", ["-c", `
+        set -euo pipefail
+        source scripts/isolated-check.sh
+        trap 'rm -rf "$isolate_contracts"' EXIT
+        uname() { echo Darwin; }
+        check_supervise() {
+          cmp scripts/sandbox-tmpdir-preload.ts "$isolate_contracts/scripts/sandbox-tmpdir-preload.ts"
+          printf '%s\\n' "$*"
+        }
+        worktree="$TREE"
+        check_unit_tests
+      `], { env: { ...process.env, TREE: tree } })
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout).toContain(":/opt/harness -- bun test --preload /opt/harness/scripts/sandbox-tmpdir-preload.ts\nUNIT_TESTS=passed")
+      expect(fs.readFileSync(victim, "utf8")).toBe("keep\n")
+      expect(fs.readlinkSync(planted)).toBe(victim)
+      expect(fs.readFileSync(bunfig, "utf8")).toBe(fs.readFileSync(path.join(root, "bunfig.toml"), "utf8"))
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("probes the temp directory without following a planted symlink", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-tmp-probe-")))
+    const victim = path.join(directory, "victim")
+    const temp = path.join(directory, "temp")
+    fs.mkdirSync(temp)
+    fs.writeFileSync(victim, "keep\n")
+    try {
+      const result = run("bash", ["-c", `
+        set -euo pipefail
+        ln -s "$VICTIM" "$TMPDIR/.cursor-review-write.$$"
+        source scripts/isolate-run.sh
+        isolate_prepare_tmpdir
+        printf '%s\n' "$TMPDIR"
+      `], { env: { ...process.env, TMPDIR: temp, VICTIM: victim } })
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout.trim()).toBe(temp)
+      expect(fs.readFileSync(victim, "utf8")).toBe("keep\n")
+      expect(fs.readdirSync(temp)).toHaveLength(1)
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("replaces a temp directory it cannot write to", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-tmp-missing-")))
+    try {
+      const result = run("bash", ["-c", `
+        set -euo pipefail
+        script="$PWD/scripts/isolate-run.sh"
+        cd "$WORK"
+        source "$script"
+        isolate_prepare_tmpdir
+        rmdir "$(mktemp -d "$TMPDIR/review-probe.XXXXXX")"
+      `], { env: { ...process.env, TMPDIR: path.join(directory, "missing"), WORK: directory } })
+      expect(result.status, result.stderr).toBe(0)
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("redirects shared /tmp paths but not the sandbox's own directories under it", () => {
+    const inputs = [
+      "/tmp", "/tmp/a", "/private/tmp/a", "/tmpfile", "/var/a",
+      "/private/tmp/own-tmp", "/private/tmp/own-tmp/a", "/tmp/own-tmp/a", "/private/tmp/own-tmp-other",
+      "/private/tmp/stage/src/a", "/private/tmp/own-home/a", "/private/tmp/own-tools/git",
+    ]
+    const result = run("bun", ["-e", `
+      import fs from "node:fs"
+      fs.existsSync = (file) => file
+      process.cwd = () => "/private/tmp/stage/src"
+      Object.assign(process.env, {
+        CURSOR_ISOLATE_SANDBOX: "1", TMPDIR: "/private/tmp/own-tmp", HOME: "/private/tmp/own-home", PATH: "/private/tmp/own-tools:/bin",
+      })
+      await import(${JSON.stringify(path.resolve("scripts/sandbox-tmpdir-preload.ts"))})
+      console.log(JSON.stringify(${JSON.stringify(inputs)}.map((file) => fs.existsSync(file))))
+    `])
+    expect(result.status, result.stderr).toBe(0)
+    expect(JSON.parse(result.stdout)).toEqual([
+      "/private/tmp/own-tmp", "/private/tmp/own-tmp/a", "/private/tmp/own-tmp/a", "/tmpfile", "/var/a",
+      "/private/tmp/own-tmp", "/private/tmp/own-tmp/a", "/tmp/own-tmp/a", "/private/tmp/own-tmp/own-tmp-other",
+      "/private/tmp/stage/src/a", "/private/tmp/own-home/a", "/private/tmp/own-tools/git",
+    ])
+  })
+
+  it("uses no process substitution, which needs the /dev/fd the Linux sandbox lacks", () => {
+    for (const script of ["isolate-run.sh", "isolated-check.sh"]) {
+      const text = fs.readFileSync(path.join("scripts", script), "utf8")
+      expect(text.split("\n").filter((line) => /(^|\s)[<>]\(/.test(line)), script).toEqual([])
+    }
+  })
+
+  it("lists processes without the setuid ps binary", () => {
+    if (process.platform !== "darwin") return
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-ps-")))
+    const src = path.join(directory, "src")
+    fs.mkdirSync(src)
+    const sentinel = "ps-sentinel-not-an-argument"
+    const script = `
+      set -euo pipefail
+      source scripts/isolate-run.sh
+      darwin_home=""
+      darwin_tmp=""
+      darwin_tools=""
+      darwin_profile=""
+      child=""
+      cleanup() {
+        [[ -z "$child" ]] || kill "$child" 2>/dev/null || true
+        [[ -z "$darwin_home" ]] || rm -rf "$darwin_home"
+        [[ -z "$darwin_tmp" ]] || rm -rf "$darwin_tmp"
+        [[ -z "$darwin_tools" ]] || rm -rf "$darwin_tools"
+        [[ -z "$darwin_profile" ]] || rm -f "$darwin_profile"
+      }
+      trap cleanup EXIT
+      src="$SRC"
+      tools=(python3)
+      ro_binds=()
+      env_names=()
+      set_pairs=()
+      command=(true)
+      isolate_darwin_prepare "$src"
+      test -x "$darwin_tools/ps"
+      read -r shebang <"$darwin_tools/ps"
+      case "$shebang" in
+        "#!"*) ;;
+        *) echo "ps is not the stand-in" >&2; exit 1 ;;
+      esac
+      sleep 30 &
+      child=$!
+      listing="$("$darwin_tools/ps" -p "$child" -o pid=,ppid=,command=)"
+      status=$?
+      stat="$("$darwin_tools/ps" -o stat= -p "$child" | tr -d '[:space:]')"
+      pgid="$("$darwin_tools/ps" -o pgid= -p "$child" | tr -d '[:space:]')"
+      wide="$("$darwin_tools/ps" -axo pid=,ppid=,command=)"
+      set +e
+      "$darwin_tools/ps" -o pid= -p 2147483646 >/dev/null 2>&1
+      missing=$?
+      set -e
+      printf '%s\n' "$listing"
+      printf 'status=%s\n' "$status"
+      printf 'stat=%s\n' "$stat"
+      printf 'pgid=%s\n' "$pgid"
+      printf 'missing=%s\n' "$missing"
+      printf 'ppid=%s\n' "$$"
+      case "$wide" in
+        *"$child"*) printf 'wide=yes\n' ;;
+        *) printf 'wide=no\n' ;;
+      esac
+      case "$listing$wide" in
+        *"$SENTINEL"*) printf 'leaked=yes\n' ;;
+        *) printf 'leaked=no\n' ;;
+      esac
+    `
+    try {
+      const result = run("bash", ["-c", script], {
+        env: { ...process.env, SRC: src, SENTINEL: sentinel },
+      })
+      expect(result.status, result.stderr).toBe(0)
+      const fields = Object.fromEntries(result.stdout.split("\n").filter((line) => line.includes("=")).map((line) => {
+        const index = line.indexOf("=")
+        return [line.slice(0, index), line.slice(index + 1)]
+      }))
+      const listing = result.stdout.split("\n").find((line) => line.includes("sleep 30")) ?? ""
+      expect(listing).toContain(fields.ppid)
+      expect(fields.status).toBe("0")
+      expect(fields.stat).toBe("S")
+      expect(Number(fields.pgid)).toBeGreaterThan(0)
+      expect(fields.missing).toBe("1")
+      expect(fields.wide).toBe("yes")
+      expect(fields.leaked).toBe("no")
+      expect(result.stdout).not.toContain(sentinel)
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  }, 20_000)
+
   it("allows only the root directory inode and the selected tool file", () => {
     // The default temp directory is a symlink on macOS; rules name the resolved file.
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-root-"))
@@ -1134,6 +1484,7 @@ exit 0
     fs.writeFileSync(tool, "#!/bin/sh\nexit 0\n")
     fs.chmodSync(tool, 0o755)
     fs.writeFileSync(sentinel, "SECRET\n", { mode: 0o600 })
+    fs.symlinkSync(selectedPython(), path.join(bin, "python3"))
     const script = `
       set -euo pipefail
       source scripts/isolate-run.sh
@@ -1171,7 +1522,8 @@ exit 0
         expect(result.stdout).not.toContain(sentinel)
         expect(result.stdout).not.toContain(fs.realpathSync(sentinel))
       }
-      if (hostKernel() === "Darwin" && fs.existsSync("/usr/bin/sandbox-exec")) {
+      // A sandbox profile cannot be applied inside another.
+      if (hostKernel() === "Darwin" && fs.existsSync("/usr/bin/sandbox-exec") && process.env.CURSOR_ISOLATE_SANDBOX !== "1") {
         for (const shell of ["bash", "/bin/bash"]) {
           for (const args of [["/usr/bin/true"], ["/bin/echo", "ok"], ["/bin/bash", "-c", "exit 0"]]) {
             const ran = run(shell, ["scripts/isolate-run.sh", "--src", src, "--tool", "mytool", "--", ...args], {
@@ -1345,7 +1697,7 @@ print("SAW=" + str(found))
       set -euo pipefail
       source scripts/isolated-check.sh
       trap check_cleanup EXIT
-      base_tmp=$(mktemp -d)
+      base_tmp=$(mktemp -d "\${TMPDIR:-/tmp}/base.XXXXXX")
       export TMPDIR="$base_tmp"
       worktree=$(mktemp -d "$TMPDIR/cursor-pr-check-test.XXXXXX")
       printf '%s\\n' "$base_tmp"
@@ -1715,6 +2067,8 @@ describe("live test deadlines and cleanup", () => {
       }
       fs.writeFileSync(path.join(bin, "opencode"), "#!/bin/sh\necho should-not-run > \"$HOME/ran\"\nexit 0\n")
       fs.writeFileSync(path.join(bin, "opencode1"), "#!/bin/sh\necho should-not-run > \"$HOME/ran\"\nexit 0\n")
+      fs.rmSync(path.join(bin, "python3"), { force: true })
+      fs.symlinkSync(selectedPython(), path.join(bin, "python3"))
       fs.chmodSync(path.join(bin, "opencode"), 0o755)
       fs.chmodSync(path.join(bin, "opencode1"), 0o755)
       const result = run("bash", ["scripts/live-test.sh"], {
@@ -1768,6 +2122,7 @@ describe("live test deadlines and cleanup", () => {
     fs.writeFileSync(path.join(directory, "dist/plugin.js"), "export async function CursorPlugin() { return {} }\n")
     fs.writeFileSync(path.join(directory, "dist/plugin-opencode2.js"), "export default {}\n")
     writeTimeoutAdapter(path.join(bin, "review-timeout"), python)
+    fs.symlinkSync(python, path.join(bin, "python3"))
     fs.writeFileSync(path.join(bin, "opencode"), `#!/bin/sh\nmkdir -p "$TMPDIR/runtime-created"\nprintf native-library > "$TMPDIR/runtime-created/library.bin"\necho $$ > ${JSON.stringify(pidFile)}\nsleep 60\n`)
     fs.writeFileSync(path.join(bin, "opencode1"), "#!/bin/sh\nexit 0\n")
     fs.chmodSync(path.join(bin, "opencode"), 0o755)
@@ -1822,9 +2177,11 @@ describe("live test deadlines and cleanup", () => {
     fs.writeFileSync(path.join(directory, "dist/plugin.js"), "export async function CursorPlugin() { return {} }\n")
     fs.writeFileSync(path.join(directory, "dist/plugin-opencode2.js"), "export default {}\n")
     writeTimeoutAdapter(path.join(bin, "review-timeout"), python)
+    fs.symlinkSync(python, path.join(bin, "python3"))
     const env = {
       HOME: directory,
       PATH: `${bin}:/usr/bin:/bin`,
+      TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
       CURSOR_API_KEY: secret,
       OPENCODE_CONFIG_ROOT: directory,
       OPENCODE_REVIEW_HOME: reviewHome,
@@ -1886,6 +2243,7 @@ exit 23
     fs.writeFileSync(path.join(directory, "dist/plugin.js"), "export async function CursorPlugin() { return {} }\n")
     fs.writeFileSync(path.join(directory, "dist/plugin-opencode2.js"), "export default {}\n")
     writeTimeoutAdapter(path.join(bin, "review-timeout"), python)
+    fs.symlinkSync(python, path.join(bin, "python3"))
     fs.writeFileSync(
       path.join(bin, "opencode"),
       `#!/bin/sh
@@ -1948,6 +2306,7 @@ wait
     fs.writeFileSync(path.join(hidden, "dist/plugin.js"), "export async function CursorPlugin() { return {} }\n")
     fs.writeFileSync(path.join(hidden, "dist/plugin-opencode2.js"), "export default {}\n")
     writeTimeoutAdapter(path.join(hiddenBin, "review-timeout"), python)
+    fs.symlinkSync(python, path.join(hiddenBin, "python3"))
     fs.writeFileSync(path.join(hiddenBin, "ps"), "#!/bin/sh\nexit 1\n")
     fs.chmodSync(path.join(hiddenBin, "ps"), 0o755)
     fs.writeFileSync(path.join(hiddenBin, "opencode"), `#!/bin/sh\necho $$ > ${JSON.stringify(hiddenPid)}\nsleep 60\n`)
