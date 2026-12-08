@@ -302,8 +302,8 @@ describe("Cursor shell timeout translation", () => {
     const started = path.join(root, "started")
     const terminated = path.join(root, "terminated")
     const command = [
-      `trap ': >"${terminated}"' TERM`,
-      `printf '%s' "$$" >"${started}.tmp" && mv "${started}.tmp" "${started}"`,
+      "trap ': >terminated' TERM",
+      "printf '%s' \"$$\" >started.tmp && mv started.tmp started",
       "remaining=600; while [ \"$remaining\" -gt 0 ]; do remaining=$((remaining - 1)); sleep 0.05; done",
     ].join("\n")
     const waitUntil = async (check: () => boolean) => {
@@ -315,13 +315,13 @@ describe("Cursor shell timeout translation", () => {
     registerCursorShellCall(id, metadata({
       command, native_opencode2: true, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND, timeout_ms: 100, hard_timeout_ms: 1_000,
     }))
-    const args = { command }
     let leader: number | undefined
     try {
-      prepareCursorShellArgs(id, args, { preferWrapperCommand: true, shellPath: "/bin/sh" })
+      prepareCursorShellArgs(id, { command }, { deferToShellHook: true, shellPath: "/bin/sh" })
+      const wrapper = path.join(path.dirname(cursorShellEnvForCall(id)!.BASH_ENV!), "wrapper.sh")
       const { spawn } = await import("node:child_process")
       // The payload keeps its output open, so wait for the leader, not its pipe.
-      const launcher = spawn("/bin/sh", ["-c", args.command], { detached: true, stdio: "ignore" })
+      const launcher = spawn("/bin/sh", [wrapper, "/bin/sh"], { cwd: root, detached: true, stdio: "ignore" })
       leader = launcher.pid!
       expect(await new Promise<number | null>(resolve => launcher.on("exit", resolve))).toBe(124)
       const payload = Number(readFileSync(started, "utf8"))
