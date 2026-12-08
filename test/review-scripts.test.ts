@@ -3,12 +3,14 @@ import { spawn, spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { systemPath } from "./system-path.js"
 
 // Each case spawns Python, Bash or Git several times; Bun's 5 s default fails
 // under ordinary machine load, unevenly across cases.
 setDefaultTimeout(30_000)
 
 const root = path.resolve(import.meta.dir, "..")
+const SYSTEM_PATH = systemPath()
 const secret = "crsr_" + "testsecretvalue"
 
 function run(
@@ -479,7 +481,7 @@ with TemporaryDirectory() as root:
     fs.copyFileSync(path.join(root, "scripts/configure-opencode.sh"), path.join(directory, "scripts/configure-opencode.sh"))
     try {
       const result = run("bash", [path.join(directory, "scripts/live-test.sh")], {
-        env: without([], { CURSOR_API_KEY: "not-a-real-key", PATH: "/usr/bin:/bin" }),
+        env: without([], { CURSOR_API_KEY: "not-a-real-key", PATH: SYSTEM_PATH }),
       })
       expect(result.status).toBe(1)
       expect(`${result.stdout}${result.stderr}`).toContain("LIVE_TEST=failed")
@@ -497,7 +499,7 @@ with TemporaryDirectory() as root:
     fs.chmodSync(path.join(bin, "opencode"), 0o755)
     try {
       const result = run("bash", ["scripts/live-test.sh"], {
-        env: without([], { CURSOR_API_KEY: "not-a-real-key", HOME: directory, PATH: `${bin}:/usr/bin:/bin` }),
+        env: without([], { CURSOR_API_KEY: "not-a-real-key", HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` }),
       })
       expect(result.status).toBe(1)
       const output = `${result.stdout}${result.stderr}`
@@ -567,7 +569,7 @@ describe("cloud agent install", () => {
         if opencode1_release_version '{"version":"2.2.6"}' >/dev/null; then printf 'accepted\\n'; else printf 'rejected\\n'; fi
         printf 'sourced\\n'
         `,
-        { HOME: directory, PATH: `${bin}:/usr/bin:/bin`, BIN: bin },
+        { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}`, BIN: bin },
       )
       expect(result.status, result.stderr).toBe(0)
       expect(result.stdout).toBe("parsed 9.9.9\nmatch 9.9.9\nmissing \none 1.2.3\nrejected\nsourced\n")
@@ -614,7 +616,7 @@ esac
     fs.chmodSync(path.join(bin, "curl"), 0o755)
     try {
       const result = run("bash", ["scripts/cloud-agent-install.sh"], {
-        env: without([], { HOME: directory, PATH: `${bin}:/usr/bin:/bin` }),
+        env: without([], { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` }),
       })
       expect(result.status).not.toBe(0)
       expect(result.stdout).not.toContain("OpenCode 1.x")
@@ -634,7 +636,7 @@ esac
     fs.chmodSync(path.join(bin, "curl"), 0o755)
     try {
       const result = run("bash", ["scripts/cloud-agent-install.sh"], {
-        env: without([], { HOME: directory, PATH: `${bin}:/usr/bin:/bin` }),
+        env: without([], { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` }),
       })
       expect(result.status).not.toBe(0)
       expect(fs.readFileSync(path.join(directory, "curl-called"), "utf8")).toContain("called")
@@ -659,7 +661,7 @@ describe("isolated check", () => {
     fs.writeFileSync(path.join(bin, "git"), "#!/bin/sh\necho called > \"$HOME/git-called\"\nexit 1\n")
     fs.chmodSync(path.join(bin, "git"), 0o755)
     try {
-      const env = without([], { HOME: directory, PATH: `${bin}:/usr/bin:/bin` })
+      const env = without([], { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` })
       for (const target of ["12;rm -rf /", "https://evil.example/pull/1", "https://github.com/a/b/commit/1", "--local"]) {
         const result = run("bash", ["scripts/isolated-check.sh", target], { env })
         expect(result.status, target).toBe(2)
@@ -758,7 +760,7 @@ describe("isolated check", () => {
     fs.chmodSync(real, 0o755)
     fs.writeFileSync(secret, "SECRET\n", { mode: 0o600 })
     fs.symlinkSync(real, path.join(bin, "opencode"))
-    const env = { PATH: `${bin}:/usr/bin:/bin` }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}` }
     fs.symlinkSync(selectedPython(), path.join(bin, "python3"))
     try {
       const decision = bashHere(`
@@ -771,7 +773,7 @@ describe("isolated check", () => {
       expect(decision.stdout).toBe(`true-visible\n${fs.realpathSync(real)}\n`)
       if (hostKernel() !== "Linux") return
       const ran = run("bash", ["scripts/isolate-run.sh", "--src", src, "--tool", "opencode", "--", "/bin/sh", "-c", 'printf "where=%s\\n" "$(command -v opencode)"; opencode; if ls "$1" >/dev/null 2>&1; then echo LEAK; else echo hidden; fi', "sh", hidden], {
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` },
       })
       expect(ran.status, `${ran.stdout}\n${ran.stderr}`).toBe(0)
       expect(ran.stdout).toContain("where=/opt/tools/opencode")
@@ -781,6 +783,69 @@ describe("isolated check", () => {
       expect(ran.stdout).not.toContain("LEAK")
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("links the system tools by their store path on NixOS", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-nix-tools-")))
+    const store = path.join(directory, "store")
+    const wrappers = path.join(directory, "wrappers")
+    const profile = path.join(directory, "profile")
+    const linked = path.join(directory, "root/usr/bin")
+    const tool = (file: string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+      return file
+    }
+    try {
+      // coreutils is one binary under many names, reached through a profile.
+      const coreutils = tool(path.join(store, "coreutils/bin/coreutils"))
+      const mount = tool(path.join(store, "util-linux/bin/mount"))
+      const gh = tool(path.join(store, "gh/bin/gh"))
+      tool(path.join(wrappers, "mount"))
+      fs.mkdirSync(profile)
+      for (const name of ["cat", "true"]) fs.symlinkSync(coreutils, path.join(profile, name))
+      fs.symlinkSync(mount, path.join(profile, "mount"))
+      fs.symlinkSync(gh, path.join(profile, "gh"))
+      const result = bashHere(`
+        set -euo pipefail
+        source scripts/isolate-run.sh
+        isolate_nix_store="$STORE"
+        isolate_link_tools "$LINKED"
+        # What a nested boundary finds in /usr/bin.
+        isolate_usr_bin="$LINKED"
+        isolate_nix_layout
+        if isolate_tool_file true; then echo mounted; else echo visible; fi
+        isolate_tool_file gh
+      `, { STORE: store, LINKED: linked, PATH: `${wrappers}:${profile}:${SYSTEM_PATH}` })
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout).toBe(`visible\n${gh}\n`)
+      expect(Object.fromEntries(fs.readdirSync(linked).map((name) => [name, fs.readlinkSync(path.join(linked, name))])))
+        .toEqual({ cat: coreutils, true: coreutils, mount })
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(!fs.existsSync("/usr/bin/cat") && !fs.existsSync("/bin/cat"))("keeps the usual tools where Nix is only installed", () => {
+    const store = fs.mkdtempSync(path.join(os.tmpdir(), "review-nix-store-"))
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "review-nix-bin-"))
+    try {
+      for (const name of ["python3", "awk"]) fs.writeFileSync(path.join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+      const layout = `
+        source scripts/isolated-check.sh
+        isolate_nix_store="$STORE"
+        if isolate_nix_layout; then echo nix; else echo usual; fi
+      `
+      const result = bashHere(layout, { STORE: store, PATH: SYSTEM_PATH })
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout).toBe("usual\n")
+      expect(SYSTEM_PATH).toBe("/usr/bin:/bin")
+      const tools = bashHere(`${layout}\ncheck_tool_path`, { STORE: store, PATH: `${SYSTEM_PATH}:${bin}` })
+      expect(tools.stdout).not.toContain(bin)
+    } finally {
+      fs.rmSync(store, { recursive: true, force: true })
+      fs.rmSync(bin, { recursive: true, force: true })
     }
   })
 
@@ -799,7 +864,7 @@ describe("isolated check", () => {
     fs.symlinkSync(native, path.join(bin, "opencode"))
     try {
       const ran = run("bash", ["scripts/isolate-run.sh", "--src", src, "--tool", "opencode", "--", "/bin/sh", "-c", 'printf "where=%s\\n" "$(command -v opencode)"; opencode --version; if ls "$1" >/dev/null 2>&1; then echo LEAK; else echo hidden; fi', "sh", homeInstall], {
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` },
       })
       expect(ran.status, `${ran.stdout}\n${ran.stderr}`).toBe(0)
       if (hostKernel() === "Linux") expect(ran.stdout).toContain("where=/opt/tools/opencode")
@@ -853,7 +918,7 @@ describe("isolated check", () => {
         check_live_path
         printf '\\n'
         env -i PATH="$(check_live_path)" opencode
-      `, { PATH: `${bin}:/usr/bin:/bin` })
+      `, { PATH: `${bin}:${SYSTEM_PATH}` })
       expect(result.status, result.stderr).toBe(0)
       const [tmp, toolPath, livePath, ran] = result.stdout.split("\n")
       expect(toolPath).not.toContain(bin)
@@ -942,7 +1007,7 @@ exit 1
     fs.symlinkSync(python, path.join(bin, "python3"))
     const env = {
       HOME: tree,
-      PATH: `${bin}:/usr/bin:/bin`,
+      PATH: `${bin}:${SYSTEM_PATH}`,
       TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
       CURSOR_API_KEY: secret,
       OPENCODE_CONFIG_ROOT: tree,
@@ -1174,7 +1239,7 @@ exit 0
         CURSOR_REVIEW_TRUST: "1",
         CURSOR_REVIEW_TRUST_SHA: trusted,
         CURSOR_API_KEY: "harmless",
-        PATH: "/usr/bin:/bin",
+        PATH: SYSTEM_PATH,
       })
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
       expect(result.stdout).toContain(`LIVE_TREE_REVISION=${trusted}`)
@@ -1412,7 +1477,7 @@ exit 0
       `, {
         SRC: path.join(linked, "src"),
         HARNESS: path.join(linked, "harness"),
-        PATH: `${path.join(linked, "cellar", "tool", "1", "bin")}:/usr/bin:/bin`,
+        PATH: `${path.join(linked, "cellar", "tool", "1", "bin")}:${SYSTEM_PATH}`,
       })
       expect(result.status, result.stderr).toBe(0)
       const profile = result.stdout.split("---PROFILE---\n")[1]?.split("---COMMAND---\n")[0] ?? ""
@@ -1505,7 +1570,7 @@ exit 0
       cat "$darwin_profile"
     `
     try {
-      const result = run("bash", ["-c", script], { env: { SRC: src, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` } })
+      const result = run("bash", ["-c", script], { env: { SRC: src, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` } })
       expect(result.status, result.stderr).toBe(0)
       const real = fs.realpathSync(realLib)
       expect(result.stdout).toContain(`(literal "${real}")`)
@@ -1561,7 +1626,7 @@ exit 0
     `
     try {
       const result = run("bash", ["-c", script], {
-        env: { ...process.env, SRC: src, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+        env: { ...process.env, SRC: src, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` },
       })
       expect(result.status, result.stderr).toBe(0)
       expect(result.stdout).toContain(`(subpath "${stdlib}")`)
@@ -1834,13 +1899,13 @@ exit 0
       ro_binds=()
       env_names=()
       set_pairs=()
-      command=(/usr/bin/true)
+      command=("$(type -P true)")
       isolate_darwin_prepare "$src"
       cat "$darwin_profile"
     `
     try {
-      for (const shell of ["bash", "/bin/bash"]) {
-        const result = run(shell, ["-c", script], { env: { SRC: src, PATH: `${bin}:/usr/bin:/bin` } })
+      for (const shell of ["bash", "/bin/bash"].filter((name) => name === "bash" || fs.existsSync(name))) {
+        const result = run(shell, ["-c", script], { env: { SRC: src, PATH: `${bin}:${SYSTEM_PATH}` } })
         expect(result.status, `${shell}\n${result.stderr}`).toBe(0)
         expect(result.stdout).toContain('(literal "/")')
         expect(result.stdout).not.toContain('(subpath "/")')
@@ -1857,13 +1922,13 @@ exit 0
         for (const shell of ["bash", "/bin/bash"]) {
           for (const args of [["/usr/bin/true"], ["/bin/echo", "ok"], ["/bin/bash", "-c", "exit 0"]]) {
             const ran = run(shell, ["scripts/isolate-run.sh", "--src", src, "--tool", "mytool", "--", ...args], {
-              env: { PATH: `${bin}:/usr/bin:/bin` },
+              env: { PATH: `${bin}:${SYSTEM_PATH}` },
             })
             expect(ran.status, `${shell} ${args.join(" ")}\n${ran.stderr}`).toBe(0)
           }
         }
         const leaked = run("bash", ["scripts/isolate-run.sh", "--src", src, "--tool", "mytool", "--", "/bin/cat", sentinel], {
-          env: { PATH: `${bin}:/usr/bin:/bin` },
+          env: { PATH: `${bin}:${SYSTEM_PATH}` },
         })
         expect(leaked.status).not.toBe(0)
         expect(leaked.stdout).not.toContain("SECRET")
@@ -2012,7 +2077,7 @@ print("SAW=" + str(found))
       const result = run(
         "bash",
         ["scripts/isolate-run.sh", "--src", src, "--", "python3", "-c", `open(${JSON.stringify(marker)},"w").write("ran")`],
-        { env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` } },
+        { env: { ...process.env, PATH: `${bin}:${SYSTEM_PATH}` } },
       )
       expect(result.status).toBe(2)
       expect(result.stderr).toContain("ISOLATION=unavailable")
@@ -2388,7 +2453,7 @@ describe("live test deadlines and cleanup", () => {
       // Dedupe by name: existsSync follows links, so a broken host link (an
       // Ubuntu image ships one) read as missing and was linked twice.
       const linked = new Set(["timeout", "gtimeout"])
-      for (const dir of ["/usr/bin", "/bin"]) {
+      for (const dir of SYSTEM_PATH.split(":")) {
         for (const name of fs.readdirSync(dir)) {
           if (linked.has(name)) continue
           linked.add(name)
@@ -2462,7 +2527,7 @@ describe("live test deadlines and cleanup", () => {
       env: {
         ...process.env,
         HOME: directory,
-        PATH: `${bin}:/usr/bin:/bin`,
+        PATH: `${bin}:${SYSTEM_PATH}`,
         CURSOR_API_KEY: secret,
         OPENCODE_CONFIG_ROOT: directory,
         OPENCODE_REVIEW_HOME: reviewHome,
@@ -2510,7 +2575,7 @@ describe("live test deadlines and cleanup", () => {
     fs.symlinkSync(python, path.join(bin, "python3"))
     const env = {
       HOME: directory,
-      PATH: `${bin}:/usr/bin:/bin`,
+      PATH: `${bin}:${SYSTEM_PATH}`,
       TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
       CURSOR_API_KEY: secret,
       OPENCODE_CONFIG_ROOT: directory,
@@ -2595,7 +2660,7 @@ wait
       env: {
         ...process.env,
         HOME: directory,
-        PATH: `${bin}:/usr/bin:/bin`,
+        PATH: `${bin}:${SYSTEM_PATH}`,
         CURSOR_API_KEY: secret,
         OPENCODE_CONFIG_ROOT: directory,
         OPENCODE_REVIEW_HOME: reviewHome,
@@ -2648,7 +2713,7 @@ wait
       env: {
         ...process.env,
         HOME: hidden,
-        PATH: `${hiddenBin}:/usr/bin:/bin`,
+        PATH: `${hiddenBin}:${SYSTEM_PATH}`,
         CURSOR_API_KEY: secret,
         OPENCODE_CONFIG_ROOT: hidden,
         OPENCODE_REVIEW_HOME: hiddenHome,

@@ -399,11 +399,14 @@ import {
 import {
   acknowledgeClassicShellNotes,
   beginShellCompletionCompaction,
+  deferShellNotice,
   deliverIdleShellCompletions,
   dropQueuedShellCompletions,
   endShellCompletionCompaction,
   filterHostBackgroundResultNotes,
+  isQuietClassicNote,
   markShellCompletionSeen,
+  quietShellNotice,
   rememberAwaitShell,
   releaseAwaitShellCall,
   resetShellCompletionsForTests,
@@ -2158,6 +2161,10 @@ async function doStreamImpl(
       trace("continuation: host repeated settled tool results — ending without opening a Run")
       return { stream: finishedHostStepStream(last.notice) }
     }
+  }
+  if (!session && trailingToolResults.length === 0 && await endQuietShellWake(callOptions)) {
+    trace("fresh turn: every background notice is already settled — ending without opening a Run")
+    return { stream: finishedHostStepStream() }
   }
   // A restarted process cannot resume a CreatePlan interaction from its old
   // checkpoint: it predates persistence/review and could request the write again.
@@ -6101,6 +6108,33 @@ async function leaveOutAnsweredEarlySteers(
   return "all"
 }
 
+/**
+ * OpenCode 2 wakes an idle session for each background completion. When no
+ * notice in the turn needs the model, a Run would hold an empty user message,
+ * and the model answers that. Deferred notices ride with the next message.
+ */
+async function endQuietShellWake(callOptions: LanguageModelV3CallOptions): Promise<boolean> {
+  const sessionKey = opencodeSessionKey(callOptions)
+  const { prompt } = callOptions
+  if (!sessionKey || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+    || !computeAllowTools(extractTools(callOptions).length, callOptions.toolChoice)) return false
+  const { end, notes, media } = liveTail(prompt)
+  if (notes.length === 0 || media.length > 0 || prompt[end - 1]?.role !== "assistant"
+    || notes.some((note) => !quietShellNotice(sessionKey, note))) return false
+  const conversationId = peekConversationId(sessionKey)
+  if (detectForeignHistory({ sessionKey, conversationId, prompt })) return false
+  if (notes.every((note) => quietShellNotice(sessionKey, note) === "drop")) return true
+  // A superseded conversation applies nothing: the host's copy then reaches the next message's turn.
+  await saveSettledToolReplay(sessionKey, conversationId, callOptions.abortSignal, () => {
+    const deferred = notes.filter((note) => quietShellNotice(sessionKey, note) === "defer")
+    for (const note of deferred) deferShellNotice(sessionKey, note)
+    if (deferred.length === 0) return undefined
+    appendUndeliveredHostNotes(sessionKey, [{ notes: deferred, order: nextHostNoteOrder++ }])
+    return { hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)) }
+  })
+  return true
+}
+
 const PLAN_INTERRUPTED_NOTICE = "Plan saving or review was interrupted. No implementation was approved. Send a new message to continue."
 
 function interruptedPlanContinuation(prompt: LanguageModelV3CallOptions["prompt"], sessionKey: string | undefined, mayStartUserTurn: boolean): boolean {
@@ -8471,7 +8505,9 @@ export async function pump(
                   ...(terminalsFolder ? { terminals_folder: terminalsFolder } : {}),
                   ...(session.openCodeSessionId ? { session_key: session.openCodeSessionId } : {}),
                 }
-              : parsed.resultMetadata
+              : parsed.resultMetadata && session.openCodeSessionId
+                ? { ...parsed.resultMetadata, session_key: session.openCodeSessionId }
+                : parsed.resultMetadata
             registerCursorShellCall(tc.toolCallId, shellMeta)
             if (shellMeta) parsed.resultMetadata = shellMeta
           }
@@ -9374,7 +9410,7 @@ function toolResultOutputToText(output: unknown, toolName?: unknown): { text: st
       const part = cp.type === "text" ? String(cp.text ?? "") : ""
       if (!part) return joined
       const hostNotice = (toolName === "shell" || toolName === "bash") && index === blocks.length - 1
-        && /^(?:Exited with code [1-9]\d*|Killed by \S+|Timed out before completion)$/.test(part)
+        && /^(?:Command timed out[^\n]*\n)?Exit code: (?:[1-9]\d*(?: \(SIG[A-Z0-9]+\))?|unknown)$/.test(part)
       return hostNotice && joined && !joined.endsWith("\n") ? `${joined}\n${part}` : joined + part
     }, "")
     return { text, isError }
@@ -10298,6 +10334,11 @@ function installShellCompletionReadyHandler(): void {
     const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
     if (held && !held.closed && !held.hostInterrupted && !endingTurns.has(held) && !held.stream.isClosed()) {
       void injectHostNotes(held, notes)
+      return
+    }
+    // A shell the session's own command killed is no news worth a turn.
+    if (notes.every((note) => isQuietClassicNote(sessionKey, note))) {
+      appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
       return
     }
     void deliverIdleShellCompletions(sessionKey, notes).then((delivered) => {

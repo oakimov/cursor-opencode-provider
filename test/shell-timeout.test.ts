@@ -290,9 +290,59 @@ describe("Cursor shell timeout translation", () => {
       const wrapperPath = /exec \/bin\/sh '([^']+)'/.exec(bashEnv)![1]!
       const wrapper = readFileSync(wrapperPath, "utf8")
       expect(wrapper).toContain("sleep 1.5")
-      expect(wrapper).toContain("__CURSOR_SHELL_TIMEOUT__")
       expect(wrapper).not.toContain("nohup")
     } finally { releaseCursorShellEnv(id) }
+  })
+
+  // After a handoff OpenCode shows the job's output file and notice as they are.
+  describe("native deadline wrapper output", () => {
+    const native = { native_opencode2: true, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND, timeout_ms: 100 }
+    async function runNative(id: string, command: string, hard: number, whenStarted = () => {}) {
+      registerCursorShellCall(id, metadata({ ...native, command, hard_timeout_ms: hard }))
+      prepareCursorShellArgs(id, { command }, { deferToShellHook: true, shellPath: "/bin/sh" })
+      const directory = path.dirname(cursorShellEnvForCall(id)!.BASH_ENV!)
+      const { spawn } = await import("node:child_process")
+      const launcher = spawn("/bin/sh", [path.join(directory, "wrapper.sh"), "/bin/sh"], { detached: true, stdio: ["ignore", "pipe", "ignore"] })
+      let output = ""
+      let started = false
+      launcher.stdout.on("data", (chunk) => {
+        output += chunk
+        if (!started) { started = true; whenStarted() }
+      })
+      const exit = await new Promise<number | null>((resolve) => launcher.on("exit", resolve))
+      // OpenCode signals the group after its leader failed.
+      try { process.kill(-launcher.pid!, "SIGKILL") } catch { /* already empty */ }
+      await new Promise((resolve) => launcher.stdout.closed ? resolve(undefined) : launcher.stdout.on("close", resolve))
+      return { output, exit }
+    }
+
+    it.each([["printf done", "done", 0], ["printf 'no\\n'; exit 3", "no\n", 3]] as const)("is only the command's own for %s", async (command, expected, code) => {
+      const id = "cursor_native_own_output"
+      const { output, exit } = await runNative(id, command, 20_000)
+      expect({ output, exit }).toEqual({ output: expected, exit: code })
+      expect(captureCursorShellResult(id, output, { exit: code })).toBe(expected)
+      expect(consumeCursorShellResult(id, output).outcome).toEqual({ kind: "exit", code })
+    }, 15_000)
+
+    it("reports a foreground deadline as a timeout, but not a command that prints the same line and exits 124", async () => {
+      const id = "cursor_native_foreground_deadline"
+      const { output, exit } = await runNative(id, "printf before; exec sleep 30", 400)
+      expect({ output, exit }).toEqual({ output: "before\nTimed out after 400ms.\n", exit: 124 })
+      expect(captureCursorShellResult(id, output, { exit: 124 })).toBe(output)
+      expect(consumeCursorShellResult(id, output).outcome).toEqual({ kind: "timeout", timeoutMs: 400 })
+
+      const copy = "cursor_native_copied_notice"
+      const copied = await runNative(copy, "printf 'before\\nTimed out after 20000ms.\\n'; exit 124", 20_000)
+      captureCursorShellResult(copy, copied.output, { exit: 124 })
+      expect(consumeCursorShellResult(copy, copied.output).outcome).toEqual({ kind: "exit", code: 124 })
+    }, 15_000)
+
+    it("says in plain words that the deadline stopped a backgrounded command", async () => {
+      const id = "cursor_native_background_deadline"
+      // The after hook releases the wrapper's directory at the handoff.
+      const { output, exit } = await runNative(id, "printf before; exec sleep 30", 1_500, () => releaseCursorShellEnv(id))
+      expect({ output, exit }).toEqual({ output: "before\nTimed out after 1500ms.\n", exit: 124 })
+    }, 15_000)
   })
 
   // scripts/live-shell.py proves that OpenCode 2.x sends this group signal.

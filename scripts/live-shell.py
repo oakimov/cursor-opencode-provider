@@ -582,7 +582,8 @@ def deadline(server):
     require(info.get("status") == "exited" and info.get("exit") == TIMEOUT_EXIT_CODE,
             "The hard deadline did not report its timeout exit")
     output = server.request("GET", f"{route}/output?{query}")["data"]["output"]
-    require(f"__CURSOR_SHELL_TIMEOUT__{DEADLINE_MS}" in output, "The hard deadline left no timeout marker")
+    require(f"Timed out after {DEADLINE_MS}ms." in output, "The hard deadline left no timeout notice")
+    require("__CURSOR_SHELL" not in output, "The hard deadline left a private marker in the output")
     wait_for(probe.terminated.exists, 8, "OpenCode did not signal the payload's process group")
     wait_for(lambda: payload_stopped(pid), 8, "The payload outlived its hard deadline")
     require(not probe.finished.exists(), "The payload finished after its hard deadline")

@@ -348,6 +348,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   and reserve hook context for notices about a result. Never use `system_context`.
   Attribute images only to proven pending owners under one 20 MiB continuation
   budget; remember hashes after delivery and preserve cancellation.
+- A host turn that holds only shell notices already reported ends without a Run
+  (`endQuietShellWake`). The notice of a shell the session's own command killed
+  opens no turn and rides with the next user message. Any other note, media, an
+  open Run or a retry of a failed delivery still opens one.
 - OpenCode 2.x early-steer receipts persist with checkpoints. Deduplicate exact
   promoted copies at their host boundary, preserve later identical requests and
   attachments, rebuild an unanswered promoted/checkpointed steer after failed

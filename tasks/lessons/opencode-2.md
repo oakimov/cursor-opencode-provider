@@ -176,6 +176,22 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   reported and drops the host's later copies, so a Run that failed to open, or a
   stopped replay, lost it. Store the notice in the same step and forget it once
   the request is written (`test/host-notes.test.ts`, `test/host-notes-run.test.ts`).
+- **Filtering a notice does not cancel its turn.** OpenCode starts a turn for
+  each completion. With the notice filtered out, the request held only `.` and
+  the model replied again. End the host step without a Run when every notice in
+  it is settled, but open one again when the host retries a turn whose Run
+  failed (`endQuietShellWake`, `test/host-notes-run.test.ts`).
+- **A dead server reports no exit.** A job that died with it stayed `running`.
+  Derive the end from the PID only for a restored view whose PID was alive here
+  at registration, check for PID reuse, and never store it as the host's final
+  state: a later host notice still wins (`jobLost`, `test/shell-native.test.ts`).
+- **The host shows raw wrapper output.** Private markers on native stdout reached
+  the notice and the record. Signal through a file beside the wrapper and the
+  exit code (`nativeDeadlineExpired`, `test/shell-timeout.test.ts`).
+- **Take host wording from the latest release.** Code and fixtures matched text
+  the host no longer prints, so tests passed while its `Exit code: N` line
+  reached Cursor as stdout. Replace the old form in both
+  (`test/opencode2-tool-results.test.ts`).
 - **Bound views by finished shells.** Evicting the oldest view hid a running
   job's record from its own session. A view that keeps only part of a log must
   say so on every page (`test/shell-native.test.ts`, `test/runtime-files.test.ts`).

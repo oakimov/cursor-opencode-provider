@@ -186,9 +186,13 @@ check_begin_sandbox() {
 
 check_tool_path() {
   local tool dir path="/usr/bin:/bin"
-  for tool in bun git python3 node; do
-    if command -v "$tool" >/dev/null 2>&1; then
-      dir="$(dirname "$(command -v "$tool")")"
+  local -a names=(bun git python3 node)
+  if isolate_nix_layout; then
+    names+=("${isolate_system_tools[@]}")
+  fi
+  for tool in "${names[@]}"; do
+    if [[ -n "$(type -P "$tool")" ]]; then
+      dir="$(dirname "$(type -P "$tool")")"
       case ":${path}:" in
         *":${dir}:"*) ;;
         *) path="${path}:${dir}" ;;

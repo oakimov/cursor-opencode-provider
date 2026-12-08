@@ -350,7 +350,7 @@ cancel-on-timeout still wraps the command so the process is killed at Cursor's
 deadline (the host otherwise moves a foreground timeout to the background and
 would report exit 0). A host notice that the user moved a command to the
 background is reported as backgrounded, not as success. The native final
-`Exited with code N` block remains in history on its own line and is removed
+`Exit code: N` block remains in history on its own line and is removed
 from live stdout when it matches the captured outcome, including when a
 command printed nothing and the notice is the whole result. Native signal and
 timeout notices also start on their own line. Other text blocks retain their
@@ -363,13 +363,23 @@ names the host's file with the full log. The native job
 appears in OpenCode's job inventory and its Stop action belongs to OpenCode.
 A managed server restart with a daemon handoff can recover the same job. A
 positive soft window with a hard deadline keeps the deadline inside the native
-shell process group, so restarting the server does not restart the deadline.
+shell process group, so restarting the server does not restart the deadline. At
+the deadline the command's output ends with `Timed out after <N>ms.`
+
+If the OpenCode server stops and takes the job with it, the host never reports
+the job's end. After a restart the provider checks whether the recorded process
+still runs on this machine. If it does not, the record ends as `aborted` with
+`exit_code: unknown`.
 
 OpenCode posts
 [`<background-result kind="shell" …>`](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell/result.ts#L79-L100)
 for native background jobs; the provider treats final-state wrappers (all kinds)
 as host notes and filters them for #150 (one report; suppress after AwaitShell
-final or Stop). Classic 1.x still uses the supervisor watcher for managed
+final or Stop). OpenCode starts a turn for each notice. When every notice of that
+turn was already reported, the provider ends the turn without a request to Cursor.
+A shell that a signal ended during, or within 10 seconds after, the session's own
+`kill`, `pkill`, `killall` or `fuser` command gets no reply either; its notice goes to Cursor
+with your next message. Classic 1.x still uses the supervisor watcher for managed
 records because it has no background jobs.
 
 Shell output keeps path-like text, whitespace and successful timeout-shaped

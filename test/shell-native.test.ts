@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test"
+import { spawn } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import {
@@ -15,6 +16,7 @@ import {
   encodeShellCompletions,
   filterHostBackgroundResultNotes,
   markShellCompletionSeen,
+  quietShellNotice,
   rememberAwaitShell,
   releaseAwaitShell,
   resetShellCompletionsForTests,
@@ -203,6 +205,69 @@ describe("native terminal record failures", () => {
     expect(read().endsWith("x\n")).toBe(true)
   }))
 
+  describe("after the OpenCode server that ran the job stopped", () => {
+    const note = '<background-result kind="shell" id="sh_failures" state="completed" command="true">\ndone\n</background-result>'
+    async function withProcess(run: (pid: number, stop: () => Promise<void>) => Promise<void>): Promise<void> {
+      const child = spawn("sleep", ["30"], { stdio: "ignore" })
+      const exited = new Promise<void>((resolve) => child.on("exit", () => resolve()))
+      const stop = async () => { child.kill("SIGKILL"); await exited }
+      try { await run(child.pid!, stop) } finally { await stop() }
+    }
+    /** The next server's copy of the session, and its record as a read shows it. */
+    function restart(job: { sessionKey: string }, change: (view: Record<string, any>) => void = () => {}): () => string {
+      const saved = JSON.parse(encodeShellCompletions(job.sessionKey)!)
+      change(saved.watches[0].view)
+      resetNativeShellViews()
+      resetShellCompletionsForTests()
+      restoreShellCompletions(job.sessionKey, JSON.stringify(saved))
+      const { recordPath } = saved.watches[0].view
+      return () => {
+        expect(refreshNativeTerminalIfMapped(recordPath, job.sessionKey)).toBe("owned")
+        return fs.readFileSync(recordPath, "utf8")
+      }
+    }
+    async function withTracked(run: (job: { sessionKey: string; hostShellId: string }, shellId: number, pid: number, stop: () => Promise<void>) => Promise<void>) {
+      await withProcess((pid, stop) => new Promise<void>((resolve, reject) => {
+        const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-shell-lost-"))
+        fs.writeFileSync(path.join(root, "output"), "partial\n")
+        const job = { sessionKey: "failures", hostShellId: "sh_failures", outputFile: path.join(root, "output"), command: "true", workingDirectory: root, terminalsRoot: root, pid }
+        const view = registerNativeBackgroundedShell(job)!
+        trackNativeShellNotice({ sessionKey: job.sessionKey, shellId: view.shellId, command: view.command, hostShellId: job.hostShellId, view })
+        run(job, view.shellId, pid, stop).then(resolve, reject).finally(() => fs.rmSync(root, { recursive: true, force: true }))
+      }))
+    }
+
+    it("ends the record of a job that died with it, and still takes a later host result", () => withTracked(async (job, shellId, _pid, stop) => {
+      const read = restart(job)
+      expect(read()).toContain("status: running")
+      await stop()
+      const lost = read()
+      expect(lost).toContain("status: aborted")
+      expect(lost).toContain("partial\n\n[The OpenCode server stopped before the command finished; its exit status is unknown.]\n\n---\nexit_code: unknown\n")
+      markShellCompletionSeen(job.sessionKey, shellId)
+      recordNativeShellExit(job.hostShellId, "exited", 0)
+      expect(read()).toContain("status: succeeded")
+      expect(filterHostBackgroundResultNotes(job.sessionKey, [note])).toEqual([note])
+    }))
+
+    it("leaves a job's end to the host while the server that started it runs", () => withTracked(async (job, _shellId, _pid, stop) => {
+      await stop()
+      const { view } = JSON.parse(encodeShellCompletions(job.sessionKey)!).watches[0]
+      refreshNativeTerminalIfMapped(view.recordPath, job.sessionKey)
+      expect(fs.readFileSync(view.recordPath, "utf8")).toContain("status: running")
+    }))
+
+    it("does not take another process with the job's PID for the job", () => withTracked(async (job) => {
+      // The process is seconds old; the job started an hour ago.
+      expect(restart(job, (view) => { view.startedAt -= 3_600_000 })()).toContain("status: aborted")
+    }))
+
+    it("does not judge a PID that was never a process on this machine", () => withTracked(async (job, _shellId, _pid, stop) => {
+      await stop()
+      expect(restart(job, (view) => { delete view.localPid })()).toContain("status: running")
+    }))
+  })
+
   it("registers no view when the terminal record cannot be created", () => withJob((job) => {
     const open = spyOn(fs, "openSync").mockImplementationOnce(() => {
       throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" })
@@ -360,5 +425,18 @@ describe("native soft-bg capture + notice filter", () => {
     markShellCompletionSeen("ses_seen", 5)
     const note = '<background-result kind="shell" id="shl_5" state="completed" command="echo">\nhi\n</background-result>'
     expect(filterHostBackgroundResultNotes("ses_seen", [note])).toEqual([])
+    const saved = encodeShellCompletions("ses_seen")
+    resetShellCompletionsForTests()
+    expect(quietShellNotice("ses_seen", note)).toBeUndefined()
+    restoreShellCompletions("ses_seen", saved)
+    expect(quietShellNotice("ses_seen", note)).toBe("drop")
+  })
+
+  it("does not call a delivered notice settled, even when the model then reads the record", () => {
+    trackNativeShellNotice({ sessionKey: "ses_delivered", shellId: 6, command: "echo", hostShellId: "shl_6" })
+    const note = '<background-result kind="shell" id="shl_6" state="completed" command="echo">\nhi\n</background-result>'
+    expect(filterHostBackgroundResultNotes("ses_delivered", [note])).toEqual([note])
+    markShellCompletionSeen("ses_delivered", 6)
+    expect(quietShellNotice("ses_delivered", note)).toBeUndefined()
   })
 })

@@ -89,10 +89,10 @@ describe("classic interruption projection", () => {
     expect(stored).toBe("make: *** No rule\n")
     const messages = native({ status: "completed", input: {}, output: stored, metadata: { exit: 2 } })
     const state = normalizeClassicInterruptedResults(messages)[0].parts[0].state
-    expect(state.output).toBe("make: *** No rule\n\n\nExited with code 2")
+    expect(state.output).toBe("make: *** No rule\n\n\nExit code: 2")
     expect(messages[0]!.parts[0]!.state.output).toBe(stored)
     const history = extractPromptHistory(lower(state), { toolResults: "all", preserveTrailingUser: true })
-    expect(history.at(-1)!.content).toEndWith("make: *** No rule\n\n\nExited with code 2")
+    expect(history.at(-1)!.content).toEndWith("make: *** No rule\n\n\nExit code: 2")
     expect(extractTrailingToolResults(lower(state))[0]!.output).toBe(stored)
     expect(consumeCursorShellResult(callID, stored).outcome).toEqual({ kind: "exit", code: 2 })
   })
@@ -102,9 +102,9 @@ describe("classic interruption projection", () => {
     const stored = captureCursorShellResult(callID, "", { exit: 1 })
     expect(stored).toBe("")
     const state = normalizeClassicInterruptedResults(native({ status: "completed", input: {}, output: stored, metadata: { exit: 1 } }))[0].parts[0].state
-    expect(state.output).toBe("\n\nExited with code 1")
+    expect(state.output).toBe("\n\nExit code: 1")
     const history = extractPromptHistory(lower(state), { toolResults: "all", preserveTrailingUser: true })
-    expect(history.at(-1)!.content).toEndWith("\n\nExited with code 1")
+    expect(history.at(-1)!.content).toEndWith("\n\nExit code: 1")
     expect(extractTrailingToolResults(lower(state))[0]!.output).toBe("")
   })
 
@@ -130,7 +130,7 @@ describe("classic interruption projection", () => {
     registerCursorShellCall(callID, { shell_stream: true, timeout_behavior: 2, command: "make" })
     captureCursorShellResult(callID, "out\n__CURSOR_SHELL_EXIT__3\n", { exit: 3 })
     const state = normalizeClassicInterruptedResults(native({ status: "completed", input: {}, output: "out", metadata: { exit: 2 } }))[0].parts[0].state
-    expect(extractTrailingToolResults(lower(state))[0]!.output).toBe("out\n\nExited with code 2")
+    expect(extractTrailingToolResults(lower(state))[0]!.output).toBe("out\n\nExit code: 2")
   })
 
   test("does not alter calls without Cursor correlation", () => {

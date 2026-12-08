@@ -48,6 +48,8 @@ export type ShellCompletionWatch = {
   view?: NativeShellView
   pendingNote?: string
   classicCacheDir?: string
+  /** Reported without a notice: the model saw the end itself, Stop dropped it, or it waits for the next message. */
+  quiet?: boolean
 }
 
 type IdleDeliverer = (sessionKey: string, notes: string[]) => Promise<void>
@@ -74,6 +76,31 @@ const store = (): Store => processShared("shell-completions.v2", () => ({
   idleDeliverers: new Map(),
   onReady: undefined,
 }))
+
+/** Shell calls that can end another shell, from their start until shortly after they end. */
+const killCalls = processShared("shell-kill-calls.v1", () =>
+  new Map<string, { sessionKey: string; startedAt: number; endedAt?: number }>())
+const KILL_COMMAND = /\b(?:p?kill|killall|fuser)\b/
+/** A signalled process may take a moment to stop. */
+const KILL_GRACE_MS = 10_000
+const MAX_KILL_CALLS = 256
+
+export function beginShellKillCall(callId: string, sessionKey: string | undefined, command: string): void {
+  if (!sessionKey || killCalls.has(callId) || !KILL_COMMAND.test(command)) return
+  killCalls.set(callId, { sessionKey, startedAt: Date.now() })
+  while (killCalls.size > MAX_KILL_CALLS) killCalls.delete(killCalls.keys().next().value!)
+}
+
+export function endShellKillCall(callId: string): void {
+  const call = killCalls.get(callId)
+  if (call) call.endedAt ??= Date.now()
+}
+
+/** A classic record's end time has whole seconds. */
+function killedBySession(sessionKey: string, endedAt: number): boolean {
+  return [...killCalls.values()].some((call) => call.sessionKey === sessionKey
+    && endedAt + 1_000 > call.startedAt && endedAt <= (call.endedAt ?? Infinity) + KILL_GRACE_MS)
+}
 
 function watchKey(sessionKey: string, shellId: number): string {
   return `${sessionKey}:${shellId}`
@@ -224,8 +251,9 @@ function releaseWait(sessionKey: string, shellId: number, sawFinal: boolean, key
   if (set && set.size === 0) s.awaiting.delete(sessionKey)
   const watch = s.watches.get(watchKey(sessionKey, shellId))
   if (!watch || watch.phase === "reported") return
-  if (sawFinal) {
+  if (sawFinal && !hostOwesExit(watch)) {
     watch.phase = "reported"
+    watch.quiet = true
     watch.completion = undefined
     watch.pendingNote = undefined
     saveClassicWatch(watch)
@@ -241,6 +269,12 @@ function releaseWait(sessionKey: string, shellId: number, sawFinal: boolean, key
       })
     }
   }
+}
+
+/** The record of a job lost with its server ends without the host's word; a later notice still counts. */
+function hostOwesExit(watch: ShellCompletionWatch): boolean {
+  const view = watch.view && nativeShellView(watch.view.recordPath)
+  return !!view?.restored && !view.final
 }
 
 /** Resolve a completed AwaitShell display call to its shell hold. */
@@ -274,7 +308,14 @@ export function markShellCompletionSeen(sessionKey: string, shellId: number): vo
     trimWatches(s)
     return
   }
+  if (hostOwesExit(watch)) return
+  // Already delivered: a host retry of the delivering turn must still open its Run.
+  if (watch.phase === "reported") {
+    saveClassicWatch(watch)
+    return
+  }
   watch.phase = "reported"
+  watch.quiet = true
   watch.completion = undefined
   watch.pendingNote = undefined
   saveClassicWatch(watch)
@@ -288,6 +329,7 @@ export function dropQueuedShellCompletions(sessionKey: string): void {
     if (watch.phase === "ready" || watch.phase === "held"
       || (!watch.nativeHost && watch.phase === "watching" && readTerminalCompletion(watch.recordPath))) {
       watch.phase = "reported"
+      watch.quiet = true
       watch.completion = undefined
       watch.pendingNote = undefined
       saveClassicWatch(watch)
@@ -296,7 +338,10 @@ export function dropQueuedShellCompletions(sessionKey: string): void {
     // A native job still running at Stop remains the host's job. Drop only
     // the completion already queued on its way from the host.
     if (watch.nativeHost && watch.phase === "watching" && watch.view
-      && nativeShellView(watch.view.recordPath)?.final) watch.phase = "reported"
+      && nativeShellView(watch.view.recordPath)?.final) {
+      watch.phase = "reported"
+      watch.quiet = true
+    }
   }
   s.awaiting.delete(sessionKey)
   for (const [callId, tracked] of s.awaitCalls) {
@@ -365,6 +410,36 @@ function hostShellIdFromNote(note: string): string | undefined {
   return /^<background-result kind="shell" id="([^"\r\n]+)" state="(?:completed|cancelled|error)"/.exec(body)?.[1]
 }
 
+function nativeWatchForNote(sessionKey: string, note: string): ShellCompletionWatch | undefined {
+  const hostId = hostShellIdFromNote(note)
+  return hostId === undefined ? undefined : [...store().watches.values()].find(
+    (entry) => entry.sessionKey === sessionKey && entry.nativeHost && entry.hostShellId === hostId,
+  )
+}
+
+/**
+ * Whether an idle session can take this notice without a model turn: "drop"
+ * when the model needs nothing more, "defer" when it can wait for the next
+ * message because the session's own command killed the shell.
+ */
+export function quietShellNotice(sessionKey: string, note: string): "drop" | "defer" | undefined {
+  const watch = nativeWatchForNote(sessionKey, note)
+  if (!watch) return undefined
+  if (watch.phase === "reported") return watch.quiet ? "drop" : undefined
+  const final = watch.view && nativeShellView(watch.view.recordPath)?.final
+  // OpenCode reports a signal as an exit without a code; a shell adds 128 to its number.
+  if (watch.phase !== "watching" || final?.status !== "exited" || (final.exit !== undefined && final.exit <= 128)) return undefined
+  return killedBySession(sessionKey, final.endedAt) ? "defer" : undefined
+}
+
+/** Count a deferred notice as reported; the caller keeps its text. */
+export function deferShellNotice(sessionKey: string, note: string): void {
+  const watch = nativeWatchForNote(sessionKey, note)
+  if (!watch) return
+  watch.phase = "reported"
+  watch.quiet = true
+}
+
 /**
  * Apply #150 one-report / AwaitShell-final / Stop rules to host-emitted
  * background-result notes for tracked native shells. Untracked notes pass.
@@ -375,10 +450,7 @@ export function filterHostBackgroundResultNotes(sessionKey: string, notes: reado
   const s = store()
   const out: string[] = []
   for (const note of notes) {
-    const hostId = hostShellIdFromNote(note)
-    const watch = hostId === undefined ? undefined : [...s.watches.values()].find(
-      (entry) => entry.sessionKey === sessionKey && entry.nativeHost && entry.hostShellId === hostId,
-    )
+    const watch = nativeWatchForNote(sessionKey, note)
     if (!watch) {
       out.push(note)
       continue
@@ -538,11 +610,25 @@ export function takeReadyShellCompletionNotes(sessionKey: string): string[] {
     text: watch.completion!.outputTail,
   }))
   for (const watch of ready) {
+    watch.quiet = watch.completion && endedBySessionKill(watch) || undefined
     watch.phase = "reported"
     watch.completion = undefined
     watch.pendingNote = undefined
   }
   return notes
+}
+
+function endedBySessionKill(watch: ShellCompletionWatch): boolean {
+  const { state, exitCode, endedAt } = watch.completion!
+  if (state === "completed" || !endedAt || !(exitCode === "unknown" || Number(exitCode) > 128)) return false
+  return killedBySession(watch.sessionKey, Date.parse(endedAt))
+}
+
+/** A taken classic completion that need not wake an idle session. */
+export function isQuietClassicNote(sessionKey: string, note: string): boolean {
+  const id = Number(hostShellIdFromNote(note))
+  const watch = Number.isSafeInteger(id) ? store().watches.get(watchKey(sessionKey, id)) : undefined
+  return !!watch && !watch.nativeHost && watch.phase === "reported" && !!watch.quiet
 }
 
 /** Persist consumption only when the host accepted the note, Cursor held it, or Stop discarded it. */
@@ -576,6 +662,7 @@ export type PersistedShellCompletions = {
     view?: NativeShellView
     pendingNote?: string
     classicCacheDir?: string
+    quiet?: boolean
   }>
 }
 
@@ -629,6 +716,7 @@ export function restoreShellCompletions(sessionKey: string, blob: string | undef
       ...(typeof entry.pendingNote === "string" ? { pendingNote: entry.pendingNote } : {}),
       ...(view && nativeShellView(view.recordPath) ? { view } : {}),
       ...(typeof entry.classicCacheDir === "string" ? { classicCacheDir: entry.classicCacheDir } : {}),
+      ...(entry.quiet === true ? { quiet: true } : {}),
     })
   }
   trimWatches(s)
@@ -663,6 +751,7 @@ export function listShellCompletionsForTests(sessionKey?: string): ShellCompleti
 export function resetShellCompletionsForTests(): void {
   const s = store()
   s.watches.clear()
+  killCalls.clear()
   s.awaiting.clear()
   s.awaitCalls.clear()
   s.compacting.clear()

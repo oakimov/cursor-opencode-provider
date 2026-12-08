@@ -4,7 +4,7 @@ import { basename, delimiter, dirname as pathDirectory, join, resolve } from "no
 import { payloadShellLines, releaseUnstartedTerminal, START_IN_OWN_GROUP, TIMEOUT_EXIT_CODE } from "./terminal-runner.js"
 import { processShared } from "./process-shared.js"
 import { nativeShellNumber, registerNativeBackgroundedShell } from "./shell-native.js"
-import { trackNativeShellNotice, watchManagedShell } from "./shell-completion.js"
+import { beginShellKillCall, endShellKillCall, trackNativeShellNotice, watchManagedShell } from "./shell-completion.js"
 
 /** Cursor agent.v1 TimeoutBehavior enum values. */
 export const CURSOR_TIMEOUT_CANCEL = 1
@@ -18,6 +18,8 @@ const TIMEOUT_SETTLE_MS = 8_000
 const BACKGROUND_MARKER = "__CURSOR_SHELL_BACKGROUND__"
 const EXIT_MARKER = "__CURSOR_SHELL_EXIT__"
 const TIMEOUT_MARKER = "__CURSOR_SHELL_TIMEOUT__"
+/** Beside a native deadline wrapper once it stopped its command. */
+const TIMED_OUT_FILE = "timed-out"
 /** Private marker for Cursor `background_shell_spawn_args` detach wrappers. */
 export const BACKGROUND_SHELL_MARKER = "__CURSOR_BACKGROUND_SHELL__"
 
@@ -47,7 +49,7 @@ export type CursorShellPolicy = {
 }
 
 export type CursorShellOutcome =
-  | { kind: "exit"; code: number }
+  | { kind: "exit"; code: number; /** The host shows a placeholder for a command that printed nothing. */ empty?: true }
   | { kind: "aborted" }
   | { kind: "timeout"; timeoutMs: number }
   | {
@@ -443,11 +445,18 @@ export function buildCancelTimeoutCommand(policy: CursorShellPolicy): string {
  * OpenCode's POSIX shell owns the command's process group. Its process daemon
  * kills that group before reaping a failed leader. Keep the payload and timer
  * in that group so client Stop and a planned handoff still belong to OpenCode.
+ *
+ * The command can move to the background before it ends. OpenCode then shows
+ * its output file and notice as they are, so this wrapper prints no private
+ * marker: the host reports the exit code, and a file beside the wrapper says
+ * that the deadline ended a foreground command.
  */
 function buildNativeHardDeadlineCommand(policy: CursorShellPolicy, deadlineMs: number): string {
   return [
     ...payloadShellLines("cursor_payload_shell", policy.shellPath ?? resolveCursorShellPath()),
-    `cursor_deadline_expired() { printf '\n${TIMEOUT_MARKER}%s\n' ${deadlineMs}; exit ${TIMEOUT_EXIT_CODE}; }`,
+    // The directory is gone once the command moved to the background.
+    `cursor_timed_out="\${0%/*}/${TIMED_OUT_FILE}"`,
+    `cursor_deadline_expired() { { printf 1 >"$cursor_timed_out"; } 2>/dev/null; printf '\n%s\n' '${timeoutNotice(deadlineMs)}'; exit ${TIMEOUT_EXIT_CODE}; }`,
     "trap cursor_deadline_expired USR1",
     'cursor_leader=$$',
     "(",
@@ -465,7 +474,6 @@ function buildNativeHardDeadlineCommand(policy: CursorShellPolicy, deadlineMs: n
     "cursor_result=$?",
     'kill -TERM "$cursor_watchdog" 2>/dev/null',
     'wait "$cursor_watchdog" 2>/dev/null',
-    `printf '\n${EXIT_MARKER}%s\n' "$cursor_result"`,
     'exit "$cursor_result"',
   ].join("\n")
 }
@@ -576,6 +584,7 @@ export function prepareCursorShellArgs(
   const policy = policies.get(toolCallId)
   if (!policy) return
   policy.shellPath = options.shellPath ?? policy.shellPath
+  beginShellKillCall(toolCallId, policy.sessionKey, policy.command)
   if (!needsShellWrap(policy, options)) return
 
   pendingEnvWraps.add(toolCallId)
@@ -615,6 +624,7 @@ export function cursorShellOriginalCommand(toolCallId: string): string | undefin
 
 /** Drop injector temp files for a finished/abandoned Cursor shell call. */
 export function releaseCursorShellEnv(toolCallId: string): void {
+  endShellKillCall(toolCallId)
   disarmCursorShellCreate(toolCallId)
   pendingEnvWraps.delete(toolCallId)
   releaseUnstartedTerminal(policies.get(toolCallId)?.managedJobDirectory)
@@ -737,6 +747,10 @@ function withoutPrivateMarker(output: string, index: number): string {
   return output.slice(0, index).replace(/\n$/, "")
 }
 
+function timeoutNotice(timeoutMs: number): string {
+  return `Timed out after ${timeoutMs}ms.`
+}
+
 /**
  * OpenCode only stores/renders text (`output` / `metadata.output`). Private
  * markers become typed Cursor outcomes, but stripping them alone can leave a
@@ -755,7 +769,7 @@ function formatShellOutcomeDisplay(clean: string, outcome: CursorShellOutcome): 
       ? `Still running in the background (${identity}) after ${outcome.msToWait}ms.${output}`
       : `Started in the background (${identity}).${output}`
   } else if (outcome.kind === "timeout") {
-    notice = `Timed out after ${outcome.timeoutMs}ms.`
+    notice = timeoutNotice(outcome.timeoutMs)
   }
   if (!notice) return clean
   if (!clean) return `${notice}\n`
@@ -795,7 +809,7 @@ function lastPrivateMarker(
  * replayed result parses as the timeout it was after its saved outcome is gone.
  */
 export function restoreOpenCodeTimeout(display: string, timeoutMs: number): string {
-  const notice = `Timed out after ${timeoutMs}ms.\n`
+  const notice = `${timeoutNotice(timeoutMs)}\n`
   const progress = display.endsWith(notice) ? display.slice(0, -notice.length).replace(/\n$/, "") : display
   return `${progress || "(no output)"}\n\n<shell_metadata>\nshell tool terminated command after exceeding timeout ${timeoutMs} ms.\n</shell_metadata>`
 }
@@ -1012,8 +1026,8 @@ export function sanitizeCursorShellDisplayOutput(
     if (failed) return formatShellOutcomeDisplay(failed.output, failed.outcome)
   }
   if (
-    policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND
-    || policy?.timeoutBehavior === CURSOR_TIMEOUT_CANCEL
+    !policy?.nativeOpenCode2
+    && (policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND || policy?.timeoutBehavior === CURSOR_TIMEOUT_CANCEL)
   ) {
     const wrapper = parseSoftBackgroundOutcome(output, policy)
     if (wrapper) return formatShellOutcomeDisplay(wrapper.output, wrapper.outcome)
@@ -1040,6 +1054,11 @@ export function sanitizeRegisteredCursorShellOutput(toolCallId: string, output: 
   if (typeof output !== "string") return output
   if (typeof toolCallId !== "string" || !toolCallId) return output
   return sanitizeCursorShellDisplayOutput(output, policies.get(toolCallId), outcomes.get(toolCallId))
+}
+
+function nativeDeadlineExpired(toolCallId: string): boolean {
+  const wrap = activeEnvWraps.get(toolCallId)
+  return !!wrap && existsSync(join(pathDirectory(wrap.wrapperPath), TIMED_OUT_FILE))
 }
 
 function watchClassicHandoff(policy: CursorShellPolicy | undefined, outcome: CursorShellOutcome): void {
@@ -1096,12 +1115,9 @@ export function captureCursorShellResult(
   }
   // Private wrapper sentinels are meaningful only for calls we transformed.
   // A normal foreground command is allowed to print the same text verbatim.
-  // Native 2.x soft-bg uses host background notices, not soft-wrapper markers.
-  const wrapper = (
-    (policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND
-      && (!policy.nativeOpenCode2 || (policy.timeoutMs > 0 && !!policy.hardTimeoutMs)))
-    || policy?.timeoutBehavior === CURSOR_TIMEOUT_CANCEL
-  )
+  // Native 2.x wrappers print none: the host's exit code and notices say it.
+  const wrapper = !policy?.nativeOpenCode2
+    && (policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND || policy?.timeoutBehavior === CURSOR_TIMEOUT_CANCEL)
     ? parseSoftBackgroundOutcome(output, policy)
     : undefined
   if (wrapper) {
@@ -1143,6 +1159,12 @@ export function captureCursorShellResult(
       ? formatShellOutcomeDisplay(hostBackground.output, hostBackground.outcome)
       : hostBackground.output
   }
+  // The wrapper already printed the notice into this output.
+  if (policy?.nativeOpenCode2 && nativeDeadlineExpired(toolCallId)) {
+    const timeoutMs = policy.timeoutBehavior === CURSOR_TIMEOUT_CANCEL ? policy.timeoutMs : policy.hardTimeoutMs!
+    remember(outcomes, toolCallId, { kind: "timeout", timeoutMs })
+    return output
+  }
   // When the host supplied an exit code, successful stdout is not metadata.
   const timeout = metadata?.exit === undefined ? parseOpenCodeTimeout(output) : undefined
   if (timeout) {
@@ -1151,7 +1173,11 @@ export function captureCursorShellResult(
     return formatShellOutcomeDisplay(timeout.output, outcome)
   }
   const exitCode = finiteNonNegative(metadata?.exit)
-  if (exitCode !== undefined) remember(outcomes, toolCallId, { kind: "exit", code: exitCode })
+  if (exitCode !== undefined) {
+    remember(outcomes, toolCallId, {
+      kind: "exit", code: exitCode, ...(policy?.nativeOpenCode2 && output === "" ? { empty: true } : {}),
+    })
+  }
   return output
 }
 
@@ -1163,17 +1189,17 @@ export function captureCursorShellFailure(toolCallId: string, error: unknown): v
 }
 
 /**
- * OpenCode 2 appends `Exited with code N` as the result's last text block
- * (packages/core/src/shell/result.ts `notice`, v2.1.4), and sends that block
- * alone as a text result when the command printed nothing
- * (session/runner/to-llm-message.ts `toolResult`). Cursor gets the code
- * structurally and its stdout is only what the command printed, so the live
- * result drops that block, or the suffix the classic projection adds, when it
- * matches the captured exit. Stored history keeps it: a rebuilt transcript has
- * no other record of the code.
+ * OpenCode 2 appends `Exit code: N` as the result's last text block, and shows
+ * a placeholder for a command that printed nothing
+ * (packages/core/src/shell/result.ts `notice` and `noOutput`, v2.4.5). Cursor
+ * gets the code structurally and its stdout is only what the command printed,
+ * so the live result drops both, or the suffix the classic projection adds,
+ * when they match the captured exit. Stored history keeps them: a rebuilt
+ * transcript has no other record of the code.
  */
 export function withoutHostShellExitNotice(toolCallId: string, output: unknown): unknown {
   const outcome = outcomes.get(toolCallId)
+  if (outcome?.kind === "exit" && outcome.empty) return { type: "text", value: "" }
   const code = outcome?.kind === "exit" ? outcome.code : outcome?.kind === "timeout" ? TIMEOUT_EXIT_CODE : undefined
   if (!code || !output || typeof output !== "object") return output
   const { type, value } = output as { type?: unknown; value?: unknown }
@@ -1190,7 +1216,7 @@ export function withoutHostShellExitNotice(toolCallId: string, output: unknown):
 }
 
 export function hostShellExitNotice(code: number): string {
-  return `Exited with code ${code}`
+  return `Exit code: ${code}`
 }
 
 /** OpenCode 1 keeps the exit only in metadata; give its request projection OpenCode 2's notice. */

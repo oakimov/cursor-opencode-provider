@@ -41,9 +41,10 @@ import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import {
-  encodeShellCompletions, restoreShellCompletions, setShellCompletionIdleDeliver, trackNativeShellNotice,
-  watchManagedShell,
+  beginShellKillCall, encodeShellCompletions, endShellKillCall, markShellCompletionSeen, restoreShellCompletions,
+  setShellCompletionIdleDeliver, trackNativeShellNotice, watchManagedShell,
 } from "../src/shell-completion.js"
+import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { withTempHostCache } from "./host-cache.js"
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
@@ -194,12 +195,12 @@ function endTurn(run: FakeRun, text: string): void {
   run.send({ interaction_update: { turn_ended: { input_tokens: 10, output_tokens: 2 } } })
 }
 
-function finishClassicShell(root: string, sessionKey: string, shellId: number, output: string): void {
+function finishClassicShell(root: string, sessionKey: string, shellId: number, output: string, exit = 0): void {
   const recordPath = path.join(root, `${shellId}.txt`)
   const timestamp = new Date().toISOString()
   fs.writeFileSync(recordPath, [
-    "---", "pid: 1", `cwd: ${root}`, "command: true", "status: succeeded", `started_at: ${timestamp}`,
-    "running_for_ms: 10", "---", output, "---", "exit_code: 0", "elapsed_ms: 10",
+    "---", "pid: 1", `cwd: ${root}`, "command: true", `status: ${exit === 0 ? "succeeded" : "failed"}`, `started_at: ${timestamp}`,
+    "running_for_ms: 10", "---", output, "---", `exit_code: ${exit}`, "elapsed_ms: 10",
     `ended_at: ${timestamp}`, "---", "",
   ].join("\n"))
   watchManagedShell({ sessionKey, shellId, recordPath, command: "true" })
@@ -1005,6 +1006,29 @@ describe("host notes through a full provider Run", () => {
     }
   }))
 
+  it("holds the notice of a shell the session killed for the next message", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-shell-killed-"))
+    const sessionKey = "ses_classic_killed"
+    cacheHttp2SessionForTests(ORIGIN, client)
+    const posted: string[] = []
+    const dispose = setShellCompletionIdleDeliver(async (_key, notes) => { posted.push(...notes) })
+    try {
+      beginShellKillCall("cursor_kill_classic", sessionKey, "kill 4242")
+      finishClassicShell(root, sessionKey, 10, "server stopped", 143)
+      endShellKillCall("cursor_kill_classic")
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(posted).toEqual([])
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      onRun = (run, message) => { if (message.run_request) endTurn(run, "Done.") }
+      await collect(model, [{ role: "user", content: [{ type: "text", text: "Next." }] }], sessionKey)
+      expect(runs[0]!.received[0]!.run_request.action.user_message_action.user_message.text).toContain("server stopped")
+    } finally {
+      dispose()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it.each([false, true])("carries an idle notice into the next Run if host delivery is unavailable (host rejected=%s)", async rejects => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-shell-idle-fallback-"))
     const sessionKey = "ses_classic_idle_fallback"
@@ -1113,7 +1137,7 @@ describe("host notes through a full provider Run", () => {
       const first = await collect(model, initial, sessionKey, tools)
       const calls = first.filter((part) => part.type === "tool-call")
       expect(calls).toHaveLength(4)
-      const notices = [1, 2, 3].map((id) => `<background-result kind="shell" id="sh_test_${id}" state="completed" command="echo MARKER-P${id}; exit ${id}">\nMARKER-P${id}\n\nExited with code ${id}\n</background-result>`)
+      const notices = [1, 2, 3].map((id) => `<background-result kind="shell" id="sh_test_${id}" state="completed" command="echo MARKER-P${id}; exit ${id}">\nMARKER-P${id}\n\nExit code: ${id}\n</background-result>`)
       const second = await collect(model, [
         ...initial,
         { role: "assistant", content: calls.map((call) => ({ type: "tool-call", toolCallId: call.toolCallId, toolName: "shell", input: JSON.parse(call.input) })) },
@@ -1127,6 +1151,88 @@ describe("host notes through a full provider Run", () => {
       const injections = runs[0]!.received.filter((message) => message.conversation_action?.inject_context_action)
       expect(injections).toHaveLength(1)
       expect(injections[0]!.conversation_action.inject_context_action.user_context.user_message.text).toBe(notices.join("\n\n"))
+    } finally { fs.rmSync(root, { recursive: true, force: true }) }
+  }, 30_000)
+
+  it.each([
+    { scenario: "AwaitShell or a record read already showed", settle: "seen", opensRun: false, carried: 0 },
+    { scenario: "the session's own kill ended", settle: "killed", opensRun: false, carried: 1 },
+    { scenario: "the model has not seen end", settle: "none", opensRun: true, carried: 0 },
+  ] as const)("a wake for a background shell $scenario opens a Run: $opensRun", async ({ settle, opensRun, carried }) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cursor-quiet-wake-")))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const sessionKey = `ses_quiet_wake_${settle}`
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+      const assistant = (text: string): Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
+      onRun = (run, message) => {
+        if (!message.run_request) return
+        run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x10 + runs.length]) })
+        endTurn(run, "Ready.")
+      }
+      const initial = [user("Start the server.")]
+      expect(textOf(await collect(model, initial, sessionKey))).toBe("Ready.")
+      const hostShellId = "sh_wake"
+      const view = registerNativeBackgroundedShell({
+        sessionKey, hostShellId, outputFile: path.join(root, "output"), command: "serve", workingDirectory: root, terminalsRoot: root,
+      })!
+      trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "serve", hostShellId, view })
+      if (settle === "killed") beginShellKillCall("cursor_kill_1", sessionKey, "kill 4242")
+      recordNativeShellExit(hostShellId, "exited", settle === "killed" ? undefined : 0)
+      endShellKillCall("cursor_kill_1")
+      if (settle === "seen") markShellCompletionSeen(sessionKey, view.shellId)
+      const notice = `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nbye\n\nExit code: 143 (SIGTERM)\n</background-result>`
+      const wake = [...initial, assistant("Ready."), user(notice)]
+      // The host may repeat the step; it must settle the same way.
+      for (let attempt = 0; attempt < (opensRun ? 1 : 2); attempt++) {
+        const parts = await collect(model, wake, sessionKey)
+        expect(textOf(parts)).toBe(opensRun ? "Ready." : "")
+        expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+      }
+      expect(runs).toHaveLength(opensRun ? 2 : 1)
+      await settleRunSavesForTests()
+      // Holding a notice back has to survive a restart without another turn.
+      if (settle === "killed") restartProcess()
+
+      // OpenCode 2 leaves an empty assistant message out of the next request.
+      await collect(model, [...wake, ...(opensRun ? [assistant("Ready.")] : []), user("Thanks.")], sessionKey)
+      const request = runs.at(-1)!.received[0]!.run_request
+      const text = request.action.user_message_action.user_message.text as string
+      expect(text).toStartWith("Thanks.")
+      expect(text.split(notice)).toHaveLength(carried + 1)
+      expect(request.conversation_id).toBe(runs[0]!.received[0]!.run_request.conversation_id)
+    } finally {
+      resetNativeShellViews()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it("opens a Run again when the host retries a wake whose Run failed", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-wake-retry-"))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const sessionKey = "ses_wake_retry"
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      let fail = false
+      onRun = (run, message) => {
+        if (!message.run_request) return
+        if (fail) { run.end("permission_denied"); return }
+        run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x10 + runs.length]) })
+        endTurn(run, "Ready.")
+      }
+      const initial: Prompt = [{ role: "user", content: [{ type: "text", text: "Start the build." }] }]
+      await collect(model, initial, sessionKey)
+      trackNativeShellNotice({ sessionKey, shellId: 7, command: "make", hostShellId: "sh_retry" })
+      const notice = '<background-result kind="shell" id="sh_retry" state="completed" command="make">\nbuilt\n</background-result>'
+      const wake: Prompt = [...initial, { role: "assistant", content: [{ type: "text", text: "Ready." }] }, { role: "user", content: [{ type: "text", text: notice }] }]
+      fail = true
+      await collect(model, wake, sessionKey).catch(() => undefined)
+      const failed = runs.length
+      fail = false
+      expect(textOf(await collect(model, wake, sessionKey))).toBe("Ready.")
+      expect(runs).toHaveLength(failed + 1)
+      expect(runs.at(-1)!.received[0]!.run_request.action.user_message_action.user_message.text).toContain("built")
     } finally { fs.rmSync(root, { recursive: true, force: true }) }
   }, 30_000)
 
@@ -1149,7 +1255,7 @@ describe("host notes through a full provider Run", () => {
       const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
       const assistant = (text: string): Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
       const instructions = `Instructions from: ${path.join(root, "AGENTS.md")}\nUse bazel.`
-      const delayed = '<background-result kind="shell" id="sh_settled" state="completed" command="echo READY">\nREADY\n\nExited with code 0\n</background-result>'
+      const delayed = '<background-result kind="shell" id="sh_settled" state="completed" command="echo READY">\nREADY\n\nExit code: 0\n</background-result>'
       onRun = (run, message) => {
         if (message.run_request && runs.length === 1) {
           run.send({ exec_server_message: { id: 1, read_args: { path: file, tool_call_id: "read-probe" } } })

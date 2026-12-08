@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto"
 import { encodeMessage } from "./protocol/messages.js"
 import { trace } from "./debug.js"
 import { processShared } from "./process-shared.js"
+import { processAlive } from "./process-alive.js"
 import { refreshNativeTerminalIfMapped } from "./shell-native.js"
 
 export const MAX_RUNTIME_WRITE_BYTES = 8 * 1024 * 1024
@@ -229,15 +230,6 @@ async function terminalHeaderLength(handle: FileHandle, size: number): Promise<n
     if (end < 0 && window.length > 4) { start += window.length - 4; window = window.subarray(window.length - 4) }
   }
   return end < 0 ? 0 : start + end + 5
-}
-
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM"
-  }
 }
 
 /** Complete terminal metadata header. Latin-1 offsets match file byte offsets. */

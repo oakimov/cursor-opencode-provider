@@ -20,7 +20,9 @@ It does **not** decide that a diff is correct; a human (or Cloud Agent following
 
 1. **Isolates untrusted PR code** — `scripts/isolated-check.sh` archives the PR
    head and runs install/build/typecheck/tests inside a Linux namespace or macOS
-   sandbox. Review-posting secrets stay outside that boundary.
+   sandbox. Review-posting secrets stay outside that boundary. NixOS is detected
+   by its missing `/usr/bin` tools: the boundary then mounts `/nix/store`
+   read-only and links a fixed list of system tools into `/usr/bin`.
 2. **Structures the review** — the agent writes a private ledger
    (`scripts/review-ledger.py`) and a structured `review.json`, then
    `scripts/review-publish.py` renders a COMMENT payload.

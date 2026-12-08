@@ -8,6 +8,7 @@ import {
   dropQueuedShellCompletions,
   encodeShellCompletions,
   endShellCompletionCompaction,
+  isQuietClassicNote,
   listShellCompletionsForTests,
   markShellCompletionSeen,
   readTerminalCompletion,
@@ -22,6 +23,7 @@ import {
   takeReadyShellCompletionNotes,
   watchManagedShell,
 } from "../src/shell-completion.js"
+import { prepareCursorShellArgs, registerCursorShellCall, releaseCursorShellEnv } from "../src/shell-timeout.js"
 
 function writeFinishedRecord(file: string, status: "succeeded" | "failed" | "aborted", exitCode: string): void {
   const started = Date.now() - 1_000
@@ -109,6 +111,29 @@ describe("shell completion watcher", () => {
       markShellCompletionSeen("ses_seen", 5)
       watchManagedShell({ sessionKey: "ses_seen", shellId: 5, command: "true", recordPath: file })
       expect(listShellCompletionsForTests("ses_seen").map((watch) => watch.phase)).toEqual(["reported"])
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    ["the session's own kill", "kill 4242", "ses_kill", "143", true],
+    ["its pkill", "pkill -f vite || true", "ses_kill", "137", true],
+    ["another session's kill", "kill 4242", "ses_other", "143", false],
+    ["a call that kills nothing", "npm run skills", "ses_kill", "143", false],
+    ["its own failure during a kill", "kill 4242", "ses_kill", "1", false],
+  ])("a finished job needs no turn of its own only after %s", (_, command, caller, exit, quiet) => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-shell-completion-"))
+    try {
+      const file = path.join(root, "4.txt")
+      registerCursorShellCall("cursor_kill", { shell_stream: true, command, session_key: caller })
+      prepareCursorShellArgs("cursor_kill", { command })
+      writeFinishedRecord(file, "failed", exit)
+      releaseCursorShellEnv("cursor_kill")
+      watchManagedShell({ sessionKey: "ses_kill", shellId: 4, command: "serve", recordPath: file })
+      restoreShellCompletions("ses_kill", encodeShellCompletions("ses_kill"))
+      const [note] = takeReadyShellCompletionNotes("ses_kill")
+      expect(isQuietClassicNote("ses_kill", note!)).toBe(quiet)
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }

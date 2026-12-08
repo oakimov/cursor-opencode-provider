@@ -3050,12 +3050,12 @@ describe("opencode2 setup", () => {
     const raw = "make: *** No rule\n\n__CURSOR_SHELL_EXIT__2\n"
     const result = {
       output: { output: raw, exit: 2, truncated: false, status: "completed" },
-      content: [{ type: "text", text: raw }, { type: "text", text: "Exited with code 2" }],
+      content: [{ type: "text", text: raw }, { type: "text", text: "Exit code: 2" }],
       metadata: { exit: 2, truncated: false, status: "completed" },
     }
     await hooks.get("tool.execute.after")!({ tool: "shell", id, status: "completed", input: { command: "make" }, result })
     expect(result.output).toMatchObject({ output: "make: *** No rule\n", exit: 2 })
-    expect(result.content.map(part => part.text)).toEqual(["make: *** No rule\n", "Exited with code 2"])
+    expect(result.content.map(part => part.text)).toEqual(["make: *** No rule\n", "Exit code: 2"])
     expect(result.metadata.exit).toBe(2)
     expect(consumeCursorShellResult(id, "make: *** No rule\n")).toEqual({ output: "make: *** No rule\n", outcome: { kind: "exit", code: 2 } })
   })
