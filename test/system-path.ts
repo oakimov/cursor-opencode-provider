@@ -15,8 +15,11 @@ export function systemPath(): string {
   if (process.platform === "win32" || fs.existsSync("/usr/bin/cat") || fs.existsSync("/bin/cat")) return usual
   const directory = path.join(os.tmpdir(), SYSTEM_TOOLS)
   if (!fs.existsSync(directory)) {
-    const script = path.resolve(import.meta.dir, "../scripts/isolate-run.sh")
-    const linked = spawnSync("bash", ["-c", 'source "$1"; isolate_link_tools "$2"', "bash", script, directory], { encoding: "utf8" })
+    const linked = spawnSync("bash", ["-c", 'source scripts/isolate-run.sh && isolate_link_tools "$SYSTEM_TOOLS_DIR"'], {
+      cwd: path.resolve(import.meta.dir, ".."),
+      encoding: "utf8",
+      env: { ...process.env, SYSTEM_TOOLS_DIR: directory },
+    })
     if (linked.status !== 0) throw new Error(linked.stderr || "Could not link the system tools")
   }
   return `${directory}:${usual}`
