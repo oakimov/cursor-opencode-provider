@@ -40,7 +40,7 @@
     {
       "id": "resource-lifecycle",
       "severity": "high",
-      "scope": ["src/session.ts", "src/transport/**", "src/language-model.ts", "src/compaction-run.ts"],
+      "scope": ["src/session.ts", "src/transport/**", "src/language-model.ts", "src/compaction-run.ts", "src/shell-completion.ts", "src/shell-native.ts", "src/shell-timeout.ts", "src/terminal-runner.ts"],
       "rule": "Do not leak HTTP/2 streams, sessions, or listeners. Abort and disposal must be explicit. A failed reuse ping must not destroy sibling runs. A process, worker, or writer the change starts must not outlive its owner on completion, failure, or catchable cancellation, and files or state must not be released while owned work can still use them. Ownership explicitly transferred under a stated contract is not a leak. Nothing can clean up after the owner itself is killed with SIGKILL."
     },
     {
@@ -63,7 +63,7 @@
     {
       "id": "cache-continuity",
       "severity": "medium",
-      "scope": ["src/context/**", "src/session.ts", "src/language-model.ts", "src/protocol/**", "src/compaction-run.ts", "src/host-history-rewrite.ts", "src/host-steer.ts", "src/lost-request.ts"],
+      "scope": ["src/context/**", "src/session.ts", "src/language-model.ts", "src/protocol/**", "src/compaction-run.ts", "src/host-history-rewrite.ts", "src/host-steer.ts", "src/lost-request.ts", "src/shell-completion.ts", "src/shell-native.ts", "src/shell-timeout.ts", "src/terminal-runner.ts"],
       "rule": "A bug fix must not remint a sticky conversation or rewrite frozen RequestContext bytes without a stated reason. Read docs/cache-log-runbook.md before judging a cache result."
     },
     {

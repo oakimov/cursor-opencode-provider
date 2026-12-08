@@ -1026,7 +1026,7 @@ describe("host notes through a full provider Run", () => {
     }
   })
 
-  it("drops queued and unacknowledged shell notices on Stop and keeps unrelated host instructions", async () => {
+  it.each([true, false])("drops queued and unacknowledged shell notices on Stop and keeps unrelated host instructions (any waiting=%s)", async otherNotes => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-shell-stop-"))
     const sessionKey = "ses_classic_stop"
     cacheHttp2SessionForTests(ORIGIN, client)
@@ -1057,13 +1057,14 @@ describe("host notes through a full provider Run", () => {
       } finally { clearTimeout(deadline) }
       restorePersistedHostNotes(sessionKey, encodePersistedHostNotes([
         '<background-result kind="shell" id="10" state="completed" command="true">\nqueued notice\n</background-result>',
-        "Keep the build instructions.",
+        ...(otherNotes ? ["Keep the build instructions."] : []),
       ]))
       await cancelRunForHostInterrupt(held, "user")
       await collect(model, [...first, { role: "user", content: [{ type: "text", text: "New request." }] }], sessionKey)
       expect(runs).toHaveLength(2)
       const next = runs.at(-1)!.received.find(message => message.run_request)!.run_request.action.user_message_action.user_message.text
-      expect(next).toContain("Keep the build instructions.")
+      expect(next).toContain("New request.")
+      expect(next.includes("Keep the build instructions.")).toBe(otherNotes)
       expect(next).not.toContain("queued notice")
       expect(next).not.toContain("unacknowledged notice")
     } finally {

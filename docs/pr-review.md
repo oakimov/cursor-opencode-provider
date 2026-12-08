@@ -658,7 +658,8 @@ Inside the boundary the command can see read-only `/usr` and `/etc`, the named t
 
 `--live-shell` uses that same trust gate for the
 [native shell lifecycle scenario](review-harness.md#native-shell-lifecycle).
-Record its per-host results separately from the reply smoke test.
+Record its per-host results and `MODEL_STATS` lines separately from the reply
+smoke test.
 
 Cancelling a check is safe when the signal reaches only the script's own process, as a tool runner's `kill <pid>` does. `isolated-check.sh` passes TERM, INT, HUP, or QUIT on to `isolate-run.sh` as TERM, for the checks and for the `--live` run that holds `CURSOR_API_KEY` alike. `isolate-run.sh` forwards the signal it receives to the boundary's session and kills that session if it is still running `ISOLATE_TERM_GRACE` seconds later (default 10). Only after the boundary has stopped does the check exit with 128 plus the signal number and remove the archive. Inside the live boundary, `scripts/live-test.sh` stops the OpenCode process it started on the same four signals before it removes its own files. SIGKILL cannot be forwarded; killing either script that way can still leave the boundary running.
 

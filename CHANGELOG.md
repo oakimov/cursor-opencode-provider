@@ -38,6 +38,8 @@
 - A compaction keeps host notes, such as instructions from a nested `AGENTS.md`. Once a summary or a history import replaces the checkpoint that held them, the next turn sends them once more, after a restart too. This covers notes from finished turns and from a turn the compaction ended, up to the newest 64K characters. A failed summary repeats nothing ([#238](https://github.com/oakimov/cursor-opencode-provider/issues/238), [@nkoynov](https://github.com/nkoynov)).
 - Keep unanswered steers and waiting host notes when a turn that rebuilds from the host history fails before its Run opens and OpenCode restarts. A later compaction could then drop such a steer instead of refusing ([#242](https://github.com/oakimov/cursor-opencode-provider/issues/242), [@nkoynov](https://github.com/nkoynov)).
 - Isolated PR checks on macOS can finish their unit tests ([#234](https://github.com/oakimov/cursor-opencode-provider/pull/234)).
+- `scripts/isolated-check.sh` reaches its trusted live runs again. `--live`, `--live-compaction` and `--live-shell` stopped with "not a git repository" when they fetched the pull request head a second time ([#249](https://github.com/oakimov/cursor-opencode-provider/issues/249)).
+- `scripts/configure-opencode.sh` writes an OpenCode 1.x profile that loads the plugin without an npm install. A slow or unreachable npm registry made `bun run live-test` time out on 1.x before the plugin loaded ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
 
 ## [0.9.1] - 2026-12-05
 

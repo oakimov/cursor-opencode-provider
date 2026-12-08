@@ -41,7 +41,7 @@ That path is not the untrusted-PR boundary.
 | `scripts/review-publish.py` | start → bind → render → stamp → show → approve/deny → post |
 | `scripts/review-ledger.py` | private completion evidence |
 | `scripts/isolated-check.sh` / `isolate-run.sh` | untrusted PR checks |
-| `scripts/live-shell.py` | live restart completion on OpenCode 1.x and native job visibility, Stop, and daemon handoff on 2.x |
+| `scripts/live-shell.py` | live completion across a restart, for parallel jobs and during compaction on OpenCode 1.x and 2.x; native job visibility, Stop, daemon handoff, and hard deadline on 2.x |
 | `scripts/review-model-contracts.mjs` | catalog invariants and OpenCode 2.x alias selection against archived source |
 | `scripts/review-model-cache-contract.mjs` | Node localhost Run capture across equal-timestamp cache generations and recovery after corrupt metadata |
 | `scripts/review-retention-contracts.mjs` | expiry, quarantine recovery, provenance, writer temps and inherited test settings against archived source |
@@ -186,6 +186,9 @@ and [discussion #132](https://github.com/oakimov/cursor-opencode-provider/discus
 | OpenCode 1.x restart | A detached shell finishes while the server is down. Its original session receives one synthetic notice containing real shell output and finishes a follow-up turn after restart. |
 | OpenCode 2.x visibility and Stop | The owning session lists the Cursor-spawned shell as a native job. Cancelling it through the native job API prevents the payload from writing its completion marker. |
 | OpenCode 2.x restart | A managed daemon handoff restores the same job and shell handles. The original session receives one completion and finishes a follow-up turn. |
+| Parallel jobs, both majors | One turn starts two background shells that finish in reverse order. Each produces exactly one notice, matched on 2.x to its own shell handle. |
+| Completion during compaction, both majors | A shell finishes after Cursor's summary request starts and before it ends. Compaction completes, and the session then receives one notice after the summary and finishes a follow-up turn. |
+| OpenCode 2.x hard deadline | The deadline wrapper from the checkout's build runs through the native shell API, without a model. It exits 124 without signalling its payload. The payload ignores the group SIGTERM the host sends and is gone after the host's SIGKILL. |
 
 Run on a trusted Linux or macOS checkout with both native binaries and Python 3.9+
 available. The script uses private profiles, loopback APIs, and fixed shell
@@ -203,6 +206,10 @@ For a trusted pull request, use the same head and credential gate as `--live`.
 CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<40-char-sha> \
   scripts/isolated-check.sh <pr-number-or-url> --live-shell
 ```
+
+The run ends with `MODEL_STATS` lines, one record for each model call in the
+session transcripts plus subtotals, also after a failed scenario. A call
+without token data in the transcript is `missing`.
 
 Record the `LIVE_SHELL` results separately from the reply smoke test and
 supervisor contract probes. These checks use the native APIs that back job

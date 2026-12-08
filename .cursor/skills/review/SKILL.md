@@ -483,9 +483,9 @@ CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<commit> scripts/isolated-check.sh
 On your own checkout, `bun run live-test` does the same against the current build. It prints `LIVE_TEST=skipped` and exits 0 when `CURSOR_API_KEY` is unset. The live model is `cursor/default` unless `OPENCODE_LIVE_MODEL` is set. The assistant reply must be exactly `pong`.
 
 For changes to background shell routing or completion delivery, pass
-`--live-shell` with the same trust variables. Record native job visibility,
-Stop, and daemon handoff on OpenCode 2.x, and completion delivery across
-restart on OpenCode 1.x. See
+`--live-shell` with the same trust variables. Record completion delivery across
+restart, for parallel jobs, and during compaction on both majors, and native
+job visibility, Stop, and the hard deadline on OpenCode 2.x. See
 [the native shell lifecycle scenario](../../../docs/review-harness.md#native-shell-lifecycle).
 
 For a diff that touches compaction, pass `--live-compaction` with the same
@@ -498,8 +498,8 @@ from the credential-free compaction contract. The planted-token scenario does
 not cover a Stop during a held turn, a lost request, or an unanswered steer.
 See `docs/review-harness.md` for local runs and result retention.
 
-Record the `MODEL_STATS` lines from `live-test`, `live-compaction`, and
-`compaction-eval` (per call, by category, plus the computed total and
+Record the `MODEL_STATS` lines from `live-test`, `live-compaction`,
+`live-shell`, and `compaction-eval` (per call, by category, plus the computed total and
 `missing_calls`). A script exit of 0 does not mean every call had usage.
 Say when `usage` is `missing` or `partial`. Do not print token values from
 prompts, and do not print credentials.

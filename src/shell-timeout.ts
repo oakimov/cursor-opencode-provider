@@ -915,7 +915,7 @@ function hostBackgroundField(lines: readonly string[], label: string): string | 
 }
 
 function hostBackgroundShellId(handle: string | undefined, metadata?: Record<string, unknown>): number | undefined {
-  const fromMeta = metadata?.shellID ?? metadata?.shellId
+  const fromMeta = metadata?.shellID
   if (typeof fromMeta === "string") {
     const digits = fromMeta.match(/(\d+)/)
     if (digits) {
@@ -923,7 +923,6 @@ function hostBackgroundShellId(handle: string | undefined, metadata?: Record<str
       if (Number.isSafeInteger(n) && n > 0) return n
     }
   }
-  if (typeof fromMeta === "number" && Number.isSafeInteger(fromMeta) && fromMeta > 0) return fromMeta
   const digits = handle?.match(/(\d+)/)
   if (!digits) return undefined
   const n = Number(digits[1])
@@ -963,9 +962,7 @@ function parseHostBackgroundOutcome(
   policy: CursorShellPolicy | undefined,
   metadata?: Record<string, unknown>,
 ): { output: string; outcome: CursorShellOutcome } | undefined {
-  const runningMeta = metadata?.status === "running"
-    && (typeof metadata.shellID === "string" || typeof metadata.shellId === "string"
-      || typeof metadata.shellID === "number" || typeof metadata.shellId === "number")
+  const runningMeta = metadata?.status === "running" && typeof metadata.shellID === "string"
   if (!runningMeta && (metadata?.exit !== undefined || typeof metadata?.shellID !== "string")) return undefined
   // Interpret each host field within one line. Shell output can contain
   // arbitrary whitespace and incomplete notices.
@@ -1016,7 +1013,7 @@ export function mergeShellCaptureMetadata(
   if (!metadata && !structured) return undefined
   const merged: Record<string, unknown> = { ...metadata }
   if (!structured) return merged
-  for (const key of ["exit", "status", "shellID", "shellId", "pid", "fullOutputPath", "outputFile", "truncated", "timeout", "wallTimeSeconds"] as const) {
+  for (const key of ["exit", "status", "shellID", "pid", "fullOutputPath", "outputFile", "truncated", "timeout", "wallTimeSeconds"] as const) {
     if (structured[key] !== undefined && merged[key] === undefined) merged[key] = structured[key]
   }
   return merged
@@ -1146,11 +1143,7 @@ export function captureCursorShellResult(
   if (hostBackground) {
     remember(outcomes, toolCallId, hostBackground.outcome)
     if (hostBackground.outcome.kind === "backgrounded" && policy?.nativeOpenCode2) {
-      const hostShellId = typeof metadata?.shellID === "string"
-        ? metadata.shellID
-        : typeof metadata?.shellId === "string"
-          ? metadata.shellId
-          : undefined
+      const hostShellId = typeof metadata?.shellID === "string" ? metadata.shellID : undefined
       if (hostShellId && policy.sessionKey) {
         const outcome = hostBackground.outcome
         const view = registerNativeBackgroundedShell({

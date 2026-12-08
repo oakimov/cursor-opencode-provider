@@ -1,8 +1,7 @@
 # TODO
 
-Order of the shell items: background notices first, then cancel-on-timeout (each
-command the host moves to the background later sends a notice), then #150 and the
-native redesign. On 1.x, #150 needs only the notice decision.
+Order of the shell items: background notices first, then #150 and the native
+redesign. On 1.x, #150 needs only the notice decision.
 
 - [x] Recognize OpenCode 2.x's background notices. The host sends
   [`<background-result kind="shell" id=… state=… command=…>`](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell/result.ts#L79-L100);
@@ -21,19 +20,6 @@ native redesign. On 1.x, #150 needs only the notice decision.
     `test/host-notes-run.test.ts` and `test/run-error-host.test.ts` to the new
     form and add recovery cases. Live host check of a notice beside a pending
     result remains an operator acceptance item.
-
-- [x] Stop Cursor's cancel-on-timeout shells at their deadline on OpenCode 2.x.
-  The host [moves a foreground command that reaches its `timeout` to the
-  background](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/tool/plugin/shell.ts#L655-L687)
-  instead of killing it. A 2.x-only cancel wrap kills at Cursor's deadline;
-  host timeout-background notices classify as `timeout`, user-moved ones as
-  backgrounded. Live “process gone after deadline” remains operator acceptance.
-  - [x] Stop the command at Cursor's deadline and report `timeout`. If the host
-    moves a command to the background for another reason, such as the user's own
-    action, report it as backgrounded, never as a successful exit. OpenCode 1.x
-    kills the command itself and needs no change.
-  - [x] Cover streamed and unary results; live host check that the process is
-    gone after the deadline remains operator acceptance.
 
 - [x] Redesign shell handling around native OpenCode execution and eradicate
   unnecessary provider duplication. Preserve the current fixes while designing

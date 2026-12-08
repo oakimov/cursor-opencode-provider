@@ -238,6 +238,20 @@ if input_limit is not None and model_id:
     entry["limit"] = limit
     models[model_id] = entry
 (config1 / "opencode.json").write_text(json.dumps(classic_config, indent=2) + "\n", encoding="utf-8")
+# OpenCode 1.x loads no external plugin until an npm install of
+# @opencode-ai/plugin has ended in every config directory, with npm's own
+# timeouts and retries. This wrapper imports only the built checkout. A
+# node_modules beside a lock that names the package is what 1.x treats as
+# installed (packages/core/src/npm.ts), so it never contacts the registry.
+for directory in (config1, xdg1_config / "opencode"):
+    (directory / "node_modules").mkdir(parents=True, exist_ok=True)
+    dependencies = {"dependencies": {"@opencode-ai/plugin": "*"}}
+    (directory / "package.json").write_text(json.dumps(dependencies) + "\n", encoding="utf-8")
+    (directory / "package-lock.json").write_text(
+        json.dumps({"lockfileVersion": 3, "packages": {"": dependencies}}) + "\n", encoding="utf-8")
+# ~/.opencode is a config directory too, and the 2.x installer creates it.
+home1 = xdg1_config.parent / "home"
+home1.mkdir(parents=True, exist_ok=True)
 def write_env(path, config_directory, plugin_path, extra):
     lines = [
         f"export OPENCODE_CONFIG_DIR={shlex.quote(str(config_directory))}",
@@ -259,6 +273,7 @@ write_env(
     [
         "export OPENCODE_DISABLE_PROJECT_CONFIG=1",
         "export OPENCODE_DISABLE_LSP_DOWNLOAD=1",
+        f"export OPENCODE_TEST_HOME={shlex.quote(str(home1))}",
     ],
 )
 PY

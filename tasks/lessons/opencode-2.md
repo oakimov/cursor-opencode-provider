@@ -162,6 +162,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   completion marker. Missing process arguments alone do not prove exit.
   In a process-group fixture, release the payload after the group signal and
   publish its proof by rename. Redirection opens the file before writing it.
+- **The host enforces the end of a hard deadline.** The wrapper only exits 124.
+  OpenCode 2.4.5's process daemon then signals the failed leader's group with
+  TERM and, 3 s later, KILL. Run outside that daemon, the payload survives.
+  Prove this with a payload that ignores TERM, on the native host, and keep
+  the payload in the host's group (`scripts/live-shell.py`).
 - **Read shell notices one line at a time.** Adjacent whitespace and value
   matches backtracked on arbitrary shell output. Use literal field prefixes
   and line boundaries, and cover incomplete headers and paths with spaces

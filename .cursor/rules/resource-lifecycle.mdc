@@ -1,11 +1,11 @@
 ---
 description: High. Do not leak HTTP/2 streams, sessions, or listeners.
-globs: src/session.ts,src/transport/**,src/language-model.ts,src/compaction-run.ts
+globs: src/session.ts,src/transport/**,src/language-model.ts,src/compaction-run.ts,src/shell-completion.ts,src/shell-native.ts,src/shell-timeout.ts,src/terminal-runner.ts
 alwaysApply: false
 ---
 
 Greptile id: resource-lifecycle
 Severity: high
-Scope: src/session.ts, src/transport/**, src/language-model.ts, src/compaction-run.ts
+Scope: src/session.ts, src/transport/**, src/language-model.ts, src/compaction-run.ts, src/shell-completion.ts, src/shell-native.ts, src/shell-timeout.ts, src/terminal-runner.ts
 
 Do not leak HTTP/2 streams, sessions, or listeners. Abort and disposal must be explicit. A failed reuse ping must not destroy sibling runs. A process, worker, or writer the change starts must not outlive its owner on completion, failure, or catchable cancellation, and files or state must not be released while owned work can still use them. Ownership explicitly transferred under a stated contract is not a leak. Nothing can clean up after the owner itself is killed with SIGKILL.

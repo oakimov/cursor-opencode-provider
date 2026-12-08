@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test"
+import { afterEach, describe, expect, it, spyOn } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import {
@@ -128,6 +128,58 @@ describe("shell-native synthetic terminal view", () => {
       fs.rmSync(root, { recursive: true, force: true })
     }
   })
+})
+
+describe("native terminal record failures", () => {
+  function withJob(run: (job: Parameters<typeof registerNativeBackgroundedShell>[0] & { terminalsRoot: string }) => void): void {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-shell-native-"))
+    try {
+      const outputFile = path.join(root, "output")
+      fs.writeFileSync(outputFile, "partial\n")
+      const terminalsRoot = path.join(root, "terminals")
+      fs.mkdirSync(terminalsRoot)
+      run({ sessionKey: "failures", hostShellId: "sh_failures", outputFile, command: "true", workingDirectory: root, terminalsRoot })
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }
+
+  it("records a host timeout as failed with an unknown exit code", () => withJob((job) => {
+    const view = registerNativeBackgroundedShell(job)!
+    recordNativeShellExit(job.hostShellId, "timeout", undefined)
+    const text = fs.readFileSync(view.recordPath, "utf8")
+    expect(text).toContain("status: failed")
+    expect(text).toContain("partial\n\n---\nexit_code: unknown\n")
+  }))
+
+  it("registers no view when the terminal record cannot be created", () => withJob((job) => {
+    const open = spyOn(fs, "openSync").mockImplementationOnce(() => {
+      throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" })
+    })
+    try {
+      expect(registerNativeBackgroundedShell(job)).toBeUndefined()
+      expect(open).toHaveBeenCalledTimes(1)
+    } finally {
+      open.mockRestore()
+    }
+    expect(nativeShellView(path.join(job.terminalsRoot, `${nativeShellNumber(job.hostShellId)}.txt`))).toBeUndefined()
+    expect(fs.readdirSync(job.terminalsRoot)).toEqual([])
+  }))
+
+  it("keeps the last complete record and no temporary file when a refresh fails", () => withJob((job) => {
+    const view = registerNativeBackgroundedShell(job)!
+    const before = fs.readFileSync(view.recordPath, "utf8")
+    const rename = spyOn(fs, "renameSync").mockImplementationOnce(() => { throw new Error("EIO: i/o error, rename") })
+    try {
+      recordNativeShellExit(job.hostShellId, "exited", 0)
+    } finally {
+      rename.mockRestore()
+    }
+    expect(fs.readFileSync(view.recordPath, "utf8")).toBe(before)
+    expect(fs.readdirSync(job.terminalsRoot)).toEqual([path.basename(view.recordPath)])
+    expect(refreshNativeTerminalIfMapped(view.recordPath, job.sessionKey)).toBe("owned")
+    expect(fs.readFileSync(view.recordPath, "utf8")).toContain("exit_code: 0")
+  }))
 })
 
 describe("native soft-bg capture + notice filter", () => {

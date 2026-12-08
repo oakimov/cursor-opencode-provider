@@ -341,6 +341,37 @@ describe("Run connection reuse", () => {
     expect(fake.streams.map(stream => stream.connection)).toEqual([0])
   })
 
+  it("settles a blocked upload Cursor refused when the replacement connection fails", async () => {
+    await completedRun()
+    fake.answers.push("refuse")
+    routeHttp2ConnectionsForTests(() => { throw new Error("replacement unavailable") })
+    const run = await bidiRunStream("token", { baseURL: ORIGIN })
+    expect(run.write(new Uint8Array(4_000_000))).toBe(false)
+    const [frameError, drainError] = await Promise.all([
+      failureOf(nextFrame(run)), failureOf(run.waitForDrain!()),
+    ])
+    expect(frameError).toBeInstanceOf(CursorProviderError)
+    expect(drainError).toBeInstanceOf(CursorProviderError)
+    expect(fake.streams.map(stream => stream.answer)).toEqual(["answer", "refuse"])
+  })
+
+  it("sends a Run again when the reused session fails with an error before Cursor answers", async () => {
+    await completedRun()
+    fake.answers.push("hold")
+    const reused = await getSession(ORIGIN)
+    const run = await bidiRunStream("token", { baseURL: ORIGIN })
+    run.write(new Uint8Array([8]))
+    await until(() => fake.streams.length === 2)
+    reused.destroy(new Error("read ECONNRESET"))
+    expect((await nextFrame(run)).done).toBe(false)
+    expect(fake.streams.map(stream => [stream.answer, stream.connection])).toEqual([
+      ["answer", 0],
+      ["hold", 0],
+      ["answer", 1],
+    ])
+    run.end()
+  })
+
   it.each(["refuse", "goaway-unprocessed"] as const)(
     "sends a Run again on a new connection after Cursor did not take it (%s)",
     async (answer) => {

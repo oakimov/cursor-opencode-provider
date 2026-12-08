@@ -735,7 +735,7 @@ check_main() {
   check_parse_target "$target" || usage
 
   trap check_cleanup EXIT
-  git fetch --no-tags origin "pull/${pr}/head"
+  git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
   local fetched
   fetched="$(git -C "$ROOT" rev-parse --verify FETCH_HEAD)"
   check_fetched="$fetched"
@@ -828,7 +828,7 @@ check_main() {
       echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
       # Classifying the merge base fetches that commit and moves FETCH_HEAD.
       # Fetch the reviewed head again so a concurrent push is still refused.
-      git fetch --no-tags origin "pull/${pr}/head"
+      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
       check_refuse_moved_commit "$fetched"
       set +e
       check_run_live "$worktree"
@@ -863,7 +863,7 @@ check_main() {
       set -e
       if [[ "$touched" -eq 0 ]]; then
         echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
-        git fetch --no-tags origin "pull/${pr}/head"
+        git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
         check_refuse_moved_commit "$fetched"
         set +e
         check_run_live_compaction "$worktree"
@@ -893,7 +893,7 @@ check_main() {
     if [[ "$action" != run ]]; then
       echo "LIVE_SHELL=skipped ($action)"
     else
-      git fetch --no-tags origin "pull/${pr}/head"
+      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
       check_refuse_moved_commit "$fetched"
       set +e
       check_run_live_shell "$worktree"

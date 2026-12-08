@@ -133,6 +133,33 @@ describe("live reply", () => {
   })
 })
 
+describe("review rule scopes", () => {
+  const read = (file: string) => fs.readFileSync(path.join(root, file), "utf8")
+  const config = JSON.parse(read(".greptile/config.json")) as { rules: { id: string; scope?: string[] }[] }
+  const shellFiles = ["src/shell-completion.ts", "src/shell-native.ts", "src/shell-timeout.ts", "src/terminal-runner.ts"]
+
+  it.each(["resource-lifecycle", "cache-continuity"])("covers the shell files in every copy of %s", (id) => {
+    const scope = config.rules.find(rule => rule.id === id)!.scope!
+    expect(scope).toEqual(expect.arrayContaining(shellFiles))
+    for (const file of shellFiles) expect(fs.existsSync(path.join(root, file))).toBe(true)
+    const rule = read(`.cursor/rules/${id}.mdc`)
+    expect(/^globs: (.*)$/m.exec(rule)![1]!.split(",")).toEqual(scope)
+    expect(/^Scope: (.*)$/m.exec(rule)![1]!.split(", ")).toEqual(scope)
+    const bugbot = read(".cursor/BUGBOT.md").split("\n").find(line => line.includes(id))!
+    for (const file of scope) expect(bugbot).toContain(`\`${file}\``)
+  })
+
+  it("loads the cache runbook for the same files in every reviewer", () => {
+    const files = JSON.parse(read(".greptile/files.json")) as { files: { path: string; scope: string[] }[] }
+    const runbook = files.files.find(file => file.path === "docs/cache-log-runbook.md")!.scope
+    expect(runbook).toEqual(expect.arrayContaining(shellFiles))
+    for (const copy of [".cursor/BUGBOT.md", ".cursor/rules/greptile-context.mdc"]) {
+      const line = read(copy).split("\n").find(text => text.includes("docs/cache-log-runbook.md") && text.includes("src/session.ts"))!
+      for (const file of runbook) expect(line).toContain(`\`${file}\``)
+    }
+  })
+})
+
 describe("configure opencode", () => {
   it("fails when the build output is missing", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "configure-missing-"))
@@ -199,6 +226,19 @@ describe("configure opencode", () => {
       const classicEnv = fs.readFileSync(path.join(directory, ".opencode-local-1/env"), "utf8")
       expect(classicEnv).toContain("OPENCODE_DISABLE_PROJECT_CONFIG=1")
       expect(classicEnv).not.toContain("CURSOR_OPENCODE2_DEV_ENTRY=")
+      // OpenCode 1.x skips its npm install only for a config directory whose
+      // node_modules exists and whose lock names the declared package.
+      const classicHome = /^export OPENCODE_TEST_HOME='?([^'\n]+)'?$/m.exec(classicEnv)![1]!
+      expect(fs.readdirSync(classicHome)).toEqual([])
+      expect(env).not.toContain("OPENCODE_TEST_HOME=")
+      const classicXdg = /^export XDG_CONFIG_HOME='?([^'\n]+)'?$/m.exec(classicEnv)![1]!
+      for (const configured of [path.join(directory, ".opencode-local-1"), path.join(classicXdg, "opencode")]) {
+        expect(fs.statSync(path.join(configured, "node_modules")).isDirectory()).toBe(true)
+        const declared = JSON.parse(fs.readFileSync(path.join(configured, "package.json"), "utf8"))
+        const lock = JSON.parse(fs.readFileSync(path.join(configured, "package-lock.json"), "utf8"))
+        expect(Object.keys(declared.dependencies)).toEqual(["@opencode-ai/plugin"])
+        expect(lock.packages[""].dependencies).toEqual(declared.dependencies)
+      }
     } finally {
       fs.rmSync(parent, { recursive: true, force: true })
     }
@@ -327,6 +367,78 @@ except harness["Failure"]:
     pass
 else:
     raise AssertionError("duplicate native jobs passed the visibility check")
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("records one model-stats entry per transcript call and a missing one when unreadable", () => {
+    const result = run("python3", ["-B", "-c", `
+from pathlib import Path
+from runpy import run_path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+harness = run_path("scripts/live-shell.py")
+tokens = {"input": 10, "output": 2, "reasoning": 1, "cache": {"read": 5, "write": 0}}
+notice = '<background-result kind="shell" id="sh_a" state="completed" command="true">\\nmarker\\n</background-result>'
+native = [
+    {"type": "user", "text": "go"},
+    {"type": "assistant", "tokens": tokens},
+    {"type": "idle", "outcome": "succeeded"},
+    {"type": "compaction", "status": "completed"},
+    {"type": "synthetic", "text": notice},
+    {"type": "assistant", "tokens": tokens},
+]
+steps = [{"type": "step-start"}, {"type": "step-finish", "tokens": tokens}]
+classic = [
+    {"info": {"role": "user"}, "parts": [{"type": "text", "text": "go"}]},
+    {"info": {"role": "assistant"}, "parts": steps},
+    {"info": {"role": "assistant", "summary": True}, "parts": steps},
+    {"info": {"role": "user"}, "parts": [{"type": "text", "synthetic": True, "text": notice}]},
+    {"info": {"role": "assistant"}, "parts": []},
+]
+
+def unreadable(session):
+    raise harness["Failure"]("gone")
+
+def records(major, messages):
+    with TemporaryDirectory() as root:
+        return harness["model_records"](SimpleNamespace(
+            major=major, root=Path(root), model="cursor/test", sessions=[("parallel", "ses_secret")], messages=messages))
+
+def shape(found):
+    return [(record["role"], record["usage"], record["categories"].get("total")) for record in found]
+
+found = records(2, lambda session: native)
+assert shape(found) == [("launch", "present", 18), ("compact", "missing", None), ("followup", "present", 18)], found
+assert all(record["labels"] == {"major": "2"} and record["script"] == "live-shell" for record in found)
+assert "ses_secret" not in str(found)
+found = records(1, lambda session: classic)
+assert shape(found) == [("launch", "present", 18), ("compact", "present", 18), ("followup", "missing", None)], found
+assert shape(records(1, unreadable)) == [("launch", "missing", None)]
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("tells a compaction from an ordinary turn and rejects a failed one", () => {
+    const result = run("python3", ["-B", "-c", `
+from runpy import run_path
+
+harness = run_path("scripts/live-shell.py")
+finished, compacted, Failure = harness["turn_finished"], harness["compaction_finished"], harness["Failure"]
+summary = {"info": {"role": "assistant", "summary": True, "finish": "stop"}}
+reply = {"info": {"role": "assistant", "finish": "stop"}}
+assert compacted(1, summary) and not finished(1, summary)
+assert finished(1, reply) and not compacted(1, reply)
+assert not compacted(2, {"type": "compaction", "status": "running"})
+assert compacted(2, {"type": "compaction", "status": "completed"})
+for major, failed in ((1, {"info": {"role": "assistant", "summary": True, "error": {"name": "APIError"}}}),
+                      (2, {"type": "compaction", "status": "failed"})):
+    try:
+        compacted(major, failed)
+    except Failure:
+        continue
+    raise AssertionError("a failed compaction passed")
 `], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status, result.stderr).toBe(0)
   })
@@ -1074,6 +1186,99 @@ exit 0
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
+  })
+
+  describe("live re-fetch from the extracted archive", () => {
+    // Real git: a stubbed one answers from any directory, and the archive has no .git.
+    const runners = {
+      "--live": "check_run_live",
+      "--live-compaction": "check_run_live_compaction",
+      "--live-shell": "check_run_live_shell",
+    } as const
+    const flags = Object.keys(runners) as Array<keyof typeof runners>
+
+    function checkLive(selected: ReadonlyArray<keyof typeof runners>, pushWhileChecking: boolean) {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-live-fetch-"))
+      const origin = path.join(directory, "origin")
+      const checkout = path.join(directory, "checkout")
+      const env = without(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"], {
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_AUTHOR_NAME: "test", GIT_AUTHOR_EMAIL: "test@example.invalid",
+        GIT_COMMITTER_NAME: "test", GIT_COMMITTER_EMAIL: "test@example.invalid",
+      })
+      const git = (...args: string[]) => {
+        const result = run("git", args, { cwd: directory, env })
+        if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`)
+        return result.stdout.trim()
+      }
+      const commit = (text: string) => {
+        fs.writeFileSync(path.join(origin, "src/language-model.ts"), text)
+        git("-C", origin, "add", "-A")
+        git("-C", origin, "commit", "-q", "-m", text)
+        return git("-C", origin, "rev-parse", "HEAD")
+      }
+      try {
+        git("init", "-q", "-b", "main", origin)
+        fs.mkdirSync(path.join(origin, "src"))
+        const base = commit("base")
+        git("clone", "-q", origin, checkout)
+        git("-C", origin, "checkout", "-q", "-b", "change")
+        const reviewed = commit("reviewed")
+        const pushed = commit("pushed later")
+        git("-C", origin, "update-ref", "refs/pull/156/head", reviewed)
+        const result = bashHere(`
+          set -euo pipefail
+          source scripts/isolated-check.sh
+          ROOT="$CHECKOUT"
+          check_base_commit="$BASE_SHA"
+          check_pr_base_sha() { printf '%s\\n' "$BASE_SHA"; }
+          check_step() {
+            if [[ "$1" == UNIT_TESTS && -n "$PUSHED_SHA" ]]; then
+              git -C "$ORIGIN" update-ref refs/pull/156/head "$PUSHED_SHA"
+            fi
+            echo "$1=passed"
+          }
+          live_stub() {
+            [[ "$PWD" == "$2" && ! -e "$2/.git" ]] || return 1
+            echo "$1 tree=$(cat "$2/src/language-model.ts") key=\${CURSOR_API_KEY:+present}"
+          }
+          ${Object.values(runners).map((name) => `${name}() { live_stub ${name} "$1"; }`).join("\n")}
+          check_main 156 ${selected.join(" ")}
+        `, {
+          ...env,
+          CHECKOUT: checkout,
+          ORIGIN: origin,
+          BASE_SHA: base,
+          PUSHED_SHA: pushWhileChecking ? pushed : "",
+          CURSOR_REVIEW_TRUST: "1",
+          CURSOR_REVIEW_TRUST_SHA: reviewed,
+          CURSOR_API_KEY: "harmless",
+        })
+        return { ...result, reviewed, pushed }
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true })
+      }
+    }
+
+    it.each([...flags, flags.join(" ")])("runs the trusted commit with %s", (selected) => {
+      const wanted = flags.filter((flag) => selected.split(" ").includes(flag))
+      const result = checkLive(wanted, false)
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+      for (const flag of flags) {
+        const line = `${runners[flag]} tree=reviewed key=present`
+        if (wanted.includes(flag)) expect(result.stdout).toContain(line)
+        else expect(result.stdout).not.toContain(line)
+      }
+    })
+
+    it.each(flags)("withholds the key from %s after a push during the checks", (flag) => {
+      const result = checkLive([flag], true)
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(2)
+      expect(result.stdout).toContain("UNIT_TESTS=passed")
+      expect(result.stderr).toContain(`Refusing to forward the key. Fetched ${result.pushed}; trusted ${result.reviewed}`)
+      expect(result.stdout).not.toContain("key=")
+    })
   })
 
   it("translates darwin virtual paths and does not allow every file read", () => {

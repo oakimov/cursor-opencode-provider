@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test"
+import { afterEach, describe, expect, it, spyOn } from "bun:test"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
@@ -18,6 +18,7 @@ import {
   restoreClassicShellWatches,
   setShellCompletionIdleDeliver,
   setShellCompletionReadyHandler,
+  shellIdFromWaitArgs,
   takeReadyShellCompletionNotes,
   watchManagedShell,
 } from "../src/shell-completion.js"
@@ -213,6 +214,57 @@ describe("shell completion watcher", () => {
       clearTimeout(timeout)
       fs.rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it("still delivers a completion when the classic watch index cannot be written", () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-shell-index-"))
+    try {
+      const notDirectory = path.join(root, "cache")
+      fs.writeFileSync(notDirectory, "")
+      const recordPath = path.join(root, "1.txt")
+      writeFinishedRecord(recordPath, "succeeded", "0")
+      setShellCompletionIdleDeliver(async () => {})
+      watchManagedShell({ sessionKey: "ses_unsaved", shellId: 1, command: "true", recordPath, classicCacheDir: notDirectory })
+      restoreShellCompletions("ses_unsaved", encodeShellCompletions("ses_unsaved"))
+      expect(takeReadyShellCompletionNotes("ses_unsaved")).toEqual([expect.stringContaining('id="1" state="completed"')])
+      expect(fs.readdirSync(root).sort()).toEqual(["1.txt", "cache"])
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("treats a record that cannot be read as still running and closes it", () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-shell-completion-"))
+    try {
+      const file = path.join(root, "1.txt")
+      writeFinishedRecord(file, "succeeded", "0")
+      const close = spyOn(fs, "closeSync")
+      const read = spyOn(fs, "readSync").mockImplementationOnce(() => { throw new Error("EIO: i/o error, read") })
+      try {
+        expect(readTerminalCompletion(file)).toBeUndefined()
+        expect(close).toHaveBeenCalledTimes(1)
+      } finally {
+        read.mockRestore()
+        close.mockRestore()
+      }
+      expect(readTerminalCompletion(file)?.state).toBe("completed")
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("forgets only reported shells, oldest first, when it tracks too many", () => {
+    watchManagedShell({ sessionKey: "ses_trim", shellId: 1, command: "sleep 60", recordPath: "/nonexistent/1.txt" })
+    for (let shellId = 2; shellId <= 514; shellId++) markShellCompletionSeen("ses_trim", shellId)
+    const kept = listShellCompletionsForTests("ses_trim")
+    expect(kept).toHaveLength(512)
+    expect(kept.slice(0, 2).map(({ shellId, phase }) => [shellId, phase])).toEqual([[1, "watching"], [4, "reported"]])
+  })
+
+  it("ignores malformed wait arguments and snapshot data", () => {
+    expect(shellIdFromWaitArgs("{invalid-json")).toBeUndefined()
+    restoreShellCompletions("ses_malformed", "{invalid-json")
+    expect(listShellCompletionsForTests("ses_malformed")).toEqual([])
   })
 
   it("removes expired classic watch indexes without losing a valid watch next to a malformed one", async () => {

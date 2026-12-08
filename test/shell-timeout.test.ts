@@ -265,6 +265,17 @@ describe("Cursor shell timeout translation", () => {
     releaseCursorShellEnv(id)
   })
 
+  it("runs a native soft-background command unwrapped when it has no hard deadline", () => {
+    const id = "cursor_native_soft_only"
+    registerCursorShellCall(id, metadata({
+      native_opencode2: true, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND, timeout_ms: 500,
+    }))
+    const args = { command: "sleep 60", timeout: 500 }
+    prepareCursorShellArgs(id, args, { deferToShellHook: true })
+    expect(args).toEqual({ command: "sleep 60", timeout: 500 })
+    expect(cursorShellEnvForCall(id)).toBeUndefined()
+  })
+
   it("keeps the host soft window while arming the hard deadline before launch", () => {
     const id = "cursor_native_soft_deadline"
     registerCursorShellCall(id, metadata({
@@ -283,6 +294,51 @@ describe("Cursor shell timeout translation", () => {
       expect(wrapper).not.toContain("nohup")
     } finally { releaseCursorShellEnv(id) }
   })
+
+  // scripts/live-shell.py proves that OpenCode 2.x sends this group signal.
+  it("leaves the payload to the host's group signal when the hard deadline expires", async () => {
+    const root = realpathSync(mkdtempSync(path.join(tmpdir(), "cursor-deadline-group-")))
+    const id = "cursor_native_deadline_group"
+    const started = path.join(root, "started")
+    const terminated = path.join(root, "terminated")
+    const command = [
+      `trap ': >"${terminated}"' TERM`,
+      `printf '%s' "$$" >"${started}.tmp" && mv "${started}.tmp" "${started}"`,
+      "remaining=600; while [ \"$remaining\" -gt 0 ]; do remaining=$((remaining - 1)); sleep 0.05; done",
+    ].join("\n")
+    const waitUntil = async (check: () => boolean) => {
+      const end = performance.now() + 5_000
+      while (performance.now() < end && !check()) await Bun.sleep(25)
+      return check()
+    }
+    const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
+    registerCursorShellCall(id, metadata({
+      command, native_opencode2: true, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND, timeout_ms: 100, hard_timeout_ms: 1_000,
+    }))
+    const args = { command }
+    let leader: number | undefined
+    try {
+      prepareCursorShellArgs(id, args, { preferWrapperCommand: true, shellPath: "/bin/sh" })
+      const { spawn } = await import("node:child_process")
+      // The payload keeps its output open, so wait for the leader, not its pipe.
+      const launcher = spawn("/bin/sh", ["-c", args.command], { detached: true, stdio: "ignore" })
+      leader = launcher.pid!
+      expect(await new Promise<number | null>(resolve => launcher.on("exit", resolve))).toBe(124)
+      const payload = Number(readFileSync(started, "utf8"))
+      expect(payload).toBeGreaterThan(1)
+      expect(alive(payload)).toBe(true)
+      expect(existsSync(terminated)).toBe(false)
+      process.kill(-leader, "SIGTERM")
+      expect(await waitUntil(() => existsSync(terminated))).toBe(true)
+      expect(alive(payload)).toBe(true)
+      process.kill(-leader, "SIGKILL")
+      expect(await waitUntil(() => !alive(payload))).toBe(true)
+    } finally {
+      if (leader) try { process.kill(-leader, "SIGKILL") } catch { /* already empty */ }
+      releaseCursorShellEnv(id)
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 20_000)
 
   it("turns a cancel wrapper timeout sentinel into a typed timeout", () => {
     const id = "cursor_cancel_marker"
@@ -373,6 +429,16 @@ describe("Cursor shell timeout translation", () => {
     })
     expect(sanitizeCursorShellDisplayOutput(output, undefined, { kind: "timeout", timeoutMs: 2000 }))
       .toContain("Timed out after 2000ms.")
+  })
+
+  it("reports a background notice without a PID or output path", () => {
+    const id = "cursor_background_bare"
+    registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_CANCEL }))
+    const output = "Command moved to the background (shell ID: shl_77)."
+    captureCursorShellResult(id, output, { status: "running", shellID: "shl_77" })
+    const { outcome } = consumeCursorShellResult(id, output)
+    expect(outcome).toMatchObject({ kind: "backgrounded", shellId: 77, pid: 0 })
+    expect(outcome).not.toHaveProperty("outputFile")
   })
 
   it("strips exit markers even when bash job-control noise trails them", () => {
