@@ -8,6 +8,21 @@ import { processTable } from "./process-cleanup.js"
 const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/review-supervisor-contracts.mjs")
 
+// Lines of src/terminal-runner.ts that the Linux-only tests below replace.
+const anchors = {
+  ready: 'printf \'%s\\n\' "$supervisor" >"$job/ready"',
+  updater: '(\n  while [ ! -f "$job/finishing" ] && pause 1',
+  wait: 'while [ "$left" -gt 0 ] && pause "$1"; do left=$((left - 1)); done',
+  wakeLostLeader: 'if ! kill -0 "$command_pid" 2>/dev/null; then',
+}
+
+// Runs on every platform, so a supervisor change cannot pass a local macOS
+// suite and break the skipped tests in CI.
+test.each(Object.entries(anchors))("the supervisor still has the %s line the probe tests replace", (_, anchor) => {
+  const source = fs.readFileSync(path.join(root, "src/terminal-runner.ts"), "utf8")
+  expect(source.split(anchor)).toHaveLength(2)
+})
+
 function run(subject: string) {
   return spawnSync(process.execPath, [script, subject], { encoding: "utf8", timeout: 30_000 })
 }
@@ -51,9 +66,7 @@ test.skipIf(process.platform !== "linux").each([
   const source = fs.readFileSync(file, "utf8")
   // Hold execution on either side of publishing readiness, before the probe
   // can observe an active wait and kill the supervisor itself.
-  const hold = startup ? 'printf \'%s\\n\' "$supervisor" >"$job/ready"'
-    : '(\n  while [ ! -f "$job/finishing" ] && pause 1'
-  expect(source.split(hold)).toHaveLength(2)
+  const hold = startup ? anchors.ready : anchors.updater
   fs.writeFileSync(file, source.replace(hold, `sleep 30\n${hold}`))
   const child = Bun.spawn([process.execPath, script, subject], {
     env: { ...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch },
@@ -99,11 +112,9 @@ test.skipIf(process.platform !== "linux")("the supervisor probe rejects an orpha
     fs.symlinkSync(path.join(root, "node_modules"), path.join(subject, "node_modules"), "dir")
     const file = path.join(subject, "src/terminal-runner.ts")
     const source = fs.readFileSync(file, "utf8")
-    const wait = '(read -r -t "$1" -u 6 unused || :) 6<"$idle_pipe" 4>&- 7>&- &'
-    const wakeLostLeader = 'if ! kill -0 "$command_pid" 2>/dev/null; then'
-    expect(source.split(wait)).toHaveLength(2)
-    expect(source.split(wakeLostLeader)).toHaveLength(2)
-    fs.writeFileSync(file, source.replace(wait, 'sleep "$1" 4>&- 7>&- &').replace(wakeLostLeader, "if false; then"))
+    // One long sleep notices neither the idle pipe's end nor a dead supervisor.
+    fs.writeFileSync(file, source.replace(anchors.wait, 'exec sleep "$left"')
+      .replace(anchors.wakeLostLeader, "if false; then"))
 
     const result = run(subject)
     expect(result.status, result.stdout + result.stderr).toBe(1)
