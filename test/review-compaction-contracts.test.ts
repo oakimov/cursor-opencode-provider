@@ -58,7 +58,7 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
           fi
           ;;
         *merge-base*) printf '%s\\n' "$BASE_SHA" ;;
-        *diff*scripts/generate-cursor-pricing.ts*) return 0 ;;
+        *diff*scripts/generate-cursor-pricing.ts*|*diff*src/shell-native.ts*) return 0 ;;
         *diff*) [[ "$DIFF_NAMES" != unavailable ]] && printf '%s\\n' "$DIFF_NAMES" ;;
         *) return 1 ;;
       esac

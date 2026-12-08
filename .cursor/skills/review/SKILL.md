@@ -482,8 +482,10 @@ CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<commit> scripts/isolated-check.sh
 
 On your own checkout, `bun run live-test` does the same against the current build. It prints `LIVE_TEST=skipped` and exits 0 when `CURSOR_API_KEY` is unset. The live model is `cursor/default` unless `OPENCODE_LIVE_MODEL` is set. The assistant reply must be exactly `pong`.
 
-For changes to background shell routing or completion delivery, pass
-`--live-shell` with the same trust variables. Record completion delivery across
+For a diff that touches background shells, the check prints `LIVE_SHELL_DIFF`
+and runs the live shell scenario without a flag once the same trust variables
+are set. `LIVE_SHELL=skipped` after a `LIVE_SHELL_DIFF` path means it is still
+needed. Pass `--live-shell` to run it for any other diff. Record completion delivery across
 restart, for parallel jobs, and during compaction on both majors, and native
 job visibility, Stop, and the hard deadline on OpenCode 2.x. See
 [the native shell lifecycle scenario](../../../docs/review-harness.md#native-shell-lifecycle).

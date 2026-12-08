@@ -656,8 +656,10 @@ Inside the boundary the command can see read-only `/usr` and `/etc`, the named t
 
 `--live` runs only after those checks pass and only when `CURSOR_REVIEW_TRUST=1` and `CURSOR_REVIEW_TRUST_SHA` is the commit that was reviewed. The script fetches `pull/<n>/head`, prints that commit, and refuses to archive a different one. The archive uses that recorded commit id. It compares the commit again immediately before the key is passed. A new head needs a new trust decision. A failed check does not receive the key, and a passed check does not set the variables. The revision's shell is not run, including a `scripts/live-test.sh` in the pull request. This checkout's harness is mounted read-only and writes a private OpenCode config under the boundary's temp directory. The live `PATH` contains `opencode` and the tools the boundary mounted, not the reviewer's home `bin`. A tool linked from `/usr/local` is placed on that PATH as its real file. The directory holding the file stays outside the boundary.
 
-`--live-shell` uses that same trust gate for the
-[native shell lifecycle scenario](review-harness.md#native-shell-lifecycle).
+A diff that touches background shells runs the
+[native shell lifecycle scenario](review-harness.md#native-shell-lifecycle)
+through that same trust gate, without a flag. `--live-shell` runs it for any
+other diff.
 Record its per-host results and `MODEL_STATS` lines separately from the reply
 smoke test.
 

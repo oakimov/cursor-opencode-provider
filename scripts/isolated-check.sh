@@ -30,7 +30,11 @@
 # graph includes installed packages. The archived subject is mounted at
 # /src, so the boundary also mounts this checkout's src and node_modules
 # beside the scripts. It does not execute the subject's TypeScript.
-# --live-shell uses the same trust gate and this checkout's live-shell.py.
+#
+# This checkout's scripts/live-shell.py needs no flag. It runs with that same
+# trust decision whenever the diff touches a CHECK_SHELL_PATHS file, so the
+# trust variables alone pass the key to it. Without them the run reports that
+# the scenario is still needed. --live-shell runs it for any other diff.
 #
 # Exit 0 when install, build, typecheck, unit tests, and any contract failure
 # the pull request introduces all pass. A contract diagnostic that already
@@ -76,6 +80,24 @@ CHECK_CONTRACTS=(
   "SUPERVISOR_CONTRACTS:bun:review-supervisor-contracts.mjs"
   "COMPACTION_CONTRACTS:bun:review-compaction-contracts.mjs"
   "COMPACTION_RETRY_CONTRACTS:node:review-compaction-retry.mjs"
+)
+
+# The shell modules, every source file that imports one, and the parser of the
+# host's completion notices. A change here can break background shells.
+CHECK_SHELL_PATHS=(
+  src/shell-completion.ts
+  src/shell-native.ts
+  src/shell-timeout.ts
+  src/terminal-runner.ts
+  src/classic-tool-results.ts
+  src/language-model.ts
+  src/plugin-opencode2.ts
+  src/plugin.ts
+  src/protocol/conversation-state.ts
+  src/protocol/host-notes.ts
+  src/protocol/tools.ts
+  src/runtime-files.ts
+  src/session.ts
 )
 
 check_is_contract() {
@@ -380,6 +402,28 @@ EOF
     return 1
   fi
   return 0
+}
+
+# 0 when the diff touches background shells, 1 when it does not, 2 when it
+# cannot be read. Prints one LIVE_SHELL_DIFF line per touched path. The
+# contract comparison already recorded the merge base.
+check_shell_touching() {
+  local head="$1" paths path
+  if [[ ! "$check_base_commit" =~ ^[0-9a-f]{40}$ ]] ||
+    ! paths="$(git -C "$ROOT" diff --no-ext-diff --no-renames --name-only "$check_base_commit" "$head" -- \
+      "${CHECK_SHELL_PATHS[@]}")"; then
+    echo "LIVE_SHELL_DIFF=unavailable"
+    return 2
+  fi
+  if [[ -z "$paths" ]]; then
+    echo "LIVE_SHELL_DIFF=none"
+    return 1
+  fi
+  while IFS= read -r path; do
+    echo "LIVE_SHELL_DIFF=$path"
+  done <<EOF
+$paths
+EOF
 }
 
 check_note_blocking() {
@@ -887,22 +931,49 @@ check_main() {
     live_code="$compaction_code"
   fi
 
-  if [[ "$live_shell" -eq 1 ]]; then
-    local shell_code=0
-    action="$(check_live_action "$live_shell" "$checks")"
-    if [[ "$action" != run ]]; then
-      echo "LIVE_SHELL=skipped ($action)"
-    else
+  local shell_code=0 shell_action shell_touched=0
+  if [[ "$live_shell" -eq 0 && "$checks" -eq 0 ]]; then
+    set +e
+    check_shell_touching "$fetched"
+    shell_touched=$?
+    set -e
+    if [[ "$shell_touched" -eq 0 ]]; then live_shell=1; fi
+  fi
+  shell_action="$(check_live_action "$live_shell" "$checks")"
+  case "$shell_action" in
+    skip)
+      echo "LIVE_SHELL=skipped"
+      if [[ "$shell_touched" -eq 2 ]]; then
+        echo "The diff could not be verified, so the live shell test did not run and did not receive CURSOR_API_KEY."
+        shell_code=2
+      else
+        echo "The diff does not touch background shells. Pass --live-shell to run the live shell test anyway."
+      fi
+      ;;
+    skip-failed)
+      echo "LIVE_SHELL=skipped"
+      echo "Checks failed, so the live shell test did not run and did not receive CURSOR_API_KEY."
+      ;;
+    skip-untrusted)
+      echo "LIVE_SHELL=skipped"
+      echo "This revision needs the live shell test. Passing checks is not a decision to trust it. Set CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA to the reviewed commit. CURSOR_API_KEY was not passed."
+      ;;
+    run)
+      echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
       git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
       check_refuse_moved_commit "$fetched"
       set +e
       check_run_live_shell "$worktree"
       shell_code=$?
       set -e
-      if [[ "$shell_code" -gt "$live_code" ]]; then
-        live_code="$shell_code"
-      fi
-    fi
+      ;;
+    *)
+      echo "LIVE_SHELL=failed unknown action" >&2
+      exit 2
+      ;;
+  esac
+  if [[ "$shell_code" -gt "$live_code" ]]; then
+    live_code="$shell_code"
   fi
 
   echo "CHECK_SUMMARY pr=${pr} checks=${checks} new_contracts=${check_new} preexisting_contracts=${check_preexisting} blocking=${check_blocking:-none} live_exit=${live_code}"

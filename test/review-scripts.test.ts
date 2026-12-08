@@ -1197,7 +1197,10 @@ exit 0
     } as const
     const flags = Object.keys(runners) as Array<keyof typeof runners>
 
-    function checkLive(selected: ReadonlyArray<keyof typeof runners>, pushWhileChecking: boolean) {
+    function checkLive(
+      selected: ReadonlyArray<keyof typeof runners>,
+      { pushWhileChecking = false, changed = "src/compaction-run.ts", trust = true, before = "" } = {},
+    ) {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-live-fetch-"))
       const origin = path.join(directory, "origin")
       const checkout = path.join(directory, "checkout")
@@ -1213,14 +1216,14 @@ exit 0
         return result.stdout.trim()
       }
       const commit = (text: string) => {
-        fs.writeFileSync(path.join(origin, "src/language-model.ts"), text)
+        fs.writeFileSync(path.join(origin, changed), text)
         git("-C", origin, "add", "-A")
         git("-C", origin, "commit", "-q", "-m", text)
         return git("-C", origin, "rev-parse", "HEAD")
       }
       try {
         git("init", "-q", "-b", "main", origin)
-        fs.mkdirSync(path.join(origin, "src"))
+        fs.mkdirSync(path.join(origin, path.dirname(changed)), { recursive: true })
         const base = commit("base")
         git("clone", "-q", origin, checkout)
         git("-C", origin, "checkout", "-q", "-b", "change")
@@ -1241,18 +1244,20 @@ exit 0
           }
           live_stub() {
             [[ "$PWD" == "$2" && ! -e "$2/.git" ]] || return 1
-            echo "$1 tree=$(cat "$2/src/language-model.ts") key=\${CURSOR_API_KEY:+present}"
+            echo "$1 tree=$(cat "$2/$CHANGED") key=\${CURSOR_API_KEY:+present}"
           }
           ${Object.values(runners).map((name) => `${name}() { live_stub ${name} "$1"; }`).join("\n")}
+          ${before}
           check_main 156 ${selected.join(" ")}
         `, {
           ...env,
+          CHANGED: changed,
           CHECKOUT: checkout,
           ORIGIN: origin,
           BASE_SHA: base,
           PUSHED_SHA: pushWhileChecking ? pushed : "",
-          CURSOR_REVIEW_TRUST: "1",
-          CURSOR_REVIEW_TRUST_SHA: reviewed,
+          CURSOR_REVIEW_TRUST: trust ? "1" : "",
+          CURSOR_REVIEW_TRUST_SHA: trust ? reviewed : "",
           CURSOR_API_KEY: "harmless",
         })
         return { ...result, reviewed, pushed }
@@ -1263,7 +1268,7 @@ exit 0
 
     it.each([...flags, flags.join(" ")])("runs the trusted commit with %s", (selected) => {
       const wanted = flags.filter((flag) => selected.split(" ").includes(flag))
-      const result = checkLive(wanted, false)
+      const result = checkLive(wanted)
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
       for (const flag of flags) {
         const line = `${runners[flag]} tree=reviewed key=present`
@@ -1273,10 +1278,68 @@ exit 0
     })
 
     it.each(flags)("withholds the key from %s after a push during the checks", (flag) => {
-      const result = checkLive([flag], true)
+      const result = checkLive([flag], { pushWhileChecking: true })
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(2)
       expect(result.stdout).toContain("UNIT_TESTS=passed")
       expect(result.stderr).toContain(`Refusing to forward the key. Fetched ${result.pushed}; trusted ${result.reviewed}`)
+      expect(result.stdout).not.toContain("key=")
+    })
+
+    it("selects the shell modules, every file that imports one, and the notice parser", () => {
+      const listed = bashHere("source scripts/isolated-check.sh; printf '%s\\n' \"${CHECK_SHELL_PATHS[@]}\"", {})
+      expect(listed.status, listed.stderr).toBe(0)
+      const modules = ["shell-completion", "shell-native", "shell-timeout", "terminal-runner"]
+      const imports = new RegExp(`(?:from|import\\()\\s*"[./\\w-]*/(?:${modules.join("|")})\\.js"`)
+      const expected = (fs.readdirSync(path.join(root, "src"), { recursive: true }) as string[])
+        .map((file) => `src/${file.replaceAll(path.sep, "/")}`)
+        .filter((file) => file.endsWith(".ts"))
+        .filter((file) => modules.includes(path.basename(file, ".ts"))
+          || imports.test(fs.readFileSync(path.join(root, file), "utf8")))
+      expect(listed.stdout.trim().split("\n").sort()).toEqual([...expected, "src/protocol/host-notes.ts"].sort())
+    })
+
+    it("runs the shell scenario without a flag when a trusted diff touches shells", () => {
+      const result = checkLive([], { changed: "src/shell-native.ts" })
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+      expect(result.stdout).toContain("LIVE_SHELL_DIFF=src/shell-native.ts")
+      expect(result.stdout).toContain("check_run_live_shell tree=reviewed key=present")
+      expect(result.stdout).not.toContain("check_run_live tree=")
+      expect(result.stdout).not.toContain("check_run_live_compaction tree=")
+    })
+
+    it("refuses an automatic shell run after a push during the checks", () => {
+      const result = checkLive([], { changed: "src/shell-native.ts", pushWhileChecking: true })
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(2)
+      expect(result.stderr).toContain("Refusing to forward the key")
+      expect(result.stdout).not.toContain("key=")
+    })
+
+    it("reports a needed shell run and withholds the key without trust", () => {
+      const result = checkLive([], { changed: "src/shell-native.ts", trust: false })
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+      expect(result.stdout).toContain("LIVE_SHELL_DIFF=src/shell-native.ts")
+      expect(result.stdout).toContain("LIVE_SHELL=skipped\nThis revision needs the live shell test.")
+      expect(result.stdout).not.toContain("key=")
+    })
+
+    it("leaves other diffs to --live-shell", () => {
+      const skipped = checkLive([], { changed: "README.md" })
+      expect(skipped.status, `${skipped.stdout}\n${skipped.stderr}`).toBe(0)
+      expect(skipped.stdout).toContain("LIVE_SHELL_DIFF=none\nLIVE_SHELL=skipped")
+      expect(skipped.stdout).not.toContain("key=")
+      const forced = checkLive(["--live-shell"], { changed: "README.md" })
+      expect(forced.status, `${forced.stdout}\n${forced.stderr}`).toBe(0)
+      expect(forced.stdout).toContain("check_run_live_shell tree=reviewed key=present")
+    })
+
+    it("fails when it cannot tell whether the diff touches shells", () => {
+      const result = checkLive([], {
+        changed: "src/shell-native.ts",
+        before: "check_live_pricing() { check_base_commit=; }",
+      })
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1)
+      expect(result.stdout).toContain("LIVE_SHELL_DIFF=unavailable")
+      expect(result.stdout).toContain("The diff could not be verified")
       expect(result.stdout).not.toContain("key=")
     })
   })

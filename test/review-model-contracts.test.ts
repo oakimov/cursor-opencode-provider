@@ -229,6 +229,7 @@ function gateScript(body: string) {
         *fetch*) return 0 ;;
         *rev-parse*) printf '%s\\n' "$CURSOR_REVIEW_TRUST_SHA" ;;
         *archive*) return 0 ;;
+        *diff*src/shell-native.ts*) return 0 ;;
         *diff*) printf '%s' "\${PRICING_DIFF:-}" ;;
         *) return 1 ;;
       esac

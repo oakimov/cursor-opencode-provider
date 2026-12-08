@@ -29,7 +29,9 @@ It does **not** decide that a diff is correct; a human (or Cloud Agent following
    gitignored `.review-artifacts/` (or `REVIEW_ARTIFACT_DIR`).
 4. **Optionally live-tests the plugin** — after a separate trust decision,
    `--live` runs the reply smoke test and `--live-compaction` checks native
-   compaction on both majors with `CURSOR_API_KEY`.
+   compaction on both majors with `CURSOR_API_KEY`. A trusted diff that touches
+   background shells runs the [shell scenario](#native-shell-lifecycle) without
+   a flag.
 
 Trusted local edits use `scripts/test-harness.py` (full suite / Docker backend).
 That path is not the untrusted-PR boundary.
@@ -200,12 +202,20 @@ bun run build
 python3 -B scripts/live-shell.py
 ```
 
-For a trusted pull request, use the same head and credential gate as `--live`.
+For a pull request, `scripts/isolated-check.sh` selects this scenario itself. It
+prints `LIVE_SHELL_DIFF` for each changed shell module, file that imports one,
+or completion-notice parser (`CHECK_SHELL_PATHS`). The scenario then runs after
+passing checks under the same head and credential gate as `--live`. Setting the
+trust variables is therefore enough to pass it the key:
 
 ```bash
 CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<40-char-sha> \
-  scripts/isolated-check.sh <pr-number-or-url> --live-shell
+  scripts/isolated-check.sh <pr-number-or-url>
 ```
+
+Without them, the check says that the revision needs the scenario and withholds
+the key. Pass `--live-shell` to run it for a diff that touches none of those
+files. A diff that cannot be read fails the check.
 
 The run ends with `MODEL_STATS` lines, one record for each model call in the
 session transcripts plus subtotals, also after a failed scenario. A call
