@@ -3197,7 +3197,8 @@ export function unwrapReadOutput(output: string): string {
  * OpenCode's read tool appends newly discovered instructions after the
  * envelope's unnumbered `</content>`, in one `<system-reminder>` block.
  * The numbered-body parser stops before that block, so callers must lift it
- * out before the file text is encoded.
+ * out before the file text is encoded. The lifted text becomes a host note, so
+ * only the host's own form counts, never another note's shape.
  */
 export function extractOpenCodeReadInstruction(output: string): string | undefined {
   if (!output.includes("<content>") || !output.includes("<system-reminder>")) return undefined
@@ -3208,7 +3209,7 @@ export function extractOpenCodeReadInstruction(output: string): string | undefin
   const closeAt = rest.search(/(?:^|\n)<\/content>(?:\n|$)/)
   if (closeAt === -1) return undefined
   const afterClose = rest.slice(closeAt).replace(/^(?:\n)?<\/content>/, "")
-  const match = /^\s*<system-reminder>\n([\s\S]*?)\n<\/system-reminder>/.exec(afterClose)
+  const match = /^\s*<system-reminder>\n(Instructions from: [\s\S]*?)\n<\/system-reminder>/.exec(afterClose)
   const body = match?.[1]?.trim()
   return body ? body : undefined
 }

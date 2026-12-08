@@ -171,7 +171,9 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   the output path from the notice, so a command that printed
   `Output is streaming to: <path>` could pick a file the provider reads without
   a host prompt. Take handle, PID and path only from the structured result;
-  use the text only to recognize a notice (`test/shell-timeout.test.ts`).
+  use the text only to recognize a notice (`test/shell-timeout.test.ts`), and
+  only in a host message. A tool result yields a note only as the read tool's
+  `Instructions from:` block (`test/host-notes.test.ts`).
 - **Report a completion only where it is kept.** The filter marks a notice
   reported and drops the host's later copies, so a Run that failed to open, or a
   stopped replay, lost it. Store the notice in the same step and forget it once

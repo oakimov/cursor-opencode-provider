@@ -2092,6 +2092,7 @@ const OPENCODE_READ_PAGED = [
   "</content>",
   "",
   "<system-reminder>",
+  "Instructions from: /repo/AGENTS.md",
   "loaded instruction text",
   "</system-reminder>",
 ].join("\n")
@@ -2113,7 +2114,7 @@ describe("unwrapReadOutput", () => {
   })
 
   it("lifts the instruction after an unnumbered </content> and ignores media success text", () => {
-    expect(extractOpenCodeReadInstruction(OPENCODE_READ_PAGED)).toBe("loaded instruction text")
+    expect(extractOpenCodeReadInstruction(OPENCODE_READ_PAGED)).toBe("Instructions from: /repo/AGENTS.md\nloaded instruction text")
     expect(extractOpenCodeReadInstruction(OPENCODE_READ_FULL)).toBeUndefined()
     expect(extractOpenCodeReadInstruction("Image read successfully")).toBeUndefined()
     expect(extractOpenCodeReadInstruction("PDF read successfully")).toBeUndefined()
