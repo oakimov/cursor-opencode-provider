@@ -842,6 +842,25 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     jobs.pop()
   }, 20_000)
 
+  it("stops a killed supervisor's helpers when the idle pipe never reports its end", async () => {
+    const terminal = job("sleep 30", { backgroundSpawn: true })
+    const readNap = trackSupervisorNap(terminal)
+    const supervisor = Number(/__CURSOR_BACKGROUND_SHELL__\d+:(\d+):/.exec((await launch(terminal)).stdout)![1])
+    const nap = await readNap()
+    const idle = path.join(terminal.directory, "idle")
+    // Without bash 4.2 the helpers sleep and have no idle pipe. Another writer
+    // withholds its end of file, like the wake-up macOS sometimes misses.
+    const writer = fs.existsSync(idle) ? fs.openSync(idle, fs.constants.O_RDWR) : undefined
+    try {
+      process.kill(supervisor, "SIGKILL")
+      expect(await waitFor(() => !alive(nap) && processesFor(terminal).length === 0, 12_000)).toBe(true)
+    } finally {
+      if (writer !== undefined) fs.closeSync(writer)
+      if (alive(nap)) process.kill(nap, "SIGKILL")
+    }
+    jobs.pop()
+  }, 20_000)
+
   it("reads a completed record whose job directory was swept before its index", async () => {
     const terminal = job("printf swept", { backgroundSpawn: true })
     await launch(terminal)

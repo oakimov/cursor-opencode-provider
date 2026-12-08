@@ -854,7 +854,9 @@ These are failure lessons shared by both hosts, not a replacement for
   (`releaseUnstartedTerminal`).
 - **Detached helpers need bounded owner-death cleanup.** A FIFO detects even
   SIGKILL; descendants can hold output open forever. Make long idle waits exit
-  on EOF. Give Bash's timed reads their own FIFO. Sharing the lifeline left the
+  on EOF, but never rely on one wake-up: macOS sometimes missed it, and a 30 s
+  timed read outlived its supervisor. Repeat one-second reads and check the
+  supervisor after each. Give Bash's timed reads their own FIFO. Sharing the lifeline left the
   group's blocking reader waiting on macOS after the supervisor died.
   Open the group's lifeline and the collector's input in launch redirections
   before closing the inherited bootstrap ends. A peer that dies before it

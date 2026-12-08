@@ -52,7 +52,7 @@ test.skipIf(process.platform !== "linux").each([
   // Hold execution on either side of publishing readiness, before the probe
   // can observe an active wait and kill the supervisor itself.
   const hold = startup ? 'printf \'%s\\n\' "$supervisor" >"$job/ready"'
-    : '(\n  while [ ! -f "$job/finishing" ] && tick'
+    : '(\n  while [ ! -f "$job/finishing" ] && pause 1'
   expect(source.split(hold)).toHaveLength(2)
   fs.writeFileSync(file, source.replace(hold, `sleep 30\n${hold}`))
   const child = Bun.spawn([process.execPath, script, subject], {
