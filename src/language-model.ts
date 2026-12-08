@@ -2131,16 +2131,15 @@ async function doStreamImpl(
     const settled = trailingToolResults.map(result => sessionManager.settledResult(sessionKey, result))
     const last = settled.at(-1)
     if (sessionKey && last && settled.every(turn => turn !== undefined)) {
-      const replayNotes = filterHostBackgroundResultNotes(
-        sessionKey, collectHostNoteBodies(trailingToolResults.flatMap(result => result.notes ?? [])),
-      )
+      const replayNotes = collectHostNoteBodies(trailingToolResults.flatMap(result => result.notes ?? []))
       await saveSettledToolReplay(sessionKey, last.conversationId, callOptions.abortSignal, () => {
         const seen = new Set(undeliveredHostNotes(sessionKey).map(hostNoteHash))
         for (const turn of new Set(settled)) {
           for (const hash of turn.noteHashes) seen.add(hash)
         }
         const notes: string[] = []
-        for (const note of replayNotes) {
+        // Counts a completion as reported, so it runs only where the note is kept.
+        for (const note of filterHostBackgroundResultNotes(sessionKey, replayNotes)) {
           const hash = hostNoteHash(note)
           last.noteHashes.add(hash)
           if (seen.has(hash)) continue
@@ -5763,6 +5762,11 @@ export function prepareUserTurnHostNotes(input: {
   const turnBoundary = sessionKey
     ? filterHostBackgroundResultNotes(sessionKey, turnBoundaryRaw)
     : turnBoundaryRaw
+  // The filter reports a completion once, so the host's copy is left out of a
+  // retry. Until the Run's request is written, it waits with the deferred notes.
+  const completions = turnBoundary.filter(isShellCompletionNote)
+  const unsent = sessionKey && completions.length > 0 ? [{ notes: completions, order: nextHostNoteOrder++ }] : []
+  if (sessionKey) appendUndeliveredHostNotes(sessionKey, unsent)
   // The host still holds a failed turn's notes before this message.
   const waiting = (undelivered ?? []).flatMap((batch) => {
     const notes = batch.notes.filter((note) => !turnBoundary.some((text) => text.includes(note.trim())))
@@ -5786,8 +5790,9 @@ export function prepareUserTurnHostNotes(input: {
       if (sessionKey) {
         for (const { notes, order } of carriedNotes) trackHostNoteInjection(sessionKey, crypto.randomUUID(), notes, run, order, true)
       }
-      if (sessionKey && undelivered?.length) {
-        forgetUndeliveredHostNotes(sessionKey, undelivered, startedWithCheckpoint ? "user-turn" : "seed-history")
+      const sentNotes = [...(undelivered ?? []), ...unsent]
+      if (sessionKey && sentNotes.length > 0) {
+        forgetUndeliveredHostNotes(sessionKey, sentNotes, startedWithCheckpoint ? "user-turn" : "seed-history")
       }
     },
   }

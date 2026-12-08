@@ -7,6 +7,8 @@ import { trace } from "./debug.js"
 
 const MAX_NATIVE_SHELLS = 512
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
+/** How much of a cut first line may be dropped to start on a whole one. */
+const MAX_PARTIAL_LINE_BYTES = 64 * 1024
 
 type NativeShellExit = { status: "exited" | "timeout" | "killed"; exit?: number; endedAt: number }
 
@@ -32,6 +34,18 @@ function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
   map.delete(key)
   map.set(key, value)
   while (map.size > MAX_NATIVE_SHELLS) map.delete(map.keys().next().value!)
+}
+
+/** A running shell keeps its view: without one its own session cannot read the record. */
+function rememberView(view: NativeShellView): void {
+  store.byPath.delete(view.recordPath)
+  store.byPath.set(view.recordPath, view)
+  const excess = store.byPath.size - MAX_NATIVE_SHELLS
+  if (excess <= 0) return
+  const finished = [...store.byPath.values()]
+    .filter((entry) => entry.final && entry !== view)
+    .sort((a, b) => a.final!.endedAt - b.final!.endedAt)
+  for (const entry of finished.slice(0, excess)) store.byPath.delete(entry.recordPath)
 }
 
 /** Use the entire opaque handle, and stay within the Cursor uint32 wire field. */
@@ -74,7 +88,7 @@ export function registerNativeBackgroundedShell(
         startedAt: Date.now() - Math.round((elapsedSeconds ?? 0) * 1_000),
         final: store.recentExits.get(shell.hostShellId),
       }
-      remember(store.byPath, recordPath, view)
+      rememberView(view)
       refreshNativeTerminalIfMapped(recordPath, shell.sessionKey)
       return view
     }
@@ -104,21 +118,27 @@ export function nativeShellView(recordPath: string): NativeShellView | undefined
 export function restoreNativeShellView(view: NativeShellView): void {
   const existing = store.byPath.get(view.recordPath)
   if (existing) return
-  remember(store.byPath, view.recordPath, {
+  rememberView({
     ...view,
     final: store.recentExits.get(view.hostShellId) ?? view.final,
   })
 }
 
-function readNativeBody(outputFile: string): Buffer {
+/** The newest output and how many earlier bytes are left out; a cut body starts with a notice. */
+function readNativeBody(outputFile: string): { body: Buffer; omitted: number } {
   const fd = fs.openSync(outputFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
   try {
     const stat = fs.fstatSync(fd)
     if (!stat.isFile() || stat.nlink !== 1) throw new Error("Unsafe shell output file")
     const size = Math.min(stat.size, MAX_OUTPUT_BYTES)
     const bytes = Buffer.alloc(size)
-    const read = fs.readSync(fd, bytes, 0, size, Math.max(0, stat.size - size))
-    return bytes.subarray(0, read)
+    const start = stat.size - size
+    const tail = bytes.subarray(0, fs.readSync(fd, bytes, 0, size, start))
+    if (start === 0) return { body: tail, omitted: 0 }
+    const cut = tail.subarray(0, MAX_PARTIAL_LINE_BYTES).indexOf(0x0a) + 1
+    const omitted = start + cut
+    const notice = `[Earlier output omitted: the first ${omitted} bytes are only in ${outputFile}]\n`
+    return { body: Buffer.concat([Buffer.from(notice), tail.subarray(cut)]), omitted }
   } finally {
     fs.closeSync(fd)
   }
@@ -155,19 +175,25 @@ export function refreshNativeTerminalIfMapped(recordPath: string, sessionKey?: s
     const status = !final ? "running"
       : final.status === "killed" ? "aborted"
         : final.status === "exited" && final.exit === 0 ? "succeeded" : "failed"
+    let output: { body: Buffer; omitted: number }
+    try {
+      output = readNativeBody(view.outputFile)
+    } catch {
+      output = { body: Buffer.from("[Host shell output unavailable]\n"), omitted: 0 }
+    }
     const header = [
       "---", "native_shell: true", `pid: ${view.pid ?? 0}`,
       `cwd: ${JSON.stringify(view.workingDirectory)}`, `command: ${JSON.stringify(view.command)}`,
       `status: ${status.padEnd(9)}`, `started_at: ${new Date(view.startedAt).toISOString()}`,
-      `running_for_ms: ${elapsed}`, "---", "",
+      `running_for_ms: ${elapsed}`,
+      ...(output.omitted ? [`output_omitted_bytes: ${output.omitted}`] : []),
+      "---", "",
     ].join("\n")
-    let body: Buffer
-    try { body = readNativeBody(view.outputFile) } catch { body = Buffer.from("[Host shell output unavailable]\n") }
     const footer = final
       ? `\n---\nexit_code: ${final.exit ?? "unknown"}\nelapsed_ms: ${elapsed}\nended_at: ${new Date(final.endedAt).toISOString()}\n---\n`
       : ""
     temporary = `${recordPath}.${randomUUID()}.tmp`
-    fs.writeFileSync(temporary, Buffer.concat([Buffer.from(header), body, Buffer.from(footer)]), { mode: 0o600, flag: "wx" })
+    fs.writeFileSync(temporary, Buffer.concat([Buffer.from(header), output.body, Buffer.from(footer)]), { mode: 0o600, flag: "wx" })
     fs.renameSync(temporary, recordPath)
     temporary = undefined
   } catch (error) {

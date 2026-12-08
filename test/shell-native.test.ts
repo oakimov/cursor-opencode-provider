@@ -8,6 +8,7 @@ import {
   refreshNativeTerminalIfMapped,
   registerNativeBackgroundedShell,
   resetNativeShellViews,
+  restoreNativeShellView,
 } from "../src/shell-native.js"
 import {
   dropQueuedShellCompletions,
@@ -150,6 +151,56 @@ describe("native terminal record failures", () => {
     const text = fs.readFileSync(view.recordPath, "utf8")
     expect(text).toContain("status: failed")
     expect(text).toContain("partial\n\n---\nexit_code: unknown\n")
+  }))
+
+  it("keeps running views past the limit and drops the shells that finished first", () => withJob((job) => {
+    const register = (index: number) => registerNativeBackgroundedShell({ ...job, hostShellId: `sh_${index}` })!
+    const views = Array.from({ length: 512 }, (_, index) => register(index))
+    const extra = register(512)
+    for (const view of [views[0]!, views[511]!, extra]) {
+      expect(refreshNativeTerminalIfMapped(view.recordPath, job.sessionKey)).toBe("owned")
+    }
+    const clock = spyOn(Date, "now")
+    try {
+      clock.mockReturnValue(extra.startedAt + 1_000)
+      recordNativeShellExit("sh_7", "exited", 0)
+      clock.mockReturnValue(extra.startedAt + 2_000)
+      recordNativeShellExit("sh_3", "exited", 0)
+    } finally {
+      clock.mockRestore()
+    }
+    restoreNativeShellView(register(513))
+    expect(nativeShellView(views[7]!.recordPath)).toBeUndefined()
+    expect(nativeShellView(views[3]!.recordPath)).toBeUndefined()
+    expect(nativeShellView(views[0]!.recordPath)).toBe(views[0]!)
+    expect(refreshNativeTerminalIfMapped(views[0]!.recordPath, job.sessionKey)).toBe("owned")
+    recordNativeShellExit("sh_5", "exited", 0)
+    expect(nativeShellView(register(514).recordPath)).toBeDefined()
+    expect(nativeShellView(views[5]!.recordPath)).toBeUndefined()
+  }), 30_000)
+
+  it("says how much of a large log the record leaves out and starts on a whole line", () => withJob((job) => {
+    const limit = 8 * 1024 * 1024
+    const lines = Buffer.from("0123456789abcde\n".repeat(limit / 16))
+    fs.writeFileSync(job.outputFile, lines)
+    const view = registerNativeBackgroundedShell(job)!
+    const read = () => fs.readFileSync(view.recordPath, "latin1")
+    expect(read()).not.toContain("omitted")
+
+    // Eight bytes more cut the first kept line, so that line is dropped whole.
+    fs.writeFileSync(job.outputFile, Buffer.concat([Buffer.from("partial\n"), lines, Buffer.from("tail\n")]))
+    refreshNativeTerminalIfMapped(view.recordPath, job.sessionKey)
+    const omitted = Number(/\noutput_omitted_bytes: (\d+)\n---\n/.exec(read())?.[1])
+    expect(omitted).toBe(8 + 16)
+    expect(read()).toContain(
+      `---\n[Earlier output omitted: the first ${omitted} bytes are only in ${job.outputFile}]\n0123456789abcde\n`)
+    expect(read().endsWith("0123456789abcde\ntail\n")).toBe(true)
+
+    // A line too long to drop stays, cut.
+    fs.writeFileSync(job.outputFile, `${"x".repeat(limit + 10)}\n`)
+    refreshNativeTerminalIfMapped(view.recordPath, job.sessionKey)
+    expect(read()).toContain("output_omitted_bytes: 11\n")
+    expect(read().endsWith("x\n")).toBe(true)
   }))
 
   it("registers no view when the terminal record cannot be created", () => withJob((job) => {

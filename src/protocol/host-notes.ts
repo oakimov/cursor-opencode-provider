@@ -115,20 +115,35 @@ function escapeReminderTags(text: string): string {
  * Final states only; complete message; nothing before or after the tag. Attribute order is free.
  * A user-run shell notice prefixes the wrapper and must not match.
  */
-const BACKGROUND_COMPLETION_NOTE =
-  /^<background-result (?=[^>\r\n]*\bkind="[^"\r\n]+")(?=[^>\r\n]*\bstate="(?:completed|cancelled|error)"(?: |>|\r?$))[\s\S]*?>\r?\n[\s\S]*\r?\n<\/background-result>$/
+const BACKGROUND_RESULT_OPEN =
+  /^<background-result (?=[^>\r\n]*\bkind="[^"\r\n]+")[^>\r\n]*\bstate="(?:completed|cancelled|error)"(?= |>)/
+const BACKGROUND_RESULT_CLOSE = "\n</background-result>"
+
+/**
+ * The raw `command` attribute may hold `>` and newlines, so the opening tag
+ * ends at the first `>` before a line break. Both ends are found by one linear
+ * scan: host text is untrusted, and one regex over the whole note rescans the
+ * rest from every `>`.
+ */
+function isBackgroundResult(body: string): boolean {
+  const open = BACKGROUND_RESULT_OPEN.exec(body)
+  if (!open || !body.endsWith(BACKGROUND_RESULT_CLOSE)) return false
+  const tagEnd = />\r?\n/g
+  tagEnd.lastIndex = open[0].length
+  return tagEnd.test(body) && tagEnd.lastIndex <= body.length - BACKGROUND_RESULT_CLOSE.length
+}
 
 /** True when `text` is (or unwraps to) a final OpenCode background-result completion notice. */
 export function isBackgroundCompletionNote(text: string): boolean {
   const body = hostNoteBody(text)
-  if (BACKGROUND_COMPLETION_NOTE.test(body)) return true
+  if (isBackgroundResult(body)) return true
   if (body === text.trim()) return false
-  return body.split(/\n\n/).some((part) => BACKGROUND_COMPLETION_NOTE.test(part.trim()))
+  return body.split(/\n\n/).some((part) => isBackgroundResult(part.trim()))
 }
 
 /** True when a host message part is a final background-result notice (for `hostTailNote`). */
 export function isBackgroundResultHostNote(text: string): boolean {
-  return BACKGROUND_COMPLETION_NOTE.test(text.trim())
+  return isBackgroundResult(text.trim())
 }
 
 export function isShellCompletionNote(text: string): boolean {

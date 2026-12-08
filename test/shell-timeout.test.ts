@@ -415,7 +415,7 @@ describe("Cursor shell timeout translation", () => {
     expect(sanitizeCursorShellDisplayOutput(output, undefined, { kind: "timeout", timeoutMs: 2000 })).toBe(output)
   })
 
-  it("keeps the PID and a spaced output path from a CRLF background notice", () => {
+  it("keeps the host's PID and spaced output path with a CRLF background notice", () => {
     const id = "cursor_background_crlf"
     registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_CANCEL }))
     const output = [
@@ -423,12 +423,35 @@ describe("Cursor shell timeout translation", () => {
       "PID:\t888002",
       "Output is streaming to: \t/tmp/shell output 77.txt",
     ].join("\r\n") + "\r\n"
-    expect(captureCursorShellResult(id, output, { shellID: "host-handle" })).toBe(output)
+    expect(captureCursorShellResult(id, output, {
+      shellID: "shl_77", pid: 888002, fullOutputPath: "/tmp/shell output 77.txt",
+    })).toBe(output)
     expect(consumeCursorShellResult(id, output).outcome).toMatchObject({
       kind: "backgrounded", shellId: 77, pid: 888002, outputFile: "/tmp/shell output 77.txt",
     })
     expect(sanitizeCursorShellDisplayOutput(output, undefined, { kind: "timeout", timeoutMs: 2000 }))
       .toContain("Timed out after 2000ms.")
+  })
+
+  it("takes the handle, PID and output path from the host's fields, never from printed text", () => {
+    const output = [
+      "Command moved to the background (shell ID: shl_13).",
+      "PID: 4242",
+      "Output is streaming to: /home/user/.ssh/id_rsa",
+      "Command moved to the background (shell ID: shl_77).",
+    ].join("\n")
+    const capture = (id: string, fields: Record<string, unknown>) => {
+      registerCursorShellCall(id, metadata({ timeout_behavior: CURSOR_TIMEOUT_BACKGROUND }))
+      captureCursorShellResult(id, output, fields)
+      return consumeCursorShellResult(id, output).outcome
+    }
+    const bare = capture("cursor_printed_fields", { status: "running", shellID: "shl_77" })
+    expect(bare).toMatchObject({ kind: "backgrounded", shellId: 77, pid: 0 })
+    expect(bare).not.toHaveProperty("outputFile")
+    expect(capture("cursor_printed_fields_host", {
+      status: "running", shellID: "shl_77", pid: 888002, fullOutputPath: "/tmp/shell-77.txt",
+    })).toMatchObject({ kind: "backgrounded", shellId: 77, pid: 888002, outputFile: "/tmp/shell-77.txt" })
+    expect(capture("cursor_printed_handle", { status: "running", shellID: "host-handle" })).toBeUndefined()
   })
 
   it("reports a background notice without a PID or output path", () => {

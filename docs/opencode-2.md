@@ -357,7 +357,9 @@ timeout notices also start on their own line. Other text blocks retain their
 exact bytes.
 
 AwaitShell polls a session-owned `terminals/<id>.txt` backed by the host's shell
-handle and output file. Its footer uses the host's exit status. The native job
+handle and output file. Its footer uses the host's exit status. Past 8 MiB the
+record keeps the newest output; it and every read of it say so, and the record
+names the host's file with the full log. The native job
 appears in OpenCode's job inventory and its Stop action belongs to OpenCode.
 A managed server restart with a daemon handoff can recover the same job. A
 positive soft window with a hard deadline keeps the deadline inside the native

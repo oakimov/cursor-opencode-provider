@@ -23,6 +23,7 @@ const SPILL_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 const TERMINAL_NAME = /^[1-9]\d{0,9}\.txt$/
 const PARTIAL_READ_NOTICE = "\n[Partial read: runtime output was capped. It is NOT the complete file.]\n"
 const STORAGE_NOTICE = "\n[Partial read: terminal output storage failed; captured output may be incomplete. It is NOT the complete file.]\n"
+const OMITTED_NOTICE = "\n[Partial read: this record leaves out the command's earliest output. Line numbers and sizes cover only the record. It is NOT the complete file.]\n"
 /** Prefix budget beyond the 8 MiB write cap (covers an oversized YAML header). */
 const RUNTIME_SCAN_HEAD_EXTRA = 64 * 1024
 /** Enough for the completion footer (`exit_code`, `ended_at`, storage flag). */
@@ -129,9 +130,11 @@ async function readMetadata(
     // The completion footer outlives the temporary job/error marker. The
     // command and title precede status and have no length limit.
     let footer: string | undefined
+    let outputOmitted = false
     if (terminal) {
       const headerLength = await terminalHeaderLength(handle, size)
       const status = (await readRange(handle, Math.max(0, headerLength - 512), Math.min(headerLength, 512))).toString("latin1")
+      outputOmitted = /\noutput_omitted_bytes: \d+\n---\n$/.test(status)
       if (/\nstatus: (?:succeeded|aborted|failed) *\n/.test(status)) {
         const tail = (await readRange(handle, Math.max(0, size - RUNTIME_SCAN_TAIL_BYTES), RUNTIME_SCAN_TAIL_BYTES)).toString("utf8")
         footer = /(?:^|\n)(---\nexit_code: [^\n]+\n(?:elapsed_ms: [^\n]+\n)?ended_at: [^\n]+\n(?:termination: timeout\n)?(?:output_storage_failed: true\n)?---)\n$/.exec(tail)?.[1]
@@ -142,8 +145,9 @@ async function readMetadata(
     const offset = typeof args.offset === "number" && args.offset > 0 ? Math.floor(args.offset) : 1
     const limit = typeof args.limit === "number" && args.limit > 0 ? Math.floor(args.limit) : undefined
     const ranged = offset > 1 || limit !== undefined
-    const contentBudget = MAX_RUNTIME_READ_BYTES - Buffer.byteLength(PARTIAL_READ_NOTICE) - (storageFailed ? Buffer.byteLength(STORAGE_NOTICE) : 0)
-    const allowed = storageFailed ? contentBudget : MAX_RUNTIME_READ_BYTES
+    const recordNotice = (storageFailed ? STORAGE_NOTICE : "") + (outputOmitted ? OMITTED_NOTICE : "")
+    const contentBudget = MAX_RUNTIME_READ_BYTES - Buffer.byteLength(PARTIAL_READ_NOTICE) - Buffer.byteLength(recordNotice)
+    const allowed = recordNotice ? contentBudget : MAX_RUNTIME_READ_BYTES
     // Two bytes past the budget tell a complete range's own terminator apart
     // from more output.
     const scan = await scanLines(handle, size, offset, limit === undefined ? Infinity : offset + limit, allowed + 2)
@@ -161,9 +165,9 @@ async function readMetadata(
       content = utf8Slice(page, 0, contentBudget)
     }
     if (footer && content.trimEnd().endsWith(footer)) readCompletion?.(target)
-    if (storageFailed) content += STORAGE_NOTICE
+    content += recordNotice
     if (capped) content += PARTIAL_READ_NOTICE
-    return { success: { path: target, content, total_lines: scan.lines, file_size: size, truncated: capped || storageFailed, range_applied: ranged } }
+    return { success: { path: target, content, total_lines: scan.lines, file_size: size, truncated: capped || recordNotice !== "", range_applied: ranged } }
   } finally { await handle.close() }
 }
 

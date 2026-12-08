@@ -41,7 +41,8 @@ import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import {
-  encodeShellCompletions, restoreShellCompletions, setShellCompletionIdleDeliver, watchManagedShell,
+  encodeShellCompletions, restoreShellCompletions, setShellCompletionIdleDeliver, trackNativeShellNotice,
+  watchManagedShell,
 } from "../src/shell-completion.js"
 import { withTempHostCache } from "./host-cache.js"
 
@@ -1134,7 +1135,8 @@ describe("host notes through a full provider Run", () => {
     { scenario: "the host drops the notice", keepsNotice: false, failsSave: false, anotherCopy: false },
     { scenario: "the snapshot write fails", keepsNotice: true, failsSave: true, anotherCopy: false },
     { scenario: "another copy saves first", keepsNotice: true, failsSave: false, anotherCopy: true },
-  ])("preserves the checkpoint and late notes on settled tool replay when $scenario", async ({ keepsNotice, failsSave, anotherCopy }) => {
+    { scenario: "an earlier replay was stopped", keepsNotice: true, failsSave: false, anotherCopy: false, stopsFirst: true },
+  ])("preserves the checkpoint and late notes on settled tool replay when $scenario", async ({ keepsNotice, failsSave, anotherCopy, stopsFirst }) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-settled-tool-replay-"))
     let otherPersistence: typeof import("../src/protocol/conversation-persistence.js") | undefined
     let competingWrite: Promise<void> | undefined
@@ -1206,6 +1208,14 @@ describe("host notes through a full provider Run", () => {
             return {}
           },
         }
+      }
+      if (stopsFirst) {
+        trackNativeShellNotice({ sessionKey, shellId: 7, command: "echo READY", hostShellId: "sh_settled" })
+        const stop = new AbortController()
+        const stopped = openStream(model, replay, sessionKey, stop.signal, undefined, {
+          get cursor() { stop.abort(); return {} },
+        })
+        await expect(stopped).rejects.toThrow()
       }
       if (failsSave) {
         expect(await getPersistedConversation(root, sessionKey)).toBeDefined()

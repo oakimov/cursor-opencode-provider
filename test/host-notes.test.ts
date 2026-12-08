@@ -34,6 +34,7 @@ import {
 } from "../src/protocol/host-notes.js"
 import { attachHookAdditionalContexts, buildExecClientMessages } from "../src/protocol/tools.js"
 import { takeActiveCursorModeReminder } from "../src/protocol/switch-mode.js"
+import { forgetShellCompletions, trackNativeShellNotice } from "../src/shell-completion.js"
 import { resetCursorShellCalls } from "../src/shell-timeout.js"
 import { resetConversationBindingsForTests, restoreConversationBinding } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
@@ -589,6 +590,30 @@ describe("background-result host notes", () => {
     expect(isBackgroundResultHostNote(notice.replace('state="completed"', 'state="running"'))).toBe(false)
   })
 
+  it("finds the tag end after a command with redirects and line breaks", () => {
+    const render = (command: string, text: string) =>
+      formatShellCompletionNote({ shellId: "sh_1", command, state: "error", text })
+    expect(isBackgroundResultHostNote(render("echo a > out\nprintf b >> out", "a > b"))).toBe(true)
+    expect(isBackgroundResultHostNote(render("sleep 1", "done").replaceAll("\n", "\r\n"))).toBe(true)
+    expect(isBackgroundResultHostNote(render("sleep 1", ""))).toBe(true)
+    expect(isBackgroundResultHostNote(notice.replace("finished\n", ""))).toBe(false)
+    expect(isBackgroundResultHostNote(notice.replace("\n</background-result>", "</background-result>"))).toBe(false)
+    expect(isBackgroundResultHostNote(`${notice}\nmore`)).toBe(false)
+  })
+
+  it("rejects an unclosed notice full of tag ends in linear time", () => {
+    const open = '<background-result kind="shell" id="sh_1" state="completed" command="x">\n'
+    const started = performance.now()
+    for (const fill of [">\n", ">\r\n", "\n</background-result>x"]) {
+      const text = open + fill.repeat(Math.ceil(1_000_000 / fill.length)) + "x"
+      expect(isBackgroundResultHostNote(text)).toBe(false)
+      expect(isBackgroundCompletionNote(text)).toBe(false)
+      expect(isBackgroundCompletionNote(`<system-update>\n${text}\n</system-update>`)).toBe(false)
+    }
+    // The former single regex needed about 15 s for a third of one such text.
+    expect(performance.now() - started).toBeLessThan(5_000)
+  })
+
   it("collects a notice before the next user message without treating it as that request", () => {
     const ask = hostNote("Continue the task with the build.")
     expect(hostNotesBeforeUserTurn([
@@ -687,6 +712,29 @@ describe("host notes on a new Run's user turn", () => {
     retry.sent(failed)
     expect(prepareUserTurnHostNotes({ sessionKey: "ses_failed_turn", prompt, ...flags }).reminders)
       .toEqual([wrapHostNoteForCursor(mcpUpdate)])
+  })
+
+  it("keeps a native shell completion until a Run's request is written", () => {
+    const sessionKey = "ses_completion_open_failed"
+    const notice = formatShellCompletionNote({ shellId: "sh_open", command: "make", state: "completed", text: "built" })
+    const withNotice = [system, hostNote("go"), reply, hostNote(notice), ask] as Prompt
+    const prepare = (overrides = {}) => prepareUserTurnHostNotes({ sessionKey, prompt: withNotice, ...flags, ...overrides })
+    trackNativeShellNotice({ sessionKey, shellId: 7, command: "make", hostShellId: "sh_open" })
+    try {
+      // Two Runs fail to open: neither calls `sent`.
+      expect(prepare().reminders).toEqual([wrapHostNoteForCursor(notice)])
+      expect(prepare().reminders).toEqual([wrapHostNoteForCursor(notice)])
+      expect(stored(sessionKey)).toEqual([notice])
+      const opened = prepare()
+      expect(opened.reminders).toEqual([wrapHostNoteForCursor(notice)])
+      expect(opened.carriedNotes.flatMap((batch) => batch.notes)).toEqual([notice])
+      opened.sent(run)
+      expect(stored(sessionKey)).toEqual([])
+      expect(prepare().reminders).toEqual([])
+    } finally {
+      releaseHostNoteInjectionsForTests(sessionKey)
+      forgetShellCompletions(sessionKey)
+    }
   })
 
   it("forgets without duplicating a note actually present in the seeded host history", () => {
