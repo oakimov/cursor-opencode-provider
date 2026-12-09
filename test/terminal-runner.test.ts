@@ -561,8 +561,11 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     const readNap = trackSupervisorNap(terminal)
     await launch(terminal, "/bin/sh", { ...process.env, PATH: `${bin}:${process.env.PATH}` })
     const programs = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
-    // Wait for the first idle nap without requiring an external sleep.
+    // Wait for the first idle nap without requiring an external sleep. The
+    // payload's own start reads its command in a background child, which can
+    // run after that nap under load; it is not the supervisor's.
     await readNap()
+    expect(await waitFor(() => programs().some((line) => /^cat .*\/command\.sh$/.test(line)))).toBe(true)
     const settled = programs().length
     await Bun.sleep(3000)
     expect(programs().slice(settled)).toEqual([])

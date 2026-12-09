@@ -419,6 +419,32 @@ describe("Run connection reuse", () => {
     run.end()
   })
 
+  it("sends a frame written while the Run waits for its new connection after the Run's own frames", async () => {
+    await completedRun()
+    fake.answers.push("refuse")
+    let run: BidiStream | undefined
+    let accepted: unknown
+    routeHttp2ConnectionsForTests(() => {
+      // The replacement connection is dialled while the refused Run waits to go out again.
+      accepted ??= run?.write(new Uint8Array([9]))
+      return net.connect(fake.serverPort, "127.0.0.1")
+    })
+
+    run = await bidiRunStream("token", { baseURL: ORIGIN })
+    run.write(new Uint8Array([8]))
+    expect((await nextFrame(run)).done).toBe(false)
+    await until(() => fake.streams.length === 3 && messagesOf(fake.streams[2]).length === 2)
+
+    expect(accepted).toBe(true)
+    expect(fake.streams.map((stream) => [stream.answer, stream.connection])).toEqual([
+      ["answer", 0],
+      ["refuse", 0],
+      ["answer", 1],
+    ])
+    expect(messagesOf(fake.streams[2]).map((frame) => frame.message)).toEqual([new Uint8Array([8]), new Uint8Array([9])])
+    run.end()
+  })
+
   it("follows the new connection when the dead one held a request still draining", async () => {
     await completedRun()
     fake.dropNextRequest(200)

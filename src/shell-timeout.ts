@@ -478,16 +478,21 @@ function buildNativeHardDeadlineCommand(policy: CursorShellPolicy, deadlineMs: n
   ].join("\n")
 }
 
+/**
+ * OpenCode 2.x owns background jobs. A wrapper enforces only Cursor's hard
+ * deadline, because the plugin context has no host job-stop API.
+ */
+function nativeDeadlineMs(policy: CursorShellPolicy): number | undefined {
+  if (policy.timeoutBehavior === CURSOR_TIMEOUT_CANCEL) return policy.timeoutMs
+  if (policy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND && policy.timeoutMs > 0 && policy.hardTimeoutMs) return policy.hardTimeoutMs
+  return undefined
+}
+
 function wrapperBodyForPolicy(policy: CursorShellPolicy): string | undefined {
   if (policy.managedCommand) return policy.managedCommand
-  // OpenCode 2.x owns background jobs. The wrapper enforces hard deadlines
-  // because the plugin context has no host job-stop API.
   if (policy.nativeOpenCode2) {
-    if (policy.timeoutBehavior === CURSOR_TIMEOUT_CANCEL) return buildNativeHardDeadlineCommand(policy, policy.timeoutMs)
-    if (policy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND && policy.timeoutMs > 0 && policy.hardTimeoutMs) {
-      return buildNativeHardDeadlineCommand(policy, policy.hardTimeoutMs)
-    }
-    return undefined
+    const deadline = nativeDeadlineMs(policy)
+    return deadline === undefined ? undefined : buildNativeHardDeadlineCommand(policy, deadline)
   }
   // Classic 1.x fallback: no background jobs; wrappers own soft-bg and spawn.
   if (policy.backgroundSpawn) return buildBackgroundShellCommand(policy.command, policy.shellPath)
@@ -505,10 +510,7 @@ function needsShellWrap(
   policy: CursorShellPolicy,
   options: { preferWrapperCommand?: boolean; deferToShellHook?: boolean },
 ): boolean {
-  if (policy.nativeOpenCode2) {
-    return openCode2WrapPath(options) && (policy.timeoutBehavior === CURSOR_TIMEOUT_CANCEL
-      || (policy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND && policy.timeoutMs > 0 && !!policy.hardTimeoutMs))
-  }
+  if (policy.nativeOpenCode2) return openCode2WrapPath(options) && nativeDeadlineMs(policy) !== undefined
   if (policy.backgroundSpawn) return true
   if (policy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND) return true
   // Classic OpenCode 1.x kills cancel-on-timeout itself; only 2.x needs a wrap.
