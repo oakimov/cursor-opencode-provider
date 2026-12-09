@@ -2661,6 +2661,9 @@ export async function pumpWithRecovery(input: {
         // Only the pass that opened a Run sees a gzip refusal. A Run held for tools must not keep its request.
         pumpedSession.resendRunRequest = undefined
       }
+      // The host received a step, so a later stall is not consecutive with an
+      // earlier one: the 180 s stall window starts again at the next stall.
+      retryBudget.stallStartedAt = undefined
       if (pumpedSession.closed && pumpedSession.pending.size === 0) {
         forgetRetryBudget(pumpedSession.openCodeSessionId, retryBudget)
       }

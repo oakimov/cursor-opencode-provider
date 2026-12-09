@@ -487,7 +487,8 @@ including appended `<system-reminder>` or `<system-update>` text parts.
 Only retry identity ignores these notes; Cursor still receives their content.
 Set `CURSOR_ENDLESS_RETRIES=1` or `true` before starting the host (or its daemon)
 to bypass count limits while retaining replay guards, Stop, final errors, the
-two-resume cutoff and the 180 s consecutive semantic-stall retry window.
+two-resume cutoff and the 180 s consecutive semantic-stall retry window. A step
+the host receives ends that window; the next stall starts a new one.
 See [retry limits](../README.md#retry-limits) for classification and SDK options.
 
 ## Mid-turn steers and Stop

@@ -149,7 +149,7 @@ const model = cursor.languageModel("composer-2.5")
 
 One credential source, first wins: `getAccessToken` (renewable), then `accessToken` (JWT as-is), then `apiKey` (`crsr_…` or `grok_…`, exchanged near expiry). Legacy `baseURL` aliases `agentBaseURL`. Without an explicit agent host, `GetServerConfig` resolves an HTTPS `*.cursor.sh` Run host once per process (in memory only).
 
-Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCode 1.x](docs/opencode-1.md#shell-failures-and-interruption) and [OpenCode 2.x](docs/opencode-2.md#feature-parity-vs-the-classic-plugin). On OpenCode 2.x, soft-background and spawn use the host shell tool with a synthetic AwaitShell view and filtered host completion notices; OpenCode 1.x keeps the classic supervisor fallback. Retry budgets and `CURSOR_ENDLESS_RETRIES` match Cursor CLI's Run loop with the same safety cutoffs (two stream-without-checkpoint resumes; 180 s stall window).
+Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCode 1.x](docs/opencode-1.md#shell-failures-and-interruption) and [OpenCode 2.x](docs/opencode-2.md#feature-parity-vs-the-classic-plugin). On OpenCode 2.x, soft-background and spawn use the host shell tool with a synthetic AwaitShell view and filtered host completion notices; OpenCode 1.x keeps the classic supervisor fallback. Retry budgets and `CURSOR_ENDLESS_RETRIES` match Cursor CLI's Run loop with the same safety cutoffs (two stream-without-checkpoint resumes; a 180 s window for stalls with no host step between them).
 
 ## Environment variables
 

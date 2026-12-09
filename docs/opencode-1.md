@@ -327,7 +327,8 @@ The provider shares Cursor CLI's limits of 10 transport retries and 3 server
 retries across this turn, including OpenCode's retries. OpenCode can stop earlier.
 Set `CURSOR_ENDLESS_RETRIES=1` or `true` before starting the host
 to bypass count limits while retaining replay guards, Stop, final errors, the
-two-resume cutoff and the 180 s consecutive semantic-stall retry window.
+two-resume cutoff and the 180 s consecutive semantic-stall retry window. A step
+the host receives ends that window; the next stall starts a new one.
 See [retry limits](../README.md#retry-limits) for classification and SDK options.
 
 ## Troubleshooting

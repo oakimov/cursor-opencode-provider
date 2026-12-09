@@ -300,7 +300,12 @@ These are failure lessons shared by both hosts, not a replacement for
   during credential renewal and endless mode (`test/run-interruption.test.ts`).
   Endless mode bypasses counts only, preserving replay guards and CLI's 180 s
   consecutive-stall retry window (`src/retry-budget.ts`,
-  `test/retry-budget.test.ts`, `test/run-error-host.test.ts`).
+  `test/retry-budget.test.ts`, `test/run-error-host.test.ts`). The budget lives
+  for the whole turn, across host steps, so a stall minutes of steps after the
+  first one ended the turn on its own
+  ([#245](https://github.com/oakimov/cursor-opencode-provider/issues/245)). A
+  step the host receives ends the window, like the per-step no-progress cutoff
+  (`starts the stall window again after the host received a step`).
   Record every barrier, not the first:
   text before a stateful frame must not read as output-only. Keep stateful
   barriers on the Run across tool-step pumps, and retain checkpoints before
