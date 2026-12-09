@@ -10,7 +10,6 @@ const MAX_NATIVE_SHELLS = 512
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 /** How much of a cut first line may be dropped to start on a whole one. */
 const MAX_PARTIAL_LINE_BYTES = 64 * 1024
-const LOST_NOTICE = "\n[The OpenCode server stopped before the command finished; its exit status is unknown.]\n"
 
 type NativeShellExit = { status: "exited" | "timeout" | "killed"; exit?: number; endedAt: number }
 
@@ -29,6 +28,10 @@ export type NativeShellView = {
   localPid?: boolean
   /** Read back from a snapshot: the server that ran the job may be gone, and its exit event with it. */
   restored?: boolean
+  /** When this provider last found the job's process running. */
+  seenAliveAt?: number
+  /** When a restarted provider first found the job gone with its server. */
+  goneBy?: number
 }
 
 const store = processShared("shell-native-views.v2", () => ({
@@ -66,7 +69,7 @@ function realTerminalDirectory(directory: string): boolean {
 
 /** Reserve an id within the same namespace as classic terminal records. */
 export function registerNativeBackgroundedShell(
-  input: Omit<NativeShellView, "shellId" | "startedAt" | "recordPath" | "final" | "localPid" | "restored"> & {
+  input: Omit<NativeShellView, "shellId" | "startedAt" | "recordPath" | "final" | "localPid" | "restored" | "seenAliveAt" | "goneBy"> & {
     terminalsRoot?: string
     elapsedSeconds?: number
   },
@@ -93,7 +96,7 @@ export function registerNativeBackgroundedShell(
         ...shell, shellId, recordPath,
         startedAt: Date.now() - Math.round((elapsedSeconds ?? 0) * 1_000),
         final: store.recentExits.get(shell.hostShellId),
-        ...(shell.pid && processAlive(shell.pid) ? { localPid: true } : {}),
+        ...(shell.pid && processAlive(shell.pid) ? { localPid: true, seenAliveAt: Date.now() } : {}),
       }
       rememberView(view)
       refreshNativeTerminalIfMapped(recordPath, shell.sessionKey)
@@ -141,19 +144,36 @@ const sameProcess = new WeakSet<NativeShellView>()
  * the server that started the job runs, only the host reports its end.
  */
 function jobLost(view: NativeShellView): boolean {
-  if (view.final || !view.restored || !view.localPid || !view.pid) return false
-  if (!processAlive(view.pid)) return true
-  if (sameProcess.has(view)) return false
-  if (pidReusedSince(view.pid, view.startedAt)) return true
+  if (view.final || !view.localPid || !view.pid) return false
+  if (view.goneBy !== undefined) return true
+  if (!view.restored) return false
+  const lost = !processAlive(view.pid)
+    || (!sameProcess.has(view) && pidReusedSince(view.pid, view.startedAt))
+  if (lost) {
+    view.goneBy = Date.now()
+    return true
+  }
   sameProcess.add(view)
   return false
 }
 
-/** A lost job's last sign of life: its final output. */
-function lostExit(view: NativeShellView): NativeShellExit {
-  let endedAt = Date.now()
-  try { endedAt = fs.statSync(view.outputFile).mtimeMs } catch { /* the output is gone too */ }
-  return { status: "killed", endedAt: Math.max(view.startedAt, endedAt) }
+/** Note that the job's process still runs, so a later loss has a lower bound. */
+function noteAlive(view: NativeShellView): void {
+  if (!view.final && view.localPid && view.pid && processAlive(view.pid)) view.seenAliveAt = Date.now()
+}
+
+/**
+ * Neither host nor provider saw a lost job end. Report its last sign of life,
+ * its newest output or a running process, and when it was found gone.
+ */
+function lostExit(view: NativeShellView): { final: NativeShellExit; notice: string } {
+  let output = view.startedAt
+  try { output = fs.statSync(view.outputFile).mtimeMs } catch { /* the output is gone too */ }
+  const endedAt = Math.round(Math.max(view.startedAt, output, view.seenAliveAt ?? 0))
+  const goneBy = view.goneBy ?? endedAt
+  const notice = "\n[The OpenCode server stopped before the command finished; its exit status is unknown."
+    + ` It was last seen running at ${new Date(endedAt).toISOString()} and was gone by ${new Date(goneBy).toISOString()}.]\n`
+  return { final: { status: "killed", endedAt }, notice }
 }
 
 /** The newest output and how many earlier bytes are left out; a cut body starts with a notice. */
@@ -202,8 +222,9 @@ export function refreshNativeTerminalIfMapped(recordPath: string, sessionKey?: s
   let temporary: string | undefined
   try {
     if (!realTerminalDirectory(path.dirname(recordPath))) throw new Error("Unsafe shell terminal directory")
-    const lost = jobLost(view)
-    const final = lost ? lostExit(view) : view.final
+    const lost = jobLost(view) ? lostExit(view) : undefined
+    if (!lost) noteAlive(view)
+    const final = lost?.final ?? view.final
     const elapsed = Math.max(0, (final?.endedAt ?? Date.now()) - view.startedAt)
     const status = !final ? "running"
       : final.status === "killed" ? "aborted"
@@ -223,7 +244,7 @@ export function refreshNativeTerminalIfMapped(recordPath: string, sessionKey?: s
       "---", "",
     ].join("\n")
     const footer = final
-      ? `${lost ? LOST_NOTICE : ""}\n---\nexit_code: ${final.exit ?? "unknown"}\nelapsed_ms: ${elapsed}\nended_at: ${new Date(final.endedAt).toISOString()}\n---\n`
+      ? `${lost?.notice ?? ""}\n---\nexit_code: ${final.exit ?? "unknown"}\nelapsed_ms: ${elapsed}\nended_at: ${new Date(final.endedAt).toISOString()}\n---\n`
       : ""
     temporary = `${recordPath}.${randomUUID()}.tmp`
     fs.writeFileSync(temporary, Buffer.concat([Buffer.from(header), output.body, Buffer.from(footer)]), { mode: 0o600, flag: "wx" })

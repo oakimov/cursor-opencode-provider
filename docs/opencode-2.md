@@ -369,7 +369,9 @@ the deadline the command's output ends with `Timed out after <N>ms.`
 If the OpenCode server stops and takes the job with it, the host never reports
 the job's end. After a restart the provider checks whether the recorded process
 still runs on this machine. If it does not, the record ends as `aborted` with
-`exit_code: unknown`.
+`exit_code: unknown`. Its end time is the job's last sign of life: its newest
+output, or a read of the record that found its process running. The notice
+also says when the provider found the job gone.
 
 OpenCode posts
 [`<background-result kind="shell" …>`](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell/result.ts#L79-L100)

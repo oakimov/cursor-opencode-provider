@@ -647,8 +647,9 @@ esac
   })
 })
 
+/** An env without PATH still finds the system tools, NixOS included. */
 function bashHere(script: string, env?: NodeJS.ProcessEnv): { status: number; stdout: string; stderr: string } {
-  return run("bash", ["-c", script], { env })
+  return run("bash", ["-c", script], { env: env && !("PATH" in env) ? { PATH: SYSTEM_PATH, ...env } : env })
 }
 
 describe("isolated check", () => {

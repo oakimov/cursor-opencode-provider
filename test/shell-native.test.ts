@@ -238,12 +238,27 @@ describe("native terminal record failures", () => {
     }
 
     it("ends the record of a job that died with it, and still takes a later host result", () => withTracked(async (job, shellId, _pid, stop) => {
-      const read = restart(job)
+      // The job printed its last output when it started, 5 s before the restart.
+      let started = 0
+      const read = restart(job, (view) => {
+        view.startedAt -= 5_000
+        started = view.startedAt
+        fs.utimesSync(view.outputFile, started / 1_000, started / 1_000)
+      })
       expect(read()).toContain("status: running")
       await stop()
       const lost = read()
       expect(lost).toContain("status: aborted")
-      expect(lost).toContain("partial\n\n[The OpenCode server stopped before the command finished; its exit status is unknown.]\n\n---\nexit_code: unknown\n")
+      const seen = /It was last seen running at (\S+) and was gone by (\S+)\.\]/.exec(lost)!
+      expect(lost).toContain(`partial\n\n[The OpenCode server stopped before the command finished; its exit status is unknown. ${seen[0]}\n\n---\nexit_code: unknown\n`)
+      const [lastSeen, goneBy] = [Date.parse(seen[1]!), Date.parse(seen[2]!)]
+      // The read that found it running counts; the silent output alone said 0 ms.
+      expect(lastSeen - started).toBeGreaterThanOrEqual(5_000)
+      expect(goneBy).toBeGreaterThanOrEqual(lastSeen)
+      expect(Number(/elapsed_ms: (\d+)/.exec(lost)![1])).toBe(lastSeen - started)
+      expect(lost).toContain(`ended_at: ${seen[1]}\n`)
+      // Later reads keep the same times.
+      expect(read()).toBe(lost)
       markShellCompletionSeen(job.sessionKey, shellId)
       recordNativeShellExit(job.hostShellId, "exited", 0)
       expect(read()).toContain("status: succeeded")

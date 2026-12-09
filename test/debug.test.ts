@@ -358,7 +358,9 @@ describe("numbered debug log rotation", () => {
     if (process.platform === "win32") return
     withLog((file) => {
       const target = `${file}.target`
-      fs.writeFileSync(target, "untouched\n", { mode: 0o644 })
+      fs.writeFileSync(target, "untouched\n")
+      // A file's creation mode is narrowed by the umask; set it outright.
+      fs.chmodSync(target, 0o644)
       fs.symlinkSync(target, `${file}.1`)
       fs.symlinkSync(target, `${file}.2`)
       fs.writeFileSync(file, "incident\n", { mode: 0o600 })
