@@ -136,6 +136,16 @@ These are failure lessons shared by both hosts, not a replacement for
   narrate unavailability while host `question` remained unused. Preserve CLI
   catch-all/freeform mapping; async completion must echo the original argument
   bytes, while synchronous questions wait for the host (`test/ask-question.test.ts`).
+  A label is free text: splitting every answer at ", " sent labels such as
+  "Yes, lower it" as typed answers, OpenCode 2's separate choices included
+  ([#244](https://github.com/oakimov/cursor-opencode-provider/issues/244)). Keep
+  structured choices apart, read a single-select answer whole, and split 1.x
+  multi-select prose only where a label ends (`option labels that contain a comma`).
+  Match labels case-insensitively without lowercasing the answer for offsets:
+  "İ" lowercases to two code units, so "İstanbul, Redis" lost both choices.
+  Labels come from the model and the answer from the user, both unbounded:
+  trying every label at every position froze the host on a pasted log. Match
+  whole segments in one Aho-Corasick pass (`longestLabelAt`).
 - **HTTP 200 and EOF are not completion.** Require Cursor's terminal event and
   retain trailer/GOAWAY evidence (`test/run-interruption.test.ts`).
 - **Keep one iterator and dispatch serially.** Concurrent reads crossed handoff
