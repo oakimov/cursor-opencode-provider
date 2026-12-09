@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, it } from "bun:test"
+import { APICallError, type JSONValue } from "@ai-sdk/provider"
 import fs from "node:fs/promises"
 import http2 from "node:http2"
 import os from "node:os"
@@ -15,7 +16,7 @@ import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { sessionManager } from "../src/session.js"
-import { MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
+import { CURSOR_DROPPED_VARIANT_OPTION, MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
 
 const origin = "https://agentn.model-selection-test.cursor.sh"
@@ -360,3 +361,35 @@ for (const host of ["classic", "modern"] as const) {
     }
   })
 }
+
+it.each<{ name: string; options: Record<string, JSONValue>; reason: string }>([
+  { name: "a stale pick", options: { [CURSOR_VARIANT_PARAMETERS_KEY]: [{ id: "reasoning_effort", value: "max" }] }, reason: "is stale" },
+  { name: "an effort hint the model lacks", options: { reasoningEffort: "xhigh" }, reason: "is not offered" },
+  { name: "a variant OpenCode 1.x dropped", options: { [CURSOR_DROPPED_VARIANT_OPTION]: "Grok 4.7 Max" }, reason: "no longer offers" },
+])("ends the turn on $name instead of running another variant", async ({ options, reason }) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-refused-variant-run-"))
+  try {
+    const models = mapAvailableModelsResponse({ models: [{ name: "grok-4.7", variants: ["low", "high"].map((value) => ({
+      parameterValues: [{ id: "reasoning_effort", value }], isDefaultNonMaxConfig: value === "low",
+    })) }] })
+    await writeCache(directory, { models, fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
+    cacheHttp2SessionForTests(origin, client)
+    const model = createCursor({ name: "cursor", accessToken: "example-token", cacheDir: directory, agentBaseURL: origin })
+      .languageModel("grok-4.7")
+    const error = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+      providerOptions: { cursor: options },
+    }).then(() => undefined, (failure: unknown) => failure)
+    expect(APICallError.isInstance(error)).toBe(true)
+    expect(error).toMatchObject({
+      statusCode: 400, isRetryable: false, responseHeaders: { "x-should-retry": "false" },
+      message: expect.stringContaining("pick a variant"),
+      cause: expect.objectContaining({ name: "CursorVariantSelectionError", message: expect.stringContaining(reason) }),
+    })
+    expect(requests).toHaveLength(0)
+  } finally {
+    await settleRunSavesForTests()
+    sessionManager.dispose()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})

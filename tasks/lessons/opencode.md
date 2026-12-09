@@ -979,6 +979,13 @@ These are failure lessons shared by both hosts, not a replacement for
   max mode from `1m` there filled 1m over an unmarked 300k. Cursor's default
   for effort or thinking still changes spend, so those stay the user's pick
   (`test/models.test.ts`, `test/model-selection-run.test.ts`).
+  The same holds for every choice that can change spend: no fallback runs
+  another variant. OpenCode 1.x applies a saved variant key only when the
+  model still lists it and otherwise silently runs the entry default, so
+  `chat.params` marks the missing key; an effort hint the model lacks would
+  run the default effort. Both, and a stale pick, are final 400s that ask for
+  a pick (a retryable protocol error let OpenCode 2 retry a stale pick)
+  (`test/plugin.test.ts`, `test/model-selection-run.test.ts`).
   Compare accepted discovery tuples against each catalog independently.
   Object-key collisions can drop a choice before either host sees it.
   Preserve the wire id and tuple when escaping a key, and use own properties

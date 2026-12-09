@@ -106,6 +106,27 @@ describe("package root exports", () => {
     resetHostAgentModeSwitchForTests()
   })
 
+  it("marks a variant the model no longer offers, so the provider does not run its default", async () => {
+    const hooks = await CursorPlugin({
+      client: { app: { agents: async () => ({ data: [{ name: "build", mode: "primary" }] }) } },
+    } as any)
+    const model = { providerID: "cursor", id: "grok-4.7", variants: { High: {} } }
+    const message = (variant?: string, modelID = "grok-4.7") => ({ model: { providerID: "cursor", modelID, variant } })
+    const dropped = async (agent: string, user: unknown) => {
+      const params = { options: { cursorDroppedVariant: "earlier" } as Record<string, unknown> }
+      await hooks["chat.params"]!({ model, agent, message: user } as any, params as any)
+      return params.options.cursorDroppedVariant
+    }
+    expect(await dropped("build", message("Grok 4.7 High"))).toBe("Grok 4.7 High")
+    expect(await dropped("compaction", message("Grok 4.7 High"))).toBe("Grok 4.7 High")
+    // The title agent's small call and another model's message never apply the variant.
+    expect(await dropped("title", message("Grok 4.7 High"))).toBeUndefined()
+    expect(await dropped("build", message("Grok 4.7 High", "grok-4.7-fast"))).toBeUndefined()
+    for (const variant of ["High", "default", undefined]) {
+      expect(await dropped("build", message(variant))).toBeUndefined()
+    }
+  })
+
   it("leaves a switch a compaction hands over for the end of the turn the host continues", async () => {
     resetHostAgentModeSwitchForTests()
     const calls: unknown[] = []

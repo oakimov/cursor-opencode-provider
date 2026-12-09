@@ -111,9 +111,9 @@ opencode run --model cursor/composer-2.5 "Hello from Cursor via OpenCode"
 
 Cursor parameters (effort, thinking, fast, context tier, …) appear as OpenCode model variants. The TUI variant dialog / `variant_cycle` (default `ctrl+t`) selects them; the map is sent as `requested_model.parameters`.
 
-Picker keys are the **delta after the model name** (`High`, `No Thinking Low`, `High 500k`), not Cursor's full display string. Fast / dedicated-tier entries also drop a redundant `Fast` or tier token. An empty delta is keyed `Standard` (OpenCode reserves `default` for "no variant"). A pick saved under an old full-name key (for example `grok-4.7#Grok 4.7 High 500k`) no longer matches until re-selected: 1.x uses the entry default meanwhile; 2.x rejects the prompt.
+Picker keys are the **delta after the model name** (`High`, `No Thinking Low`, `High 500k`), not Cursor's full display string. Fast / dedicated-tier entries also drop a redundant `Fast` or tier token. An empty delta is keyed `Standard` (OpenCode reserves `default` for "no variant"). A pick saved under an old full-name key (for example `grok-4.7#Grok 4.7 High 500k`) no longer matches until re-selected: both hosts reject the prompt instead of running another variant.
 
-A pick from a model list that predates a parameter Cursor added later keeps its values only when the new parameter cannot raise spend: `fast` becomes `false`, and a missing context tier is filled only outside max mode. A pick that names its context tier keeps it. Any other new parameter, a value Cursor changed or removed, or more than one fitting variant fails until you pick a variant again.
+A pick from a model list that predates a parameter Cursor added later keeps its values only when the new parameter cannot raise spend: `fast` becomes `false`, and a missing context tier is filled only outside max mode. A pick that names its context tier keeps it. Any other new parameter, a value Cursor changed or removed, or more than one fitting variant fails until you pick a variant again. A `reasoningEffort` option the model does not offer (in max mode, when `maxMode` is set) fails the same way; a model without an effort parameter ignores it.
 
 #### 1M / long context and Fast
 

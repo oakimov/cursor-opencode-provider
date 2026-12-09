@@ -329,9 +329,12 @@ describe("adversarial model selection", () => {
       .toEqual(variant("1m", "high", true).parameterValues)
   })
 
-  it("keeps a valid default tuple when the requested effort exists only in max mode", () => {
+  it("refuses an effort that exists only in max mode instead of running the default", () => {
     const base = { ...variant("256k", "low"), isDefaultNonMax: true }
     const model: ModelInfo = { id: "tiered", variants: [variant("500k", "high"), base] }
-    expect(resolveVariantParameters(model, { reasoningEffort: "high" })).toEqual(base.parameterValues)
+    expect(() => resolveVariantParameters(model, { reasoningEffort: "high" }))
+      .toThrow('reasoning effort "high" is not offered; pick a variant')
+    expect(resolveVariantParameters(model, { reasoningEffort: "high", maxMode: true }))
+      .toEqual(variant("500k", "high").parameterValues)
   })
 })

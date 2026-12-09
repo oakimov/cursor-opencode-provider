@@ -9,6 +9,12 @@ export const CURSOR_WEBSITE_HOST = "cursor.com"
 export const CURSOR_OAUTH_CLIENT_ID = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
 export const FALLBACK_CLIENT_VERSION = "cli-2026.07.09-a3815c0"
 export const CURSOR_PROVIDER_ID = "cursor"
+/**
+ * OpenCode 1.x: the variant the user's message names, set only when the model
+ * no longer offers it. The host then sends no variant at all, so the provider
+ * ends the turn instead of running the model's default.
+ */
+export const CURSOR_DROPPED_VARIANT_OPTION = "cursorDroppedVariant"
 /** Private provider option injected by the OpenCode plugin for summary turns. */
 export const CURSOR_COMPACTION_OPTION = "opencodeCompaction"
 /** OpenCode host rebuilt its history without a provider compaction turn. */
