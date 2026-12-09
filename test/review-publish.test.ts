@@ -1,4 +1,4 @@
-import { describe, expect, it, setDefaultTimeout } from "bun:test"
+import { beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test"
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
@@ -65,7 +65,7 @@ runpy.run_path(script, run_name="__main__")
 `, script, ...args]
 }
 
-function writeAppKey(state: string): void {
+function generateAppKey(): { pem: Buffer; pub: Buffer } {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-app-key-"))
   const pemPath = path.join(directory, "app.pem")
   const pubPath = path.join(directory, "app.pub")
@@ -74,13 +74,25 @@ function writeAppKey(state: string): void {
     if (generated.status !== 0) throw new Error(generated.stderr || "openssl genrsa failed")
     const derived = spawnSync("openssl", ["rsa", "-in", pemPath, "-pubout", "-out", pubPath], { encoding: "utf8" })
     if (derived.status !== 0) throw new Error(derived.stderr || "openssl rsa failed")
-    fs.writeFileSync(path.join(state, "app.pem"), fs.readFileSync(pemPath))
-    fs.chmodSync(path.join(state, "app.pem"), 0o600)
-    fs.writeFileSync(path.join(state, "app.pub"), fs.readFileSync(pubPath))
-    fs.writeFileSync(path.join(state, "app-id"), "12345\n")
+    return { pem: fs.readFileSync(pemPath), pub: fs.readFileSync(pubPath) }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
+}
+
+// One key for the file. A fixture that generated its own and failed, with no
+// openssl, left the directory it had just created behind.
+let appKey: { pem: Buffer; pub: Buffer } | undefined
+beforeAll(() => {
+  appKey = generateAppKey()
+})
+
+function writeAppKey(state: string): void {
+  if (!appKey) throw new Error("The test app key was not generated")
+  fs.writeFileSync(path.join(state, "app.pem"), appKey.pem)
+  fs.chmodSync(path.join(state, "app.pem"), 0o600)
+  fs.writeFileSync(path.join(state, "app.pub"), appKey.pub)
+  fs.writeFileSync(path.join(state, "app-id"), "12345\n")
 }
 
 function withApp(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -1378,7 +1390,7 @@ describe("review publication", () => {
     writeGh(bin)
     writeLegacyPayload(payload, draft([{ path: "scripts/review-publish.py", line: 40, side: "RIGHT", body: "P1. A queued denial must not be published." }]))
     const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
-    let holder: { release: () => void } | undefined
+    let holder: ReturnType<typeof holdLock> | undefined
     let child: ChildProcess | undefined
     try {
       expect(run(["stamp", payload], env).status).toBe(0)

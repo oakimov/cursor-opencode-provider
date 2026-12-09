@@ -787,42 +787,74 @@ describe("isolated check", () => {
     }
   })
 
-  it("links the system tools by their store path on NixOS", () => {
-    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-nix-tools-")))
-    const store = path.join(directory, "store")
-    const wrappers = path.join(directory, "wrappers")
-    const profile = path.join(directory, "profile")
-    const linked = path.join(directory, "root/usr/bin")
-    const tool = (file: string) => {
-      fs.mkdirSync(path.dirname(file), { recursive: true })
-      fs.writeFileSync(file, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
-      return file
-    }
+  // bash expands a leading ~ in a PATH entry and finds the profile's tools there.
+  for (const [spelling, entry] of [["absolute", (profile: string) => profile], ["~", () => "~/profile"]] as const) {
+    it(`links the system tools by their store path on NixOS, with the profile on PATH as ${spelling}`, () => {
+      const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-nix-tools-")))
+      const store = path.join(directory, "store")
+      const wrappers = path.join(directory, "wrappers")
+      const profile = path.join(directory, "profile")
+      const linked = path.join(directory, "root/usr/bin")
+      const tool = (file: string) => {
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+        return file
+      }
+      try {
+        // coreutils is one binary under many names, reached through a profile.
+        const coreutils = tool(path.join(store, "coreutils/bin/coreutils"))
+        const mount = tool(path.join(store, "util-linux/bin/mount"))
+        const gh = tool(path.join(store, "gh/bin/gh"))
+        tool(path.join(wrappers, "mount"))
+        fs.mkdirSync(profile)
+        for (const name of ["cat", "true"]) fs.symlinkSync(coreutils, path.join(profile, name))
+        fs.symlinkSync(mount, path.join(profile, "mount"))
+        fs.symlinkSync(gh, path.join(profile, "gh"))
+        const result = bashHere(`
+          set -euo pipefail
+          source scripts/isolate-run.sh
+          isolate_nix_store="$STORE"
+          isolate_link_tools "$LINKED"
+          # What a nested boundary finds in /usr/bin.
+          isolate_usr_bin="$LINKED"
+          isolate_nix_layout
+          if isolate_tool_file true; then echo mounted; else echo visible; fi
+          isolate_tool_file gh
+        `, { STORE: store, LINKED: linked, HOME: directory, PATH: `${wrappers}:${entry(profile)}:${SYSTEM_PATH}` })
+        expect(result.status, result.stderr).toBe(0)
+        expect(result.stdout).toBe(`visible\n${gh}\n`)
+        expect(Object.fromEntries(fs.readdirSync(linked).map((name) => [name, fs.readlinkSync(path.join(linked, name))])))
+          .toEqual({ cat: coreutils, true: coreutils, mount })
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true })
+      }
+    })
+  }
+
+  // A relative PATH entry stops resolving after a cd, so the shell that runs
+  // isolate-run.sh can miss a python3 its caller found.
+  it("isolate-run.sh refuses before staging when its shell cannot find python3", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-no-python-")))
+    const bin = path.join(directory, "bin")
+    const src = path.join(directory, "src")
+    const tmp = path.join(directory, "tmp")
+    for (const dir of [bin, src, tmp]) fs.mkdirSync(dir)
     try {
-      // coreutils is one binary under many names, reached through a profile.
-      const coreutils = tool(path.join(store, "coreutils/bin/coreutils"))
-      const mount = tool(path.join(store, "util-linux/bin/mount"))
-      const gh = tool(path.join(store, "gh/bin/gh"))
-      tool(path.join(wrappers, "mount"))
-      fs.mkdirSync(profile)
-      for (const name of ["cat", "true"]) fs.symlinkSync(coreutils, path.join(profile, name))
-      fs.symlinkSync(mount, path.join(profile, "mount"))
-      fs.symlinkSync(gh, path.join(profile, "gh"))
-      const result = bashHere(`
-        set -euo pipefail
-        source scripts/isolate-run.sh
-        isolate_nix_store="$STORE"
-        isolate_link_tools "$LINKED"
-        # What a nested boundary finds in /usr/bin.
-        isolate_usr_bin="$LINKED"
-        isolate_nix_layout
-        if isolate_tool_file true; then echo mounted; else echo visible; fi
-        isolate_tool_file gh
-      `, { STORE: store, LINKED: linked, PATH: `${wrappers}:${profile}:${SYSTEM_PATH}` })
-      expect(result.status, result.stderr).toBe(0)
-      expect(result.stdout).toBe(`visible\n${gh}\n`)
-      expect(Object.fromEntries(fs.readdirSync(linked).map((name) => [name, fs.readlinkSync(path.join(linked, name))])))
-        .toEqual({ cat: coreutils, true: coreutils, mount })
+      // What isolate-run.sh runs before its first python3 step, without python3.
+      const names = ["bash", "uname", "mktemp", "rm", "mkdir", process.platform === "darwin" ? "sandbox-exec" : "unshare"]
+      const found = run("bash", ["-c", 'for tool in "$@"; do command -v "$tool" || true; done', "bash", ...names], {
+        env: { PATH: SYSTEM_PATH },
+      })
+      const tools = found.stdout.trim().split("\n").filter(Boolean)
+      for (const tool of tools) fs.symlinkSync(tool, path.join(bin, path.basename(tool)))
+      expect(tools.map((tool) => path.basename(tool))).toContain("bash")
+      const result = run(path.join(bin, "bash"), [path.join(root, "scripts/isolate-run.sh"), "--src", src, "--", "/bin/sh", "-c", "true"], {
+        env: { PATH: bin, TMPDIR: tmp },
+      })
+      expect(result.status, result.stderr).toBe(2)
+      expect(result.stderr).toContain("ISOLATION=unavailable\npython3 is required to set up the boundary.")
+      expect(result.stderr).not.toContain("command not found")
+      expect(fs.readdirSync(tmp)).toEqual([])
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
