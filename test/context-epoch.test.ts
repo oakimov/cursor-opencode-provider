@@ -8,7 +8,9 @@ import {
   isProvisionalContextEpoch,
   markProvisionalContextEpoch,
   MAX_CONTEXT_EPOCHS,
+  reopenContextAdmissionAfterSummary,
   resetContextEpochsForTests,
+  setOmitRecoveryReminderForAbForTests,
 } from "../src/context/epoch.js"
 import { transferFrozenRequestContext, resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 
@@ -187,6 +189,88 @@ describe("context epoch (V2-style)", () => {
     })
     expect(recovered.midConversationMessage).toContain("baseline\n\nguidance")
     expect(recovered.epoch.baselineSystemPrompt).toBe("baseline\n\nguidance")
+  })
+
+  it("can omit the recovery reminder for live A/B measurement", () => {
+    setOmitRecoveryReminderForAbForTests(true)
+    const recovered = admitContextEpoch({
+      conversationId: "conv-ab-omit",
+      hasCheckpoint: true,
+      hostSystem: "live host",
+      guidance: "guidance",
+      workspaceRoot: "/workspace",
+      recoveredBaseline: "baseline\n\nguidance",
+    })
+    expect(recovered.action).toBe("recovered")
+    expect(recovered.midConversationMessage).toBeUndefined()
+    expect(recovered.epoch.baselineSystemPrompt).toBe("baseline\n\nguidance")
+    expect(recovered.epoch.snapshot.hostAgent).toBe("")
+  })
+
+  it("reopens admitted sources after an in-place summary so live diffs are sent again", () => {
+    admitContextEpoch({
+      conversationId: "conv-summary",
+      hasCheckpoint: false,
+      hostSystem: "You are build.",
+      guidance: "Use question.",
+      hostAgent: "build",
+      workspaceRoot: "/workspace",
+    })
+    const switched = admitContextEpoch({
+      conversationId: "conv-summary",
+      hasCheckpoint: true,
+      hostSystem: "You are plan. No edits.",
+      guidance: "Use question.",
+      hostAgent: "plan",
+      workspaceRoot: "/workspace",
+    })
+    expect(switched.action).toBe("updated")
+    expect(switched.midConversationMessage).toContain("Host primary agent is now \"plan\"")
+    expect(switched.midConversationMessage).toContain("You are plan. No edits.")
+
+    // Without reopen, the next admit would see an already-advanced snapshot.
+    expect(admitContextEpoch({
+      conversationId: "conv-summary",
+      hasCheckpoint: true,
+      hostSystem: "You are plan. No edits.",
+      guidance: "Use question.",
+      hostAgent: "plan",
+      workspaceRoot: "/workspace",
+    }).midConversationMessage).toBeUndefined()
+
+    reopenContextAdmissionAfterSummary("conv-summary")
+    const afterSummary = admitContextEpoch({
+      conversationId: "conv-summary",
+      hasCheckpoint: true,
+      hostSystem: "You are plan. No edits.",
+      guidance: "Use question.",
+      hostAgent: "plan",
+      workspaceRoot: "/workspace",
+    })
+    expect(afterSummary.action).toBe("updated")
+    expect(afterSummary.midConversationMessage).toContain("Host primary agent is now \"plan\"")
+    expect(afterSummary.midConversationMessage).toContain("You are plan. No edits.")
+    expect(afterSummary.epoch.baselineSystemPrompt).toBe("You are build.\n\nUse question.")
+  })
+
+  it("does not reopen when the admitted snapshot still matches the freeze", () => {
+    admitContextEpoch({
+      conversationId: "conv-summary-noop",
+      hasCheckpoint: false,
+      hostSystem: "baseline",
+      hostAgent: "build",
+      workspaceRoot: "/workspace",
+    })
+    const before = getContextEpoch("conv-summary-noop")!.snapshot
+    reopenContextAdmissionAfterSummary("conv-summary-noop")
+    expect(getContextEpoch("conv-summary-noop")!.snapshot).toEqual(before)
+    expect(admitContextEpoch({
+      conversationId: "conv-summary-noop",
+      hasCheckpoint: true,
+      hostSystem: "baseline",
+      hostAgent: "build",
+      workspaceRoot: "/workspace",
+    }).action).toBe("unchanged")
   })
 
   it("ends the epoch on conversation remint (compaction transfer)", () => {

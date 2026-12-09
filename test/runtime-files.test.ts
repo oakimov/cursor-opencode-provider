@@ -125,6 +125,26 @@ describe("provider-owned runtime files", () => {
     expect(page.truncated).toBe(true)
   })
 
+  it("says on every page that a native record leaves out earlier output", async () => {
+    const file = path.join(root, "terminals", "1234.txt")
+    const seen: string[] = []
+    const read = async (args = {}) => result(await runtimeExecMessages(
+      { id: 1, read_args: { path: file, ...args } }, ctx, true, undefined, (record) => seen.push(record),
+    ), "read_result").success
+    const record = (header: string) =>
+      `---\nstatus: succeeded\n${header}---\none\noutput_omitted_bytes: 5\n---\ntwo\n\n---\nexit_code: 0\nended_at: now\n---\n`
+    fs.writeFileSync(file, record("output_omitted_bytes: 24\n"))
+    for (const page of [await read(), await read({ offset: 5, limit: 1 })]) {
+      expect(page.content).toContain("leaves out the command's earliest output")
+      expect(page.truncated).toBe(true)
+    }
+    expect(seen).toEqual([file])
+    // The command's own text is not the record's header.
+    fs.writeFileSync(file, record(""))
+    expect((await read()).content).not.toContain("leaves out")
+    expect((await read()).truncated).toBe(false)
+  })
+
   it("does not treat a running command's error-shaped stdout as a storage failure", async () => {
     const file = path.join(root, "terminals", "1234.txt")
     fs.writeFileSync(file, "---\nstatus: running  \n---\noutput\noutput_storage_failed: true\n---\n")
@@ -242,6 +262,21 @@ describe("provider-owned runtime files", () => {
   it("returns missing metadata locally without a host permission call", async () => {
     const frames = await runtimeExecMessages({ id: 10, read_args: { path: path.join(root, "terminals", "1234.txt") } }, ctx, true)
     expect(result(frames, "read_result").file_not_found).toBeDefined()
+  })
+
+  it("only observes a completion when the reply contains the terminal footer", async () => {
+    const file = path.join(root, "terminals", "1234.txt")
+    const header = "---\nstatus: succeeded\n---\n"
+    const footer = "---\nexit_code: 0\nended_at: 2026-10-13T00:00:00Z\n---\n"
+    fs.writeFileSync(file, header + "payload\n" + footer)
+    const observed: string[] = []
+    const observe = (record: string) => { observed.push(record) }
+    const partial = { id: 21, read_args: { path: file, limit: 4 } }
+    expect(result(await runtimeExecMessages(partial, ctx, true, undefined, observe), "read_result").success.content)
+      .toContain("payload")
+    expect(observed).toEqual([])
+    await runtimeExecMessages({ id: 22, read_args: { path: file, offset: 5 } }, ctx, true, undefined, observe)
+    expect(observed).toEqual([file])
   })
 
   it("caps reads while retaining a terminal footer and explicit partial notice", async () => {

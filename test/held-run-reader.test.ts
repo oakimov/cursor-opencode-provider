@@ -3,6 +3,9 @@ import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { attachSessionHeartbeat, readHeldRun } from "../src/language-model.js"
 import { readSessionFrame, SessionManager, sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
+import {
+  filterHostBackgroundResultNotes, forgetShellCompletions, takeReadyShellCompletionNotes, trackNativeShellNotice,
+} from "../src/shell-completion.js"
 
 afterEach(() => sessionManager.dispose())
 
@@ -105,6 +108,29 @@ describe("held Run reader", () => {
     }
     expect(order).toEqual(["listed", "checkpoint", "after the abort"])
     expect(session.heldFrames).toEqual([])
+  })
+
+  it("holds a completion for an AwaitShell start received while a host tool owns the step", async () => {
+    const { session, send } = heldRun()
+    const sessionKey = session.openCodeSessionId = "held-await-session"
+    try {
+      sessionManager.registerPending(1, session, "shell_result", "shell", false)
+      trackNativeShellNotice({ sessionKey, shellId: 42, hostShellId: "sh_42abc", command: "true" })
+      readHeldRun(session)
+      send({
+        interaction_update: { tool_call_started: {
+          call_id: "wait",
+          tool_call: { await_tool_call: { args: { task_id: "42", block_until_ms: 30_000 } } },
+        } },
+      })
+      await settle()
+      const note = '<background-result kind="shell" id="sh_42abc" state="completed" command="true">\ndone\n</background-result>'
+      expect(filterHostBackgroundResultNotes(sessionKey, [note])).toEqual([])
+      expect(takeReadyShellCompletionNotes(sessionKey)).toEqual([])
+      expect(session.heldFrames).toHaveLength(1)
+      sessionManager.close(session)
+      expect(takeReadyShellCompletionNotes(sessionKey)).toEqual([note])
+    } finally { forgetShellCompletions(sessionKey) }
   })
 
   it("keeps an abort behind the exec request it refers to", async () => {

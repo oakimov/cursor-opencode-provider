@@ -1,15 +1,17 @@
-import { describe, expect, it, setDefaultTimeout } from "bun:test"
+import { beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test"
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { systemPath } from "./system-path.js"
 
 // Each case spawns Python, Bash or Git several times; Bun's 5 s default fails
 // under ordinary machine load, unevenly across cases.
 setDefaultTimeout(30_000)
 
 const root = path.resolve(import.meta.dir, "..")
+const SYSTEM_PATH = systemPath()
 const head = "b".repeat(40)
 const otherHead = "c".repeat(40)
 
@@ -63,7 +65,7 @@ runpy.run_path(script, run_name="__main__")
 `, script, ...args]
 }
 
-function writeAppKey(state: string): void {
+function generateAppKey(): { pem: Buffer; pub: Buffer } {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-app-key-"))
   const pemPath = path.join(directory, "app.pem")
   const pubPath = path.join(directory, "app.pub")
@@ -72,13 +74,25 @@ function writeAppKey(state: string): void {
     if (generated.status !== 0) throw new Error(generated.stderr || "openssl genrsa failed")
     const derived = spawnSync("openssl", ["rsa", "-in", pemPath, "-pubout", "-out", pubPath], { encoding: "utf8" })
     if (derived.status !== 0) throw new Error(derived.stderr || "openssl rsa failed")
-    fs.writeFileSync(path.join(state, "app.pem"), fs.readFileSync(pemPath))
-    fs.chmodSync(path.join(state, "app.pem"), 0o600)
-    fs.writeFileSync(path.join(state, "app.pub"), fs.readFileSync(pubPath))
-    fs.writeFileSync(path.join(state, "app-id"), "12345\n")
+    return { pem: fs.readFileSync(pemPath), pub: fs.readFileSync(pubPath) }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
+}
+
+// One key for the file. A fixture that generated its own and failed, with no
+// openssl, left the directory it had just created behind.
+let appKey: { pem: Buffer; pub: Buffer } | undefined
+beforeAll(() => {
+  appKey = generateAppKey()
+})
+
+function writeAppKey(state: string): void {
+  if (!appKey) throw new Error("The test app key was not generated")
+  fs.writeFileSync(path.join(state, "app.pem"), appKey.pem)
+  fs.chmodSync(path.join(state, "app.pem"), 0o600)
+  fs.writeFileSync(path.join(state, "app.pub"), appKey.pub)
+  fs.writeFileSync(path.join(state, "app-id"), "12345\n")
 }
 
 function withApp(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -833,7 +847,7 @@ function queuedOnLock(child: ChildProcess, state: string): boolean {
 describe("review publication", () => {
   it("reports App configuration without reading credentials or calling GitHub", () => {
     const { directory, bin, state } = freshReview("review-auth-info-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_TOKEN: "synthetic-user-token" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_TOKEN: "synthetic-user-token" }
     try {
       const result = run(["auth-info"], env)
       expect(result.status, result.stderr).toBe(0)
@@ -851,7 +865,7 @@ describe("review publication", () => {
 
   it("rejects installation credentials in review text before calling GitHub", () => {
     const { directory, payload, bin, state } = freshReview("review-installation-scan-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       for (const prefix of ["ghs_", "ghu_", "gho_", "ghr_"]) {
         writeLegacyPayload(payload, draft([], prefix + "synthetic_token\n"))
@@ -865,7 +879,7 @@ describe("review publication", () => {
 
   it("publishes with stateless installation tokens, Bearer JWT requests and repository-scoped permissions", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-stateless-app-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_STATELESS: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_STATELESS: "1" }
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P2. The approved review uses the configured App.")
       const posted = run(["post", payload, approval], env)
@@ -885,7 +899,7 @@ describe("review publication", () => {
 
   it("refuses a minted token without review-write permission and redacts a rejected stateless token", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-app-grant-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_STATELESS: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_STATELESS: "1" }
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P2. A wrong App grant cannot publish.")
       const readOnly = run(["post", payload, approval], { ...env, GH_STATELESS: "0", GH_READ_ONLY: "1" })
@@ -907,7 +921,7 @@ describe("review publication", () => {
 
   it("publishes and recovers later-page receipts with gh that has no slurp flag", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-legacy-pages-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_LEGACY_PAGES: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_LEGACY_PAGES: "1" }
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P2. Read every page before deciding whether to send.")
       const delivered = run(["post", payload, approval], { ...env, GH_FAIL: "1", GH_COMMIT: "1" })
@@ -928,7 +942,7 @@ describe("review publication", () => {
 
   it("refuses partial, malformed, non-array or empty paginated lookups before posting", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-bad-pages-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_LEGACY_PAGES: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_LEGACY_PAGES: "1" }
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P2. Invalid lookup output cannot authorize a send.")
       for (const fault of ["truncated", "object", "scalar", "empty", "failed"]) {
@@ -946,7 +960,7 @@ describe("review publication", () => {
 
   it("does not accept a discussion comment as a submitted review receipt", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-wrong-vehicle-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_ISSUE_COMMENT_URL: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_ISSUE_COMMENT_URL: "1" }
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "A submitted review must have a review receipt.")
       const refused = run(["post", payload, approval], env)
@@ -1081,7 +1095,7 @@ describe("review publication", () => {
     fs.writeFileSync(path.join(state, "head"), head + "\n")
     writeGh(bin)
     writeLegacyPayload(payload, draft([{ path: "scripts/configure-opencode.sh", line: 102, side: "RIGHT", body: "P1. A trailing allow lets env files through." }]))
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       const stamped = run(["stamp", payload], env)
       expect(stamped.status, stamped.stderr).toBe(0)
@@ -1122,7 +1136,7 @@ describe("review publication", () => {
       payload,
       draft([{ path: "scripts/configure-opencode.sh", line: 102, side: "RIGHT", body: "P1. A trailing allow lets env files through." }]),
     )
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       expect(run(["stamp", payload], env).status).toBe(0)
       const approved = approve(payload, approval, env)
@@ -1160,7 +1174,7 @@ describe("review publication", () => {
     fs.writeFileSync(path.join(state, "head"), otherHead + "\n")
     writeGh(bin)
     writeLegacyPayload(payload, draft([] , "No findings.\nThe checked diff does not show a defect in the files read.\n"))
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       expect(run(["stamp", payload], env).status).toBe(0)
       expect(approve(payload, approval, env).status).toBe(0)
@@ -1193,7 +1207,7 @@ describe("review publication", () => {
     fs.writeFileSync(path.join(state, "head"), head + "\n")
     writeGh(bin)
     writeLegacyPayload(payload, draft([{ path: "scripts/isolated-check.sh", line: 4, side: "RIGHT", body: "P1. The check can read files outside its home." }]))
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_FAIL: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_FAIL: "1" }
     try {
       expect(run(["stamp", payload], env).status).toBe(0)
       expect(approve(payload, approval, env).status).toBe(0)
@@ -1225,7 +1239,7 @@ describe("review publication", () => {
       payload,
       draft([{ path: "scripts/live-test.sh", line: 12, side: "RIGHT", body: "See /home/ubuntu/src/plugin.js and crsr_secret." }]),
     )
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       const stamped = run(["stamp", payload], env)
       expect(stamped.status).toBe(3)
@@ -1250,7 +1264,7 @@ describe("review publication", () => {
     const first = draft([{ path: "scripts/review-publish.py", line: 40, side: "RIGHT", body: "P1. Approval must name the shown preview." }])
     const second = draft([{ path: "scripts/review-publish.py", line: 41, side: "RIGHT", body: "P1. A later draft is a different preview." }])
     writeLegacyPayload(payload, first)
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       expect(run(["stamp", payload], env).status).toBe(0)
       const shown = run(["show", payload], env)
@@ -1295,7 +1309,7 @@ describe("review publication", () => {
     fs.writeFileSync(path.join(state, "head"), head + "\n")
     writeGh(bin)
     writeLegacyPayload(payload, draft([{ path: "scripts/review-publish.py", line: 50, side: "RIGHT", body: "P2. Concurrent posts must not both create a review." }]))
-    const env = withApp({ ...processEnvWithoutReviewApp(), PYTHONDONTWRITEBYTECODE: "1", REVIEW_ARTIFACT_DIR: path.join(directory, "retained"), PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_SLOW_POST: "1" })
+    const env = withApp({ ...processEnvWithoutReviewApp(), PYTHONDONTWRITEBYTECODE: "1", REVIEW_ARTIFACT_DIR: path.join(directory, "retained"), PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_SLOW_POST: "1" })
     const runPost = () => new Promise<{ status: number; stdout: string; stderr: string }>((resolve) => {
       const child = spawn(python, publisherArgs(["post", payload, approval]), {
         cwd: root,
@@ -1336,7 +1350,7 @@ describe("review publication", () => {
     fs.writeFileSync(path.join(state, "reviews.json"), "[]\n")
     fs.writeFileSync(path.join(state, "head"), head + "\n")
     writeGh(bin)
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const samples = [
       { body: "CURSOR_API_KEY is unset, so the live test skips.", status: 0 },
       { body: "copilot.totalNanoAiu is an aggregate counter.", status: 0 },
@@ -1375,8 +1389,8 @@ describe("review publication", () => {
     fs.writeFileSync(path.join(state, "head"), head + "\n")
     writeGh(bin)
     writeLegacyPayload(payload, draft([{ path: "scripts/review-publish.py", line: 40, side: "RIGHT", body: "P1. A queued denial must not be published." }]))
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
-    let holder: { release: () => void } | undefined
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
+    let holder: ReturnType<typeof holdLock> | undefined
     let child: ChildProcess | undefined
     try {
       expect(run(["stamp", payload], env).status).toBe(0)
@@ -1431,7 +1445,7 @@ describe("review publication", () => {
     fs.writeFileSync(path.join(state, "head"), head + "\n")
     writeGh(bin)
     writeLegacyPayload(payload, draft([{ path: "scripts/review-publish.py", line: 41, side: "RIGHT", body: "P1. A denial during lookup must not be published." }]))
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_HOLD_GET: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_HOLD_GET: "1" }
     let child: ChildProcess | undefined
     try {
       expect(run(["stamp", payload], env).status).toBe(0)
@@ -1467,7 +1481,7 @@ describe("review publication", () => {
 
   it("does not post a replacement approval that arrives during the head lookup", async () => {
     const { directory, payload, approval, bin, state } = freshReview("review-head-swap-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_HOLD_HEAD: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_HOLD_HEAD: "1" }
     let child: ChildProcess | undefined
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P1. Draft A stays on the locked pull request.")
@@ -1491,7 +1505,7 @@ describe("review publication", () => {
 
   it("does not post a replacement approval that arrives during the reviews lookup", async () => {
     const { directory, payload, approval, bin, state } = freshReview("review-reviews-swap-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_HOLD_GET: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_HOLD_GET: "1" }
     let child: ChildProcess | undefined
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P1. Draft A stays on the locked pull request.")
@@ -1520,7 +1534,7 @@ describe("review publication", () => {
 
   it("does not post a same-PR replacement or a new approval generation during lookup", async () => {
     const { directory, payload, approval, bin, state } = freshReview("review-same-pr-swap-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_HOLD_GET: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_HOLD_GET: "1" }
     let child: ChildProcess | undefined
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P1. The locked draft is the only one that can be sent.")
@@ -1559,7 +1573,7 @@ describe("review publication", () => {
 
   it("does not post a queued replacement approval for another pull request", async () => {
     const { directory, payload, approval, bin, state } = freshReview("review-queued-swap-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     let holder: { release: () => Promise<void> } | undefined
     let child: ChildProcess | undefined
     try {
@@ -1587,7 +1601,7 @@ describe("review publication", () => {
 
   it("does not post again when a confirmed review loses its marker", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-confirmed-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P2. A confirmed review id remains delivery evidence.")
       const posted = run(["post", payload, approval], env)
@@ -1646,7 +1660,7 @@ describe("review publication", () => {
     fs.writeFileSync(path.join(state, "head"), head + "\n")
     writeGh(bin)
     writeLegacyPayload(payload, draft([{ path: "scripts/review-publish.py", line: 42, side: "RIGHT", body: "P2. An unsettled post must not be repeated." }]))
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_FAIL: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_FAIL: "1" }
     let child: ChildProcess | undefined
     try {
       expect(run(["stamp", payload], env).status).toBe(0)
@@ -1679,7 +1693,7 @@ describe("review publication", () => {
         cwd: root,
         detached: true,
         stdio: "ignore",
-        env: withApp({ ...processEnvWithoutReviewApp(), PYTHONDONTWRITEBYTECODE: "1", REVIEW_ARTIFACT_DIR: path.join(directory, "retained"), PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_HOLD_POST: "1" }),
+        env: withApp({ ...processEnvWithoutReviewApp(), PYTHONDONTWRITEBYTECODE: "1", REVIEW_ARTIFACT_DIR: path.join(directory, "retained"), PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_HOLD_POST: "1" }),
       })
       waitFor("in-flight post", () => {
         const dir = path.join(directory, ".review-publish")
@@ -1717,7 +1731,7 @@ describe("review publication", () => {
     fs.writeFileSync(path.join(state, "head"), head + "\n")
     writeGh(bin)
     writeLegacyPayload(payload, draft([{ path: "scripts/review-publish.py", line: 43, side: "RIGHT", body: "P2. A rejected post can be sent again." }]))
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_REJECT: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_REJECT: "1" }
     try {
       expect(run(["stamp", payload], env).status).toBe(0)
       expect(approve(payload, approval, env).status).toBe(0)
@@ -1743,7 +1757,7 @@ describe("review publication", () => {
   it("renders anchored findings, keeps comment ids, and does not publish an incomplete result", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-structured-")
     const source = path.join(directory, "result.json")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const finding = {
       id: "publish-lock",
       severity: "high",
@@ -1892,7 +1906,7 @@ describe("review publication", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-revision-")
     const target = path.join(directory, "target.json")
     fs.writeFileSync(path.join(state, "base"), `${"a".repeat(40)}\n`)
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       const bound = run(["bind", "oakimov", "cursor-opencode-provider", "156", target], env)
       expect(bound.status, bound.stderr).toBe(0)
@@ -1975,7 +1989,7 @@ describe("review publication", () => {
     const payload = path.join(directory, "payload.json")
     const approval = path.join(directory, "approval.json")
     fs.writeFileSync(path.join(state, "base"), `${"a".repeat(40)}\n`)
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       fs.writeFileSync(review, JSON.stringify(structuredResult(), null, 2) + "\n")
       fs.writeFileSync(path.join(directory, "ledger.json"), JSON.stringify(evidenceLedger(structuredResult())))
@@ -2023,7 +2037,7 @@ describe("review publication", () => {
 
   it("refuses a review until the GitHub App private key can sign", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-app-missing-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P1. A missing app key must not post.")
       const missing = run(["post", payload, approval], { ...env, REVIEW_APP_UNCONFIGURED: "1" })
@@ -2096,7 +2110,7 @@ describe("review publication", () => {
 
   it("posts as the GitHub App and does not accept another credential", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-app-post-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const pem = fs.readFileSync(path.join(state, "app.pem"), "utf8")
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P1. The review must be posted by the app.")
@@ -2154,7 +2168,7 @@ describe("review publication", () => {
 
   it("keeps the GitHub App path when --token-env is omitted", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-pat-ignored-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const token = "ghp_ambienttokenvalue1234567890"
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P1. An ambient PAT must not replace the App.")
@@ -2170,7 +2184,7 @@ describe("review publication", () => {
 
   it("posts with the named personal access token and does not mint an app token", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-pat-post-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const token = "ghp_exampletokenvalue1234567890"
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P1. The named PAT posts the review.")
@@ -2204,7 +2218,7 @@ describe("review publication", () => {
     const observed = cases.map(item => {
       const { directory, payload, approval, bin, state } = freshReview(`review-pat-read-${item.name}-`)
       directories.push(directory)
-      const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, REVIEW_APP_UNCONFIGURED: "1" }
+      const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, REVIEW_APP_UNCONFIGURED: "1" }
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P1. Reads keep the only credential.")
       const posted = run(["post", payload, approval, "--token-env", item.name], { ...env, ...item.env })
       const readPath = path.join(state, "read-auth")
@@ -2264,7 +2278,7 @@ describe("review publication", () => {
       const appFixture = freshReview("review-thread-app-")
       directories.push(appFixture.directory)
       fs.writeFileSync(path.join(appFixture.state, "threads.json"), JSON.stringify([thread]))
-      const appEnv = { PATH: `${appFixture.bin}:/usr/bin:/bin`, GH_STATE: appFixture.state, GH_TOKEN: ambient, GITHUB_TOKEN: ambient }
+      const appEnv = { PATH: `${appFixture.bin}:${SYSTEM_PATH}`, GH_STATE: appFixture.state, GH_TOKEN: ambient, GITHUB_TOKEN: ambient }
       const appThreads = run(["threads", "oakimov", "cursor-opencode-provider", "156"], appEnv)
       const appRows = credentialRows(appFixture.state, appThreads.stdout, appThreads.stderr, installation)
       observed.push({
@@ -2283,7 +2297,7 @@ describe("review publication", () => {
       const patThreads = run(
         ["threads", "oakimov", "cursor-opencode-provider", "156", "--token-env", "REVIEW_PUBLISH_TOKEN"],
         {
-          PATH: `${patFixture.bin}:/usr/bin:/bin`,
+          PATH: `${patFixture.bin}:${SYSTEM_PATH}`,
           GH_STATE: patFixture.state,
           REVIEW_APP_UNCONFIGURED: "1",
           REVIEW_PUBLISH_TOKEN: pat,
@@ -2306,7 +2320,7 @@ describe("review publication", () => {
       const missingFixture = freshReview("review-thread-missing-")
       directories.push(missingFixture.directory)
       const missing = run(["threads", "oakimov", "cursor-opencode-provider", "156"], {
-        PATH: `${missingFixture.bin}:/usr/bin:/bin`,
+        PATH: `${missingFixture.bin}:${SYSTEM_PATH}`,
         GH_STATE: missingFixture.state,
         REVIEW_APP_UNCONFIGURED: "1",
         GH_TOKEN: ambient,
@@ -2449,7 +2463,7 @@ describe("review publication", () => {
 
   it("refuses a missing, empty, or non-PAT value without printing it", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-pat-refuse-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const secret = "not-a-token-SECRETVALUE"
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P1. A bad PAT must not be printed or sent.")
@@ -2501,7 +2515,7 @@ describe("review publication", () => {
 
   it("complete-resolutions.py uses --token-env and refuses a missing variable before GitHub", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-pat-complete-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       installDraft(payload, approval, env, 156, "Summary of the checked diff.\n", "P1. Resolution needs the named PAT.")
       const help = runComplete(env, "--help")
@@ -2559,7 +2573,7 @@ describe("review publication", () => {
 async function expectNoPublishWhenRevisionMoves(kind: "head" | "base"): Promise<void> {
   const { directory, payload, approval, bin, state } = freshReview(`review-move-${kind}-`)
   fs.writeFileSync(path.join(state, "base"), `${"a".repeat(40)}\n`)
-  const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_HOLD_GET: "1" }
+  const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_HOLD_GET: "1" }
   const pull = "GET repos/oakimov/cursor-opencode-provider/pulls/156"
   let child: ChildProcess | undefined
   try {
@@ -2638,7 +2652,7 @@ function structuredResult(overrides: Record<string, unknown> = {}) {
 describe("review summary updates", () => {
   function fixture() {
     const f = freshReview("review-update-")
-    const env = { PATH: `${f.bin}:/usr/bin:/bin`, GH_STATE: f.state }
+    const env = { PATH: `${f.bin}:${SYSTEM_PATH}`, GH_STATE: f.state }
     const original = {
       id: 7, state: "COMMENTED", user: { id: 77, login: "reviewer[bot]" },
       body: `No actionable findings.\n\n<!-- cursor-review:${"d".repeat(64)} -->\n`,
@@ -2902,7 +2916,7 @@ print(json.dumps({"body":body,"comments":comments}))
 
   it.each(["missing", "anchor"])("requires proper initial review anchors after a %s readback fault", fault => {
     const f = freshReview("review-initial-inline-")
-    const env = { PATH: `${f.bin}:/usr/bin:/bin`, GH_STATE: f.state }
+    const env = { PATH: `${f.bin}:${SYSTEM_PATH}`, GH_STATE: f.state }
     const source = path.join(f.directory, "result.json")
     try {
       fs.writeFileSync(source, JSON.stringify(structuredResult()))
@@ -3276,7 +3290,7 @@ print(json.dumps({"body":body,"comments":comments}))
 
   it("refuses a second review whose body carries summary text", () => {
     const f = freshReview("review-one-summary-")
-    const env = { PATH: `${f.bin}:/usr/bin:/bin`, GH_STATE: f.state }
+    const env = { PATH: `${f.bin}:${SYSTEM_PATH}`, GH_STATE: f.state }
     const source = path.join(f.directory, "result.json")
     const secondPayload = path.join(f.directory, "second.json")
     const secondApproval = path.join(f.directory, "second-approval.json")
@@ -3303,7 +3317,7 @@ print(json.dumps({"body":body,"comments":comments}))
 
   it("publishes beside another reviewer's summary as the App even though GET /user is forbidden", () => {
     const f = freshReview("review-other-author-")
-    const env = { PATH: `${f.bin}:/usr/bin:/bin`, GH_STATE: f.state }
+    const env = { PATH: `${f.bin}:${SYSTEM_PATH}`, GH_STATE: f.state }
     const source = path.join(f.directory, "result.json")
     const other = {
       id: 4, state: "COMMENTED", user: { id: 78, login: "other-reviewer" },
@@ -3352,7 +3366,7 @@ print(json.dumps({"body":body,"comments":comments}))
 
   it("reads a personal access token's user and still refuses that user's second summary", () => {
     const f = freshReview("review-pat-author-")
-    const env = { PATH: `${f.bin}:/usr/bin:/bin`, GH_STATE: f.state, REVIEW_APP_UNCONFIGURED: "1", REVIEW_PUBLISH_TOKEN: "ghp_authorpatvalue1234567890" }
+    const env = { PATH: `${f.bin}:${SYSTEM_PATH}`, GH_STATE: f.state, REVIEW_APP_UNCONFIGURED: "1", REVIEW_PUBLISH_TOKEN: "ghp_authorpatvalue1234567890" }
     const source = path.join(f.directory, "result.json")
     const other = {
       id: 4, state: "COMMENTED", user: { id: 78, login: "other-reviewer" },
@@ -3393,7 +3407,7 @@ print(json.dumps({"body":body,"comments":comments}))
 
 function resolutionDraft(fixture: ReturnType<typeof freshReview>, statuses = ["fixed"], extra: NodeJS.ProcessEnv = {}) {
   const { directory, payload, bin, state } = fixture
-  const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, ...extra }
+  const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, ...extra }
   const threads = statuses.map((_, index) => ({
     id: `PRRT_fixture${index}`,
     isResolved: false,
@@ -3443,7 +3457,7 @@ describe("review artifact retention", () => {
       fs.mkdirSync(temporary)
       const script = path.join(scripts, "review-publish.py")
       fs.copyFileSync(path.join(root, "scripts/review-publish.py"), script)
-      const processEnv: NodeJS.ProcessEnv = { ...process.env, PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, TMPDIR: temporary, PYTHONDONTWRITEBYTECODE: "1" }
+      const processEnv: NodeJS.ProcessEnv = { ...process.env, PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, TMPDIR: temporary, PYTHONDONTWRITEBYTECODE: "1" }
       delete processEnv.REVIEW_ARTIFACT_DIR
       const started = spawnSync(python, [script, "start", "oakimov", "cursor-opencode-provider", "156"], { cwd: temporary, env: processEnv, encoding: "utf8" })
       expect(started.status, started.stderr).toBe(0)
@@ -3459,7 +3473,7 @@ describe("review artifact retention", () => {
   it("starts in durable storage and recovers the exact shown preview after temporary working files are removed", () => {
     const fixture = freshReview("review-retention-")
     const { directory, bin, state } = fixture
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       const started = run(["start", "oakimov", "cursor-opencode-provider", "156"], env)
       expect(started.status, started.stderr).toBe(0)
@@ -3508,7 +3522,7 @@ describe("review artifact retention", () => {
 
   it("retains unconfirmed publication and permits explicit discard without resending", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-retention-posted-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       writeLegacyPayload(payload, draft([]))
       expect(run(["stamp", payload], env).status).toBe(0)
@@ -3531,7 +3545,7 @@ describe("review artifact retention", () => {
 
   it("cleans a posted workspace while refusing changed artifacts and directories outside the store", () => {
     const { directory, bin, state } = freshReview("review-durable-cleanup-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     try {
       const workspace = run(["start", "oakimov", "cursor-opencode-provider", "156"], env).stdout.trim()
       const source = path.join(workspace, "review.json")
@@ -3760,7 +3774,7 @@ describe("review thread resolution", () => {
     const fixture = freshReview("review-own-threads-")
     const { directory, payload, approval, state, bin } = fixture
     try {
-      const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+      const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
       const earlier = {
         id: "PRRT_earlier",
         isResolved: false,
@@ -3872,7 +3886,7 @@ describe("review thread resolution", () => {
 describe("review evidence gate", () => {
   it("requires failed checks to be adjudicated beyond their baseline provenance", () => {
     const { directory, payload, bin, state } = freshReview("review-diagnostics-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const source = path.join(directory, "result.json")
     const ledgerPath = path.join(directory, "ledger.json")
     const clean = structuredResult({ outcome: "clean", findings: [] })
@@ -3932,7 +3946,7 @@ describe("review evidence gate", () => {
 
   it("keeps a defect on the reviewed head actionable when another revision fixes it", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-revision-scope-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const source = path.join(directory, "result.json")
     const ledgerPath = path.join(directory, "ledger.json")
     const result = structuredResult()
@@ -3988,7 +4002,7 @@ describe("review evidence gate", () => {
 
   it("distinguishes a fixed reviewed head and a genuine operational limitation from a fix elsewhere", () => {
     const { directory, payload, bin, state } = freshReview("review-head-assessment-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const source = path.join(directory, "result.json")
     const ledgerPath = path.join(directory, "ledger.json")
     const original = evidenceLedger(structuredResult())
@@ -4035,7 +4049,7 @@ describe("review evidence gate", () => {
 
   it.each([1, 2, 3])("recovers retained version-%i evidence without allowing a fresh downgrade", (version) => {
     const { directory, payload, approval, bin, state } = freshReview("review-scope-legacy-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const source = path.join(directory, "result.json")
     const result = structuredResult()
     try {
@@ -4071,7 +4085,7 @@ describe("review evidence gate", () => {
 
   it("requires a matching completed ledger and an isolated command result before rendering", () => {
     const { directory, payload, bin, state } = freshReview("review-evidence-render-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const source = path.join(directory, "result.json")
     const ledgerPath = path.join(directory, "ledger.json")
     const result = structuredResult({ outcome: "clean", findings: [] })
@@ -4111,7 +4125,7 @@ describe("review evidence gate", () => {
 
   it("rejects fresh hand-built payloads and rechecks bound evidence before preview, approval and post", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-evidence-stages-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const source = path.join(directory, "result.json")
     try {
       // This is deliberately not the retained-legacy fixture helper.
@@ -4159,7 +4173,7 @@ describe("review evidence gate", () => {
 
   it("refuses evidence removed during a held lookup without sending a review", async () => {
     const { directory, payload, approval, bin, state } = freshReview("review-evidence-race-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state, GH_HOLD_GET: "1" }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_HOLD_GET: "1" }
     const source = path.join(directory, "result.json")
     let child: ChildProcess | undefined
     try {
@@ -4185,7 +4199,7 @@ describe("review evidence gate", () => {
 
   it("recovers retained evidence after the working copy is lost", () => {
     const { directory, bin, state } = freshReview("review-evidence-recovery-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const working = path.join(directory, "working")
     fs.mkdirSync(working)
     const source = path.join(working, "result.json")
@@ -4215,7 +4229,7 @@ describe("review evidence gate", () => {
 
   it("keeps an existing retained structured preview without command exits byte-identical", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-evidence-legacy-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const source = path.join(directory, "result.json")
     try {
       fs.writeFileSync(source, JSON.stringify(structuredResult({ outcome: "clean", findings: [] })))
@@ -4241,7 +4255,7 @@ describe("review evidence gate", () => {
 
   it("publishes a retained pre-change payload and strips a multiline reply plus the next action", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-legacy-plan-")
-    const env = { PATH: `${bin}:/usr/bin:/bin`, GH_STATE: state }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
     const source = path.join(directory, "result.json")
     const replyThread = "PRRT_kwDOTWqht86reply1"
     const laterThread = "PRRT_kwDOTWqht86later9"

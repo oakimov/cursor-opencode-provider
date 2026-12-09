@@ -356,6 +356,7 @@ import {
 import {
   admitContextEpoch,
   appendMidConversationMessage,
+  reopenContextAdmissionAfterSummary,
   resetContextEpochsForTests,
 } from "./context/epoch.js"
 import { workspaceRootFromRequestContext } from "./context/env.js"
@@ -396,11 +397,33 @@ import {
   type CursorShellPolicy,
 } from "./shell-timeout.js"
 import {
+  acknowledgeClassicShellNotes,
+  beginShellCompletionCompaction,
+  deferShellNotice,
+  deliverIdleShellCompletions,
+  dropQueuedShellCompletions,
+  endShellCompletionCompaction,
+  filterHostBackgroundResultNotes,
+  isQuietClassicNote,
+  markShellCompletionSeen,
+  quietShellNotice,
+  rememberAwaitShell,
+  releaseAwaitShellCall,
+  resetShellCompletionsForTests,
+  setShellCompletionReadyHandler,
+  shellIdFromTerminalPath,
+  shellIdFromWaitArgs,
+  takeReadyShellCompletionNotes,
+} from "./shell-completion.js"
+import {
   type HostNoteBatch,
   decodePersistedHostNotes,
   encodePersistedHostNotes,
   hostNoteHookContexts,
   hostNoteText,
+  isBackgroundCompletionNote,
+  isBackgroundResultHostNote,
+  isShellCompletionNote,
   wrapHostNotesForCursor,
 } from "./protocol/host-notes.js"
 import {
@@ -1444,6 +1467,7 @@ async function runSummarizeAction(input: {
           stoppedWithSessionId: sessionKey,
           requestedAt: input.requestedAt,
           preserveLostRequest: true,
+          verifiedConnection: true,
           ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
         })
         result = await pumpSummarizeRun(stream, {
@@ -1512,6 +1536,8 @@ async function runSummarizeAction(input: {
         { checkpointKey: checkpointKey(latestCheckpoint), summary: result.summary })
       // The replaced checkpoint held these notes, and the summary need not.
       deferCheckpointHostNotes(sessionKey)
+      // Chronological instruction/agent updates lived on that checkpoint too.
+      reopenContextAdmissionAfterSummary(conversationId)
     } else {
       answeredSummaryBySession.delete(sessionKey)
     }
@@ -1553,7 +1579,6 @@ export async function summarizeForHostCompaction(input: {
   const sessionKey = opencodeSessionKey(callOptions)
   const cacheDir = opencodeGlobalCacheDir()
   const credential = callCredential(options)
-  const target = await resolveCompactionTarget(modelId, options, callOptions, credential)
   const signal = callOptions.abortSignal
   const assertNotStopped = () => {
     const stop = sessionKey ? hostInterrupts.get(sessionKey) : undefined
@@ -1561,7 +1586,41 @@ export async function summarizeForHostCompaction(input: {
       throw new CursorLocalCancellationError("Cursor summary cancelled")
     }
   }
-  assertNotStopped()
+  if (sessionKey) beginShellCompletionCompaction(sessionKey)
+  try {
+    assertNotStopped()
+    const target = await resolveCompactionTarget(modelId, options, callOptions, credential)
+    assertNotStopped()
+    return await summarizeForHostCompactionBody(input, {
+      sessionKey, cacheDir, credential, target, signal, assertNotStopped, requestedAt,
+    })
+  } finally {
+    if (sessionKey) endShellCompletionCompaction(sessionKey)
+  }
+}
+
+async function summarizeForHostCompactionBody(
+  input: {
+    modelId: string
+    options: CreateCursorOptions
+    callOptions: LanguageModelV3CallOptions
+    history: LanguageModelV3CallOptions["prompt"]
+    recordStep: boolean
+    retryPolicy: CursorRetryPolicy
+    requestedAt: number
+  },
+  ctx: {
+    sessionKey: string | undefined
+    cacheDir: string
+    credential: ReturnType<typeof callCredential>
+    target: Awaited<ReturnType<typeof resolveCompactionTarget>>
+    signal: AbortSignal | undefined
+    assertNotStopped: () => void
+    requestedAt: number
+  },
+): Promise<{ summary: string; mode: CompactionMode; conversationId: string }> {
+  const { modelId, options, callOptions } = input
+  const { sessionKey, cacheDir, credential, target, signal, assertNotStopped, requestedAt } = ctx
   let omittedLostText: string | undefined
   let lostRequestMessages: readonly number[] | undefined
   let priorSteers: readonly EarlySteer[] = []
@@ -1862,8 +1921,14 @@ function compactionUserText(text: string, classic: boolean): string {
 function compactionRequestMessages(
   history: LanguageModelV3CallOptions["prompt"], text: string, classic: boolean,
 ): number[] | undefined {
-  const requests = history.flatMap((message, index) => message.role === "user" && !hostTailNote(message)
-    ? [{ index, text: compactionUserText(extractUserText(message), classic) }] : [])
+  const requests = history.flatMap((message, index) => {
+    if (message.role !== "user" || hostTailNote(message)) return []
+    const body = compactionUserText(extractUserText(message), classic)
+    // OpenCode 1.x serializes notes as `[User]: …`; classify the body so a
+    // completion notice cannot hide a lost request (#150).
+    if (classic && isCompactionHostNoteText(body)) return []
+    return [{ index, text: body }]
+  })
   for (let end = requests.length; end > 0; end--) {
     let start = end - 1
     let suffix = requests[start]!.text
@@ -1872,6 +1937,15 @@ function compactionRequestMessages(
     if (classic) return undefined
   }
   return undefined
+}
+
+/** Host-note shapes after classic `[User]:` unwrap (compaction transcript only). */
+function isCompactionHostNoteText(text: string): boolean {
+  const trimmed = text.trim()
+  return wrappedHostNote(trimmed, SYSTEM_UPDATE_OPEN, SYSTEM_UPDATE_CLOSE)
+    || OPENCODE_INSTRUCTIONS.test(trimmed)
+    || isBackgroundResultHostNote(trimmed)
+    || isBackgroundCompletionNote(trimmed)
 }
 
 /**
@@ -2067,7 +2141,8 @@ async function doStreamImpl(
           for (const hash of turn.noteHashes) seen.add(hash)
         }
         const notes: string[] = []
-        for (const note of replayNotes) {
+        // Counts a completion as reported, so it runs only where the note is kept.
+        for (const note of filterHostBackgroundResultNotes(sessionKey, replayNotes)) {
           const hash = hostNoteHash(note)
           last.noteHashes.add(hash)
           if (seen.has(hash)) continue
@@ -2086,6 +2161,10 @@ async function doStreamImpl(
       trace("continuation: host repeated settled tool results — ending without opening a Run")
       return { stream: finishedHostStepStream(last.notice) }
     }
+  }
+  if (!session && trailingToolResults.length === 0 && await endQuietShellWake(callOptions)) {
+    trace("fresh turn: every background notice is already settled — ending without opening a Run")
+    return { stream: finishedHostStepStream() }
   }
   // A restarted process cannot resume a CreatePlan interaction from its old
   // checkpoint: it predates persistence/review and could request the write again.
@@ -2927,8 +3006,17 @@ async function openRunWithRequest(
   options: { baseURL: string; headers?: Record<string, string> },
   request: Uint8Array,
   operation: string,
-  owner: { signal?: AbortSignal; stoppedWithSessionId?: string; requestedAt: number; readIdleMs?: number; preserveLostRequest?: boolean },
+  owner: {
+    signal?: AbortSignal
+    stoppedWithSessionId?: string
+    requestedAt: number
+    readIdleMs?: number
+    preserveLostRequest?: boolean
+    /** A compaction's Run: its connection is pinged and it is never sent again below its caller. */
+    verifiedConnection?: boolean
+  },
 ): Promise<BidiStream> {
+  const runOptions = { ...options, readIdleMs: owner.readIdleMs, verifiedConnection: owner.verifiedConnection }
   let stream: BidiStream | undefined
   let cancelled = false
   const cancel = () => {
@@ -2948,7 +3036,7 @@ async function openRunWithRequest(
     if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
     await compressRunRequestAhead(request)
     if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
-    stream = await bidiRunStream(token, { ...options, readIdleMs: owner.readIdleMs })
+    stream = await bidiRunStream(token, runOptions)
     if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
     try {
       await writeWithBackpressure(stream, request, operation)
@@ -2957,7 +3045,7 @@ async function openRunWithRequest(
       if (cancelled || !stream.compressionRejected?.()) throw await uploadFailure(stream, error)
       trace(`Run compression: ${operation} refused while uploading; sending it once more uncompressed`)
       stream.destroy()
-      stream = await bidiRunStream(token, { ...options, readIdleMs: owner.readIdleMs })
+      stream = await bidiRunStream(token, runOptions)
       if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
       await writeWithBackpressure(stream, request, operation)
     }
@@ -3225,7 +3313,8 @@ async function startSession(
   if (omittedSummary) {
     trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   }
-  if (sessionKey && liveTurn && recovery?.kind !== "rebase") {
+  if (sessionKey && liveTurn && recovery?.kind !== "rebase"
+    && prompt.slice(liveTurn.start).some((message) => message.role === "user" && !hostTailNote(message))) {
     // A Run without a checkpoint seeds the host history, which already holds
     // the earlier request; only a checkpoint can be missing it.
     const rebuildFromHistory = !conversationState?.length
@@ -3574,6 +3663,7 @@ async function startSession(
     stoppedWithSessionId: lifecycle ? undefined : sessionKey,
     requestedAt,
     preserveLostRequest: isCompaction,
+    verifiedConnection: isCompaction,
   })
   const stream = await openRun(token).catch(async (error: unknown) => {
     // Cursor refused the token while the request uploaded, so it acted on none of it.
@@ -3708,6 +3798,7 @@ async function startSession(
       stoppedWithSessionId: session.stoppedWithSessionId ?? session.openCodeSessionId,
       requestedAt: session.requestedAt ?? session.createdAt,
       preserveLostRequest: isCompaction,
+      verifiedConnection: isCompaction,
     })
     abortIfNeeded(signal, next)
     session.heartbeatCancel?.()
@@ -4051,13 +4142,27 @@ function applyExecControl(session: CursorSession, control: Record<string, unknow
 
 const ASM_EXEC_SERVER_CONTROL_FIELD = 5
 
+const observedHeldShellWaits = new WeakSet<Frame>()
+
+function applyShellWaitLifecycle(session: CursorSession, life: ReplayToolLifecycle | undefined): void {
+  if (!life || !session.openCodeSessionId) return
+  if (life.kind === "started" && life.waitArgs) {
+    const shellId = shellIdFromWaitArgs(life.waitArgs)
+    if (shellId !== undefined) rememberAwaitShell(session.openCodeSessionId, shellId, life.callId, session.sessionId)
+  } else if (life.kind === "completed") {
+    const finalShellId = life.finalWaitArgs ? shellIdFromWaitArgs(life.finalWaitArgs) : undefined
+    releaseAwaitShellCall(session.sessionId, life.callId, finalShellId)
+  }
+}
+
 type HeldControlFrame =
   | { kind: "heartbeat" }
+  | { kind: "tool-lifecycle"; lifecycle: ReplayToolLifecycle }
   | { kind: "kv"; kv: Record<string, unknown> }
   | { kind: "exec-control"; control: Record<string, unknown> }
 
-/** A frame the held reader may take: a server heartbeat, a KV request or exec control, and nothing else. */
-function heldControlFrame(frame: Frame): HeldControlFrame | undefined {
+/** Held control frames and lifecycle frames that must also reach the pump in order. */
+function heldControlFrame(frame: Frame, observeToolLifecycle = false): HeldControlFrame | undefined {
   if (frame.flags & 0x02) return undefined
   let payload: Uint8Array
   try {
@@ -4073,14 +4178,19 @@ function heldControlFrame(frame: Frame): HeldControlFrame | undefined {
     const heartbeat = update?.length === 1
       && update[0]!.fn === INTERACTION_UPDATE_HEARTBEAT_FIELD
       && update[0]!.wt === 2
-    return heartbeat ? { kind: "heartbeat" } : undefined
-  }
-  if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD && field.fn !== ASM_EXEC_SERVER_CONTROL_FIELD) return undefined
+    if (heartbeat) return { kind: "heartbeat" }
+    if (!observeToolLifecycle || !update?.some(({ fn }) => fn === 2 || fn === 3)) return undefined
+  } else if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD && field.fn !== ASM_EXEC_SERVER_CONTROL_FIELD) return undefined
   let asm: Record<string, unknown>
   try {
     asm = decodeMessage<Record<string, unknown>>("AgentServerMessage", payload)
   } catch {
     return undefined
+  }
+  const interactionUpdate = asm.interaction_update as Record<string, unknown> | undefined
+  if (interactionUpdate) {
+    const lifecycle = analyzeReplayFrame(payload, { interactionUpdate }).toolLifecycle
+    return lifecycle ? { kind: "tool-lifecycle", lifecycle } : undefined
   }
   const kv = asm.kv_server_message as Record<string, unknown> | undefined
   if (kv) return { kind: "kv", kv }
@@ -4167,7 +4277,7 @@ async function readHeldFrames(session: CursorSession, frames: CursorSession["fra
     session.pendingFrameRead = undefined
     sessionManager.recordSemanticProgress(session)
     const frame = result.value
-    const held = heldControlFrame(frame)
+    const held = heldControlFrame(frame, true)
     const kvReply = held?.kind === "kv" ? handleKvServerMessage(held.kv, session) : undefined
     if (held?.kind === "heartbeat") continue
     if (kvReply) {
@@ -4194,6 +4304,12 @@ async function readHeldFrames(session: CursorSession, frames: CursorSession["fra
         trace(`held Run: Cursor aborted every exec it was waiting on sessionId=${session.sessionId}`)
       }
       continue
+    }
+    // Completion polling must see outstanding waits even while the pump is
+    // parked. The pump still receives these frames for display and replay.
+    if (held?.kind === "tool-lifecycle") {
+      applyShellWaitLifecycle(session, held.lifecycle)
+      observedHeldShellWaits.add(frame)
     }
     // Everything else, a KV request this client cannot answer included (the
     // pump fails the Run on it), waits for the next pump in order.
@@ -4300,6 +4416,7 @@ export function cancelRunForHostInterrupt(
 
 async function cancelRun(session: CursorSession, reason: string, opts?: { graceMs?: number }): Promise<void> {
   session.hostInterrupted = reason
+  if (session.openCodeSessionId) discardQueuedShellNotes(session.openCodeSessionId)
   forgetRetryBudget(session.openCodeSessionId)
   dropLostRequest(session.openCodeSessionId)
   // Stopped while its turn end was being saved, the host may have kept only part of the step.
@@ -4401,6 +4518,7 @@ onHostInterrupt(async (openCodeSessionId, reason, at) => {
     if (stop.at < at - HOST_INTERRUPT_MEMORY_MS) hostInterrupts.delete(id)
   }
   forgetRetryBudget(openCodeSessionId)
+  discardQueuedShellNotes(openCodeSessionId)
   hostInterrupts.set(openCodeSessionId, { at, reason })
   for (const session of sessionManager.openSessionsStoppedWith(openCodeSessionId)) {
     if (requestedBefore(session, at)) cancelForHostInterrupt(session, reason)
@@ -4891,7 +5009,11 @@ async function deliverContinuationResultsNow(
       `pending={${[...session.pending.keys()].join(",")}}`,
   )
   // Host notes that trailed this step: injected once, after its results.
-  const stepNotes = collectHostNoteBodies(trailingToolResults.flatMap((r) => r.notes ?? []))
+  // Native 2.x background-result notices are filtered for #150 one-report rules.
+  const rawStepNotes = collectHostNoteBodies(trailingToolResults.flatMap((r) => r.notes ?? []))
+  const stepNotes = session.openCodeSessionId
+    ? filterHostBackgroundResultNotes(session.openCodeSessionId, rawStepNotes)
+    : rawStepNotes
   const approvedModeUpdates: Array<{ target: string; emulated?: boolean }> = []
   let deliveredResults = 0
   for (const original of pendingResults) {
@@ -5486,6 +5608,7 @@ function recordCheckpointedHostNotes(session: CursorSession, checkpoint: Uint8Ar
     if (entry.session !== session || !entry.delivered) continue
     entries.delete(injectionId)
     held.push({ notes: entry.notes, order: entry.order })
+    acknowledgeClassicShellNotes(sessionKey, entry.notes)
     trace(`continuation: delivered host notes checkpointed id=${injectionId}`)
   }
   if (entries.size === 0) hostNoteInjectionsBySession.delete(sessionKey)
@@ -5498,6 +5621,7 @@ function recordCheckpointedHostNotes(session: CursorSession, checkpoint: Uint8Ar
  * Keep the newest notes, and of a repeated note its latest place, so an older
  * state never follows a newer one. The provider states the session's edit rule
  * itself on each turn that needs it; an old statement must not come back.
+ * Under the 64K cap, prefer instruction notes over background completion notices.
  */
 function rememberCheckpointHostNotes(sessionKey: string, batches: readonly HostNoteBatch[]): void {
   const notes = [...batches].sort((a, b) => a.order - b.order)
@@ -5506,7 +5630,7 @@ function rememberCheckpointHostNotes(sessionKey: string, batches: readonly HostN
   const kept: HostNoteBatch[] = []
   let chars = 0
   for (const { note, order } of notes.reverse()) {
-    if (seen.has(note) || isSessionEditsReminder(note)) continue
+    if (seen.has(note) || isSessionEditsReminder(note) || isBackgroundCompletionNote(note)) continue
     chars += note.length
     if (kept.length > 0 && chars > MAX_CHECKPOINT_HOST_NOTE_CHARS) break
     seen.add(note)
@@ -5554,13 +5678,20 @@ export function restoreCheckpointHostNotes(sessionKey: string, persisted: string
   rememberCheckpointHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
 }
 
-/** Without the checkpoint that held them, the notes wait with the deferred ones every snapshot saves. */
+/**
+ * Without the checkpoint that held them, instruction notes wait with the
+ * deferred ones every snapshot saves. Completion notices a checkpoint already
+ * held are not sent again (#150 / #238): a second report breaks one-per-shell.
+ */
 function deferCheckpointHostNotes(sessionKey: string): void {
   const held = checkpointHostNotesBySession.get(sessionKey)
   if (!held) return
   checkpointHostNotesBySession.delete(sessionKey)
   const waiting = new Set(undeliveredHostNotes(sessionKey))
-  appendUndeliveredHostNotes(sessionKey, held.filter((batch) => !batch.notes.every((note) => waiting.has(note))))
+  appendUndeliveredHostNotes(sessionKey, held.flatMap((batch) => {
+    const notes = batch.notes.filter((note) => !isBackgroundCompletionNote(note) && !waiting.has(note))
+    return notes.length > 0 ? [{ ...batch, notes }] : []
+  }))
 }
 
 /**
@@ -5630,11 +5761,19 @@ export function prepareUserTurnHostNotes(input: {
   // user-role entries and carries tool observations as user text, so a note
   // can sit inside a larger entry: match its text, not whole entries.
   const seededText = startedWithCheckpoint ? "" : seededUserText(input.seedHistory ?? extractPromptHistory(input.prompt))
-  const turnBoundary = !isCompaction && !ephemeralRun && !resuming
+  const turnBoundaryRaw = !isCompaction && !ephemeralRun && !resuming
     ? input.liveTurnStart !== undefined
-      ? collectHostNoteBodies(input.prompt.slice(input.liveTurnStart).map((message) => hostTailNote(message)?.text))
+      ? collectHostNoteBodies(input.prompt.slice(input.liveTurnStart).flatMap((message) => hostTailNote(message)?.notes ?? []))
       : startedWithCheckpoint ? hostNotesBeforeUserTurn(input.prompt) : []
     : []
+  const turnBoundary = sessionKey
+    ? filterHostBackgroundResultNotes(sessionKey, turnBoundaryRaw)
+    : turnBoundaryRaw
+  // The filter reports a completion once, so the host's copy is left out of a
+  // retry. Until the Run's request is written, it waits with the deferred notes.
+  const completions = turnBoundary.filter(isShellCompletionNote)
+  const unsent = sessionKey && completions.length > 0 ? [{ notes: completions, order: nextHostNoteOrder++ }] : []
+  if (sessionKey) appendUndeliveredHostNotes(sessionKey, unsent)
   // The host still holds a failed turn's notes before this message.
   const waiting = (undelivered ?? []).flatMap((batch) => {
     const notes = batch.notes.filter((note) => !turnBoundary.some((text) => text.includes(note.trim())))
@@ -5658,8 +5797,9 @@ export function prepareUserTurnHostNotes(input: {
       if (sessionKey) {
         for (const { notes, order } of carriedNotes) trackHostNoteInjection(sessionKey, crypto.randomUUID(), notes, run, order, true)
       }
-      if (sessionKey && undelivered?.length) {
-        forgetUndeliveredHostNotes(sessionKey, undelivered, startedWithCheckpoint ? "user-turn" : "seed-history")
+      const sentNotes = [...(undelivered ?? []), ...unsent]
+      if (sessionKey && sentNotes.length > 0) {
+        forgetUndeliveredHostNotes(sessionKey, sentNotes, startedWithCheckpoint ? "user-turn" : "seed-history")
       }
     },
   }
@@ -5704,6 +5844,29 @@ function collectHostNoteBodies(notes: ReadonlyArray<string | undefined>): string
 
 function hostNoteHash(note: string): string {
   return createHash("sha256").update(note).digest("hex")
+}
+
+function discardQueuedShellNotes(sessionKey: string): void {
+  dropQueuedShellCompletions(sessionKey)
+  const batches = undeliveredHostNotesBySession.get(sessionKey)
+  if (batches) {
+    const waiting = batches.flatMap((batch) => {
+      acknowledgeClassicShellNotes(sessionKey, batch.notes)
+      const notes = batch.notes.filter((note) => !isShellCompletionNote(note))
+      return notes.length ? [{ ...batch, notes }] : []
+    })
+    if (waiting.length) rememberUndeliveredHostNotes(sessionKey, waiting)
+    else undeliveredHostNotesBySession.delete(sessionKey)
+  }
+  const inFlight = hostNoteInjectionsBySession.get(sessionKey)
+  if (!inFlight) return
+  for (const [id, batch] of inFlight) {
+    if (batch.delivered) continue
+    acknowledgeClassicShellNotes(sessionKey, batch.notes)
+    batch.notes = batch.notes.filter((note) => !isShellCompletionNote(note))
+    if (batch.notes.length === 0) inFlight.delete(id)
+  }
+  if (inFlight.size === 0) hostNoteInjectionsBySession.delete(sessionKey)
 }
 
 /** At turn_ended, keep this Run's unacknowledged host notes for the next user turn. */
@@ -5934,12 +6097,42 @@ async function leaveOutAnsweredEarlySteers(
   }
   const run = steerAnsweringRuns.get(sessionKey)
   // Host notes in this step reach Cursor with the next user turn instead.
-  const noteTexts = collectHostNoteBodies(notes.map((note) => note?.text))
+  const noteTexts = filterHostBackgroundResultNotes(
+    sessionKey,
+    collectHostNoteBodies(notes.flatMap((note) => note?.notes ?? [])),
+  )
   if (firstCopy && noteTexts.length > 0) {
     appendUndeliveredHostNotes(sessionKey, [{ notes: noteTexts, order: nextHostNoteOrder++ }])
   }
   if (run) await persistTerminalCheckpoint(run)
   return "all"
+}
+
+/**
+ * OpenCode 2 wakes an idle session for each background completion. When no
+ * notice in the turn needs the model, a Run would hold an empty user message,
+ * and the model answers that. Deferred notices ride with the next message.
+ */
+async function endQuietShellWake(callOptions: LanguageModelV3CallOptions): Promise<boolean> {
+  const sessionKey = opencodeSessionKey(callOptions)
+  const { prompt } = callOptions
+  if (!sessionKey || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+    || !computeAllowTools(extractTools(callOptions).length, callOptions.toolChoice)) return false
+  const { end, notes, media } = liveTail(prompt)
+  if (notes.length === 0 || media.length > 0 || prompt[end - 1]?.role !== "assistant"
+    || notes.some((note) => !quietShellNotice(sessionKey, note))) return false
+  const conversationId = peekConversationId(sessionKey)
+  if (detectForeignHistory({ sessionKey, conversationId, prompt })) return false
+  if (notes.every((note) => quietShellNotice(sessionKey, note) === "drop")) return true
+  // A superseded conversation applies nothing: the host's copy then reaches the next message's turn.
+  await saveSettledToolReplay(sessionKey, conversationId, callOptions.abortSignal, () => {
+    const deferred = notes.filter((note) => quietShellNotice(sessionKey, note) === "defer")
+    for (const note of deferred) deferShellNotice(sessionKey, note)
+    if (deferred.length === 0) return undefined
+    appendUndeliveredHostNotes(sessionKey, [{ notes: deferred, order: nextHostNoteOrder++ }])
+    return { hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)) }
+  })
+  return true
 }
 
 const PLAN_INTERRUPTED_NOTICE = "Plan saving or review was interrupted. No implementation was approved. Send a new message to continue."
@@ -6169,15 +6362,18 @@ async function nextFrameWithSemanticDeadline(
 }
 
 /**
- * Hand a background or soft-background shell to a supervised terminal record.
- * Where that is unavailable (native Windows, runtime storage this conversation
- * never advertised or cannot create), the request keeps the unmanaged
- * background wrappers it already carries.
+ * Classic OpenCode 1.x fallback: hand a background or soft-background shell to
+ * a supervised terminal record. OpenCode 2.x uses native tool args instead
+ * (`nativeOpenCode2`); callers must skip this when that flag is set.
+ * Where supervised storage is unavailable (native Windows, missing
+ * terminals_folder), the request keeps the unmanaged background wrappers.
  */
 function manageBackgroundShell(
   parsed: ParsedExecRequest,
   policy: CursorShellPolicy,
   context: Record<string, unknown> | undefined,
+  sessionKey?: string,
+  cacheDir?: string,
 ): void {
   const workspaceRoot = workspaceRootFromRequestContext(context)
   // The host runs the command in the directory its wrapper records, so
@@ -6208,8 +6404,12 @@ function manageBackgroundShell(
     ...parsed.resultMetadata,
     managed_command: managed.command,
     managed_job_directory: managed.directory,
+    managed_terminal_file: managed.file,
+    ...(cacheDir ? { classic_watch_cache: cacheDir } : {}),
+    ...(sessionKey ? { session_key: sessionKey } : {}),
     managed_shell_path: policy.shellPath,
   }
+
 }
 
 /**
@@ -7339,6 +7539,7 @@ export async function pump(
     if (replayFrame?.barrier === "display-tool-lifecycle") {
       replaySafety.recordToolLifecycle(replayFrame.toolLifecycle)
       acknowledgeHostResults(session, replayFrame.toolLifecycle, frame)
+      if (!observedHeldShellWaits.delete(frame)) applyShellWaitLifecycle(session, replayFrame.toolLifecycle)
     } else if (iu?.user_message_appended && replayFrame?.barrier === "stateful-interaction") {
       const injection = takeAppendedInjection(session.injections, replayFrame.appendedUserMessage)
       // Field numbers and wire types only, so an unexpected echo shape can be compared.
@@ -7775,9 +7976,8 @@ export async function pump(
           failRunProtocol("Cursor MCP-state reply failed", RUN_REPLY_FAILED)
         }
       } else if (esm.list_mcp_resources_exec_args) {
-        // Native Cursor exec (agent.v1 field 17), no OpenCode route under
-        // Option B — see tasks/plans/fix-cursor-mcp-resource-exec.md. Answer
-        // with Cursor's own no-client-qualifies shape and keep pumping.
+        // Native Cursor exec (agent.v1 field 17). OpenCode's resource tools
+        // use the ordinary MCP path. Answer with Cursor's empty-list fallback.
         const args = esm.list_mcp_resources_exec_args as Record<string, unknown>
         const server = typeof args.server === "string" ? args.server : ""
         try {
@@ -7855,12 +8055,20 @@ export async function pump(
             if (attachmentRead) continue
           }
         }
-        const runtimeMessages = await runtimeExecMessages(esm, session.requestContext, session.allowTools)
+        let completedTerminal: string | undefined
+        const runtimeMessages = await runtimeExecMessages(
+          esm, session.requestContext, session.allowTools, session.openCodeSessionId,
+          (record) => { completedTerminal = record },
+        )
         if (runtimeMessages) {
           for (const message of runtimeMessages) {
             await writeWithBackpressure(session.stream, message, `runtime metadata reply id=${esmId}`)
           }
-          if (isTerminalRecordRead(esm, session.requestContext)) replaySafety.recordProviderAnswer(esmId, "terminal-read")
+          if (isTerminalRecordRead(esm, session.requestContext)) {
+            replaySafety.recordProviderAnswer(esmId, "terminal-read")
+            const shellId = completedTerminal ? shellIdFromTerminalPath(completedTerminal) : undefined
+            if (shellId !== undefined && session.openCodeSessionId) markShellCompletionSeen(session.openCodeSessionId, shellId)
+          }
           if (displayCallId) session.displayToolCalls.delete(displayCallId)
           disposeExecCall()
           if (closeIfParallelStepComplete()) return
@@ -7912,10 +8120,12 @@ export async function pump(
           // canonical read over MCP. It still must not ask the host to approve
           // access to provider-owned cache metadata.
           if (parsed.toolName === "read" && parsed.resultField === "mcp_result") {
+            let completedTerminal: string | undefined
             const internalRead = await runtimeExecMessages({
               id: parsed.id,
               read_args: { ...parsed.args, path: opencodePathArg(parsed.args) },
-            }, session.requestContext, session.allowTools)
+            }, session.requestContext, session.allowTools, session.openCodeSessionId,
+              (record) => { completedTerminal = record })
             if (internalRead) {
               const reply = decodeMessage<Record<string, any>>("AgentClientMessage", internalRead[0]!)
               const read = reply.exec_client_message.read_result as Record<string, any>
@@ -7925,6 +8135,8 @@ export async function pump(
                 output: read.success?.content ?? "", error,
               })
               for (const message of frames) await writeWithBackpressure(session.stream, message, `runtime MCP read reply id=${esmId}`)
+              const shellId = completedTerminal ? shellIdFromTerminalPath(completedTerminal) : undefined
+              if (shellId !== undefined && session.openCodeSessionId) markShellCompletionSeen(session.openCodeSessionId, shellId)
               if (displayCallId) session.displayToolCalls.delete(displayCallId)
               disposeExecCall()
               if (closeIfParallelStepComplete()) return
@@ -8247,8 +8459,13 @@ export async function pump(
             continue
           }
           const shellPolicy = shellPolicyFromMetadata(parsed.resultMetadata)
-          if (shellPolicy && (shellPolicy.backgroundSpawn || shellPolicy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND)) {
-            manageBackgroundShell(parsed, shellPolicy, session.requestContext)
+          // OpenCode 2.x soft-bg / spawn use native tool args; skip the supervisor.
+          if (
+            shellPolicy
+            && !shellPolicy.nativeOpenCode2
+            && (shellPolicy.backgroundSpawn || shellPolicy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND)
+          ) {
+            manageBackgroundShell(parsed, shellPolicy, session.requestContext, session.openCodeSessionId, session.cacheDir)
           }
           if (displayCallId) {
             session.displayToolCalls.delete(displayCallId)
@@ -8279,7 +8496,20 @@ export async function pump(
             || parsed.resultField === "background_shell_spawn_result"
             || shellPolicy !== undefined
           ) {
-            registerCursorShellCall(tc.toolCallId, parsed.resultMetadata)
+            const root = runtimeRootFromContext(session.requestContext)
+            const terminalsFolder = root ? path.join(root, "terminals") : undefined
+            const shellMeta = shellPolicy?.nativeOpenCode2
+              ? {
+                  ...parsed.resultMetadata,
+                  working_directory: path.resolve(workspaceRootFromRequestContext(session.requestContext), shellPolicy.workingDirectory || "."),
+                  ...(terminalsFolder ? { terminals_folder: terminalsFolder } : {}),
+                  ...(session.openCodeSessionId ? { session_key: session.openCodeSessionId } : {}),
+                }
+              : parsed.resultMetadata && session.openCodeSessionId
+                ? { ...parsed.resultMetadata, session_key: session.openCodeSessionId }
+                : parsed.resultMetadata
+            registerCursorShellCall(tc.toolCallId, shellMeta)
+            if (shellMeta) parsed.resultMetadata = shellMeta
           }
           // Keep the stream open; the result arrives on the next doStream call.
           sessionManager.registerPending(
@@ -8915,19 +9145,14 @@ const TOOL_MEDIA_CAPTION = "Attached media from tool result:"
 // of `Instructions from: <absolute path>\n<content>` blocks (the same text
 // OpenCode 1 puts in a read's <system-reminder>). No marker reaches the provider.
 const OPENCODE_INSTRUCTIONS = /^Instructions from: (?:\/|[A-Za-z]:[\\/])/
-// OpenCode 2 ShellResult.notification, packages/core/src/shell/result.ts.
-// Its raw command may contain quotes or newlines. Keep the complete notice as
-// context; do not derive execution status by parsing its command or output.
-const OPENCODE_SHELL_NOTIFICATION = /^<shell id="[^"\r\n]+" state="(?:completed|cancelled|error)" command="[\s\S]*">\r?\n[\s\S]*\r?\n<\/shell>$/
-
-type HostTailNote = { text?: string; media?: unknown[] }
+type HostTailNote = { notes?: string[]; media?: unknown[] }
 
 function wrappedHostNote(text: string, open: string, close: string): boolean {
   return text.startsWith(open) && text.endsWith(close)
 }
 
 function hostTailNote(message: LanguageModelV3CallOptions["prompt"][number]): HostTailNote | undefined {
-  if (message.role === "system") return { text: message.content }
+  if (message.role === "system") return { notes: [message.content] }
   if (message.role !== "user" || !Array.isArray(message.content) || message.content.length === 0) return undefined
   const [first, ...media] = message.content
   if (first?.type === "text" && first.text === TOOL_MEDIA_CAPTION) return { media }
@@ -8940,7 +9165,7 @@ function hostTailNote(message: LanguageModelV3CallOptions["prompt"][number]): Ho
     if (
       wrappedHostNote(text, SYSTEM_UPDATE_OPEN, SYSTEM_UPDATE_CLOSE)
       || OPENCODE_INSTRUCTIONS.test(text)
-      || OPENCODE_SHELL_NOTIFICATION.test(text)
+      || isBackgroundResultHostNote(text)
     ) {
       texts.push(text)
       append = true
@@ -8955,7 +9180,7 @@ function hostTailNote(message: LanguageModelV3CallOptions["prompt"][number]): Ho
   // Plan-mode reminders must not ride onto the tool result: they would tell
   // Cursor to keep planning after the user already approved execution.
   if (!append) return reminderOnly ? {} : undefined
-  return { text: texts.join("\n") }
+  return { notes: texts }
 }
 
 /**
@@ -8972,7 +9197,7 @@ export function hostNotesBeforeUserTurn(prompt: LanguageModelV3CallOptions["prom
   for (let index = last - 1; index > firstNonSystem; index--) {
     const note = hostTailNote(prompt[index]!)
     if (!note) break
-    if (note.text) notes.unshift(note.text)
+    if (note.notes) notes.unshift(...note.notes)
   }
   return notes
 }
@@ -8988,7 +9213,7 @@ function liveTail(prompt: LanguageModelV3CallOptions["prompt"]): { end: number; 
   while (end > 0) {
     const note = hostTailNote(prompt[end - 1])
     if (!note) break
-    if (note.text) notes.unshift(note.text)
+    if (note.notes) notes.unshift(...note.notes)
     if (note.media) media.unshift(...note.media)
     end--
   }
@@ -9185,7 +9410,7 @@ function toolResultOutputToText(output: unknown, toolName?: unknown): { text: st
       const part = cp.type === "text" ? String(cp.text ?? "") : ""
       if (!part) return joined
       const hostNotice = (toolName === "shell" || toolName === "bash") && index === blocks.length - 1
-        && /^(?:Exited with code [1-9]\d*|Killed by \S+|Timed out before completion)$/.test(part)
+        && /^(?:Command timed out[^\n]*\n)?Exit code: (?:[1-9]\d*(?: \(SIG[A-Z0-9]+\))?|unknown)$/.test(part)
       return hostNotice && joined && !joined.endsWith("\n") ? `${joined}\n${part}` : joined + part
     }, "")
     return { text, isError }
@@ -10093,7 +10318,39 @@ export function resetTurnStateForTests(): void {
   resetContextEpochsForTests()
   resetFrozenRequestContextsForTests()
   resetSessionEditsGuidanceForTests()
+  resetShellCompletionsForTests()
+  installShellCompletionReadyHandler()
 }
+
+/**
+ * When managed background shells finish, enqueue their notes as host notes.
+ * A held Run is injected on the next continuation; an idle session uses the
+ * plugin's synthetic / promptAsync deliverer when one is installed.
+ */
+function installShellCompletionReadyHandler(): void {
+  setShellCompletionReadyHandler((sessionKey) => {
+    const notes = takeReadyShellCompletionNotes(sessionKey)
+    if (notes.length === 0) return
+    const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+    if (held && !held.closed && !held.hostInterrupted && !endingTurns.has(held) && !held.stream.isClosed()) {
+      void injectHostNotes(held, notes)
+      return
+    }
+    // A shell the session's own command killed is no news worth a turn.
+    if (notes.every((note) => isQuietClassicNote(sessionKey, note))) {
+      appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
+      return
+    }
+    void deliverIdleShellCompletions(sessionKey, notes).then((delivered) => {
+      if (!delivered) appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
+    }, (error) => {
+      appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
+      trace(`shell-completion: idle deliver failed sessionKey=${sessionKey}: ${error instanceof Error ? error.message : error}`)
+    })
+  })
+}
+
+installShellCompletionReadyHandler()
 
 function extractUserText(lastUser: Record<string, unknown> | undefined): string {
   if (!lastUser) return "."

@@ -287,7 +287,13 @@ export type DecodedReplayFrame = {
   interactionQuery?: Record<string, unknown>
 }
 
-export type ReplayToolLifecycle = { kind: "started" | "completed"; callId: string; catalog?: true; waitArgs?: string }
+export type ReplayToolLifecycle = {
+  kind: "started" | "completed"
+  callId: string
+  catalog?: true
+  waitArgs?: string
+  finalWaitArgs?: string
+}
 
 /** Validate the raw oneof and its nested fields; decoding alone drops unknown bytes. */
 function inlineCatalog(topLevel: StrictRawField | undefined, completed: boolean): boolean {
@@ -349,7 +355,9 @@ function soleField(bytes: Uint8Array | undefined, fn: number): Uint8Array | unde
  * code, an error, a regex match, a wake reason, a shorter sleep and any unknown field all carry
  * something history lacks, so they stay unaccounted for.
  */
-function cursorWaitArgs(topLevel: StrictRawField | undefined, completed: boolean): string | undefined {
+function cursorWait(
+  topLevel: StrictRawField | undefined, completed: boolean,
+): Pick<ReplayToolLifecycle, "waitArgs" | "finalWaitArgs"> | undefined {
   const update = nestedFields(topLevel, 1).find(field => field.fn === (completed ? 3 : 2))
   const lifecycle = update?.bytes && readAllFieldsStrict(update.bytes)
   const call = lifecycle && lifecycle.find(field => field.fn === 2)
@@ -369,17 +377,21 @@ function cursorWaitArgs(topLevel: StrictRawField | undefined, completed: boolean
   const key = JSON.stringify(args.sort((a, b) => a.fn - b.fn).map(field =>
     [field.fn, field.bytes ? Buffer.from(field.bytes).toString("base64") : field.varint?.toString()]))
   const result = wait.find(field => field.fn === 2)?.bytes
-  if (!completed) return result === undefined ? key : undefined
+  if (!completed) return result === undefined ? { waitArgs: key } : undefined
   const success = soleField(result, 4)
   const outcome = success && readAllFieldsStrict(success)
   if (outcome?.length !== 1 || outcome[0]!.wt !== 2) return
   if (!sleep) {
-    const running = outcome[0]!.fn === 2 ? onlyFields(outcome[0]!.bytes, AWAIT_STILL_RUNNING) : undefined
-    const resultTask = running?.find(field => field.fn === 1)?.bytes
-    return task && resultTask && Buffer.from(task).equals(resultTask) ? key : undefined
+    const variant = outcome[0]!
+    const fields = variant.fn === 2 ? onlyFields(variant.bytes, AWAIT_STILL_RUNNING)
+      : variant.fn === 1 ? onlyFields(variant.bytes, { ...AWAIT_STILL_RUNNING, 6: 2, 7: 0, 8: 0 })
+        : undefined
+    const resultTask = fields?.find(field => field.fn === 1)?.bytes
+    if (!task || !resultTask || !Buffer.from(task).equals(resultTask)) return
+    return variant.fn === 1 ? { finalWaitArgs: key } : { waitArgs: key }
   }
   const slept = outcome[0]!.fn === 1 ? onlyFields(outcome[0]!.bytes, { 2: 0 }) : undefined
-  return slept?.length === 1 && slept[0]!.varint === blockUntil ? key : undefined
+  return slept?.length === 1 && slept[0]!.varint === blockUntil ? { waitArgs: key } : undefined
 }
 
 export type AppendedUserMessage = { messageId: string; text: string }
@@ -593,12 +605,12 @@ export function analyzeReplayFrame(
   if (started || completed) {
     const callId = (started ?? completed)?.call_id
     const catalog = !malformed && inlineCatalog(topLevel, !!completed)
-    const waitArgs = !malformed && !catalog ? cursorWaitArgs(topLevel, !!completed) : undefined
+    const wait = !malformed && !catalog ? cursorWait(topLevel, !!completed) : undefined
     return {
       barrier: "display-tool-lifecycle",
       ...(!malformed && typeof callId === "string" && callId.length > 0
         ? { toolLifecycle: { kind: started ? "started" : "completed", callId,
-          ...(catalog ? { catalog: true as const } : waitArgs ? { waitArgs } : {}),
+          ...(catalog ? { catalog: true as const } : wait),
         } }
         : {}),
     }

@@ -51,15 +51,15 @@ describe("native OpenCode result status", () => {
     expect(extractPromptHistory(lower(messages), { toolResults: "all", preserveTrailingUser: true }).at(-1)!.content).toEndWith(output)
   })
 
-  // OpenCode 2.1.4 stores a failed shell's exit, signal or timeout as its own text
+  // OpenCode 2.4.5 stores a failed shell's exit, signal or timeout as its own text
   // block after the output: packages/core/src/tool/plugin/shell.ts resultMessages, shell/result.ts notice.
   test.each([
-    ["unterminated output", "partial", "Exited with code 3", "partial\nExited with code 3"],
-    ["terminated output", "partial\n", "Exited with code 3", "partial\nExited with code 3"],
-    ["empty output", "", "Exited with code 3", "Exited with code 3"],
-    ["a host timeout", "partial\n\nCommand exceeded timeout of 5 ms.", "Timed out before completion",
-      "partial\n\nCommand exceeded timeout of 5 ms.\nTimed out before completion"],
-    ["a signal", "partial", "Killed by SIGKILL", "partial\nKilled by SIGKILL"],
+    ["unterminated output", "partial", "Exit code: 3", "partial\nExit code: 3"],
+    ["terminated output", "partial\n", "Exit code: 3", "partial\nExit code: 3"],
+    ["empty output", "", "Exit code: 3", "Exit code: 3"],
+    ["a host timeout", "partial", "Command timed out after 5 seconds. Rerun with a larger timeout.\nExit code: unknown",
+      "partial\nCommand timed out after 5 seconds. Rerun with a larger timeout.\nExit code: unknown"],
+    ["a signal", "partial", "Exit code: 137 (SIGKILL)", "partial\nExit code: 137 (SIGKILL)"],
   ])("keeps a shell's host notice on its own line after %s, live and in rebuilt history", (_, output, notice, expected) => {
     const messages = preserveNativeToolResults([{ role: "tool", content: [{ type: "tool-result", id, name: "shell",
       result: { type: "content", value: [{ type: "text", text: output }, { type: "text", text: notice }] } }] }])
@@ -80,8 +80,8 @@ describe("native OpenCode result status", () => {
     afterEach(() => resetCursorShellCalls())
 
     test.each([
-      ["an exit", 2, "out\n\n__CURSOR_SHELL_EXIT__2\n", "out\n", "Exited with code 2"],
-      ["a hard timeout", 124, "out\n__CURSOR_SHELL_TIMEOUT__300\n", "out\nTimed out after 300ms.\n", "Exited with code 124"],
+      ["an exit", 2, "out\n\n__CURSOR_SHELL_EXIT__2\n", "out\n", "Exit code: 2"],
+      ["a hard timeout", 124, "out\n__CURSOR_SHELL_TIMEOUT__300\n", "out\nTimed out after 300ms.\n", "Exit code: 124"],
     ])("leaves Cursor's stdout and keeps rebuilt history for %s", (_, exit, raw, clean, notice) => {
       const callID = `cursor_wrapped_${exit}`
       expect(register(callID, exit, raw)).toBe(clean)
@@ -96,16 +96,32 @@ describe("native OpenCode result status", () => {
       const callID = "cursor_foreground_1"
       expect(captureCursorShellResult(callID, "", { exit: 1 })).toBe("")
       const messages = preserveNativeToolResults([{ role: "tool", content: [{ type: "tool-result", id: callID, name: "shell",
-        result: { type: "text", value: "Exited with code 1" } }] }])
+        result: { type: "text", value: "Exit code: 1" } }] }])
       expect(extractTrailingToolResults(lower(messages))[0]!.output).toBe("")
       const history = extractPromptHistory(lower(messages), { toolResults: "all", preserveTrailingUser: true })
-      expect(history.at(-1)!.content).toEndWith(`"status":"completed"}:\nExited with code 1`)
+      expect(history.at(-1)!.content).toEndWith(`"status":"completed"}:\nExit code: 1`)
+    })
+
+    test.each([
+      [0, "(no output, exit code 0)", []],
+      [3, "(no output)", ["Exit code: 3"]],
+    ] as const)("drops the host's placeholder when a native command printed nothing and exited %d", (exit, placeholder, notice) => {
+      const callID = `cursor_empty_${exit}`
+      registerCursorShellCall(callID, { shell_stream: true, native_opencode2: true, command: "true", working_directory: "/tmp", timeout_ms: 1000, timeout_behavior: 1 })
+      expect(captureCursorShellResult(callID, "", { exit })).toBe("")
+      const blocks = [placeholder, ...notice]
+      const messages = blocks.length > 1 ? shellResult(callID, blocks) : preserveNativeToolResults([{ role: "tool", content: [{
+        type: "tool-result", id: callID, name: "shell", result: { type: "text", value: placeholder } }] }])
+      expect(extractTrailingToolResults(lower(messages))[0]!.output).toBe("")
+      registerCursorShellCall("cursor_printed_9", { shell_stream: true, native_opencode2: true, command: "echo", working_directory: "/tmp", timeout_ms: 1000, timeout_behavior: 1 })
+      captureCursorShellResult("cursor_printed_9", placeholder, { exit: 0 })
+      expect(extractTrailingToolResults(lower(shellResult("cursor_printed_9", [placeholder])))[0]!.output).toBe(placeholder)
     })
 
     test("stays when it does not match the captured exit or no exit was captured", () => {
       register("cursor_wrapped_7", 2, "out\n__CURSOR_SHELL_EXIT__2\n")
-      expect(extractTrailingToolResults(lower(shellResult("cursor_wrapped_7", ["out", "Exited with code 3"])))[0]!.output).toBe("out\nExited with code 3")
-      expect(extractTrailingToolResults(lower(shellResult("cursor_unregistered_8", ["out", "Exited with code 2"])))[0]!.output).toBe("out\nExited with code 2")
+      expect(extractTrailingToolResults(lower(shellResult("cursor_wrapped_7", ["out", "Exit code: 3"])))[0]!.output).toBe("out\nExit code: 3")
+      expect(extractTrailingToolResults(lower(shellResult("cursor_unregistered_8", ["out", "Exit code: 2"])))[0]!.output).toBe("out\nExit code: 2")
     })
   })
 

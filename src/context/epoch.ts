@@ -36,6 +36,12 @@ export type ContextEpoch = {
   recovered: boolean
   /** Set by a history-import Run; the first ordinary Run replaces the baseline. */
   provisional?: boolean
+  /**
+   * Source observation at freeze (or empty components after recovery). Mid-turn
+   * admits advance `snapshot`; an in-place summary drops Cursor's copy of those
+   * updates, so `reopenContextAdmissionAfterSummary` restores this.
+   */
+  baselineSnapshot: ContextSourceSnapshot
   snapshot: ContextSourceSnapshot
 }
 
@@ -74,6 +80,23 @@ export type AdmitContextEpochResult = {
 const byConversationId = new Map<string, ContextEpoch>()
 /** Provisional baselines restored from a snapshot, before their epoch exists again. */
 const provisionalRestored = new Set<string>()
+/**
+ * Live A/B only: skip the chronological recovery reminder so cache/behavior can
+ * be compared with and without it. Not an operator setting.
+ * `CURSOR_PROVIDER_AB_OMIT_RECOVERY_REMINDER=1` or the test setter.
+ */
+let omitRecoveryReminderForAb = false
+
+function shouldOmitRecoveryReminder(): boolean {
+  if (omitRecoveryReminderForAb) return true
+  const env = process.env.CURSOR_PROVIDER_AB_OMIT_RECOVERY_REMINDER
+  return env === "1" || env === "true"
+}
+
+/** Test / live A/B: omit the restart recovery reminder on the next admits. */
+export function setOmitRecoveryReminderForAbForTests(omit: boolean): void {
+  omitRecoveryReminderForAb = omit
+}
 
 function sha(text: string): string {
   return createHash("sha256").update(text).digest("hex")
@@ -90,6 +113,23 @@ function snapshotOf(input: AdmitContextEpochInput): ContextSourceSnapshot {
     hostAgent: input.hostAgent?.trim() || "",
     workspaceRoot: input.workspaceRoot,
   }
+}
+
+/** No host/guidance/agent admitted yet; workspace matches RequestContext at recovery. */
+function unrecoveredSourceSnapshot(workspaceRoot: string): ContextSourceSnapshot {
+  return {
+    hostSystemHash: sha(""),
+    guidanceHash: sha(""),
+    hostAgent: "",
+    workspaceRoot,
+  }
+}
+
+function sameSourceSnapshot(a: ContextSourceSnapshot, b: ContextSourceSnapshot): boolean {
+  return a.hostSystemHash === b.hostSystemHash
+    && a.guidanceHash === b.guidanceHash
+    && a.hostAgent === b.hostAgent
+    && a.workspaceRoot === b.workspaceRoot
 }
 
 function buildBaseline(input: AdmitContextEpochInput): string {
@@ -180,6 +220,7 @@ export function admitContextEpoch(input: AdmitContextEpochInput): AdmitContextEp
       baselineSystemPrompt,
       baselineHash: sha(baselineSystemPrompt),
       recovered: false,
+      baselineSnapshot: nextSnap,
       snapshot: nextSnap,
     }
     touch(epoch)
@@ -200,11 +241,16 @@ export function admitContextEpoch(input: AdmitContextEpochInput): AdmitContextEp
       // Restart / soft-evict recovery: keep the original rule and reassert the
       // live instructions chronologically without changing the cache prefix.
       const baselineSystemPrompt = input.recoveredBaseline ?? ""
+      // Recovery cannot split the persisted rule into host/guidance hashes, so
+      // the frozen observation is "nothing chronological yet"; live sources are
+      // recorded on `snapshot` after the one-shot recovery reminder.
+      const baselineSnapshot = unrecoveredSourceSnapshot(nextSnap.workspaceRoot)
       const epoch: ContextEpoch = {
         conversationId,
         baselineSystemPrompt,
         baselineHash: baselineSystemPrompt ? sha(baselineSystemPrompt) : "",
         recovered: true,
+        baselineSnapshot,
         snapshot: nextSnap,
       }
       touch(epoch)
@@ -214,13 +260,15 @@ export function admitContextEpoch(input: AdmitContextEpochInput): AdmitContextEp
       // Even equality with the original baseline needs an update: the last
       // checkpoint may contain an intervening mode/instruction change.
       const liveBaseline = buildBaseline(input)
-      const recoveryUpdate = baselineSystemPrompt && liveBaseline
+      const omitReminder = shouldOmitRecoveryReminder()
+      const recoveryUpdate = !omitReminder && baselineSystemPrompt && liveBaseline
         ? wrapReminder("Current host system instructions after session recovery:\n\n" + liveBaseline)
         : ""
       const midConversationMessage = combineMessages([recoveryUpdate, ...oneShots])
       trace(
         `context epoch: recovered conversationId=${conversationId} ` +
-          `oneShots=${oneShots.length}`,
+          `oneShots=${oneShots.length}` +
+          (omitReminder ? " omitRecoveryReminder=1" : ""),
       )
       return { action: "recovered", midConversationMessage, epoch }
     }
@@ -233,6 +281,7 @@ export function admitContextEpoch(input: AdmitContextEpochInput): AdmitContextEp
       baselineHash,
       recovered: false,
       ...(input.provisional ? { provisional: true } : {}),
+      baselineSnapshot: nextSnap,
       snapshot: nextSnap,
     }
     touch(epoch)
@@ -330,6 +379,22 @@ export function getContextEpoch(conversationId: string): ContextEpoch | undefine
   return epoch
 }
 
+/**
+ * An in-place `summarize_action` replaces the checkpoint that held chronological
+ * context updates. Reset the admitted source observation to the frozen baseline
+ * so the next turn re-sends only what still differs from that baseline. No-op
+ * when nothing beyond the freeze was admitted, or the epoch is still provisional.
+ */
+export function reopenContextAdmissionAfterSummary(conversationId: string): void {
+  if (!conversationId) return
+  const epoch = byConversationId.get(conversationId)
+  if (!epoch || epoch.provisional) return
+  if (sameSourceSnapshot(epoch.snapshot, epoch.baselineSnapshot)) return
+  epoch.snapshot = { ...epoch.baselineSnapshot }
+  touch(epoch)
+  trace(`context epoch: reopen after summary conversationId=${conversationId}`)
+}
+
 /** Whether `conversationId`'s baseline is still a history import's, to be replaced. */
 export function isProvisionalContextEpoch(conversationId: string): boolean {
   return byConversationId.get(conversationId)?.provisional === true || provisionalRestored.has(conversationId)
@@ -373,6 +438,7 @@ export function endContextEpoch(previousConversationId: string, nextConversation
 export function resetContextEpochsForTests(): void {
   byConversationId.clear()
   provisionalRestored.clear()
+  omitRecoveryReminderForAb = false
 }
 
 /** Append a mid-conversation message after user text (V2: user precedes update). */

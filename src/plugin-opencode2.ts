@@ -34,6 +34,7 @@ import {
   armCursorShellCreate,
   captureCursorShellResult,
   captureCursorShellFailure,
+  mergeShellCaptureMetadata,
   prepareCursorShellCreate,
   prepareCursorShellArgs,
   releaseCursorShellEnv,
@@ -64,6 +65,8 @@ import {
   hostAgentSwitchPromptText,
   setHostAgentModeSwitch,
 } from "./host-agent-mode.js"
+import { forgetShellCompletions } from "./shell-completion.js"
+import { recordNativeShellExit } from "./shell-native.js"
 import {
   clearActiveCursorMode,
 } from "./protocol/switch-mode.js"
@@ -490,20 +493,20 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           // per-tool output (shell: `{ output: string, ... }`) and the
           // model-facing text lives on `content`. Sanitize every string
           // location; non-strings pass through via the guards in shell-timeout.
+          // Merge structured shell fields (shellID / pid / status) so a host
+          // background-at-timeout can be classified without relying on text alone.
+          const captureMeta = mergeShellCaptureMetadata(
+            result.metadata as Record<string, unknown> | undefined,
+            result.output && typeof result.output === "object"
+              ? result.output as Record<string, unknown>
+              : undefined,
+          )
           if (typeof result.output === "string") {
-            result.output = captureCursorShellResult(
-              executionID,
-              result.output,
-              result.metadata as Record<string, unknown> | undefined,
-            )
+            result.output = captureCursorShellResult(executionID, result.output, captureMeta)
           } else if (result.output && typeof result.output === "object") {
             const structured = result.output as Record<string, unknown>
             if (typeof structured.output === "string") {
-              structured.output = captureCursorShellResult(
-                executionID,
-                structured.output,
-                result.metadata as Record<string, unknown> | undefined,
-              )
+              structured.output = captureCursorShellResult(executionID, structured.output, captureMeta)
             }
           }
           if (typeof result.content === "string") {
@@ -934,6 +937,9 @@ function subscribeSessionActivity(
             trace(`host compaction: persistence failed: ${String(error)}`)
           })
         }
+        if (event.type === "shell.exited" && typeof payload?.id === "string") {
+          recordNativeShellExit(payload.id, payload.status, payload.exit)
+        }
         applySessionActivity(event, onCredentialSwitch)
         onToolEvent?.(event)
         onEvent?.()
@@ -976,6 +982,7 @@ function applySessionActivity(event: any, onCredentialSwitch?: () => void): void
     case "session.deleted": {
       const id = payload?.sessionID ?? info?.id
       if (id) {
+        forgetShellCompletions(id)
         sessionActivity.removeSession(id)
         clearSessionTodos(id)
         forgetEarlySteers(id)

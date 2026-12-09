@@ -242,6 +242,19 @@ Terminal-record headers and footers stay out of command stdout, including
 when completion races a timeout or background handoff. A handoff result holds
 only the foreground window's output; later output stays in the terminal file.
 
+OpenCode 1.x has no background jobs: soft-background and spawn stay on the
+classic supervisor / wrapper fallback. When a Cursor-managed background or
+soft-background shell finishes (or its supervisor dies), the provider posts one
+`<background-result kind="shell" …>` host note for that shell id: it continues a
+held Run, or starts a turn through `session.promptAsync` with a synthetic part
+when the session is idle. An AwaitShell that already returned the final state,
+or a read of the terminal record that includes its footer, suppresses the
+notice; Stop drops queued completions. The notice of a shell that a signal ended
+during, or within 10 seconds after, the session's own `kill`, `pkill`, `killall` or `fuser`
+command starts no turn and waits for your next message. Unmanaged wrappers (native Windows, or
+when runtime storage was never advertised) still have no completion notice.
+An idle session can also receive these completions after the server restarts.
+
 Shell output keeps path-like text, whitespace and successful timeout-shaped
 text unchanged. Internal wrapper markers are removed without trimming command
 output, and failed shell streams retain partial output alongside their error.

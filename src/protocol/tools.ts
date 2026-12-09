@@ -298,10 +298,8 @@ type WebAliasRule = {
   suffixes: readonly string[]
 }
 
-// Despite the name, these rules cover any advertised OpenCode tool whose bare
-// name collides with a Cursor-native capability, not only web search/fetch —
-// see the MCP resource entries below and
-// tasks/plans/fix-cursor-mcp-resource-exec.md Phase 0/2.
+// These aliases cover OpenCode tool names that collide with Cursor-native
+// capabilities, including web tools and MCP resource tools.
 const WEB_ALIAS_RULES: readonly WebAliasRule[] = [
   {
     alias: CUSTOM_WEBSEARCH_TOOL,
@@ -1455,16 +1453,23 @@ export function parseExecServerMessage(
   if (!resultField) return undefined
   const execId = (msg.exec_id as string) ?? ""
 
-  // F11: Cursor native background shell → OpenCode bash. Keep the wrapper
-  // self-contained so direct provider / hosts without shell.env still detach
-  // and return a PID. The classic plugin replaces this with its display-safe
-  // env or wrapper-file path before execution.
+  // F11: Cursor native background shell. OpenCode 2.x owns detach via
+  // `background: true`. Classic 1.x keeps a self-contained wrapper so hosts
+  // without shell.env still detach and return a PID.
   if (execVariant === "background_shell_spawn_args") {
     const raw = (msg.background_shell_spawn_args as Record<string, unknown>) ?? {}
     const command = str(raw.command)
     const workingDirectory = str(raw.working_directory) ?? ""
+    const nativeOpenCode2 = dialect.shellTool === "shell"
     const args: Record<string, unknown> = {}
-    if (command) args.command = buildBackgroundShellCommand(command)
+    if (command) {
+      if (nativeOpenCode2) {
+        args.command = command
+        args.background = true
+      } else {
+        args.command = buildBackgroundShellCommand(command)
+      }
+    }
     if (workingDirectory) args.workdir = workingDirectory
     return {
       id,
@@ -1476,6 +1481,7 @@ export function parseExecServerMessage(
         background_shell_spawn: true,
         command: command ?? "",
         working_directory: workingDirectory,
+        ...(nativeOpenCode2 ? { native_opencode2: true } : {}),
         ...(str(raw.description) ? { description: str(raw.description) } : {}),
       },
       localError:
@@ -1587,35 +1593,49 @@ export function parseExecServerMessage(
         : execVariant === "delete_args" || execVariant === "ls_args"
           ? { path: str(rawArgs.path) ?? "" }
         : undefined
+  const softBackground = resultMetadata?.timeout_behavior === 2
+  const nativeOpenCode2 = dialect.shellTool === "shell"
   if (
     resultMetadata
-    && resultMetadata.timeout_behavior !== 2
     && typeof resultMetadata.timeout_ms === "number"
+    && (!softBackground || nativeOpenCode2)
   ) {
     // Cursor's protobuf default (timeout=0) means 30 seconds for an ordinary
     // foreground shell. OpenCode instead treats zero literally, so pass the
     // effective native value rather than the raw protobuf default.
-    mapped.args.timeout = resultMetadata.timeout_ms
+    // Soft-bg on OpenCode 2.x uses the host's timeout-background path; classic
+    // 1.x still omits timeout so the provider wrapper owns the soft window.
+    if (softBackground && nativeOpenCode2 && resultMetadata.timeout_ms === 0) {
+      mapped.args.background = true
+      mapped.args.timeout = typeof resultMetadata.hard_timeout_ms === "number" ? resultMetadata.hard_timeout_ms : 0
+    } else {
+      mapped.args.timeout = resultMetadata.timeout_ms
+    }
   }
+  const enrichedMetadata = resultMetadata
+    ? {
+        ...resultMetadata,
+        ...(resultMetadata.shell_stream === true && nativeOpenCode2 ? { native_opencode2: true } : {}),
+        ...(mapped.binaryBytes
+          ? {
+              binaryWriteBytes: mapped.binaryBytes,
+              path: str(rawArgs.path) ?? str(rawArgs.file_path) ?? "",
+            }
+          : {}),
+      }
+    : mapped.binaryBytes
+      ? {
+          binaryWriteBytes: mapped.binaryBytes,
+          path: str(rawArgs.path) ?? str(rawArgs.file_path) ?? "",
+        }
+      : undefined
   return {
     id,
     execId,
     toolName: mapped.toolName,
     args: mapped.args,
     resultField,
-    ...(resultMetadata || mapped.binaryBytes
-      ? {
-          resultMetadata: {
-            ...resultMetadata,
-            ...(mapped.binaryBytes
-              ? {
-                  binaryWriteBytes: mapped.binaryBytes,
-                  path: str(rawArgs.path) ?? str(rawArgs.file_path) ?? "",
-                }
-              : {}),
-          },
-        }
-      : {}),
+    ...(enrichedMetadata ? { resultMetadata: enrichedMetadata } : {}),
   }
 }
 
@@ -3177,7 +3197,8 @@ export function unwrapReadOutput(output: string): string {
  * OpenCode's read tool appends newly discovered instructions after the
  * envelope's unnumbered `</content>`, in one `<system-reminder>` block.
  * The numbered-body parser stops before that block, so callers must lift it
- * out before the file text is encoded.
+ * out before the file text is encoded. The lifted text becomes a host note, so
+ * only the host's own form counts, never another note's shape.
  */
 export function extractOpenCodeReadInstruction(output: string): string | undefined {
   if (!output.includes("<content>") || !output.includes("<system-reminder>")) return undefined
@@ -3188,7 +3209,7 @@ export function extractOpenCodeReadInstruction(output: string): string | undefin
   const closeAt = rest.search(/(?:^|\n)<\/content>(?:\n|$)/)
   if (closeAt === -1) return undefined
   const afterClose = rest.slice(closeAt).replace(/^(?:\n)?<\/content>/, "")
-  const match = /^\s*<system-reminder>\n([\s\S]*?)\n<\/system-reminder>/.exec(afterClose)
+  const match = /^\s*<system-reminder>\n(Instructions from: [\s\S]*?)\n<\/system-reminder>/.exec(afterClose)
   const body = match?.[1]?.trim()
   return body ? body : undefined
 }
@@ -4063,9 +4084,8 @@ export function buildMcpStateResult(
 }
 
 /**
- * Total fallback for Cursor's native MCP-resource exec channel (agent.v1
- * fields #17/#18, tasks/plans/fix-cursor-mcp-resource-exec.md). Under Option B
- * `list_mcp_resources`/`read_mcp_resource` execute through the ordinary
+ * Fallback for Cursor's native MCP-resource exec channel (agent.v1 fields
+ * #17/#18). OpenCode's `list_mcp_resources`/`read_mcp_resource` use the ordinary
  * field-11 MCP path via the alias rules above, so any 17/18 that still reaches
  * this provider is Cursor emitting the native variant unsolicited (its own
  * client owns both executors unconditionally — there is no descriptor to

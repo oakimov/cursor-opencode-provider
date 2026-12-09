@@ -1,11 +1,11 @@
 ---
 description: Medium. Do not remint a sticky conversation or rewrite frozen RequestContext bytes.
-globs: src/context/**,src/session.ts,src/language-model.ts,src/protocol/**,src/compaction-run.ts,src/host-history-rewrite.ts,src/host-steer.ts,src/lost-request.ts
+globs: src/context/**,src/session.ts,src/language-model.ts,src/protocol/**,src/compaction-run.ts,src/host-history-rewrite.ts,src/host-steer.ts,src/lost-request.ts,src/shell-completion.ts,src/shell-native.ts,src/shell-timeout.ts,src/terminal-runner.ts
 alwaysApply: false
 ---
 
 Greptile id: cache-continuity
 Severity: medium
-Scope: src/context/**, src/session.ts, src/language-model.ts, src/protocol/**, src/compaction-run.ts, src/host-history-rewrite.ts, src/host-steer.ts, src/lost-request.ts
+Scope: src/context/**, src/session.ts, src/language-model.ts, src/protocol/**, src/compaction-run.ts, src/host-history-rewrite.ts, src/host-steer.ts, src/lost-request.ts, src/shell-completion.ts, src/shell-native.ts, src/shell-timeout.ts, src/terminal-runner.ts
 
 A bug fix must not remint a sticky conversation or rewrite frozen RequestContext bytes without a stated reason. Read docs/cache-log-runbook.md before judging a cache result.

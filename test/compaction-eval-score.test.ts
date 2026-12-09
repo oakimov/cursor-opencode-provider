@@ -892,8 +892,9 @@ test("the live plugin check matches configure-opencode.sh's marker", () => {
     const found = spawnSync("grep", ["-F", "-h", classicPrefix, sample], { encoding: "utf8" })
     expect(found.status).toBe(0)
     expect(found.stdout.trim()).toBe(`${classicPrefix}9.9.9`)
+    // git checks out an executable as 0700 under umask 077; the owner's bit is what git records.
     for (const name of ["compaction-eval.sh", "live-compaction.sh"]) {
-      expect(fs.statSync(path.join(root, "scripts", name)).mode & 0o111).toBe(0o111)
+      expect(fs.statSync(path.join(root, "scripts", name)).mode & 0o100).toBe(0o100)
     }
   } finally {
     fs.rmSync(project, { recursive: true, force: true })

@@ -631,6 +631,13 @@ These are failure lessons shared by both hosts, not a replacement for
 
 ## Context, caching and accounting
 
+- **Keep the restart recovery reminder.** A/B on `composer-2.5` (2026-12-07):
+  after a restart, a live system-instruction change that was not already in the
+  checkpoint is recalled only when `admitContextEpoch` reasserts it; omitting
+  the reminder saved ~2k uncached tokens and failed the vault-PIN check. A
+  change already checkpointed before restart was recalled on both arms. Do not
+  drop the reminder for cache alone; a “send only what changed vs checkpoint”
+  path would need a persisted source snapshot first.
 - **Freeze bytes, not just a map entry.** Concurrent builds mutated the prefix;
   recursively freeze, deduplicate first builds and compare encoded bytes
   (`test/frozen-request-context.test.ts`).
@@ -818,7 +825,7 @@ These are failure lessons shared by both hosts, not a replacement for
   (`test/terminal-runner.test.ts`, finalized record footer; soft handoff).
 - **Read native execution before emulating it.** Both hosts own shell choice,
   permission and process-group cancellation. Preserve native background support;
-  the remaining redesign is tracked in [todo](../todo.md).
+  the remaining 2.x timeout wrapper is tracked in [todo](../todo.md).
 - **Use clocks and retain real outcomes.** Poll counts exceeded promised
   deadlines; stdout markers impersonated timeout/exit records. Pick the owning
   outcome across marker types (`test/shell-timeout.test.ts`).
@@ -847,7 +854,9 @@ These are failure lessons shared by both hosts, not a replacement for
   (`releaseUnstartedTerminal`).
 - **Detached helpers need bounded owner-death cleanup.** A FIFO detects even
   SIGKILL; descendants can hold output open forever. Make long idle waits exit
-  on EOF. Give Bash's timed reads their own FIFO. Sharing the lifeline left the
+  on EOF, but never rely on one wake-up: macOS sometimes missed it, and a 30 s
+  timed read outlived its supervisor. Repeat one-second reads and check the
+  supervisor after each. Give Bash's timed reads their own FIFO. Sharing the lifeline left the
   group's blocking reader waiting on macOS after the supervisor died.
   Open the group's lifeline and the collector's input in launch redirections
   before closing the inherited bootstrap ends. A peer that dies before it
@@ -968,7 +977,8 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Publication checks must stop publication.** A failed history scan did not
   stop later pushes in the same shell sequence. Require successful exit before
   publishing, and scan commit bodies and coauthor trailers as well as author /
-  committer identities. A clean file diff alone does not establish privacy.
+  committer identities. Also check Markdown links and source comments for
+  references to private plans or reports, including repository-relative paths.
 - **Keep task lists actionable.** Completed fix checklists and review summaries
   accumulated in `tasks/todo.md`, obscuring future work. The storage rule belongs
   in [working conventions](../../AGENTS.md#working-conventions).
@@ -996,9 +1006,27 @@ These are failure lessons shared by both hosts, not a replacement for
   `pivot_root`. The nested-entry regression also creates a raw child
   namespace to prove it cannot remount or modify an ancestor read-only
   bind (`runs nested isolation with no capabilities and keeps ancestor binds read-only`).
+- **`/usr/bin` is not where every Linux keeps its tools.** NixOS has only `env`
+  there and `sh` in `/bin`, so the boundary and every test with a fixed
+  `/usr/bin:/bin` failed. Detect it by the missing tools, not by `/nix/store`,
+  which other systems can have too, and recognize a nested boundary by its links
+  into the store (`isolate_nix_layout`). Tests take the PATH from `systemPath`
+  (`test/system-path.ts`). There `python3` is often only in a user profile, so
+  where the PATH reaches it varies: `isolate-run.sh` stopped at its first
+  staging step with `python3: command not found` when its shell missed it,
+  because the required-tool check came later. Find it once, before any use, as
+  bash does (a leading `~` in an entry included), and run that absolute path
+  (`isolate_find_python`).
 - **OpenCode keeps the last matching permission rule.** A generated `*` allow after the env denies lets `.env` through, and `/tmp/*` allows every other temp directory. `scripts/configure-opencode.sh` puts the broad allow first and the `.env.example` exception last, and allows only the owned canonical roots. `scripts/opencode-permission.mjs` runs the upstream matcher from commit `958f965`.
 - **A deadline helper and its temp files need one owner.** `scripts/live-test.sh` resolves GNU `timeout` or `gtimeout`, or `LIVE_TEST_TIMEOUT`, and the same EXIT trap that owns the transcript files also owns the plugin-list files. Native Bun also extracts libraries and creates scratch directories; place the whole invocation in an owned TMPDIR subdirectory so cleanup removes runtime-created entries without touching an older run. The deadline command is a session leader. Cancellation signals that group and walks `ps -ax -o pid=,ppid=`, then `KILL`s what ignored `TERM`. A failed listing is a cleanup failure. A helper that turns `errexit` back on before returning skips the caller's diagnostics. Ordinary cancellation is covered by `test/review-scripts.test.ts`. SIGKILL of the script itself is not.
 - **A group signal does not test pid-targeted cancellation.** TERM sent only to the pid of `scripts/isolated-check.sh` or `scripts/isolate-run.sh`, as a tool runner's kill does, ran the EXIT trap and removed the archive or stage while the sandboxed command kept running, on `--live` with the key. Neither script signalled its child, and `forwards termination to the command session` signals the whole process group, which reaches the boundary directly. Run the boundary as a background session, forward TERM, INT, HUP and QUIT, kill it after `ISOLATE_TERM_GRACE`, and clean up only after it has stopped (`isolate_supervise`, `check_supervise`). A background job of a non-interactive bash starts with INT and QUIT ignored and cannot trap them, so the outer script forwards TERM and the helper restores both for the command. `SECONDS` has whole-second resolution; count 0.1 s sleeps. Bash runs the EXIT trap for HUP but not for QUIT, which left `scripts/live-test.sh`'s OpenCode running. macOS has no pid namespace, so a process that starts its own session is outside the kill. Signal only the script's pid in the test (`pid-targeted cancellation` in `test/review-scripts.test.ts`). A trap bash takes between two commands does not end the `wait` that follows: TERM trapped before `$!` was stored, or just before `wait` started, left `isolate-run.sh` waiting forever on a command that ignores TERM. The trap now runs the whole stop sequence (`isolate_sup_stop`). Force such a boundary in a test with a `BASH_ENV` hook whose DEBUG trap signals `$$` before the named command.
+- **A stubbed `git` answers from any directory.** `check_main` enters the
+  extracted archive, which has no `.git`, so its bare `git fetch` before each
+  live run exited 128 while every trust-gate test, with `git` stubbed, passed
+  ([#249](https://github.com/oakimov/cursor-opencode-provider/issues/249)).
+  Name the repository in every call (`git -C "$ROOT"`), and test steps that
+  depend on the directory against real repositories
+  (`live re-fetch from the extracted archive` in `test/review-scripts.test.ts`).
 - **A removed temp dir can come back.** Tests left about 200 TMPDIR entries per
   run ([#102](https://github.com/oakimov/cursor-opencode-provider/issues/102)):
   cutting the whole project-folder path put it outside a long cache root;

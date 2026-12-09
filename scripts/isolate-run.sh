@@ -13,7 +13,11 @@
 # runs, so a read-only bind cannot be remounted writable. PID 1 then stays a
 # reaper: the command runs in its own session, orphaned zombies are collected,
 # and termination signals are forwarded to that session. The command is not
-# PID 1. macOS uses sandbox-exec. Virtual paths (/src, /tmp, /home/reviewer, /opt/tools, and
+# PID 1. NixOS has almost nothing in /usr/bin and /bin: there the command sees
+# the read-only /nix/store instead of /usr, with the system tools linked into
+# /usr/bin.
+#
+# macOS uses sandbox-exec. Virtual paths (/src, /tmp, /home/reviewer, /opt/tools, and
 # --ro-bind destinations) are translated to private directories. The profile
 # allows the dynamic linker, a read of the root directory itself, the timezone
 # data, Python's standard library, and the selected tool files with the
@@ -85,6 +89,19 @@ isolate_unavailable() {
   return 2
 }
 
+# The host's python3, found once on PATH as bash finds it and kept as an
+# absolute path. Every host-side step runs this file: a relative PATH entry
+# stops resolving after a cd, and a later lookup must not find another one.
+isolate_python=""
+
+isolate_find_python() {
+  [[ -z "$isolate_python" ]] || return 0
+  local found
+  found="$(type -P python3)" || return 1
+  [[ "$found" == /* ]] || found="$PWD/$found"
+  isolate_python="$found"
+}
+
 # State for isolate_supervise. Traps run in this shell, not in the function's
 # scope, so these are globals.
 isolate_sup_leader=""
@@ -144,7 +161,7 @@ isolate_supervise() {
   shift
   isolate_sup_grace="${ISOLATE_TERM_GRACE:-10}"
   [[ "$isolate_sup_grace" =~ ^[0-9]+$ ]] || isolate_sup_grace=10
-  command -v python3 >/dev/null 2>&1 || isolate_unavailable "python3 is required to supervise the command." || return 2
+  isolate_find_python || isolate_unavailable "python3 is required to supervise the command." || return 2
   isolate_sup_signal=""
   isolate_sup_stopping=""
   isolate_sup_leader=""
@@ -157,7 +174,7 @@ isolate_supervise() {
   # command handles them as it would in the foreground.
   (
     cd "$dir" || exit 126
-    exec python3 -c '
+    exec "$isolate_python" -c '
 import os, signal, sys
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 signal.signal(signal.SIGQUIT, signal.SIG_DFL)
@@ -184,8 +201,58 @@ os.execvp(sys.argv[1], sys.argv[1:])
   return "$status"
 }
 
+# System tools the harness and the checked commands take from /usr/bin and
+# /bin. Other systems have them there; on NixOS isolate_link_tools links them.
+isolate_system_tools=(
+  awk base64 basename bash cat chmod cmp cp cut date diff dirname du env expr
+  false file find findmnt getent git grep gunzip gzip head hostname id install
+  kill ln ls mkdir mkfifo mktemp mount mv nohup openssl perl pgrep pivot_root
+  pkill printf ps pwd python3 readlink realpath rm rmdir sed seq setsid sh
+  sha256sum sleep sort stat sync tail tar tee test timeout touch tr true umount
+  uname uniq unshare wc which xargs zsh
+)
+isolate_nix_store=/nix/store
+isolate_usr_bin=/usr/bin
+
+# NixOS: the usual tool directories hold only sh and env. A system that merely
+# has Nix installed keeps its own /usr/bin. Inside a boundary made on NixOS,
+# /usr/bin holds links into the store, and a nested boundary needs it as well.
+isolate_nix_layout() {
+  [[ -d "$isolate_nix_store" ]] || return 1
+  [[ -x "$isolate_usr_bin/cat" || -x /bin/cat ]] || return 0
+  [[ "$(readlink "$isolate_usr_bin/cat" || true)" == "$isolate_nix_store"/* ]]
+}
+
+# Whether NAME is one of the tools isolate_link_tools links.
+isolate_system_tool() {
+  case " ${isolate_system_tools[*]} " in
+    *" $1 "*) return 0 ;;
+  esac
+  return 1
+}
+
+# Link each system tool into DIR by its real path, from the first PATH
+# directory that has the store's copy. /run/wrappers holds NixOS's setuid
+# copies, which are outside the store and fail in a user namespace. PATH is
+# read as bash reads it, which expands a leading ~ in an entry.
+isolate_link_tools() {
+  isolate_find_python || { echo "python3 is required to link the system tools." >&2; return 1; }
+  "$isolate_python" - "$1" "$isolate_nix_store" "${isolate_system_tools[@]}" <<'PY'
+import os, sys
+target, store, names = sys.argv[1], os.path.join(sys.argv[2], ""), sys.argv[3:]
+os.makedirs(target, exist_ok=True)
+for name in names:
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        real = os.path.realpath(os.path.join(os.path.expanduser(directory) or ".", name))
+        if real.startswith(store) and os.path.isfile(real) and os.access(real, os.X_OK):
+            os.symlink(real, os.path.join(target, name))
+            break
+PY
+}
+
 isolate_realpath() {
-  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null
+  isolate_find_python || return 1
+  "$isolate_python" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null
 }
 
 # Find a writable temp directory: TMPDIR, /tmp, or one inside the source tree.
@@ -220,6 +287,11 @@ isolate_tool_file() {
   [[ -n "$real" && -f "$real" && -x "$real" ]] || return 1
   case "$real" in
     /usr/bin/*|/bin/*) return 1 ;;
+    "$isolate_nix_store"/*)
+      if isolate_nix_layout && isolate_system_tool "$name"; then
+        return 1
+      fi
+      ;;
   esac
   printf '%s\n' "$real"
 }
@@ -297,6 +369,8 @@ isolate_main() {
   [[ -n "$src" && -d "$src" ]] || isolate_unavailable "A readable --src directory is required." || return 2
   [[ "$(isolate_count command)" -gt 0 ]] || isolate_unavailable "A command after -- is required." || return 2
   isolate_check_names || return 2
+  # Staging runs python3 before the boundary starts.
+  isolate_find_python || isolate_unavailable "python3 is required to set up the boundary." || return 2
   src="$(cd "$src" && pwd)"
 
   isolate_mechanism >/dev/null || true
@@ -358,8 +432,21 @@ PY
   done <"$root/../readonly-mounts"
   rm -f "$root/../mount-tree.json" "$root/../readonly-mounts"
 }
+nix=""
+if [[ -L "$root/usr/bin/bash" ]]; then
+  # The links resolve both here and after the pivot. The caller's PATH does
+  # not exist there, and starts with setuid copies of mount and umount.
+  nix=1
+  PATH="$root/usr/bin"
+fi
 mkdir -p "$root/usr" "$root/etc" "$root/src" "$root/tmp" "$root/proc" "$root/dev" "$root/oldroot" "$root/opt/tools" "$root/home/reviewer"
-readonly_bind /usr "$root/usr"
+if [[ -n "$nix" ]]; then
+  mkdir -p "$root/nix/store"
+  readonly_bind /nix/store "$root/nix/store"
+  readonly_bind "$root/usr" "$root/usr"
+else
+  readonly_bind /usr "$root/usr"
+fi
 readonly_bind /etc "$root/etc"
 ln -sfn usr/bin "$root/bin"
 ln -sfn usr/lib "$root/lib"
@@ -411,6 +498,7 @@ if [[ -f "$root/tool-binds" ]]; then
 fi
 cd "$root"
 pivot_root . oldroot
+[[ -z "$nix" ]] || PATH=/usr/bin
 mount -t proc proc /proc
 umount -l /oldroot
 rmdir /oldroot 2>/dev/null || true
@@ -425,6 +513,9 @@ EOF
   chmod 0755 "$enter"
   isolate_write_init "$root"
   isolate_write_tools "$root"
+  if isolate_nix_layout; then
+    isolate_link_tools "$root/usr/bin"
+  fi
   local -a bind_args=()
   local spec host dest i n
   n="$(isolate_count ro_binds)"
@@ -530,7 +621,7 @@ isolate_write_argv() {
     echo "A command after -- is required." >&2
     return 2
   fi
-  python3 - "${command[@]}" >"$root/argv.json" <<'PY'
+  "$isolate_python" - "${command[@]}" >"$root/argv.json" <<'PY'
 import json, sys
 json.dump(sys.argv[1:], sys.stdout)
 PY

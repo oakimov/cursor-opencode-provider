@@ -106,9 +106,9 @@ describe("binary write detection", () => {
     expect(mapped.binaryBytes).toEqual(PNG)
   })
 
-  it("surfaces the bytes and path off the wire", () => {
+  it.each(["/proj/assets/icon.png", ""])("surfaces binary bytes off the wire even when the path is missing (%j)", (path) => {
     const encoded = encodeMessage("WriteArgs", {
-      path: "/proj/assets/icon.png",
+      ...(path ? { path } : {}),
       file_bytes: PNG,
       return_file_content_after_write: false,
     })
@@ -116,7 +116,7 @@ describe("binary write detection", () => {
     const parsed = parseExecServerMessage({ id: 3, write_args: decoded })!
     const payload = binaryWritePayload(parsed)!
     expect(payload.data).toEqual(PNG)
-    expect(payload.path).toBe("/proj/assets/icon.png")
+    expect(payload.path).toBe(path)
     expect(parsed.args.content).toBeUndefined()
   })
 

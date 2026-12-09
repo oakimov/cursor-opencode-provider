@@ -2,8 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- Tell the model when a Cursor-managed background shell finishes. Completions are delivered as `<background-result>` host notes (held Run or idle synthetic/`promptAsync`), once per shell, with AwaitShell and terminal-record reads suppressing a second report, Stop dropping the queue, and pending watches surviving restart ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
+
+### Changed
+
+- Recognize OpenCode 2.x `<background-result kind="…" state="completed|cancelled|error">` notices (all kinds) as host notes; the legacy `<shell …>` wrapper is no longer matched. Compaction no longer re-sends completion notices a checkpoint already held, preferring instruction notes under the 64K host-note cap ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
+- A Run on a connection that received data in the last 10 seconds, or that goes through `HTTPS_PROXY`, starts without waiting for a health-check ping, as in Cursor CLI. If that connection turns out dead before Cursor answers, the Run is sent once more on a new connection; it is never sent again after Cursor answered or may have taken it. Compaction Runs still ping first and are never resent. Adapted from [@nkoynov](https://github.com/nkoynov)'s fork.
+- OpenCode 2.x soft-background and background-spawn use the host `shell` tool (`timeout` / `background: true`) instead of the provider supervisor. AwaitShell reads a synthetic terminal view over the native output file, whose path comes only from the host's structured result; past 8 MiB the view keeps the newest output and says what it leaves out; host completion notices are filtered for one report / AwaitShell final / Stop. A deadline after a soft handoff stays with the host-owned command through restart. OpenCode 1.x keeps the classic supervisor fallback (no background jobs). Cancel-on-timeout still uses the host’s authorized shell adapter ([discussion #132](https://github.com/oakimov/cursor-opencode-provider/discussions/132)).
+- `scripts/isolated-check.sh` runs the live shell scenario without `--live-shell` when a trusted pull request changes background shell code, and says so when trust is missing ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
+
 ### Fixed
 
+- Parse OpenCode 2.x background-shell and `<background-result>` notices in linear time so malformed shell output or message text cannot stall the provider ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
+- After an in-place `summarize_action`, chronological host instruction and agent updates are sent again on the next turn when they still differ from the frozen baseline. The summary replaces the checkpoint that held those updates; the context epoch now reopens its admitted source snapshot the same way host notes are deferred.
+- OpenCode 2: Cursor cancel-on-timeout shells stop at Cursor's deadline and report `timeout` instead of keeping the process running after the host moves it to the background with exit 0. A user-moved background shell is reported as backgrounded, not as a successful exit. OpenCode 1.x still kills cancel-on-timeout natively.
 - OpenCode 1.x and 2.x retry a compaction history import under one Run retry budget for setup and streaming failures, including after discarded output. Stop cancels a pending retry, and discarded finishes leave usage available for the next visible turn ([#223](https://github.com/oakimov/cursor-opencode-provider/issues/223), [@nkoynov](https://github.com/nkoynov)).
 - A compaction history import that cannot send a tool refusal keeps the prior conversation checkpoint.
 - OpenCode 2: a compaction after a steer Cursor never answered imports the host history first, so the next turn continues on Cursor's summary instead of starting a new conversation without it ([#219](https://github.com/oakimov/cursor-opencode-provider/issues/219), [#220](https://github.com/oakimov/cursor-opencode-provider/pull/220), [@nkoynov](https://github.com/nkoynov)).
@@ -23,7 +37,16 @@
 - A compaction keeps the session's agent, edit rule and approved plan. After a history import, leaving plan mode works again; a plan approved just before a compaction switches the session to the build agent; and an edit rule that denies edits still blocks such an approval. A compaction also no longer fails when the turn it has to end does not finish in time ([#240](https://github.com/oakimov/cursor-opencode-provider/issues/240), [#241](https://github.com/oakimov/cursor-opencode-provider/issues/241), [@nkoynov](https://github.com/nkoynov)).
 - A compaction keeps host notes, such as instructions from a nested `AGENTS.md`. Once a summary or a history import replaces the checkpoint that held them, the next turn sends them once more, after a restart too. This covers notes from finished turns and from a turn the compaction ended, up to the newest 64K characters. A failed summary repeats nothing ([#238](https://github.com/oakimov/cursor-opencode-provider/issues/238), [@nkoynov](https://github.com/nkoynov)).
 - Keep unanswered steers and waiting host notes when a turn that rebuilds from the host history fails before its Run opens and OpenCode restarts. A later compaction could then drop such a steer instead of refusing ([#242](https://github.com/oakimov/cursor-opencode-provider/issues/242), [@nkoynov](https://github.com/nkoynov)).
+- OpenCode 1.x on macOS: when a background shell's supervisor is killed, its idle helper ends within seconds. It could stay for up to 30 seconds ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
+- OpenCode 2: a background shell's completion notice no longer makes the model reply a second time when AwaitShell already returned the final state ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248), [@nkoynov](https://github.com/nkoynov)).
+- When the agent kills its own background shell, the completion notice waits for your next message instead of starting a turn ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248), [@nkoynov](https://github.com/nkoynov)).
+- OpenCode 2: the output of a background shell with a hard deadline no longer ends with a private `__CURSOR_SHELL_…` marker. A deadline shows as `Timed out after <N>ms.` ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248), [@nkoynov](https://github.com/nkoynov)).
+- OpenCode 2: the record of a background shell that died with the OpenCode server ends as `aborted` after a restart, with when it was last seen running and when it was found gone. It stayed `running` ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248), [@nkoynov](https://github.com/nkoynov)).
+- OpenCode 2: the host's `Exit code: N` line no longer reaches Cursor as command output. The provider now matches the current release's wording ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
+- The review and isolated-check scripts and their tests find system tools on NixOS ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248), [@nkoynov](https://github.com/nkoynov)).
 - Isolated PR checks on macOS can finish their unit tests ([#234](https://github.com/oakimov/cursor-opencode-provider/pull/234)).
+- `scripts/isolated-check.sh` reaches its trusted live runs again. `--live`, `--live-compaction` and `--live-shell` stopped with "not a git repository" when they fetched the pull request head a second time ([#249](https://github.com/oakimov/cursor-opencode-provider/issues/249)).
+- `scripts/configure-opencode.sh` writes an OpenCode 1.x profile that loads the plugin without an npm install. A slow or unreachable npm registry made `bun run live-test` time out on 1.x before the plugin loaded ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
 
 ## [0.9.1] - 2026-12-05
 

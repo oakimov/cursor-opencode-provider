@@ -41,9 +41,10 @@ import {
   queueHostAgentModeSwitch,
   resetHostAgentModeSwitchForTests,
 } from "../src/host-agent-mode.js"
-import { consumeCursorShellResult, CURSOR_TIMEOUT_BACKGROUND, registerCursorShellCall, resetCursorShellCalls } from "../src/shell-timeout.js"
+import { consumeCursorShellResult, CURSOR_TIMEOUT_BACKGROUND, CURSOR_TIMEOUT_CANCEL, registerCursorShellCall, resetCursorShellCalls } from "../src/shell-timeout.js"
 import { createManagedTerminal } from "../src/terminal-runner.js"
 import { listenForHostSteers, matchEarlySteers, recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
+import { nativeShellView, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { toolResultFailure } from "../src/opencode2/tool-results.js"
 import { stageCursorImage } from "../src/image-staging.js"
 import { hostPlansDir, opencode2PlanDir, setHostCacheDirOverride, setNativePlansDir } from "../src/context/paths.js"
@@ -2182,6 +2183,27 @@ describe("opencode2 setup", () => {
     }
   })
 
+  test("projects the host's shell.exited status onto the owning terminal", () => withTempHostCache(async root => {
+    const hostShellId = "sh_exit_event"
+    const outputFile = join(root, "shell-output")
+    writeFileSync(outputFile, "actual output\n")
+    const view = registerNativeBackgroundedShell({
+      sessionKey: "ses_shell_event", hostShellId, outputFile, command: "exit 4", workingDirectory: root, terminalsRoot: root,
+    })!
+    const { ctx } = fakeContext([{ type: "shell.exited", data: { id: hostShellId, status: "exited", exit: 4 } }])
+    const cleanup = await setupPlugin(ctx)
+    try {
+      await until(() => nativeShellView(view.recordPath)?.final?.exit === 4)
+      const record = readFileSync(view.recordPath, "utf8")
+      expect(record).toContain("actual output")
+      expect(record).toContain("status: failed")
+      expect(record).toContain("exit_code: 4")
+    } finally {
+      await cleanup()
+      resetNativeShellViews()
+    }
+  }))
+
   test("reports a stopped execution to the model, and a shutdown again from cleanup", async () => {
     const heard: Array<[string | undefined, string, number | "now"]> = []
     const before = Date.now()
@@ -2943,6 +2965,83 @@ describe("opencode2 setup", () => {
     expect(consumeCursorShellResult(id, result.content[0]!.text)).toEqual({ output: raw, outcome: { kind: "exit", code: 0 } })
   })
 
+  test("shell execute.after reports OpenCode 2 cancel timeout-background as timeout", async () => {
+    const { ctx, hooks } = fakeContext()
+    await setupPlugin(ctx)
+    const id = "cursor_shell_cancel_timeout_bg"
+    registerCursorShellCall(id, {
+      shell_stream: true,
+      command: "sleep 60",
+      working_directory: "/tmp",
+      timeout_ms: 3_000,
+      timeout_behavior: CURSOR_TIMEOUT_CANCEL,
+    })
+    const raw = [
+      "partial",
+      "Command moved to the background (shell ID: shl_9).",
+      "PID: 777003",
+      "Output is streaming to: /tmp/out.txt",
+      "",
+      "The command did not finish within its timeout of 3 seconds and was moved to the background. Do not start another copy while it is running.",
+    ].join("\n")
+    const result = {
+      output: {
+        output: raw,
+        status: "running",
+        shellID: "shl_9",
+        pid: 777003,
+        fullOutputPath: "/tmp/out.txt",
+        truncated: false,
+      },
+      content: [{ type: "text", text: raw }],
+      metadata: { exit: 0, status: "running", shellID: "shl_9", pid: 777003 },
+    }
+    await hooks.get("tool.execute.after")!({ tool: "shell", id, status: "completed", input: { command: "sleep 60" }, result })
+    expect(result.output.output).toContain("Timed out after 3000ms.")
+    expect(consumeCursorShellResult(id, result.output.output as string).outcome).toEqual({
+      kind: "timeout",
+      timeoutMs: 3_000,
+    })
+  })
+
+  test("shell execute.after reports a user-moved background shell as backgrounded", async () => {
+    const { ctx, hooks } = fakeContext()
+    await setupPlugin(ctx)
+    const id = "cursor_shell_user_bg"
+    registerCursorShellCall(id, {
+      shell_stream: true,
+      command: "sleep 60",
+      working_directory: "/tmp",
+      timeout_ms: 30_000,
+      timeout_behavior: CURSOR_TIMEOUT_CANCEL,
+    })
+    const raw = [
+      "Command moved to the background (shell ID: shl_11).",
+      "PID: 666004",
+      "Output is streaming to: /tmp/user.txt",
+    ].join("\n")
+    const result = {
+      output: {
+        output: raw,
+        status: "running",
+        shellID: "shl_11",
+        pid: 666004,
+        fullOutputPath: "/tmp/user.txt",
+        truncated: false,
+      },
+      content: [{ type: "text", text: raw }],
+      metadata: { exit: 0, status: "running", shellID: "shl_11", pid: 666004 },
+    }
+    await hooks.get("tool.execute.after")!({ tool: "shell", id, status: "completed", input: { command: "sleep 60" }, result })
+    expect(result.output.output).toBe(raw)
+    expect(consumeCursorShellResult(id, result.output.output as string).outcome).toMatchObject({
+      kind: "backgrounded",
+      shellId: 11,
+      pid: 666004,
+      outputFile: "/tmp/user.txt",
+    })
+  })
+
   test("shell execute.after keeps a wrapped command's real exit beside the host's own notice", async () => {
     const { ctx, hooks } = fakeContext()
     await setupPlugin(ctx)
@@ -2951,12 +3050,12 @@ describe("opencode2 setup", () => {
     const raw = "make: *** No rule\n\n__CURSOR_SHELL_EXIT__2\n"
     const result = {
       output: { output: raw, exit: 2, truncated: false, status: "completed" },
-      content: [{ type: "text", text: raw }, { type: "text", text: "Exited with code 2" }],
+      content: [{ type: "text", text: raw }, { type: "text", text: "Exit code: 2" }],
       metadata: { exit: 2, truncated: false, status: "completed" },
     }
     await hooks.get("tool.execute.after")!({ tool: "shell", id, status: "completed", input: { command: "make" }, result })
     expect(result.output).toMatchObject({ output: "make: *** No rule\n", exit: 2 })
-    expect(result.content.map(part => part.text)).toEqual(["make: *** No rule\n", "Exited with code 2"])
+    expect(result.content.map(part => part.text)).toEqual(["make: *** No rule\n", "Exit code: 2"])
     expect(result.metadata.exit).toBe(2)
     expect(consumeCursorShellResult(id, "make: *** No rule\n")).toEqual({ output: "make: *** No rule\n", outcome: { kind: "exit", code: 2 } })
   })

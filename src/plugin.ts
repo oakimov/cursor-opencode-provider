@@ -44,6 +44,7 @@ import { dispatchHostEventBridge } from "./host-event-bridge.js"
 import { createPromptHostAgentModeSwitch, setHostAgentModeSwitch } from "./host-agent-mode.js"
 import { isHostPlanFileResolved, resolveHostPlanFile } from "./host-plan-file.js"
 import { loadSessionForPermissions, permissionsFromSession, sessionRulesDenyEdits } from "./protocol/session-edits.js"
+import { forgetShellCompletions, restoreClassicShellWatches, setShellCompletionIdleDeliver } from "./shell-completion.js"
 
 const MODULE_URL = new URL("./index.js", import.meta.url).href
 
@@ -177,6 +178,18 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
   // primary agent the OpenCode 1.x way once its Run has ended. The OpenCode 2.0
   // entrypoint replaces this with `session.switchAgent` in its own setup().
   const refreshHostAgents = installPromptHostAgentModeSwitch(input, sessionClient, promptAsync)
+  // Capability-gated idle delivery for Cursor-managed background-shell completions (#150).
+  let disposeShellCompletions: (() => void) | undefined
+  if (typeof promptAsync === "function") {
+    disposeShellCompletions = setShellCompletionIdleDeliver(async (sessionID, notes) => {
+      await promptAsync.call(sessionClient, {
+        path: { id: sessionID },
+        body: { parts: notes.map((text) => ({ type: "text", text, synthetic: true })) },
+        throwOnError: true,
+      })
+    })
+    void restoreClassicShellWatches(cacheDir)
+  }
   let hostAgentsLoaded: Promise<void> | undefined
   const sessionGet = (sessionClient as { get?: (args: unknown) => Promise<unknown> } | undefined)?.get
   const getSession = typeof sessionGet === "function"
@@ -412,6 +425,10 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
       cursor_image_save: classicTools.imageSave,
     },
 
+    async dispose() {
+      disposeShellCompletions?.()
+    },
+
     async event({ event }) {
       // The SDK's event union predates these prompt events; read them untyped.
       applyHostPromptEvent(sessionActivity, (event as { type: unknown }).type, (event as { properties?: unknown }).properties)
@@ -425,6 +442,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
           sessionActivity.linkSession(event.properties.info.id, event.properties.info.parentID)
           break
         case "session.deleted":
+          forgetShellCompletions(event.properties.info.id)
           sessionActivity.removeSession(event.properties.info.id)
           break
         case "message.updated":

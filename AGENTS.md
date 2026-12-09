@@ -179,6 +179,16 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   must work after `end()`. Retiring a cached connection must let siblings drain,
   never destroy them. Direct and proxy connections use `maxSessionMemory: 256`.
   Idle sessions are unref'd; live streams and health-check pings hold a ref.
+- Like Cursor CLI, ping a cached direct connection before a Run only after 10 s
+  (wall clock) without a connect, ping reply, response or data; never ping a
+  proxy one. A Run on an unpinged connection resends its frames once, on a new
+  connection, only if Cursor sent no response headers and refused the stream,
+  sent a GOAWAY that excludes it, or the transport was lost (decided at the
+  stream's first terminal event). Compaction Runs always ping, through a proxy
+  too, and never resend. Do not background-ping idle connections
+  (`pingIdleConnection`): connect-node's verify-on-reuse path is what we already
+  do, its default for idle ping is off, and a periodic ping would keep warm
+  sockets the unref-idle model deliberately drops.
 - Decode Cursor's error title/detail and retry verdict like Cursor CLI: required
   actions, final error codes, `isRetryable: false` and bare `permission_denied`
   end the turn. Final and auth failures reach both hosts as `APICallError` with
@@ -197,10 +207,16 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - Freeze the workspace base and baseline rule per conversation. Later agent,
   skill, MCP or prompt changes ride chronological user-context updates; they
   must not remint the conversation or rewrite its baseline. Recover the saved
-  baseline after restart. Deduplicate concurrent builds and reuse equal bytes.
-  One exception: a compaction's history-import Run carries the compaction
-  call's prompt, so its baseline is provisional (snapshot field 23) and the
-  conversation's first ordinary Run replaces it once, with no update.
+  baseline after restart, and reassert live instructions chronologically on
+  recovery (keep that reminder: live A/B showed a post-restart instruction
+  change absent from the checkpoint is dropped without it). An in-place
+  `summarize_action` reopens the admitted source snapshot to that freeze
+  (`reopenContextAdmissionAfterSummary`) so the next turn re-sends live diffs
+  the replaced checkpoint no longer holds.
+  Deduplicate concurrent builds and reuse equal bytes. One exception: a
+  compaction's history-import Run carries the compaction call's prompt, so its
+  baseline is provisional (snapshot field 23) and the conversation's first
+  ordinary Run replaces it once, with no update.
 - Rediscover tools, subagents and plugin metadata, then retain epoch order and
   append new ids. Advertisement is separate from current execution permission:
   a shrinking nonempty catalog keeps frozen advertisement but restricts exec;
@@ -332,6 +348,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   and reserve hook context for notices about a result. Never use `system_context`.
   Attribute images only to proven pending owners under one 20 MiB continuation
   budget; remember hashes after delivery and preserve cancellation.
+- A host turn that holds only shell notices already reported ends without a Run
+  (`endQuietShellWake`). The notice of a shell the session's own command killed
+  opens no turn and rides with the next user message. Any other note, media, an
+  open Run or a retry of a failed delivery still opens one.
 - OpenCode 2.x early-steer receipts persist with checkpoints. Deduplicate exact
   promoted copies at their host boundary, preserve later identical requests and
   attachments, rebuild an unanswered promoted/checkpointed steer after failed

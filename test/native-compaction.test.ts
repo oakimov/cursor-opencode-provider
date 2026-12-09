@@ -325,6 +325,45 @@ describe("native compaction", () => {
     expect(next.action.user_message_action.user_message.text).toContain("Next")
   })
 
+  it("re-sends chronological instruction updates on the next turn after an in-place summary", async () => {
+    const system = (text: string): LanguageModelV3Prompt[number] => ({ role: "system", content: text })
+    script = (run, message) => answer(run, message)
+    await read({
+      prompt: [system("You are build."), user("Hello")],
+      tools,
+      providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "build" } },
+    })
+    await read({
+      prompt: [system("You are plan. No edits."), user("Switch")],
+      tools,
+      providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan" } },
+    })
+    const switched = runs[1]!.request.action.user_message_action.user_message.text as string
+    expect(switched).toContain("Host primary agent is now \"plan\"")
+    expect(switched).toContain("You are plan. No edits.")
+
+    expect(textOf(await compaction([user("Summarize.")]))).toBe("CURSOR SUMMARY")
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+
+    await read({
+      prompt: [
+        system("You are plan. No edits."),
+        user("Hello"), assistant("Cursor answer"),
+        user("Switch"), assistant("ok"),
+        user("Summarize."), assistant("CURSOR SUMMARY"),
+        user("Next"),
+      ],
+      tools,
+      providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan" } },
+    })
+    const after = runs[3]!.request.action.user_message_action.user_message.text as string
+    expect(after).toContain("Next")
+    expect(after).toContain("Host primary agent is now \"plan\"")
+    expect(after).toContain("You are plan. No edits.")
+    expect(JSON.stringify(runs[3]!.request.action.user_message_action.request_context.rules ?? []))
+      .toContain("You are build.")
+  })
+
   it("answers Cursor's request_context_args exec on the summarize Run with the conversation's RequestContext", async () => {
     script = (run, message) => {
       if (message.run_request?.action.summarize_action) {

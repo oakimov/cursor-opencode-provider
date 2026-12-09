@@ -861,6 +861,49 @@ describe("deliverContinuationResults", () => {
       .not.toContain("shell_metadata")
   })
 
+  it("returns an OpenCode 2 cancel timeout-background notice as Cursor's typed aborted shell exit", async () => {
+    const writes: Uint8Array[] = []
+    const live = fakeSession("timeout-bg-write")
+    live.stream.write = (frame: Uint8Array) => { writes.push(frame) }
+    const toolCallId = "cursor_timeout-bg-write_13"
+    const metadata = {
+      shell_stream: true,
+      command: "./runtests",
+      working_directory: "/tmp",
+      timeout_ms: 4_000,
+      timeout_behavior: 1,
+    }
+    registerCursorShellCall(toolCallId, metadata)
+    const raw = [
+      "partial",
+      "Command moved to the background (shell ID: shl_13).",
+      "PID: 555005",
+      "",
+      "The command did not finish within its timeout of 4 seconds and was moved to the background. Do not start another copy while it is running.",
+    ].join("\n")
+    const clean = captureCursorShellResult(toolCallId, raw, {
+      exit: 0,
+      status: "running",
+      shellID: "shl_13",
+      pid: 555005,
+    })
+    sessionManager.registerPending(13, live, "shell_stream", "shell", false, metadata)
+
+    const kept = await deliverContinuationResults(live, [{
+      toolCallId,
+      sessionId: "timeout-bg-write",
+      execId: 13,
+      toolName: "shell",
+      output: clean,
+    }])
+
+    expect(kept).toBe(live)
+    expect(clean).toContain("Timed out after 4000ms.")
+    const frames = writes.map((frame) => decodeMessage<any>("AgentClientMessage", frame).exec_client_message)
+    const exit = frames.find((frame) => frame?.shell_stream?.exit)
+    expect(exit?.shell_stream.exit).toMatchObject({ code: 0, aborted: true, abort_reason: 2 })
+  })
+
   it("turns the native proposal result into CreatePlan success", async () => {
     const writes: Uint8Array[] = []
     const live = fakeSession("native-plan")

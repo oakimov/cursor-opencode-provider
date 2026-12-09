@@ -149,6 +149,59 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   payload those options. The payload shell rode in `CURSOR_SHELL_EXECUTABLE`,
   which every payload inherited; pass it and the options as wrapper arguments
   (`payloadShellLines`, `shell create adapter argv` in `test/shell-timeout.test.ts`).
+- **Native job identity and completion come from OpenCode.** Distinct shell
+  handles can share a numeric prefix, and a disappearing PID does not establish
+  exit status. Preserve the full handle across the session snapshot and project
+  the final status from host lifecycle events. Stop jobs through the native job
+  inventory. Test restart in managed server mode with a process-daemon handoff,
+  and verify that the same job produces a completion in the session. An
+  isolated run can still list and cancel jobs when the process daemon falls
+  back to local spawning. Keep its Unix socket inside a short private path
+  and require a daemon handoff ticket (`scripts/live-shell.py`).
+  Bind Stop to the first payload PID and keep later calls from reusing its
+  completion marker. Missing process arguments alone do not prove exit.
+  In a process-group fixture, release the payload after the group signal and
+  publish its proof by rename. Redirection opens the file before writing it.
+- **The host enforces the end of a hard deadline.** The wrapper only exits 124.
+  OpenCode 2.4.5's process daemon then signals the failed leader's group with
+  TERM and, 3 s later, KILL. Run outside that daemon, the payload survives.
+  Prove this with a payload that ignores TERM, on the native host, and keep
+  the payload in the host's group (`scripts/live-shell.py`).
+- **Notices are untrusted text; host fields are structured.** A fallback read
+  the output path from the notice, so a command that printed
+  `Output is streaming to: <path>` could pick a file the provider reads without
+  a host prompt. Take handle, PID and path only from the structured result;
+  use the text only to recognize a notice (`test/shell-timeout.test.ts`), and
+  only in a host message. A tool result yields a note only as the read tool's
+  `Instructions from:` block (`test/host-notes.test.ts`).
+- **Report a completion only where it is kept.** The filter marks a notice
+  reported and drops the host's later copies, so a Run that failed to open, or a
+  stopped replay, lost it. Store the notice in the same step and forget it once
+  the request is written (`test/host-notes.test.ts`, `test/host-notes-run.test.ts`).
+- **Filtering a notice does not cancel its turn.** OpenCode starts a turn for
+  each completion. With the notice filtered out, the request held only `.` and
+  the model replied again. End the host step without a Run when every notice in
+  it is settled, but open one again when the host retries a turn whose Run
+  failed (`endQuietShellWake`, `test/host-notes-run.test.ts`).
+- **A dead server reports no exit.** A job that died with it stayed `running`.
+  Derive the end from the PID only for a restored view whose PID was alive here
+  at registration, check for PID reuse, and never store it as the host's final
+  state: a later host notice still wins (`jobLost`, `test/shell-native.test.ts`).
+- **The host shows raw wrapper output.** Private markers on native stdout reached
+  the notice and the record. Signal through a file beside the wrapper and the
+  exit code (`nativeDeadlineExpired`, `test/shell-timeout.test.ts`).
+- **Take host wording from the latest release.** Code and fixtures matched text
+  the host no longer prints, so tests passed while its `Exit code: N` line
+  reached Cursor as stdout. Replace the old form in both
+  (`test/opencode2-tool-results.test.ts`).
+- **Bound views by finished shells.** Evicting the oldest view hid a running
+  job's record from its own session. A view that keeps only part of a log must
+  say so on every page (`test/shell-native.test.ts`, `test/runtime-files.test.ts`).
+- **Scan notices linearly.** Adjacent whitespace and value matches backtracked
+  on shell output, and the `<background-result>` regex that replaced another
+  one rescanned the rest from every `>`. Use literal prefixes, line boundaries
+  and one search per end, and time a 1 MB unclosed input
+  (`test/shell-timeout.test.ts`, `test/host-notes.test.ts`).
 - **The launcher's process group belongs to the host.** OpenCode 2.3.0's daemon
   kept an exited command's group reserved and SIGKILLed it 25 commands later,
   taking a supervisor that still shared it (#191; 2.3.1 reaps at exit and

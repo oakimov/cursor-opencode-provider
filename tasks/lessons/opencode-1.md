@@ -61,6 +61,14 @@ Operator setup: [OpenCode 1.x](../../docs/opencode-1.md).
   shell exits hid interruptions. Preserve provenance in the request projection;
   rejection cleanup must also handle paths that skip the after hook
   (`test/classic-tool-results.test.ts`).
+- **OpenCode 1.x installs npm packages before it loads a plugin.** It waits for
+  an `@opencode-ai/plugin` install in the global config directory,
+  `OPENCODE_CONFIG_DIR` and `~/.opencode`. With a registry that did not answer,
+  a fresh profile timed out with no plugin loaded. Shorter npm retries only
+  hid that. Seed each directory with `node_modules` and a lock that names the
+  package, and give the profile its own home (`scripts/configure-opencode.sh`).
+  A listening server may still be loading the plugin, so verify its
+  initialization on both sides of a restart (`scripts/live-shell.py`).
 - **The cost override is specific to classic OpenCode.** A zero
   `copilot.totalNanoAiu` hid billing here while 2.x still charged token prices.
   Test both formulas rather than extrapolating (`test/billing.test.ts`).

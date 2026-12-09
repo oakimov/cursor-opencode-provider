@@ -16,7 +16,7 @@
     {
       "path": "docs/cache-log-runbook.md",
       "description": "How to read prompt-cache and token diagnostics",
-      "scope": ["src/context/**", "src/session.ts", "src/language-model.ts", "src/protocol/**", "src/billing.ts", "src/usage.ts", "src/compaction-run.ts", "src/host-history-rewrite.ts", "src/host-steer.ts", "src/lost-request.ts"]
+      "scope": ["src/context/**", "src/session.ts", "src/language-model.ts", "src/protocol/**", "src/billing.ts", "src/usage.ts", "src/compaction-run.ts", "src/host-history-rewrite.ts", "src/host-steer.ts", "src/lost-request.ts", "src/shell-completion.ts", "src/shell-native.ts", "src/shell-timeout.ts", "src/terminal-runner.ts"]
     },
     {
       "path": "docs/host-compat-acceptance.md",

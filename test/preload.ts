@@ -3,6 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { installNetworkGuard, takeNetworkAttempts } from "./network-guard.js"
+import { SYSTEM_TOOLS } from "./system-path.js"
 import { runTestEnd } from "./test-end.js"
 
 /**
@@ -114,6 +115,7 @@ afterAll(() => {
   const network = networkFailure()
   const left = fs.readdirSync(runTmp).filter((entry) => {
     if (entry === HOST_CACHE_HOME) return hostCacheLeftovers().length > 0
+    if (entry === SYSTEM_TOOLS) return false
     if (entry === HOST_DATA_HOME) return fs.readdirSync(hostDataHome).length > 0
     return true
   })

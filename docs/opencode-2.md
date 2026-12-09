@@ -108,11 +108,11 @@ OpenCode commits that summary, the next normal Cursor request starts from the
 compacted host history, keeping the recent messages and completed tool results.
 The conversation group stays stable; subsequent turns reuse the new checkpoint.
 Preparing a background summary or failing a summary does not reset Cursor.
-Host notes the interrupted Run carried, such as system reminders or
-background-job notices, are sent again with that request unless the compacted
-history still holds them. A helper call on the same session, such as a memory
-or task child with a smaller tool list, stays isolated and leaves the rebase to
-the next normal request.
+Host notes the interrupted Run carried, such as system reminders, are sent
+again with that request unless the compacted history still holds them.
+Completion notices a checkpoint already held are not sent again. A helper call
+on the same session, such as a memory or task child with a smaller tool list,
+stays isolated and leaves the rebase to the next normal request.
 
 The rebase requirement is saved with the conversation snapshot and survives a
 server restart, including a shutdown save from a held tool Run, which also
@@ -326,7 +326,7 @@ A prompt sent before those servers finish connecting will not see their tools. O
 | `tool` hook (`custom_websearch`, `cursor_image_save`) | `ctx.tool.transform` registers handle-only `cursor_image_save` (`codemode: false`, `permission: "edit"`, output schema) so generated images can be committed. `todowrite`/`todoread` only when `CURSOR_OPENCODE2_TODOS=1` (or `true`) and the host catalog omits them. Off by default. OpenCode 2.x's native `websearch` tool owns permission checks and uses the provider registered through `ctx.websearch.transform`. Plugin tools call the public `ctx.permission.assert` with the executing session, agent, tool source and actual resource before accessing data or saving an image. Image saves assert `external_directory` and `edit`; optional todos assert their own actions. Missing permission APIs fail closed. Web search keeps its native executor. |
 | `event` hook (session activity) | `ctx.event.subscribe` |
 | `tool.execute.before` / `.after` | `ctx.tool.hook(...)` |
-| Post-approval `shell.env` injects the timeout wrapper for bash/zsh | `ctx.shell.hook("create.before")` installs a same-basename executable adapter. The command stays unchanged for the host's later permission scan; the payload uses the actual selected shell and the `-o`/`+o` options OpenCode puts before `-c` (`+o nomatch` for zsh since 2.2.7). The supervisor runs outside the launcher's process group, which OpenCode 2.3.0 kills 25 commands after the launcher exits; Stop and the tool timeout reach it through a pipe the launcher holds. |
+| Post-approval `shell.env` injects soft-bg / spawn wrappers (1.x has no background jobs) | Soft-background and background-spawn use the host `shell` tool (`timeout` without `background`, or `background: true`). `ctx.shell.hook("create.before")` installs a same-basename adapter for Cursor deadlines the host would otherwise clear. The command stays unchanged for the host's permission scan; the payload uses the selected shell and `-o`/`+o` options before `-c`. A soft-background call with a hard deadline keeps that deadline inside the host-owned process group. Never open shells through HTTP `ShellApi` from the plugin. |
 | `chat.params` flags compaction turns and names the current agent | `session.hook("context")` / `"compaction"` sets `options.opencodeCompaction`, `options.opencodeHostAgent`, and the session marker |
 | `plan_enter` / `plan_exit` | OpenCode 2.x's primary `plan` / `build` agents are selected through `session.switchAgent`. Cursor mode entry is applied after its Run reaches a safe terminal boundary. CreatePlan persists the plan through an advertised host `write` or `patch` into the Plan directory, shows it, and asks through `question` whether to switch to `build` and start implementing; Yes ends the plan Run before selecting `build` and continuing. No or dismissal ends the current turn, keeps `plan`, and requires a new user message before further work. Typed freeform feedback continues the same turn in plan mode with that text as the CreatePlan reply. |
 | Host `todowrite` builtin | OpenCode 2.x dropped host todo tools. Plugin-owned `todowrite`/`todoread` stay **off** unless `CURSOR_OPENCODE2_TODOS=1` (or `true`). When enabled they register as **direct** catalog tools (`codemode: false` + `output` schema, in-memory per session) unless `editor.get`/`list` already owns those names. With the flag unset, no provider todo tools are registered. Cursor TodoWrite/TodoRead mirror into them only when they are advertised. OpenCode 1.x still uses the host builtin and is not gated. |
@@ -345,16 +345,44 @@ A binary write staged for the image save tool hands its row to that tool.
 Failure labels use the permitted catalog without reading target files.
 See [shared early-row behavior](../README.md#known-limitations).
 
-Wrapped commands expose their real exit status to the host. A hard timeout
-exits 124; a background handoff exits 0. The native final `Exited with code N`
-block remains in history on its own line and is removed from live stdout when
-it matches the captured outcome, including when a command printed nothing and
-the notice is the whole result. Native signal and timeout notices also start on
-their own line. Other text blocks retain their exact bytes.
+Native soft-background and spawn results come from the host shell tool. Cursor
+cancel-on-timeout still wraps the command so the process is killed at Cursor's
+deadline (the host otherwise moves a foreground timeout to the background and
+would report exit 0). A host notice that the user moved a command to the
+background is reported as backgrounded, not as success. The native final
+`Exit code: N` block remains in history on its own line and is removed
+from live stdout when it matches the captured outcome, including when a
+command printed nothing and the notice is the whole result. Native signal and
+timeout notices also start on their own line. Other text blocks retain their
+exact bytes.
 
-Terminal-record headers and footers stay out of command stdout, including
-when completion races a timeout or background handoff. A handoff result holds
-only the foreground window's output; later output stays in the terminal file.
+AwaitShell polls a session-owned `terminals/<id>.txt` backed by the host's shell
+handle and output file. Its footer uses the host's exit status. Past 8 MiB the
+record keeps the newest output; it and every read of it say so, and the record
+names the host's file with the full log. The native job
+appears in OpenCode's job inventory and its Stop action belongs to OpenCode.
+A managed server restart with a daemon handoff can recover the same job. A
+positive soft window with a hard deadline keeps the deadline inside the native
+shell process group, so restarting the server does not restart the deadline. At
+the deadline the command's output ends with `Timed out after <N>ms.`
+
+If the OpenCode server stops and takes the job with it, the host never reports
+the job's end. After a restart the provider checks whether the recorded process
+still runs on this machine. If it does not, the record ends as `aborted` with
+`exit_code: unknown`. Its end time is the job's last sign of life: its newest
+output, or a read of the record that found its process running. The notice
+also says when the provider found the job gone.
+
+OpenCode posts
+[`<background-result kind="shell" …>`](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell/result.ts#L79-L100)
+for native background jobs; the provider treats final-state wrappers (all kinds)
+as host notes and filters them for #150 (one report; suppress after AwaitShell
+final or Stop). OpenCode starts a turn for each notice. When every notice of that
+turn was already reported, the provider ends the turn without a request to Cursor.
+A shell that a signal ended during, or within 10 seconds after, the session's own
+`kill`, `pkill`, `killall` or `fuser` command gets no reply either; its notice goes to Cursor
+with your next message. Classic 1.x still uses the supervisor watcher for managed
+records because it has no background jobs.
 
 Shell output keeps path-like text, whitespace and successful timeout-shaped
 text unchanged. Internal wrapper markers are removed without trimming command

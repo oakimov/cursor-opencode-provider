@@ -45,6 +45,7 @@ import {
   persistConversation,
   type PersistedConversationLoad,
 } from "./conversation-persistence.js"
+import { encodeShellCompletions, restoreShellCompletions } from "../shell-completion.js"
 
 // Every snapshot write or delete that lands gets a process-wide generation, and writes still queued are counted per
 // module copy; each copy's entry in `held` is the generation it last wrote (landed or failed), restored or adopted.
@@ -295,6 +296,7 @@ export async function hydrateConversationState(
     checkpoint: persisted.sentImagesCheckpoint,
     hashes: persisted.sentImageHashes,
   })
+  restoreShellCompletions(sessionKey, persisted.shellCompletions)
   trace(
     `conversation persistence: restored sessionKey=${sessionKey} ` +
       `conversationId=${persisted.conversationId} checkpoint=${persisted.checkpoint?.length ?? 0}B ` +
@@ -420,6 +422,7 @@ async function saveConversationState(cacheDir: string, input: ConversationStateS
   const requestContext = getFrozenRequestContext(input.conversationId) ?? input.requestContext
   const provenance = getTurnProvenance(input.sessionKey)
   const heldImages = heldHistoryImagesSnapshot(input.sessionKey, input.conversationId, checkpoint)
+  const shellCompletions = encodeShellCompletions(input.sessionKey)
   await persistConversation(cacheDir, {
     sessionKey: input.sessionKey,
     conversationId: input.conversationId,
@@ -443,6 +446,7 @@ async function saveConversationState(cacheDir: string, input: ConversationStateS
     ...(provenance?.conversationId === input.conversationId
       ? { turnProvenance: serializeTurnProvenance(provenance) }
       : {}),
+    ...(shellCompletions ? { shellCompletions } : {}),
   })
   trace(
     `conversation persistence: saved${input.runInProgress ? " in-progress" : ""} sessionKey=${input.sessionKey} ` +

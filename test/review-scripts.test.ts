@@ -3,12 +3,14 @@ import { spawn, spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { systemPath } from "./system-path.js"
 
 // Each case spawns Python, Bash or Git several times; Bun's 5 s default fails
 // under ordinary machine load, unevenly across cases.
 setDefaultTimeout(30_000)
 
 const root = path.resolve(import.meta.dir, "..")
+const SYSTEM_PATH = systemPath()
 const secret = "crsr_" + "testsecretvalue"
 
 function run(
@@ -133,6 +135,33 @@ describe("live reply", () => {
   })
 })
 
+describe("review rule scopes", () => {
+  const read = (file: string) => fs.readFileSync(path.join(root, file), "utf8")
+  const config = JSON.parse(read(".greptile/config.json")) as { rules: { id: string; scope?: string[] }[] }
+  const shellFiles = ["src/shell-completion.ts", "src/shell-native.ts", "src/shell-timeout.ts", "src/terminal-runner.ts"]
+
+  it.each(["resource-lifecycle", "cache-continuity"])("covers the shell files in every copy of %s", (id) => {
+    const scope = config.rules.find(rule => rule.id === id)!.scope!
+    expect(scope).toEqual(expect.arrayContaining(shellFiles))
+    for (const file of shellFiles) expect(fs.existsSync(path.join(root, file))).toBe(true)
+    const rule = read(`.cursor/rules/${id}.mdc`)
+    expect(/^globs: (.*)$/m.exec(rule)![1]!.split(",")).toEqual(scope)
+    expect(/^Scope: (.*)$/m.exec(rule)![1]!.split(", ")).toEqual(scope)
+    const bugbot = read(".cursor/BUGBOT.md").split("\n").find(line => line.includes(id))!
+    for (const file of scope) expect(bugbot).toContain(`\`${file}\``)
+  })
+
+  it("loads the cache runbook for the same files in every reviewer", () => {
+    const files = JSON.parse(read(".greptile/files.json")) as { files: { path: string; scope: string[] }[] }
+    const runbook = files.files.find(file => file.path === "docs/cache-log-runbook.md")!.scope
+    expect(runbook).toEqual(expect.arrayContaining(shellFiles))
+    for (const copy of [".cursor/BUGBOT.md", ".cursor/rules/greptile-context.mdc"]) {
+      const line = read(copy).split("\n").find(text => text.includes("docs/cache-log-runbook.md") && text.includes("src/session.ts"))!
+      for (const file of runbook) expect(line).toContain(`\`${file}\``)
+    }
+  })
+})
+
 describe("configure opencode", () => {
   it("fails when the build output is missing", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "configure-missing-"))
@@ -199,6 +228,19 @@ describe("configure opencode", () => {
       const classicEnv = fs.readFileSync(path.join(directory, ".opencode-local-1/env"), "utf8")
       expect(classicEnv).toContain("OPENCODE_DISABLE_PROJECT_CONFIG=1")
       expect(classicEnv).not.toContain("CURSOR_OPENCODE2_DEV_ENTRY=")
+      // OpenCode 1.x skips its npm install only for a config directory whose
+      // node_modules exists and whose lock names the declared package.
+      const classicHome = /^export OPENCODE_TEST_HOME='?([^'\n]+)'?$/m.exec(classicEnv)![1]!
+      expect(fs.readdirSync(classicHome)).toEqual([])
+      expect(env).not.toContain("OPENCODE_TEST_HOME=")
+      const classicXdg = /^export XDG_CONFIG_HOME='?([^'\n]+)'?$/m.exec(classicEnv)![1]!
+      for (const configured of [path.join(directory, ".opencode-local-1"), path.join(classicXdg, "opencode")]) {
+        expect(fs.statSync(path.join(configured, "node_modules")).isDirectory()).toBe(true)
+        const declared = JSON.parse(fs.readFileSync(path.join(configured, "package.json"), "utf8"))
+        const lock = JSON.parse(fs.readFileSync(path.join(configured, "package-lock.json"), "utf8"))
+        expect(Object.keys(declared.dependencies)).toEqual(["@opencode-ai/plugin"])
+        expect(lock.packages[""].dependencies).toEqual(declared.dependencies)
+      }
     } finally {
       fs.rmSync(parent, { recursive: true, force: true })
     }
@@ -292,6 +334,136 @@ describe("configure opencode", () => {
 })
 
 describe("live test script", () => {
+  it("skips the shell lifecycle scenario before starting either host without a key", () => {
+    const result = run("python3", ["-B", "scripts/live-shell.py"], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain("LIVE_SHELL=skipped")
+  })
+
+  it("counts only real host notes and running jobs owned by the probe session", () => {
+    const result = run("python3", ["-B", "-c", `
+from runpy import run_path
+from types import SimpleNamespace
+
+harness = run_path("scripts/live-shell.py")
+notice = '<background-result kind="shell" id="sh_probe" state="completed" command="true">\\nmarker\\n</background-result>'
+probe = SimpleNamespace(command="true", marker="marker")
+classic = SimpleNamespace(major=1, messages=lambda session: [
+    {"parts": [{"type": "text", "text": notice}]},
+    {"parts": [{"type": "text", "synthetic": True, "text": notice}]},
+])
+assert harness["notices"](1, classic.messages("owner"), probe) == [(1, notice)]
+
+job = {"status": "running", "sessionID": "owner", "command": "true", "id": "job", "shellID": "sh_probe"}
+native = SimpleNamespace(
+    major=2,
+    messages=lambda session: [{"type": "user", "text": notice}, {"type": "synthetic", "text": notice}],
+    jobs=lambda session: [dict(job, sessionID="other"), dict(job, status="completed"), job],
+)
+assert harness["notices"](2, native.messages("owner"), probe) == [(1, notice)]
+assert harness["running_job"](native, "owner", probe) == job
+native.jobs = lambda session: [job, job]
+try:
+    harness["running_job"](native, "owner", probe)
+except harness["Failure"]:
+    pass
+else:
+    raise AssertionError("duplicate native jobs passed the visibility check")
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("records one model-stats entry per transcript call and a missing one when unreadable", () => {
+    const result = run("python3", ["-B", "-c", `
+from pathlib import Path
+from runpy import run_path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+harness = run_path("scripts/live-shell.py")
+tokens = {"input": 10, "output": 2, "reasoning": 1, "cache": {"read": 5, "write": 0}}
+notice = '<background-result kind="shell" id="sh_a" state="completed" command="true">\\nmarker\\n</background-result>'
+native = [
+    {"type": "user", "text": "go"},
+    {"type": "assistant", "tokens": tokens},
+    {"type": "idle", "outcome": "succeeded"},
+    {"type": "compaction", "status": "completed"},
+    {"type": "synthetic", "text": notice},
+    {"type": "assistant", "tokens": tokens},
+]
+steps = [{"type": "step-start"}, {"type": "step-finish", "tokens": tokens}]
+classic = [
+    {"info": {"role": "user"}, "parts": [{"type": "text", "text": "go"}]},
+    {"info": {"role": "assistant"}, "parts": steps},
+    {"info": {"role": "assistant", "summary": True}, "parts": steps},
+    {"info": {"role": "user"}, "parts": [{"type": "text", "synthetic": True, "text": notice}]},
+    {"info": {"role": "assistant"}, "parts": []},
+]
+
+def unreadable(session):
+    raise harness["Failure"]("gone")
+
+def records(major, messages):
+    with TemporaryDirectory() as root:
+        return harness["model_records"](SimpleNamespace(
+            major=major, root=Path(root), model="cursor/test", sessions=[("parallel", "ses_secret")], messages=messages))
+
+def shape(found):
+    return [(record["role"], record["usage"], record["categories"].get("total")) for record in found]
+
+found = records(2, lambda session: native)
+assert shape(found) == [("launch", "present", 18), ("compact", "missing", None), ("followup", "present", 18)], found
+assert all(record["labels"] == {"major": "2"} and record["script"] == "live-shell" for record in found)
+assert "ses_secret" not in str(found)
+found = records(1, lambda session: classic)
+assert shape(found) == [("launch", "present", 18), ("compact", "present", 18), ("followup", "missing", None)], found
+assert shape(records(1, unreadable)) == [("launch", "missing", None)]
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("tells a compaction from an ordinary turn and rejects a failed one", () => {
+    const result = run("python3", ["-B", "-c", `
+from runpy import run_path
+
+harness = run_path("scripts/live-shell.py")
+finished, compacted, Failure = harness["turn_finished"], harness["compaction_finished"], harness["Failure"]
+summary = {"info": {"role": "assistant", "summary": True, "finish": "stop"}}
+reply = {"info": {"role": "assistant", "finish": "stop"}}
+assert compacted(1, summary) and not finished(1, summary)
+assert finished(1, reply) and not compacted(1, reply)
+assert not compacted(2, {"type": "compaction", "status": "running"})
+assert compacted(2, {"type": "compaction", "status": "completed"})
+for major, failed in ((1, {"info": {"role": "assistant", "summary": True, "error": {"name": "APIError"}}}),
+                      (2, {"type": "compaction", "status": "failed"})):
+    try:
+        compacted(major, failed)
+    except Failure:
+        continue
+    raise AssertionError("a failed compaction passed")
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("keeps a second shell call from rewriting the Stop probe's PID or completion marker", () => {
+    const result = run("python3", ["-B", "-c", `
+from pathlib import Path
+from runpy import run_path
+import subprocess
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as root:
+    probe = run_path("scripts/live-shell.py")["Probe"](Path(root), "stop")
+    probe.started.write_text("123\\n")
+    probe.release.touch()
+    retry = subprocess.run(["/bin/sh", probe.script], timeout=3, capture_output=True)
+    assert retry.returncode == 99
+    assert probe.started.read_text() == "123\\n"
+    assert not probe.finished.exists()
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
   it("skips before configure when the key is unset", () => {
     const result = run("bash", ["scripts/live-test.sh"], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status).toBe(0)
@@ -309,7 +481,7 @@ describe("live test script", () => {
     fs.copyFileSync(path.join(root, "scripts/configure-opencode.sh"), path.join(directory, "scripts/configure-opencode.sh"))
     try {
       const result = run("bash", [path.join(directory, "scripts/live-test.sh")], {
-        env: without([], { CURSOR_API_KEY: "not-a-real-key", PATH: "/usr/bin:/bin" }),
+        env: without([], { CURSOR_API_KEY: "not-a-real-key", PATH: SYSTEM_PATH }),
       })
       expect(result.status).toBe(1)
       expect(`${result.stdout}${result.stderr}`).toContain("LIVE_TEST=failed")
@@ -327,7 +499,7 @@ describe("live test script", () => {
     fs.chmodSync(path.join(bin, "opencode"), 0o755)
     try {
       const result = run("bash", ["scripts/live-test.sh"], {
-        env: without([], { CURSOR_API_KEY: "not-a-real-key", HOME: directory, PATH: `${bin}:/usr/bin:/bin` }),
+        env: without([], { CURSOR_API_KEY: "not-a-real-key", HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` }),
       })
       expect(result.status).toBe(1)
       const output = `${result.stdout}${result.stderr}`
@@ -397,7 +569,7 @@ describe("cloud agent install", () => {
         if opencode1_release_version '{"version":"2.2.6"}' >/dev/null; then printf 'accepted\\n'; else printf 'rejected\\n'; fi
         printf 'sourced\\n'
         `,
-        { HOME: directory, PATH: `${bin}:/usr/bin:/bin`, BIN: bin },
+        { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}`, BIN: bin },
       )
       expect(result.status, result.stderr).toBe(0)
       expect(result.stdout).toBe("parsed 9.9.9\nmatch 9.9.9\nmissing \none 1.2.3\nrejected\nsourced\n")
@@ -444,7 +616,7 @@ esac
     fs.chmodSync(path.join(bin, "curl"), 0o755)
     try {
       const result = run("bash", ["scripts/cloud-agent-install.sh"], {
-        env: without([], { HOME: directory, PATH: `${bin}:/usr/bin:/bin` }),
+        env: without([], { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` }),
       })
       expect(result.status).not.toBe(0)
       expect(result.stdout).not.toContain("OpenCode 1.x")
@@ -464,7 +636,7 @@ esac
     fs.chmodSync(path.join(bin, "curl"), 0o755)
     try {
       const result = run("bash", ["scripts/cloud-agent-install.sh"], {
-        env: without([], { HOME: directory, PATH: `${bin}:/usr/bin:/bin` }),
+        env: without([], { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` }),
       })
       expect(result.status).not.toBe(0)
       expect(fs.readFileSync(path.join(directory, "curl-called"), "utf8")).toContain("called")
@@ -475,8 +647,9 @@ esac
   })
 })
 
+/** An env without PATH still finds the system tools, NixOS included. */
 function bashHere(script: string, env?: NodeJS.ProcessEnv): { status: number; stdout: string; stderr: string } {
-  return run("bash", ["-c", script], { env })
+  return run("bash", ["-c", script], { env: env && !("PATH" in env) ? { PATH: SYSTEM_PATH, ...env } : env })
 }
 
 describe("isolated check", () => {
@@ -489,7 +662,7 @@ describe("isolated check", () => {
     fs.writeFileSync(path.join(bin, "git"), "#!/bin/sh\necho called > \"$HOME/git-called\"\nexit 1\n")
     fs.chmodSync(path.join(bin, "git"), 0o755)
     try {
-      const env = without([], { HOME: directory, PATH: `${bin}:/usr/bin:/bin` })
+      const env = without([], { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` })
       for (const target of ["12;rm -rf /", "https://evil.example/pull/1", "https://github.com/a/b/commit/1", "--local"]) {
         const result = run("bash", ["scripts/isolated-check.sh", target], { env })
         expect(result.status, target).toBe(2)
@@ -588,7 +761,7 @@ describe("isolated check", () => {
     fs.chmodSync(real, 0o755)
     fs.writeFileSync(secret, "SECRET\n", { mode: 0o600 })
     fs.symlinkSync(real, path.join(bin, "opencode"))
-    const env = { PATH: `${bin}:/usr/bin:/bin` }
+    const env = { PATH: `${bin}:${SYSTEM_PATH}` }
     fs.symlinkSync(selectedPython(), path.join(bin, "python3"))
     try {
       const decision = bashHere(`
@@ -601,7 +774,7 @@ describe("isolated check", () => {
       expect(decision.stdout).toBe(`true-visible\n${fs.realpathSync(real)}\n`)
       if (hostKernel() !== "Linux") return
       const ran = run("bash", ["scripts/isolate-run.sh", "--src", src, "--tool", "opencode", "--", "/bin/sh", "-c", 'printf "where=%s\\n" "$(command -v opencode)"; opencode; if ls "$1" >/dev/null 2>&1; then echo LEAK; else echo hidden; fi', "sh", hidden], {
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` },
       })
       expect(ran.status, `${ran.stdout}\n${ran.stderr}`).toBe(0)
       expect(ran.stdout).toContain("where=/opt/tools/opencode")
@@ -611,6 +784,101 @@ describe("isolated check", () => {
       expect(ran.stdout).not.toContain("LEAK")
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  // bash expands a leading ~ in a PATH entry and finds the profile's tools there.
+  for (const [spelling, entry] of [["absolute", (profile: string) => profile], ["~", () => "~/profile"]] as const) {
+    it(`links the system tools by their store path on NixOS, with the profile on PATH as ${spelling}`, () => {
+      const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-nix-tools-")))
+      const store = path.join(directory, "store")
+      const wrappers = path.join(directory, "wrappers")
+      const profile = path.join(directory, "profile")
+      const linked = path.join(directory, "root/usr/bin")
+      const tool = (file: string) => {
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+        return file
+      }
+      try {
+        // coreutils is one binary under many names, reached through a profile.
+        const coreutils = tool(path.join(store, "coreutils/bin/coreutils"))
+        const mount = tool(path.join(store, "util-linux/bin/mount"))
+        const gh = tool(path.join(store, "gh/bin/gh"))
+        tool(path.join(wrappers, "mount"))
+        fs.mkdirSync(profile)
+        for (const name of ["cat", "true"]) fs.symlinkSync(coreutils, path.join(profile, name))
+        fs.symlinkSync(mount, path.join(profile, "mount"))
+        fs.symlinkSync(gh, path.join(profile, "gh"))
+        const result = bashHere(`
+          set -euo pipefail
+          source scripts/isolate-run.sh
+          isolate_nix_store="$STORE"
+          isolate_link_tools "$LINKED"
+          # What a nested boundary finds in /usr/bin.
+          isolate_usr_bin="$LINKED"
+          isolate_nix_layout
+          if isolate_tool_file true; then echo mounted; else echo visible; fi
+          isolate_tool_file gh
+        `, { STORE: store, LINKED: linked, HOME: directory, PATH: `${wrappers}:${entry(profile)}:${SYSTEM_PATH}` })
+        expect(result.status, result.stderr).toBe(0)
+        expect(result.stdout).toBe(`visible\n${gh}\n`)
+        expect(Object.fromEntries(fs.readdirSync(linked).map((name) => [name, fs.readlinkSync(path.join(linked, name))])))
+          .toEqual({ cat: coreutils, true: coreutils, mount })
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true })
+      }
+    })
+  }
+
+  // A relative PATH entry stops resolving after a cd, so the shell that runs
+  // isolate-run.sh can miss a python3 its caller found.
+  it("isolate-run.sh refuses before staging when its shell cannot find python3", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-no-python-")))
+    const bin = path.join(directory, "bin")
+    const src = path.join(directory, "src")
+    const tmp = path.join(directory, "tmp")
+    for (const dir of [bin, src, tmp]) fs.mkdirSync(dir)
+    try {
+      // What isolate-run.sh runs before its first python3 step, without python3.
+      const names = ["bash", "uname", "mktemp", "rm", "mkdir", process.platform === "darwin" ? "sandbox-exec" : "unshare"]
+      const found = run("bash", ["-c", 'for tool in "$@"; do command -v "$tool" || true; done', "bash", ...names], {
+        env: { PATH: SYSTEM_PATH },
+      })
+      const tools = found.stdout.trim().split("\n").filter(Boolean)
+      for (const tool of tools) fs.symlinkSync(tool, path.join(bin, path.basename(tool)))
+      expect(tools.map((tool) => path.basename(tool))).toContain("bash")
+      const result = run(path.join(bin, "bash"), [path.join(root, "scripts/isolate-run.sh"), "--src", src, "--", "/bin/sh", "-c", "true"], {
+        env: { PATH: bin, TMPDIR: tmp },
+      })
+      expect(result.status, result.stderr).toBe(2)
+      expect(result.stderr).toContain("ISOLATION=unavailable\npython3 is required to set up the boundary.")
+      expect(result.stderr).not.toContain("command not found")
+      expect(fs.readdirSync(tmp)).toEqual([])
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(!fs.existsSync("/usr/bin/cat") && !fs.existsSync("/bin/cat"))("keeps the usual tools where Nix is only installed", () => {
+    const store = fs.mkdtempSync(path.join(os.tmpdir(), "review-nix-store-"))
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "review-nix-bin-"))
+    try {
+      for (const name of ["python3", "awk"]) fs.writeFileSync(path.join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+      const layout = `
+        source scripts/isolated-check.sh
+        isolate_nix_store="$STORE"
+        if isolate_nix_layout; then echo nix; else echo usual; fi
+      `
+      const result = bashHere(layout, { STORE: store, PATH: SYSTEM_PATH })
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout).toBe("usual\n")
+      expect(SYSTEM_PATH).toBe("/usr/bin:/bin")
+      const tools = bashHere(`${layout}\ncheck_tool_path`, { STORE: store, PATH: `${SYSTEM_PATH}:${bin}` })
+      expect(tools.stdout).not.toContain(bin)
+    } finally {
+      fs.rmSync(store, { recursive: true, force: true })
+      fs.rmSync(bin, { recursive: true, force: true })
     }
   })
 
@@ -629,7 +897,7 @@ describe("isolated check", () => {
     fs.symlinkSync(native, path.join(bin, "opencode"))
     try {
       const ran = run("bash", ["scripts/isolate-run.sh", "--src", src, "--tool", "opencode", "--", "/bin/sh", "-c", 'printf "where=%s\\n" "$(command -v opencode)"; opencode --version; if ls "$1" >/dev/null 2>&1; then echo LEAK; else echo hidden; fi', "sh", homeInstall], {
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` },
       })
       expect(ran.status, `${ran.stdout}\n${ran.stderr}`).toBe(0)
       if (hostKernel() === "Linux") expect(ran.stdout).toContain("where=/opt/tools/opencode")
@@ -683,7 +951,7 @@ describe("isolated check", () => {
         check_live_path
         printf '\\n'
         env -i PATH="$(check_live_path)" opencode
-      `, { PATH: `${bin}:/usr/bin:/bin` })
+      `, { PATH: `${bin}:${SYSTEM_PATH}` })
       expect(result.status, result.stderr).toBe(0)
       const [tmp, toolPath, livePath, ran] = result.stdout.split("\n")
       expect(toolPath).not.toContain(bin)
@@ -772,7 +1040,7 @@ exit 1
     fs.symlinkSync(python, path.join(bin, "python3"))
     const env = {
       HOME: tree,
-      PATH: `${bin}:/usr/bin:/bin`,
+      PATH: `${bin}:${SYSTEM_PATH}`,
       TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
       CURSOR_API_KEY: secret,
       OPENCODE_CONFIG_ROOT: tree,
@@ -950,7 +1218,10 @@ exit 0
     }
   })
 
-  it("archives the captured commit when FETCH_HEAD moves during archive", () => {
+  it.each([
+    ["--live", "check_run_live"],
+    ["--live-shell", "check_run_live_shell"],
+  ])("%s receives the captured commit and key after the trust gate", (flag, runner) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-archive-sha-"))
     const log = path.join(directory, "git.log")
     const archiveArg = path.join(directory, "archive-arg")
@@ -987,12 +1258,12 @@ exit 0
           printf '%s\\n' "$obj" > "$dest/REV"
         }
         check_step() { echo "\${1}=passed"; return 0; }
-        check_run_live() {
+        ${runner}() {
           echo "LIVE_TREE_REVISION=$(cat "$1/REV")"
           if [[ -n "\${CURSOR_API_KEY:-}" ]]; then echo "KEY_WAS_AVAILABLE=1"; fi
           return 0
         }
-        check_main 156 --live
+        check_main 156 ${flag}
       `, {
         LOG: log,
         ARCHIVE_ARG: archiveArg,
@@ -1001,7 +1272,7 @@ exit 0
         CURSOR_REVIEW_TRUST: "1",
         CURSOR_REVIEW_TRUST_SHA: trusted,
         CURSOR_API_KEY: "harmless",
-        PATH: "/usr/bin:/bin",
+        PATH: SYSTEM_PATH,
       })
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
       expect(result.stdout).toContain(`LIVE_TREE_REVISION=${trusted}`)
@@ -1013,6 +1284,162 @@ exit 0
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
+  })
+
+  describe("live re-fetch from the extracted archive", () => {
+    // Real git: a stubbed one answers from any directory, and the archive has no .git.
+    const runners = {
+      "--live": "check_run_live",
+      "--live-compaction": "check_run_live_compaction",
+      "--live-shell": "check_run_live_shell",
+    } as const
+    const flags = Object.keys(runners) as Array<keyof typeof runners>
+
+    function checkLive(
+      selected: ReadonlyArray<keyof typeof runners>,
+      { pushWhileChecking = false, changed = "src/compaction-run.ts", trust = true, before = "" } = {},
+    ) {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-live-fetch-"))
+      const origin = path.join(directory, "origin")
+      const checkout = path.join(directory, "checkout")
+      const env = without(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"], {
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_AUTHOR_NAME: "test", GIT_AUTHOR_EMAIL: "test@example.invalid",
+        GIT_COMMITTER_NAME: "test", GIT_COMMITTER_EMAIL: "test@example.invalid",
+      })
+      const git = (...args: string[]) => {
+        const result = run("git", args, { cwd: directory, env })
+        if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`)
+        return result.stdout.trim()
+      }
+      const commit = (text: string) => {
+        fs.writeFileSync(path.join(origin, changed), text)
+        git("-C", origin, "add", "-A")
+        git("-C", origin, "commit", "-q", "-m", text)
+        return git("-C", origin, "rev-parse", "HEAD")
+      }
+      try {
+        git("init", "-q", "-b", "main", origin)
+        fs.mkdirSync(path.join(origin, path.dirname(changed)), { recursive: true })
+        const base = commit("base")
+        git("clone", "-q", origin, checkout)
+        git("-C", origin, "checkout", "-q", "-b", "change")
+        const reviewed = commit("reviewed")
+        const pushed = commit("pushed later")
+        git("-C", origin, "update-ref", "refs/pull/156/head", reviewed)
+        const result = bashHere(`
+          set -euo pipefail
+          source scripts/isolated-check.sh
+          ROOT="$CHECKOUT"
+          check_base_commit="$BASE_SHA"
+          check_pr_base_sha() { printf '%s\\n' "$BASE_SHA"; }
+          check_step() {
+            if [[ "$1" == UNIT_TESTS && -n "$PUSHED_SHA" ]]; then
+              git -C "$ORIGIN" update-ref refs/pull/156/head "$PUSHED_SHA"
+            fi
+            echo "$1=passed"
+          }
+          live_stub() {
+            [[ "$PWD" == "$2" && ! -e "$2/.git" ]] || return 1
+            echo "$1 tree=$(cat "$2/$CHANGED") key=\${CURSOR_API_KEY:+present}"
+          }
+          ${Object.values(runners).map((name) => `${name}() { live_stub ${name} "$1"; }`).join("\n")}
+          ${before}
+          check_main 156 ${selected.join(" ")}
+        `, {
+          ...env,
+          CHANGED: changed,
+          CHECKOUT: checkout,
+          ORIGIN: origin,
+          BASE_SHA: base,
+          PUSHED_SHA: pushWhileChecking ? pushed : "",
+          CURSOR_REVIEW_TRUST: trust ? "1" : "",
+          CURSOR_REVIEW_TRUST_SHA: trust ? reviewed : "",
+          CURSOR_API_KEY: "harmless",
+        })
+        return { ...result, reviewed, pushed }
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true })
+      }
+    }
+
+    it.each([...flags, flags.join(" ")])("runs the trusted commit with %s", (selected) => {
+      const wanted = flags.filter((flag) => selected.split(" ").includes(flag))
+      const result = checkLive(wanted)
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+      for (const flag of flags) {
+        const line = `${runners[flag]} tree=reviewed key=present`
+        if (wanted.includes(flag)) expect(result.stdout).toContain(line)
+        else expect(result.stdout).not.toContain(line)
+      }
+    })
+
+    it.each(flags)("withholds the key from %s after a push during the checks", (flag) => {
+      const result = checkLive([flag], { pushWhileChecking: true })
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(2)
+      expect(result.stdout).toContain("UNIT_TESTS=passed")
+      expect(result.stderr).toContain(`Refusing to forward the key. Fetched ${result.pushed}; trusted ${result.reviewed}`)
+      expect(result.stdout).not.toContain("key=")
+    })
+
+    it("selects the shell modules, every file that imports one, and the notice parser", () => {
+      const listed = bashHere("source scripts/isolated-check.sh; printf '%s\\n' \"${CHECK_SHELL_PATHS[@]}\"", {})
+      expect(listed.status, listed.stderr).toBe(0)
+      const modules = ["shell-completion", "shell-native", "shell-timeout", "terminal-runner"]
+      const imports = new RegExp(`(?:from|import\\()\\s*"[./\\w-]*/(?:${modules.join("|")})\\.js"`)
+      const expected = (fs.readdirSync(path.join(root, "src"), { recursive: true }) as string[])
+        .map((file) => `src/${file.replaceAll(path.sep, "/")}`)
+        .filter((file) => file.endsWith(".ts"))
+        .filter((file) => modules.includes(path.basename(file, ".ts"))
+          || imports.test(fs.readFileSync(path.join(root, file), "utf8")))
+      expect(listed.stdout.trim().split("\n").sort()).toEqual([...expected, "src/protocol/host-notes.ts"].sort())
+    })
+
+    it("runs the shell scenario without a flag when a trusted diff touches shells", () => {
+      const result = checkLive([], { changed: "src/shell-native.ts" })
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+      expect(result.stdout).toContain("LIVE_SHELL_DIFF=src/shell-native.ts")
+      expect(result.stdout).toContain("check_run_live_shell tree=reviewed key=present")
+      expect(result.stdout).not.toContain("check_run_live tree=")
+      expect(result.stdout).not.toContain("check_run_live_compaction tree=")
+    })
+
+    it("refuses an automatic shell run after a push during the checks", () => {
+      const result = checkLive([], { changed: "src/shell-native.ts", pushWhileChecking: true })
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(2)
+      expect(result.stderr).toContain("Refusing to forward the key")
+      expect(result.stdout).not.toContain("key=")
+    })
+
+    it("reports a needed shell run and withholds the key without trust", () => {
+      const result = checkLive([], { changed: "src/shell-native.ts", trust: false })
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+      expect(result.stdout).toContain("LIVE_SHELL_DIFF=src/shell-native.ts")
+      expect(result.stdout).toContain("LIVE_SHELL=skipped\nThis revision needs the live shell test.")
+      expect(result.stdout).not.toContain("key=")
+    })
+
+    it("leaves other diffs to --live-shell", () => {
+      const skipped = checkLive([], { changed: "README.md" })
+      expect(skipped.status, `${skipped.stdout}\n${skipped.stderr}`).toBe(0)
+      expect(skipped.stdout).toContain("LIVE_SHELL_DIFF=none\nLIVE_SHELL=skipped")
+      expect(skipped.stdout).not.toContain("key=")
+      const forced = checkLive(["--live-shell"], { changed: "README.md" })
+      expect(forced.status, `${forced.stdout}\n${forced.stderr}`).toBe(0)
+      expect(forced.stdout).toContain("check_run_live_shell tree=reviewed key=present")
+    })
+
+    it("fails when it cannot tell whether the diff touches shells", () => {
+      const result = checkLive([], {
+        changed: "src/shell-native.ts",
+        before: "check_live_pricing() { check_base_commit=; }",
+      })
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1)
+      expect(result.stdout).toContain("LIVE_SHELL_DIFF=unavailable")
+      expect(result.stdout).toContain("The diff could not be verified")
+      expect(result.stdout).not.toContain("key=")
+    })
   })
 
   it("translates darwin virtual paths and does not allow every file read", () => {
@@ -1083,7 +1510,7 @@ exit 0
       `, {
         SRC: path.join(linked, "src"),
         HARNESS: path.join(linked, "harness"),
-        PATH: `${path.join(linked, "cellar", "tool", "1", "bin")}:/usr/bin:/bin`,
+        PATH: `${path.join(linked, "cellar", "tool", "1", "bin")}:${SYSTEM_PATH}`,
       })
       expect(result.status, result.stderr).toBe(0)
       const profile = result.stdout.split("---PROFILE---\n")[1]?.split("---COMMAND---\n")[0] ?? ""
@@ -1176,7 +1603,7 @@ exit 0
       cat "$darwin_profile"
     `
     try {
-      const result = run("bash", ["-c", script], { env: { SRC: src, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` } })
+      const result = run("bash", ["-c", script], { env: { SRC: src, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` } })
       expect(result.status, result.stderr).toBe(0)
       const real = fs.realpathSync(realLib)
       expect(result.stdout).toContain(`(literal "${real}")`)
@@ -1232,7 +1659,7 @@ exit 0
     `
     try {
       const result = run("bash", ["-c", script], {
-        env: { ...process.env, SRC: src, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+        env: { ...process.env, SRC: src, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` },
       })
       expect(result.status, result.stderr).toBe(0)
       expect(result.stdout).toContain(`(subpath "${stdlib}")`)
@@ -1505,13 +1932,13 @@ exit 0
       ro_binds=()
       env_names=()
       set_pairs=()
-      command=(/usr/bin/true)
+      command=("$(type -P true)")
       isolate_darwin_prepare "$src"
       cat "$darwin_profile"
     `
     try {
-      for (const shell of ["bash", "/bin/bash"]) {
-        const result = run(shell, ["-c", script], { env: { SRC: src, PATH: `${bin}:/usr/bin:/bin` } })
+      for (const shell of ["bash", "/bin/bash"].filter((name) => name === "bash" || fs.existsSync(name))) {
+        const result = run(shell, ["-c", script], { env: { SRC: src, PATH: `${bin}:${SYSTEM_PATH}` } })
         expect(result.status, `${shell}\n${result.stderr}`).toBe(0)
         expect(result.stdout).toContain('(literal "/")')
         expect(result.stdout).not.toContain('(subpath "/")')
@@ -1528,13 +1955,13 @@ exit 0
         for (const shell of ["bash", "/bin/bash"]) {
           for (const args of [["/usr/bin/true"], ["/bin/echo", "ok"], ["/bin/bash", "-c", "exit 0"]]) {
             const ran = run(shell, ["scripts/isolate-run.sh", "--src", src, "--tool", "mytool", "--", ...args], {
-              env: { PATH: `${bin}:/usr/bin:/bin` },
+              env: { PATH: `${bin}:${SYSTEM_PATH}` },
             })
             expect(ran.status, `${shell} ${args.join(" ")}\n${ran.stderr}`).toBe(0)
           }
         }
         const leaked = run("bash", ["scripts/isolate-run.sh", "--src", src, "--tool", "mytool", "--", "/bin/cat", sentinel], {
-          env: { PATH: `${bin}:/usr/bin:/bin` },
+          env: { PATH: `${bin}:${SYSTEM_PATH}` },
         })
         expect(leaked.status).not.toBe(0)
         expect(leaked.stdout).not.toContain("SECRET")
@@ -1683,7 +2110,7 @@ print("SAW=" + str(found))
       const result = run(
         "bash",
         ["scripts/isolate-run.sh", "--src", src, "--", "python3", "-c", `open(${JSON.stringify(marker)},"w").write("ran")`],
-        { env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` } },
+        { env: { ...process.env, PATH: `${bin}:${SYSTEM_PATH}` } },
       )
       expect(result.status).toBe(2)
       expect(result.stderr).toContain("ISOLATION=unavailable")
@@ -2059,7 +2486,7 @@ describe("live test deadlines and cleanup", () => {
       // Dedupe by name: existsSync follows links, so a broken host link (an
       // Ubuntu image ships one) read as missing and was linked twice.
       const linked = new Set(["timeout", "gtimeout"])
-      for (const dir of ["/usr/bin", "/bin"]) {
+      for (const dir of SYSTEM_PATH.split(":")) {
         for (const name of fs.readdirSync(dir)) {
           if (linked.has(name)) continue
           linked.add(name)
@@ -2133,7 +2560,7 @@ describe("live test deadlines and cleanup", () => {
       env: {
         ...process.env,
         HOME: directory,
-        PATH: `${bin}:/usr/bin:/bin`,
+        PATH: `${bin}:${SYSTEM_PATH}`,
         CURSOR_API_KEY: secret,
         OPENCODE_CONFIG_ROOT: directory,
         OPENCODE_REVIEW_HOME: reviewHome,
@@ -2181,7 +2608,7 @@ describe("live test deadlines and cleanup", () => {
     fs.symlinkSync(python, path.join(bin, "python3"))
     const env = {
       HOME: directory,
-      PATH: `${bin}:/usr/bin:/bin`,
+      PATH: `${bin}:${SYSTEM_PATH}`,
       TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
       CURSOR_API_KEY: secret,
       OPENCODE_CONFIG_ROOT: directory,
@@ -2266,7 +2693,7 @@ wait
       env: {
         ...process.env,
         HOME: directory,
-        PATH: `${bin}:/usr/bin:/bin`,
+        PATH: `${bin}:${SYSTEM_PATH}`,
         CURSOR_API_KEY: secret,
         OPENCODE_CONFIG_ROOT: directory,
         OPENCODE_REVIEW_HOME: reviewHome,
@@ -2319,7 +2746,7 @@ wait
       env: {
         ...process.env,
         HOME: hidden,
-        PATH: `${hiddenBin}:/usr/bin:/bin`,
+        PATH: `${hiddenBin}:${SYSTEM_PATH}`,
         CURSOR_API_KEY: secret,
         OPENCODE_CONFIG_ROOT: hidden,
         OPENCODE_REVIEW_HOME: hiddenHome,

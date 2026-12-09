@@ -57,6 +57,7 @@ import {
 } from "../src/language-model.js"
 import type { CursorSession, Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
+import { encodeShellCompletions, filterHostBackgroundResultNotes, trackNativeShellNotice } from "../src/shell-completion.js"
 
 const roots: string[] = []
 
@@ -197,6 +198,32 @@ describe("conversation restart persistence", () => {
     expect(checkpointTokenDetails(conversationId, high)).toMatchObject({ usedTokens: 50_000, rawUsedTokens: 100_000 })
     setCheckpoint(conversationId, high, { boundary: "second:0" })
     expect(checkpointTokenDetails(conversationId, high)?.usedTokens).toBe(100_000)
+  })
+
+  it("restores a pending shell notice from snapshot field 24", async () => {
+    const root = await cacheRoot()
+    const sessionKey = "ses_shell_notice"
+    const conversationId = "conv-shell-notice"
+    const requestContext = { rules_info_complete: true }
+    trackNativeShellNotice({ sessionKey, shellId: 7, command: "true", hostShellId: "sh_7" })
+    const shellCompletions = encodeShellCompletions(sessionKey)!
+    restoreConversationBinding(sessionKey, conversationId)
+    setCheckpoint(conversationId, Uint8Array.of(0x0a, 0x00))
+    await persistConversationState(root, { sessionKey, conversationId, requestContext })
+    const file = conversationCacheFilePath(root, sessionKey)
+    const raw = gunzipSync(await readFile(file))
+    // Independent protobuf tag for field 24, length-delimited.
+    expect(raw.includes(Buffer.from([0xc2, 1]))).toBe(true)
+    expect(raw.includes(Buffer.from(shellCompletions))).toBe(true)
+    clearMemory()
+    expect((await hydrateConversationState(root, sessionKey))?.conversationId).toBe(conversationId)
+    expect(JSON.parse(encodeShellCompletions(sessionKey)!)).toEqual(JSON.parse(shellCompletions))
+    const notice = '<background-result kind="shell" id="sh_7" state="completed" command="true">\ndone\n</background-result>'
+    expect(filterHostBackgroundResultNotes(sessionKey, [notice, notice])).toEqual([notice])
+
+    await writeFile(file, gzipSync(Buffer.concat([raw, Buffer.from([0xc0, 1, 1])])))
+    clearMemory()
+    expect((await loadPersistedConversation(root, sessionKey)).status).toBe("invalid")
   })
 
   it("persists whether a session edit deny was ever sent, so a restart adds no needless correction", async () => {
