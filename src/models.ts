@@ -1,6 +1,7 @@
 import { MODEL_CACHE_FILE, MODEL_CACHE_SCHEMA_VERSION, MODEL_CACHE_TTL_MS } from "./shared.js"
 import { unaryAvailableModels } from "./transport/connect.js"
 import { CursorProtocolError } from "./errors.js"
+import { trace } from "./debug.js"
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 
@@ -414,6 +415,29 @@ export function findDefaultVariant(
         candidates.find((v) => isTwinOf(v, declared, ["fast", "context"])))
 }
 
+/**
+ * A pick from an older catalog that lacks a parameter Cursor added since: the
+ * one variant that keeps every picked value and adds only parameters whose
+ * value cannot raise spend. That is `fast: false`, or a `context` tier outside
+ * max mode (on a max-only model, its only fitting tier). A pick that names its
+ * context keeps the tier it chose. Any other added parameter (effort, thinking,
+ * …) is a choice the user has to make, so the pick stays stale, as it does when
+ * more than one variant fits or a picked value changed or is gone.
+ */
+function widenedPick(model: ModelInfo, picked: ModelParameterValue[]): ModelVariant | undefined {
+  const ids = new Set(picked.map((parameter) => parameter.id))
+  if (ids.size !== picked.length) return undefined
+  const wantMax = model.supportsNonMaxMode === false
+  const candidates = model.variants.filter((v) =>
+    v.parameterValues.length > picked.length &&
+    picked.every((p) => v.parameterValues.some((q) => q.id === p.id && q.value === p.value)) &&
+    v.parameterValues.every((p) => ids.has(p.id) || p.id === "context" || (p.id === "fast" && p.value === "false")) &&
+    // Outside max mode only a non-max tier is filled. A max-only model runs
+    // every tier in max mode, so any tier fits and only a sole one is filled.
+    (ids.has("context") || wantMax || !variantIsMaxMode(v)))
+  return candidates.length === 1 ? candidates[0] : undefined
+}
+
 /** Send an advertised tuple verbatim; never rewrite one of its values. */
 function copyParameters(parameters: ModelParameterValue[]): ModelParameterValue[] {
   return parameters.map((parameter) => ({ ...parameter }))
@@ -596,6 +620,11 @@ export function resolveVariantParameters(
     const exact = model.variants.find((v) => sameParameterTuple(v.parameterValues, picked))
     if (exact) {
       return copyParameters(exact.parameterValues)
+    }
+    const widened = widenedPick(model, picked)
+    if (widened) {
+      trace(`variant: pick for ${model.id} lacks parameters Cursor added; ${JSON.stringify(picked)} → ${JSON.stringify(widened.parameterValues)}`)
+      return copyParameters(widened.parameterValues)
     }
     throw new CursorVariantSelectionError(
       `is stale for model ${JSON.stringify(model.id)}: its exact parameter tuple is unavailable`,

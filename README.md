@@ -113,6 +113,8 @@ Cursor parameters (effort, thinking, fast, context tier, …) appear as OpenCode
 
 Picker keys are the **delta after the model name** (`High`, `No Thinking Low`, `High 500k`), not Cursor's full display string. Fast / dedicated-tier entries also drop a redundant `Fast` or tier token. An empty delta is keyed `Standard` (OpenCode reserves `default` for "no variant"). A pick saved under an old full-name key (for example `grok-4.7#Grok 4.7 High 500k`) no longer matches until re-selected: 1.x uses the entry default meanwhile; 2.x rejects the prompt.
 
+A pick from a model list that predates a parameter Cursor added later keeps its values only when the new parameter cannot raise spend: `fast` becomes `false`, and a missing context tier is filled only outside max mode. A pick that names its context tier keeps it. Any other new parameter, a value Cursor changed or removed, or more than one fitting variant fails until you pick a variant again.
+
 #### 1M / long context and Fast
 
 When Cursor offers a long-context tier, the plugin adds `<id>-1m` (and similar for other marked tiers such as `grok-4.7-500k`) with that window's `limit.context`, only that tier's variants, and the real Cursor id in `options.cursorModelId`. Output limit is `128000` on 1M entries (`32000` on base).

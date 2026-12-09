@@ -969,6 +969,16 @@ These are failure lessons shared by both hosts, not a replacement for
   legacy selections usable with their old static budget; dedicated entries
   provide the larger budget (`test/model-selection-review.test.ts`,
   `test/model-selection-run.test.ts`).
+  A pick outlives the list it came from: a Location publishes its catalog for
+  24 h while each Run reads the shared model file again, so a parameter Cursor
+  added (Gemini 4 Neon's `context`) made every older pick stale (#247). Match
+  changed or removed values exactly. Fill only parameters the pick never had,
+  and only with values that cannot raise spend: `fast: false`, a non-max
+  context, or the tier the pick named (a 1m pick keeps 1m). A max-only model
+  runs every tier in max mode, so there only a sole tier is filled; inferring
+  max mode from `1m` there filled 1m over an unmarked 300k. Cursor's default
+  for effort or thinking still changes spend, so those stay the user's pick
+  (`test/models.test.ts`, `test/model-selection-run.test.ts`).
   Compare accepted discovery tuples against each catalog independently.
   Object-key collisions can drop a choice before either host sees it.
   Preserve the wire id and tuple when escaping a key, and use own properties

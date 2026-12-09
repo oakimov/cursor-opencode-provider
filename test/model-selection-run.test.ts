@@ -310,4 +310,53 @@ for (const host of ["classic", "modern"] as const) {
       await fs.rm(directory, { recursive: true, force: true })
     }
   })
+
+  it(`runs a pick from the ${host} catalog after Cursor added a context parameter to the model`, async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-widened-variant-run-"))
+    const effort = (value: string) => ({ id: "reasoning_effort", value })
+    const xhigh = [effort("xhigh")]
+    try {
+      const before = mapAvailableModelsResponse({ models: [{ name: "gemini-4-neon", client_display_name: "Gemini 4 Neon", variants: [
+        { displayName: "Gemini 4 Neon", isDefaultNonMaxConfig: true, parameterValues: [effort("medium")] },
+        { displayName: "Gemini 4 Neon Extra High", parameterValues: xhigh },
+      ] }] })
+      const classic = modelsToConfig(before)["gemini-4-neon"]
+      const modern = modelsToCatalogModelMap(before)["gemini-4-neon"]!
+      const settings = host === "classic"
+        ? Object.values(classic.variants as Record<string, Record<string, unknown>>).find((variant) => Bun.deepEquals(variant[CURSOR_VARIANT_PARAMETERS_KEY], xhigh))
+        : modern.variants.find((variant) => Bun.deepEquals(variant.settings?.[CURSOR_VARIANT_PARAMETERS_KEY], xhigh))?.settings
+      expect(settings?.[CURSOR_VARIANT_PARAMETERS_KEY]).toEqual(xhigh)
+
+      const after = mapAvailableModelsResponse({ models: [{ name: "gemini-4-neon", variants:
+        ["300k", "1m"].flatMap((context) => ["medium", "xhigh"].map((value) => ({
+          parameterValues: [{ id: "context", value: context }, effort(value)],
+          isMaxMode: context === "1m",
+          isDefaultNonMaxConfig: context === "300k" && value === "medium",
+          isDefaultMaxConfig: context === "1m" && value === "medium",
+        }))),
+      }] })
+      await writeCache(directory, { models: after, fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
+      cacheHttp2SessionForTests(origin, client)
+      const model = createCursor({ name: "cursor", accessToken: "example-token", cacheDir: directory, agentBaseURL: origin })
+        .languageModel(host === "classic" ? "gemini-4-neon" : modern.modelID)
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+        providerOptions: { cursor: { ...(host === "classic" ? classic.options : modern.settings), ...settings } },
+      })
+      const reader = stream.getReader()
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        expect(value.type).not.toBe("error")
+      }
+      expect(requests).toHaveLength(1)
+      expect(requests[0]?.requested_model).toMatchObject({
+        model_id: "gemini-4-neon", max_mode: false, parameters: [{ id: "context", value: "300k" }, ...xhigh],
+      })
+    } finally {
+      await settleRunSavesForTests()
+      sessionManager.dispose()
+      await fs.rm(directory, { recursive: true, force: true })
+    }
+  })
 }

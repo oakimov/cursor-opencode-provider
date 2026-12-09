@@ -1068,6 +1068,99 @@ describe("resolveVariantParameters (picked variant + max mode)", () => {
     )
   })
 
+  describe("a pick from before Cursor added a parameter", () => {
+    const variant = (values: Record<string, string>, flags: { nonMax?: boolean; max?: boolean } = {}) => ({
+      key: "gemini-4-neon",
+      displayName: Object.values(values).join(" "),
+      isDefaultNonMax: flags.nonMax ?? false,
+      isDefaultMax: flags.max ?? false,
+      parameterValues: Object.entries(values).map(([id, value]) => ({ id, value })),
+    })
+    // Cursor gave Gemini 4 Neon a `context` parameter (300k / 1m) beside reasoning_effort.
+    const neon: Parameters<typeof resolveVariantParameters>[0] = {
+      id: "gemini-4-neon",
+      variants: [
+        variant({ context: "300k", reasoning_effort: "medium" }, { nonMax: true }),
+        variant({ context: "300k", reasoning_effort: "xhigh" }),
+        variant({ context: "1m", reasoning_effort: "medium" }, { max: true }),
+        variant({ context: "1m", reasoning_effort: "xhigh" }),
+        variant({ context: "1m", reasoning_effort: "max" }),
+      ],
+    }
+    const xhigh = [{ id: "reasoning_effort", value: "xhigh" }]
+
+    it("keeps the picked values and takes the non-max tier for the parameter it lacks", () => {
+      const expected = [{ id: "context", value: "300k" }, { id: "reasoning_effort", value: "xhigh" }]
+      for (const maxMode of [undefined, false, true]) {
+        const params = resolveVariantParameters(neon, { picked: xhigh, maxMode })
+        expect(params).toEqual(expected)
+        expect(resolveVariantMaxMode(params, { picked: xhigh, maxMode, model: neon })).toBe(false)
+      }
+    })
+
+    it("stays stale when a picked value is gone or exists only in the max tier", () => {
+      for (const value of ["ultra", "max"]) {
+        expect(() => resolveVariantParameters(neon, { picked: [{ id: "reasoning_effort", value }] }))
+          .toThrow(/exact parameter tuple/)
+      }
+    })
+
+    // Cursor added `fast` to a model whose picks named their context tier.
+    const tiers = (contexts: Array<[string, string]>): Parameters<typeof resolveVariantParameters>[0] => ({
+      id: "gemini-4-neon",
+      variants: contexts.map(([context, fast]) => variant({ context, effort: "high", fast })),
+    })
+    const high = { id: "effort", value: "high" }
+
+    it("keeps the context tier a pick named, max mode included", () => {
+      const model = tiers([["300k", "true"], ["300k", "false"], ["1m", "true"], ["1m", "false"]])
+      for (const context of ["300k", "1m"]) {
+        const picked = [{ id: "context", value: context }, high]
+        const params = resolveVariantParameters(model, { picked })
+        expect(params).toEqual([...picked, { id: "fast", value: "false" }])
+        expect(resolveVariantMaxMode(params, { picked, model })).toBe(context === "1m")
+      }
+    })
+
+    it("never makes a pick without `fast` Fast", () => {
+      const model = tiers([["300k", "true"], ["1m", "false"]])
+      expect(() => resolveVariantParameters(model, { picked: [high] })).toThrow(/exact parameter tuple/)
+      expect(() => resolveVariantParameters(model, { picked: [{ id: "context", value: "300k" }, high] }))
+        .toThrow(/exact parameter tuple/)
+    })
+
+    it("leaves any other added parameter, or a choice of tiers, to the user", () => {
+      // Cursor's default would settle thinking, but it changes what the turn spends.
+      const thinking: Parameters<typeof resolveVariantParameters>[0] = {
+        id: "gemini-4-neon",
+        variants: [
+          variant({ reasoning_effort: "medium", thinking: "false" }, { nonMax: true }),
+          variant({ reasoning_effort: "xhigh", thinking: "false" }),
+        ],
+      }
+      const contexts: Parameters<typeof resolveVariantParameters>[0] = {
+        id: "gemini-4-neon",
+        variants: [
+          variant({ context: "200k", reasoning_effort: "xhigh" }),
+          variant({ context: "300k", reasoning_effort: "xhigh" }),
+        ],
+      }
+      // A max-only model runs every tier in max mode, so an unmarked 300k is no
+      // reason to choose 1m.
+      const maxOnly: Parameters<typeof resolveVariantParameters>[0] = {
+        id: "gemini-4-neon",
+        supportsNonMaxMode: false,
+        variants: [
+          variant({ context: "300k", reasoning_effort: "xhigh" }),
+          variant({ context: "1m", reasoning_effort: "xhigh" }),
+        ],
+      }
+      for (const model of [thinking, contexts, maxOnly]) {
+        expect(() => resolveVariantParameters(model, { picked: xhigh })).toThrow(/exact parameter tuple/)
+      }
+    })
+  })
+
   it("does not let a reasoningEffort hint override an explicitly picked variant", () => {
     const picked = [
       { id: "context", value: "1m" },
