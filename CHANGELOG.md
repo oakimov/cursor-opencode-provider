@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Cursor's provider errors and High Load end the turn as a 400, not a 429, so OpenCode 2 no longer reports them as a rate or usage limit. Usage, rate and plan limits keep 429. Cursor's free-tier upgrade requirement now ends the turn without a retry, as in Cursor CLI ([#246](https://github.com/oakimov/cursor-opencode-provider/issues/246), [@nkoynov](https://github.com/nkoynov)).
 - An AskQuestion option whose label contains a comma, such as "Yes, lower it (Recommended)", reaches Cursor as the option the user picked, not as text they typed. A single-select answer that starts with a label, such as "Redis, but with a TTL", stays the user's own text ([#244](https://github.com/oakimov/cursor-opencode-provider/issues/244), [@nkoynov](https://github.com/nkoynov)).
 - A turn that stalled once, kept working for minutes and then stalled again no longer ends with "Cursor Run sent no frames". A step the host receives ends the 180 s stall retry window; only stalls with no step between them share it ([#245](https://github.com/oakimov/cursor-opencode-provider/issues/245), [@nkoynov](https://github.com/nkoynov)).
 - Parse OpenCode 2.x background-shell and `<background-result>` notices in linear time so malformed shell output or message text cannot stall the provider ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
