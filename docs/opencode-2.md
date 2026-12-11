@@ -65,8 +65,9 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   assistant had started replying after the tool result. If that turn never
   ended (a Run error, a shutdown, a failed or stopped import), the next turn
   rebuilds from the host history.
-- The summary runs with the session's model variant: the plugin adds the
-  model's and the variant's settings, as OpenCode's own model call would.
+- The summary runs with the selected model and variant. If the plugin has not
+  seen the model yet, it uses OpenCode's catalog and provider settings. A
+  session can compact as its first request after a plugin reload.
 - **History Cursor does not hold** (another model answered, no checkpoint, an
   uncheckpointed request, an unanswered steer, a history rewrite, or a restart
   with unanswered tool calls): the hook's messages are imported into a fresh

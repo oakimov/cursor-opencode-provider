@@ -96,6 +96,10 @@ isolated host state, and provider debug logs. Use Cursor's own summary path
 5. Trigger a model-provider content refusal that Cursor shapes like
    unauthenticated/login. Confirm the host sees a refused / content-filter
    failure, no token renewal, and no prompt to reconnect.
+6. On OpenCode 2.x, reopen a session with a saved Cursor checkpoint and run
+   `/compact` before sending another prompt. Confirm one `summarize_action`
+   uses that checkpoint and the selected model variant, and the host stores
+   the summary.
 
 ## Classic OpenCode — approval without `plan_exit`
 

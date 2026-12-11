@@ -22,7 +22,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   host contract (`test/opencode2-conformance.types.ts`).
 - **Test a pre-populated SDK.** The generic loader ran first and bypassed our
   per-request credential resolver; empty-SDK fixtures missed it
-  (`test/plugin-opencode2.test.ts`).
+  (`test/plugin-opencode2.test.ts`). The host also reuses cached language
+  models without replaying the language hook. A new plugin setup needs to
+  resolve a cold compaction from the active provider and model catalog
+  (`test/native-compaction.test.ts`).
 - **Disposers own registrations, not globals.** Setup runs per location and on
   reload. Disposing an older setup erased a live agent switch and plan directory
   (`setHostAgentModeSwitch`, `setNativePlansDir`). Every setup also observes
