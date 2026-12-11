@@ -47,11 +47,14 @@ export type ProviderInfo = {
   package: string
   activation: "auto" | "enabled" | "disabled"
   integrationID?: string
+  settings?: Record<string, unknown>
+  headers?: Record<string, string>
 }
 
 export type ModelVariantInfo = {
   id: string
   settings?: Record<string, any>
+  headers?: Record<string, string>
 }
 
 export type ModelInfo2 = {
@@ -75,6 +78,7 @@ export type ModelInfo2 = {
   enabled: boolean
   limit: { context: number; input?: number; output: number }
   settings?: Record<string, any>
+  headers?: Record<string, string>
 }
 
 // ── Credentials ──
@@ -115,6 +119,9 @@ export type ProviderEditor = {
 }
 
 export type ProviderDomain = {
+  readonly get: (input: { readonly providerID: string }) => Promise<{
+    readonly data: Pick<ProviderInfo, "settings" | "headers">
+  }>
   readonly transform: Transform<ProviderEditor>
   readonly reload: () => Promise<void>
 }
@@ -474,7 +481,7 @@ export type PluginContext = {
   readonly event: EventDomain
   readonly integration: IntegrationDomain
   readonly model?: { readonly list: () => Promise<{
-    readonly data: readonly Pick<ModelInfo2, "providerID" | "id" | "variants" | "limit">[]
+    readonly data: readonly Pick<ModelInfo2, "providerID" | "id" | "modelID" | "variants" | "limit" | "settings" | "headers">[]
   }> }
   readonly provider: ProviderDomain
   readonly session: SessionDomain

@@ -370,28 +370,22 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     }
 
     // ── AI SDK wiring ────────────────────────────────────────
+    const createHostSdk = (providerID: string, hostOptions: Record<string, unknown>) => createSdk({
+      name: providerID || CURSOR_PROVIDER_ID,
+      // Per-request workspace comes from the session's directory header.
+      workspaceRoot,
+      cacheDir,
+      ...hostOptions,
+      // Resolve the current login for every Run, including during compaction.
+      getAccessToken: (request) => requireCursorAccessToken(ctx.integration, request),
+      defaultDialect: OPENCODE_2_TOOL_DIALECT,
+    } as CreateCursorOptions)
+
     await track(
       ctx.aisdk.hook("sdk", async (event) => {
         if (!isCursorPackage(event.package, event.model.providerID)) return
-        // The host's generic loader runs before plugin hooks and may already
-        // have created a Cursor SDK with a captured token. Own our package's
-        // SDK so current integration credentials are resolved on every Run.
-        event.sdk = createSdk({
-          name: event.model.providerID || CURSOR_PROVIDER_ID,
-          // Static fallback only. This hook fires once per model/package, not
-          // per session, and 2.0 runs one daemon across many projects — the
-          // real per-request directory comes from `x-opencode-directory`
-          // (set on `session.model.request`) and the session-directory mark.
-          workspaceRoot,
-          cacheDir,
-          ...event.options,
-          // Keep after host options: a captured resolver/token must not bypass
-          // the integration's current credential and renewal path.
-          getAccessToken: (request) => requireCursorAccessToken(ctx.integration, request),
-          // Keep after `event.options` so the OC2 plugin always selects the
-          // `path`/`shell` dialect when advertised schemas are opaque.
-          defaultDialect: OPENCODE_2_TOOL_DIALECT,
-        } as CreateCursorOptions)
+        // Replace the generic loader's SDK, which may have captured a token.
+        event.sdk = createHostSdk(event.model.providerID, event.options)
       }),
     )
 
@@ -575,14 +569,33 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           // after two declines until the next compaction.
           return decline("declined")
         }
-        const language = compactionLanguages.get(event.model.id)
-        if (!language) return decline("unavailable")
         const { [CURSOR_COMPACTION_HOOK_OPTION]: _ignored, ...providerOptions } = event.options
         const directory = getSessionDirectory(event.sessionID)
         // The host's own call would carry the model's and its variant's settings
         // through the AI SDK route; this direct call adds them itself.
         const listed = hostModels ? await hostModels.list().catch(() => undefined) : undefined
         const model = listed?.data.find(({ providerID, id }) => providerID === event.model.providerID && id === event.model.id)
+        let language = compactionLanguages.get(event.model.id)
+        if (!language) {
+          // A replacement plugin setup can see a host model that has already
+          // been resolved. OpenCode reuses it without calling the language hook.
+          if (!model) throw new Error(`Cursor compaction model ${event.model.id} is missing from the host catalog`)
+          const variantID = event.model.variant === "default" ? undefined : event.model.variant
+          const variant = model.variants.find(({ id }) => id === variantID)
+          if (variantID && !variant) throw new Error(`Cursor compaction variant ${variantID} is missing from the host catalog`)
+          const { data: provider } = await ctx.provider.get({ providerID: event.model.providerID })
+          const settings = { ...provider.settings, ...model.settings, ...variant?.settings }
+          for (const key of ["accessToken", "apiKey", "authToken"]) delete settings[key]
+          const headers = new Headers(provider.headers)
+          for (const source of [model.headers, variant?.headers]) {
+            for (const [name, value] of Object.entries(source ?? {})) headers.set(name, value)
+          }
+          headers.delete("authorization")
+          language = createHostSdk(event.model.providerID, {
+            ...settings,
+            headers: Object.fromEntries(headers),
+          }).languageModel(model.modelID || model.id)
+        }
         const { summary } = await summarizeThroughModel(language, {
           prompt: hookPrompt(event.system, event.messages),
           headers: {

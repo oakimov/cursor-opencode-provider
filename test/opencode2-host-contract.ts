@@ -47,7 +47,7 @@ export type HostModelInfo = {
   name: string
   family?: string
   capabilities: { tools: boolean; input: readonly string[]; output: readonly string[] }
-  variants: readonly { id: string; settings?: Record<string, any> }[]
+  variants: readonly { id: string; settings?: Record<string, any>; headers?: Record<string, string> }[]
   time: { released: number }
   cost: readonly {
     tier?: { type: "context"; size: number }
@@ -59,6 +59,7 @@ export type HostModelInfo = {
   enabled: boolean
   limit: { context: number; input?: number; output: number }
   settings?: Record<string, any>
+  headers?: Record<string, string>
   package?: string
 }
 
@@ -160,6 +161,7 @@ export type HostPluginContext = {
     }
   }
   readonly provider: {
+    readonly get: (input: { readonly providerID: string }) => Promise<{ readonly data: HostProviderInfo }>
     readonly transform: HostTransform<HostProviderEditor>
     readonly reload: () => Promise<void>
   }

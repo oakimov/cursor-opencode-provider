@@ -15,6 +15,9 @@ import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3Prom
 import { billingLedger } from "../src/billing.js"
 import { CursorLocalCancellationError } from "../src/errors.js"
 import { createCursor, type CursorRetryOptions } from "../src/index.js"
+import plugin from "../src/plugin-opencode2.js"
+import { markCompactionSession } from "../src/compaction-marker.js"
+import type { PluginContext, SessionCompaction } from "../src/opencode2/types.js"
 import { CURSOR_WIRE_MODEL_ID_KEY } from "../src/models.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { encodePersistedHostNotes } from "../src/protocol/host-notes.js"
@@ -75,6 +78,7 @@ const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as con
 type Run = {
   request: Record<string, any>
   authorization: string
+  headers: http2.IncomingHttpHeaders
   received: Array<Record<string, any>>
   send: (message: Record<string, unknown>) => void
   raw: (bytes: Buffer) => void
@@ -139,6 +143,7 @@ beforeAll(async () => {
           run = {
             request: message.run_request,
             authorization: String(headers.authorization ?? ""),
+            headers,
             received: [],
             send: (value) => { if (!stream.closed) stream.write(frame(encodeMessage("AgentServerMessage", value))) },
             raw: (bytes) => { if (!stream.closed) stream.write(bytes) },
@@ -324,6 +329,98 @@ describe("native compaction", () => {
     expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(92)))
     expect(next.action.user_message_action.prepend_user_messages ?? []).toEqual([])
     expect(next.action.user_message_action.user_message.text).toContain("Next")
+  })
+
+  it("compacts an existing OpenCode 2 session before the plugin's language hook has run", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+
+    const registration = async () => ({ dispose: async () => {} })
+    const reload = async () => {}
+    let compact: ((event: SessionCompaction) => void | Promise<void>) | undefined
+    let connected = false
+    const ctx = {
+      aisdk: { hook: registration },
+      event: { subscribe: () => undefined },
+      location: { directory: root },
+      integration: {
+        transform: registration,
+        reload,
+        connection: {
+          active: async () => connected ? { type: "credential", id: "fake-account", label: "Cursor" } : undefined,
+          resolve: async () => ({ type: "key", key: "fake-compaction-token" }),
+        },
+      },
+      provider: {
+        transform: registration,
+        reload,
+        get: async ({ providerID }) => {
+          expect(providerID).toBe("cursor")
+          return { data: {
+            settings: { agentBaseURL: ORIGIN },
+            headers: { authorization: "Bearer stale-token", "x-model-route": "provider" },
+          } }
+        },
+      },
+      model: {
+        list: async () => ({ data: [{
+          id: "composer-long",
+          providerID: "cursor",
+          modelID: "composer-2.5",
+          limit: { context: 1_000_000, output: 32_000 },
+          settings: { reasoningEffort: "low" },
+          headers: { "X-Model-Route": "model" },
+          variants: [{
+            id: "high",
+            settings: { reasoningEffort: "high", maxMode: true },
+            headers: { "x-model-route": "variant" },
+          }],
+        }] }),
+      },
+      session: {
+        hook: async (name, callback) => {
+          if (name === "compaction") compact = callback as typeof compact
+          return registration()
+        },
+        get: async ({ sessionID }) => ({ id: sessionID, location: { directory: root } }),
+      },
+      tool: { transform: registration, hook: registration, reload },
+    } satisfies PluginContext
+    const cleanup = await plugin.setup(ctx)
+    try {
+      connected = true
+      const event: SessionCompaction = {
+        sessionID: SESSION,
+        agent: "compaction",
+        model: { id: "composer-long", providerID: "cursor", variant: "high" },
+        system: [],
+        messages: [user("Hello"), assistant("Cursor answer")],
+        tools: {},
+      }
+      if (!compact) throw new Error("Missing compaction hook")
+      const stale: SessionCompaction = { ...event, model: { ...event.model, variant: "removed" } }
+      await compact(stale)
+      expect(stale.options?.[CURSOR_COMPACTION_HOOK_OPTION]).toBe("failed")
+      expect(runs).toHaveLength(1)
+
+      await compact(event)
+      expect(event.result).toEqual({ summary: "CURSOR SUMMARY" })
+      expect(runs).toHaveLength(2)
+      const { request, authorization, headers } = runs[1]!
+      expect(authorization).toBe("Bearer fake-compaction-token")
+      expect(headers["x-model-route"]).toBe("variant")
+      expect(request.action).toEqual({ summarize_action: {} })
+      expect(request.conversation_id).toBe(runs[0]!.request.conversation_id)
+      expect(request.conversation_state).toEqual(checkpoint(1))
+      expect(request.requested_model).toMatchObject({
+        model_id: "composer-2.5",
+        max_mode: true,
+        parameters: [{ id: "effort", value: "high" }],
+      })
+    } finally {
+      markCompactionSession(SESSION, false)
+      await cleanup?.()
+    }
   })
 
   it("re-sends chronological instruction updates on the next turn after an in-place summary", async () => {
