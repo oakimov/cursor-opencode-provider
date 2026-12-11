@@ -169,6 +169,7 @@ const DISPLAY_NAME_TO_MODEL_ID: Record<string, string> = {
   "Grok 4.7 500k": "grok-4.7",
   "Kimi K2.7 Code": "kimi-k2.7-code",
   "Kimi K3": "kimi-k3",
+  "Muse Ember 1.1": "muse-ember-1.1",
   "Muse Spark 1.3": "muse-spark-1.3",
   "Muse Wonder": "muse-wonder-1.0",
 }
@@ -248,6 +249,7 @@ const MODEL_PAGE_SLUG: Record<string, string> = {
   "grok-4.7": "grok-4-7",
   "kimi-k2.7-code": "kimi-k2-7-code",
   "kimi-k3": "kimi-k3",
+  "muse-ember-1.1": "muse-ember-1-1",
   "muse-spark-1.3": "muse-spark-1-3",
   "muse-wonder-1.0": "muse-wonder",
 }
@@ -316,6 +318,7 @@ function stripMarkdownLink(value: string): string {
 function parseMoney(value: string): number | undefined {
   const text = value.trim()
   if (text === "-" || text === "—" || text === "") return undefined
+  if (/^free$/i.test(text)) return 0
   const match = /^\$([0-9]+(?:\.[0-9]+)?)$/.exec(text)
   if (!match) throw new Error(`Expected money cell, got ${JSON.stringify(value)}`)
   return Number(match[1])
@@ -521,28 +524,42 @@ export function catalogIdForPricingDisplayName(displayName: string): string | un
 
 /**
  * Notes the pricing markdown export dropped. The HTML of the same page still
- * lists them as `<span>Name:</span> note`.
+ * lists them: older pages as `<span>Name:</span> note`, current pages as a
+ * per-model card with a note `<ul>` under the rates.
  */
 export function pricingNotesFromHtml(html: string): Map<string, string> {
   const notes = new Map<string, string[]>()
-  const pattern =
-    /<li\b[^>]*>\s*<span class="text-primary font-medium">([^<]+):\s*<\/span>([\s\S]*?)<\/li>/gi
-  for (const match of stripComments(html).matchAll(pattern)) {
-    const name = cellText(match[1]!)
-    const note = cellText(match[2]!)
-    if (name === "" || note === "") continue
+  const add = (name: string, note: string) => {
+    if (name === "" || note === "") return
     const current = notes.get(name) ?? []
     if (!current.includes(note)) current.push(note)
     notes.set(name, current)
+  }
+  const cleaned = stripComments(html)
+  const legacy =
+    /<li\b[^>]*>\s*<span class="text-primary font-medium">([^<]+):\s*<\/span>([\s\S]*?)<\/li>/gi
+  for (const match of cleaned.matchAll(legacy)) {
+    add(cellText(match[1]!), cellText(match[2]!))
+  }
+  // Current docs: <span class="text-primary text-[14px] font-medium">Name</span>
+  // … <ul class="text-fg-muted …"><li>note</li></ul>
+  const cards =
+    /<span class="text-primary[^"]*font-medium">([^<]+)<\/span>[\s\S]*?<ul class="text-fg-muted[^"]*">([\s\S]*?)<\/ul>/gi
+  for (const match of cleaned.matchAll(cards)) {
+    const name = cellText(match[1]!)
+    for (const item of match[2]!.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)) {
+      add(name, cellText(item[1]!))
+    }
   }
   return new Map([...notes].map(([name, lines]) => [name, lines.join("; ")]))
 }
 
 const PRICING_BULLET =
-  /^\*\s+(.+) \(([^()]*)\):\s+input\s+(\$[\d.]+|-|—)\/M,\s+cache write\s+(\$[\d.]+\/M|-|—),\s+cache read\s+(\$[\d.]+\/M|-|—),\s+output\s+(\$[\d.]+|-|—)\/M\s*$/
+  /^\*\s+(.+) \(([^()]*)\):\s+input\s+(free|\$[\d.]+\/M|-|—),\s+cache write\s+(free|\$[\d.]+\/M|-|—),\s+cache read\s+(free|\$[\d.]+\/M|-|—),\s+output\s+(free|\$[\d.]+\/M|-|—)\s*$/i
 
 function moneyFromBullet(token: string): number | undefined {
   if (token === "-" || token === "—") return undefined
+  if (/^free$/i.test(token)) return 0
   const match = /^\$([0-9]+(?:\.[0-9]+)?)(?:\/M)?$/.exec(token)
   if (!match) throw new Error(`Expected money cell, got ${JSON.stringify(token)}`)
   return Number(match[1])
@@ -942,6 +959,7 @@ function cellText(raw: string): string {
 function parsePageMoney(value: string): number | undefined {
   const text = value.replace(/\s+/g, "")
   if (text === "-" || text === "—" || text === "") return undefined
+  if (/^free$/i.test(text)) return 0
   const match = /^\$([0-9]+(?:\.[0-9]+)?)$/.exec(text)
   if (!match) throw new Error(`Expected money cell, got ${JSON.stringify(value)}`)
   return Number(match[1])

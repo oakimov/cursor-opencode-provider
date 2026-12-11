@@ -1638,6 +1638,35 @@ Additional usage beyond the pool at standard speed is priced at $2/M input token
 
 #### Models
 
+# Muse Ember 1.1
+
+* Model ID: muse-ember-1.1
+
+* Context window: 300k
+
+* Max context: 1M
+
+* Provider: Meta
+
+* Capabilities: agent, thinking, images
+
+* Speed: fast
+
+* Cost: low
+
+* Intelligence: high
+
+Muse Ember 1.1 is Meta's fast, low-cost model for everyday coding and agentic subtasks.
+
+## Pricing
+
+* Muse Ember 1.1 (Meta): input free, cache write -, cache read free, output free
+
+Prompts bill at the base per-token rates, including in Max Mode above 300k tokens, with no long-context multiplier and no cache-write charge.
+
+
+#### Models
+
 # Muse Spark 1.3
 
 * Model ID: muse-spark-1.3

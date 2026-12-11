@@ -5,10 +5,13 @@
 ### Added
 
 - Tell the model when a Cursor-managed background shell finishes. Completions are delivered as `<background-result>` host notes (held Run or idle synthetic/`promptAsync`), once per shell, with AwaitShell and terminal-record reads suppressing a second report, Stop dropping the queue, and pending watches surviving restart ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
+- Enable image input for GPT-6.3 Astra and Muse Ember 1.1 after live Cursor probes.
+- Muse Ember 1.1 pricing and context metadata from Cursor's model docs (promotional free rates).
 
 ### Changed
 
 - Recognize OpenCode 2.x `<background-result kind="…" state="completed|cancelled|error">` notices (all kinds) as host notes; the legacy `<shell …>` wrapper is no longer matched. Compaction no longer re-sends completion notices a checkpoint already held, preferring instruction notes under the 64K host-note cap ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
+- Pricing refresh accepts docs rows that publish `free` token rates and reads billing notes from the current per-model pricing cards.
 - A Run on a connection that received data in the last 10 seconds, or that goes through `HTTPS_PROXY`, starts without waiting for a health-check ping, as in Cursor CLI. If that connection turns out dead before Cursor answers, the Run is sent once more on a new connection; it is never sent again after Cursor answered or may have taken it. Compaction Runs still ping first and are never resent. Adapted from [@nkoynov](https://github.com/nkoynov)'s fork.
 - OpenCode 2.x soft-background and background-spawn use the host `shell` tool (`timeout` / `background: true`) instead of the provider supervisor. AwaitShell reads a synthetic terminal view over the native output file, whose path comes only from the host's structured result; past 8 MiB the view keeps the newest output and says what it leaves out; host completion notices are filtered for one report / AwaitShell final / Stop. A deadline after a soft handoff stays with the host-owned command through restart. OpenCode 1.x keeps the classic supervisor fallback (no background jobs). Cancel-on-timeout still uses the host’s authorized shell adapter ([discussion #132](https://github.com/oakimov/cursor-opencode-provider/discussions/132)).
 - `scripts/isolated-check.sh` runs the live shell scenario without `--live-shell` when a trusted pull request changes background shell code, and says so when trust is missing ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).

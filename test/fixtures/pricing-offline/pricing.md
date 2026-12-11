@@ -97,6 +97,8 @@ All prices are per million tokens:
 
 * Gemini 4 Neon (Google): input $3/M, cache write -, cache read $0.15/M, output $15/M
 
+* Muse Ember 1.1 (Meta): input free, cache write -, cache read free, output free
+
 * Muse Wonder (Meta): input $4/M, cache write -, cache read $0.2/M, output $20/M
 
 Opting in to regional data residency incurs a 10% uplift on Model pricing for eligible Models. See [Privacy and Data Governance](/build/agents-window/enterprise/privacy-and-data-governance) for details on supported regions, Models, functions and data residency policies.

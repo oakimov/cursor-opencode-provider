@@ -752,6 +752,11 @@ export const CURSOR_MODEL_COSTS = {
     "output": 15,
     "cache_read": 0.3
   },
+  "muse-ember-1.1": {
+    "input": 0,
+    "output": 0,
+    "cache_read": 0
+  },
   "muse-spark-1.3": {
     "input": 1.25,
     "output": 4.25,
@@ -973,6 +978,10 @@ export const CURSOR_MODEL_CONTEXTS = {
   },
   "kimi-k3": {
     "maxContext": 200000,
+    "maxContextForMaxMode": 1000000
+  },
+  "muse-ember-1.1": {
+    "maxContext": 300000,
     "maxContextForMaxMode": 1000000
   },
   "muse-spark-1.3": {

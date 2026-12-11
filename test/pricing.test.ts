@@ -1517,7 +1517,13 @@ globalThis.fetch = async (url) => {
     expect(costForPrompt(grok, 250_001).input).toBe(4)
     expect(toOpenCode2Costs(grok)[1]?.tier).toEqual({ type: "context", size: 250_000 })
     expect(() => buildPricing(markdown.replace("input $4/M", "input —"), { "Grok 4.7": 256_000 }, notes))
-      .toThrow(/Unrecognized pricing bullet/)
+      .toThrow(/Missing required input\/output price/)
+    expect(
+      buildPricing(
+        `* Muse Ember 1.1 (Meta): input free, cache write -, cache read free, output free\n`,
+        { "Muse Ember 1.1": 300_000 },
+      ).costs["muse-ember-1.1"],
+    ).toEqual({ input: 0, output: 0, cache_read: 0 })
   })
 
   it("reads the current bullet prices and model-page context windows", () => {
@@ -1525,6 +1531,14 @@ globalThis.fetch = async (url) => {
       `<li><span class="text-primary font-medium">Claude 4 Sonnet 1M<!-- -->:</span> <!-- -->The cost is 2x when the input exceeds 200k tokens</li>`,
     )
     expect(notes.get("Claude 4 Sonnet 1M")).toBe("The cost is 2x when the input exceeds 200k tokens")
+    const cardNotes = pricingNotesFromHtml(`
+<li class="py-3.5"><div><span class="text-primary text-[14px] font-medium">Claude 4 Sonnet 1M</span></div>
+<ul class="text-fg-muted mt-2 space-y-1 text-[13px]"><li>Thinking variant counts as 2 requests in legacy pricing</li>
+<li>The cost is 2x when the input exceeds 200k tokens</li></ul></li>
+`)
+    expect(cardNotes.get("Claude 4 Sonnet 1M")).toBe(
+      "Thinking variant counts as 2 requests in legacy pricing; The cost is 2x when the input exceeds 200k tokens",
+    )
     const sonnet = buildPricing(`
 * Claude 4 Sonnet (Anthropic): input $3/M, cache write $3.75/M, cache read $0.3/M, output $15/M
 * Claude 4 Sonnet 1M (Anthropic): input $6/M, cache write $7.5/M, cache read $0.6/M, output $22.5/M
