@@ -3,7 +3,7 @@
  * → bidiRunStream → pump, against a local HTTP/2 server that plays Cursor's
  * Run endpoint. No network access.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test"
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test"
 import fs from "node:fs"
 import http2 from "node:http2"
 import net from "node:net"
@@ -41,8 +41,8 @@ import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
 import { MAX_FROZEN_REQUEST_CONTEXTS, resetFrozenRequestContextsForTests, setFrozenRequestContext } from "../src/context/frozen.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import {
-  beginShellKillCall, encodeShellCompletions, endShellKillCall, markShellCompletionSeen, restoreShellCompletions,
-  setShellCompletionIdleDeliver, trackNativeShellNotice, watchManagedShell,
+  beginShellKillCall, encodeShellCompletions, endShellKillCall, listShellCompletionsForTests, markShellCompletionSeen,
+  restoreShellCompletions, setShellCompletionIdleDeliver, trackNativeShellNotice, watchManagedShell,
 } from "../src/shell-completion.js"
 import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { withTempHostCache } from "./host-cache.js"
@@ -1099,6 +1099,101 @@ describe("host notes through a full provider Run", () => {
       fs.rmSync(root, { recursive: true, force: true })
     }
   })
+
+  it.each(["an upload abort without a host Stop", "a failed write and a failed rebuild", "a failed write and a successful rebuild"])("sends a step's background notice on the next message after %s", async (failure) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-undelivered-step-notice-"))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    const realDeliver = sessionManager.deliverClaim.bind(sessionManager)
+    const deliver = spyOn(sessionManager, "deliverClaim")
+    try {
+      const sessionKey = "ses_undelivered_step_notice"
+      let failToken = false
+      const model = createCursor({
+        name: "cursor", agentBaseURL: ORIGIN, cacheDir: root,
+        getAccessToken: async () => { if (failToken) throw new Error("token refresh failed"); return "example-token" },
+      }).languageModel("composer-2.5")
+      const tools: LanguageModelV3CallOptions["tools"] = [{
+        type: "function", name: "shell", description: "Run a native shell command",
+        inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+      }]
+      // Each Run gets its own checkpoint, as on Cursor, so a delivered note counts as checkpointed.
+      let checkpoints = 0
+      const endRun = (run: FakeRun, text: string) => {
+        run.send({ interaction_update: { text_delta: { text } } })
+        run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, ++checkpoints]) })
+        run.send({ interaction_update: { turn_ended: { input_tokens: 10, output_tokens: 2 } } })
+      }
+      onRun = (run, message) => {
+        if (message.exec_client_message) {
+          run.send({ interaction_update: { tool_call_completed: { call_id: "call-make" } } })
+          endRun(run, "Built.")
+          return
+        }
+        if (!message.run_request) return
+        if (runs.length !== 2) { endRun(run, "Ready."); return }
+        const struct = readAllFields(encodeJsonAsValue({ command: "make" })).find((field) => field.fn === 5)!.bytes!
+        run.send({ exec_server_message: { id: 1, mcp_args: { name: "opencode-shell", tool_call_id: "call-make", args: readAllFields(struct).map((field) => field.bytes!) } } })
+      }
+      const text = (value: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text: value }] })
+      await collect(model, [text("Hello.")], sessionKey, tools)
+      const prompt: Prompt = [text("Hello."), { role: "assistant", content: [{ type: "text", text: "Ready." }] }, text("Build it.")]
+      const call = (await collect(model, prompt, sessionKey, tools)).find((part) => part.type === "tool-call")
+      if (call?.type !== "tool-call") throw new Error("Expected a shell call")
+      trackNativeShellNotice({ sessionKey, shellId: 9, command: "serve", hostShellId: "sh_bg9" })
+      const notice = '<background-result kind="shell" id="sh_bg9" state="completed" command="serve">\nBG-OUTPUT-9999\n</background-result>'
+      const step: Prompt = [
+        ...prompt,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "shell", input: JSON.parse(call.input) }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "shell", output: { type: "text", value: "built" } }] },
+        text(notice),
+      ]
+      const controller = new AbortController()
+      if (failure === "an upload abort without a host Stop") {
+        deliver.mockImplementationOnce(async (claim, frames, before, options) => {
+          controller.abort()
+          return realDeliver(claim, frames, before, options)
+        })
+      } else {
+        deliver.mockImplementationOnce(async (claim, frames, before, options) => {
+          const write = spyOn(claim.session.stream, "write").mockImplementationOnce(() => {
+            failToken = failure === "a failed write and a failed rebuild"
+            throw new Error("Result upload failed")
+          })
+          try {
+            return await realDeliver(claim, frames, before, options)
+          } finally {
+            write.mockRestore()
+          }
+        })
+      }
+      const stepFailure = await (async () => {
+        const { stream } = await openStream(model, step, sessionKey, controller.signal, tools)
+        const reader = stream.getReader()
+        while (!(await reader.read()).done) { /* drain */ }
+      })().then(() => undefined, (error: unknown) => error)
+      if (failure === "a failed write and a successful rebuild") {
+        expect(stepFailure).toBeUndefined()
+        expect(runs).toHaveLength(3)
+        expect(seedText(runs[2]!.received[0]!.run_request.action.user_message_action)).toContain("BG-OUTPUT-9999")
+        await collect(model, [...step, { role: "assistant", content: [{ type: "text", text: "Ready." }] }, text(notice), text("next")], sessionKey, tools)
+        expect(runs[3]!.received[0]!.run_request.action.user_message_action.user_message.text).not.toContain("BG-OUTPUT-9999")
+        return
+      }
+      expect(stepFailure).toBeInstanceOf(Error)
+      failToken = false
+
+      const next: Prompt = [...step, text("continue")]
+      await collect(model, next, sessionKey, tools)
+      await collect(model, [...next, { role: "assistant", content: [{ type: "text", text: "Ready." }] }, text("next")], sessionKey, tools)
+      const sent = runs.map((run) => JSON.stringify(run.received)).join("\n")
+      expect(sent.split("BG-OUTPUT-9999")).toHaveLength(2)
+      expect(listShellCompletionsForTests(sessionKey)).toMatchObject([{ hostShellId: "sh_bg9", phase: "reported" }])
+    } finally {
+      deliver.mockRestore()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
 
   it("continues four pending background launches with completion notices without launching them again", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-background-notes-"))
