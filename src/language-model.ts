@@ -313,7 +313,7 @@ import {
   runHasHistoryImage,
   runHistoryImages,
 } from "./protocol/sent-history-images.js"
-import { initializeConversationPersistence } from "./protocol/conversation-persistence.js"
+import { getPersistedConversation, initializeConversationPersistence } from "./protocol/conversation-persistence.js"
 import {
   resolveContinuationPolicy,
   readSessionFrame,
@@ -346,6 +346,7 @@ import {
   getLatestRequestContext,
   getOrBuildRequestContext,
   resetFrozenRequestContextsForTests,
+  setFrozenRequestContext,
   transferFrozenRequestContext,
 } from "./context/frozen.js"
 import { systemInstructionsRuleText, type SystemInstructions } from "./context/build.js"
@@ -402,6 +403,7 @@ import {
   deferShellNotice,
   deliverIdleShellCompletions,
   dropQueuedShellCompletions,
+  encodeShellCompletions,
   endShellCompletionCompaction,
   filterHostBackgroundResultNotes,
   isQuietClassicNote,
@@ -3069,31 +3071,49 @@ async function openRunWithRequest(
 }
 
 /**
- * A reset replaces the saved conversation too. Steer receipts and waiting host
- * notes belong to the session, not to the replaced checkpoint, and this turn can
- * still fail before its Run opens: save them with the new conversation, which a
- * restart then seeds from host history. With none of them, nothing is kept.
+ * A reset replaces the saved conversation too. Steer receipts, waiting host
+ * notes and shell watches belong to the session, not to the replaced checkpoint,
+ * and this turn can still fail before its Run opens: save them with the new
+ * conversation, which a restart then seeds from host history. With none of them,
+ * nothing is kept.
  */
 async function replaceSavedConversation(
   cacheDir: string, sessionKey: string, bound: { conversationId: string; previousId?: string },
+  workspaceRoot: string, mergedConfig: OpencodeJson,
 ): Promise<void> {
   releaseHostNoteInjections(sessionKey, "run-closed")
   deferCheckpointHostNotes(sessionKey)
-  const requestContext = getFrozenRequestContext(bound.conversationId)
-  const keeps = serializeEarlySteers(sessionKey) || undeliveredHostNotes(sessionKey).length > 0
-  await (requestContext && keeps
-    ? persistConversationState(cacheDir, {
-        sessionKey,
-        conversationId: bound.conversationId,
-        requestContext,
-        toolCatalog: snapshotToolCatalog(sessionKey),
-        hostAgent: promptIdentityBySession.get(sessionKey)?.hostAgent,
-        ...sessionHostNotes(sessionKey),
-      })
-    : clearPersistedConversationState(cacheDir, sessionKey, bound.previousId)
-  ).catch((error) => {
+  try {
+    if (!serializeEarlySteers(sessionKey) && undeliveredHostNotes(sessionKey).length === 0
+      && !encodeShellCompletions(sessionKey)) {
+      await clearPersistedConversationState(cacheDir, sessionKey, bound.previousId)
+      return
+    }
+
+    let requestContext = getFrozenRequestContext(bound.conversationId)
+    if (!requestContext) {
+      // The context LRU can evict a base while this copy still owns the latest
+      // snapshot. Retain the workspace base from disk before replacing it.
+      const saved = await getPersistedConversation(cacheDir, sessionKey)
+      if (saved && saved.conversationId === bound.previousId) {
+        requestContext = saved.requestContext
+        setFrozenRequestContext(bound.conversationId, requestContext)
+      } else {
+        const built = await getOrBuildRequestContext(bound.conversationId, { workspaceRoot, mergedConfig })
+        requestContext = built.context
+      }
+    }
+    await persistConversationState(cacheDir, {
+      sessionKey,
+      conversationId: bound.conversationId,
+      requestContext,
+      toolCatalog: snapshotToolCatalog(sessionKey),
+      hostAgent: promptIdentityBySession.get(sessionKey)?.hostAgent,
+      ...sessionHostNotes(sessionKey),
+    })
+  } catch (error) {
     trace(`conversation persistence: reset save failed sessionKey=${sessionKey}: ${String(error)}`)
-  })
+  }
 }
 
 /**
@@ -3284,7 +3304,7 @@ async function startSession(
   if (bound.reset) {
     if (sessionKey && !isCompaction) {
       forgetHeldHistoryImages(sessionKey)
-      await replaceSavedConversation(cacheDir, sessionKey, bound)
+      await replaceSavedConversation(cacheDir, sessionKey, bound, workspaceRoot, mergedConfig)
     }
     trace(
       `conversation reset: reason=${resetReason} ` +
