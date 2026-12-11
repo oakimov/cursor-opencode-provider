@@ -407,6 +407,7 @@ import {
   endShellCompletionCompaction,
   filterHostBackgroundResultNotes,
   isQuietClassicNote,
+  reportImportedShellNotices,
   markShellCompletionSeen,
   quietShellNotice,
   rememberAwaitShell,
@@ -1420,6 +1421,7 @@ async function runSummarizeAction(input: {
    * save, so another copy or a restart does not take it for foreign history.
    */
   recordStepFor?: string
+  idleShellNotices?: readonly string[]
   expectedLostRequest?: ReturnType<typeof peekLostRequest>
   signal?: AbortSignal
   requestedAt: number
@@ -1544,6 +1546,15 @@ async function runSummarizeAction(input: {
     } else {
       answeredSummaryBySession.delete(sessionKey)
     }
+    // OpenCode can compact instead of sending a wake's first model request.
+    // Save its notices with the new checkpoint before the host drops that history.
+    if (input.idleShellNotices?.length) {
+      const queued = new Set(undeliveredHostNotes(sessionKey))
+      const notes = filterHostBackgroundResultNotes(
+        sessionKey, [...new Set(input.idleShellNotices)].filter((note) => !queued.has(note)), { deferToNextTurn: true },
+      )
+      if (notes.length) appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
+    }
     // Summarized images are no longer in Cursor's context; the host's tail resends its own.
     forgetHeldHistoryImages(sessionKey)
     const identity = promptIdentityBySession.get(sessionKey)
@@ -1562,7 +1573,12 @@ async function runSummarizeAction(input: {
   return result.summary
 }
 
-type CompactionImport = { answer?: ImportedStep; answeredSteers?: Set<EarlySteer>; seededText?: string }
+type CompactionImport = {
+  answer?: ImportedStep
+  answeredSteers?: Set<EarlySteer>
+  seededText?: string
+  seededShellNotices?: string[]
+}
 
 /**
  * Summarize the session's Cursor conversation for a host compaction. `history`
@@ -1742,8 +1758,12 @@ async function summarizeForHostCompactionBody(
     const unansweredSteer = needsHostHistory(sessionKey, undefined)
     if (checkpoint?.length && !historyReplaced && !unfinished && !checkpointIncomplete
       && !foreign && !owesResults && !hostSaysForeign && !lostRequest && !unansweredSteer) {
+      const idleShellNotices = !held && !input.recordStep
+        ? liveTail(input.history).notes.filter(isShellCompletionNote)
+        : undefined
       const summary = await runSummarizeAction({
         target, credential, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
+        idleShellNotices,
         expectedLostRequest: lost,
         ...(input.recordStep ? { recordStepFor: liveId } : {}),
       })
@@ -1867,6 +1887,7 @@ async function summarizeForHostCompactionBody(
       restoreConversationBinding(sessionKey, conversationId)
       const imported = imports.get(conversationId)
       moveHostNotesToImport(sessionKey, imported?.seededText ?? "")
+      reportImportedShellNotices(sessionKey, imported?.seededShellNotices ?? [])
       imports.delete(conversationId)
       clearCompactionConversation(previous.conversationId)
       acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
@@ -1961,7 +1982,10 @@ function compactionToolResults(
   callOptions: LanguageModelV3CallOptions,
   history: LanguageModelV3CallOptions["prompt"],
 ): ExtractedToolResult[] {
-  const fromPrompt = extractToolResults(history)
+  // Notes OpenCode put after the latest step's results go with them, as on a continuation.
+  const trailing = extractTrailingToolResults(history).at(-1)
+  const fromPrompt = extractToolResults(history).map((result) =>
+    trailing?.notes?.length && result.toolCallId === trailing.toolCallId ? { ...result, notes: trailing.notes } : result)
   const supplied = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
     ?.[CURSOR_COMPACTION_TOOL_RESULTS_OPTION]
   if (!Array.isArray(supplied) || supplied.length === 0) return fromPrompt
@@ -3568,6 +3592,12 @@ async function startSession(
     }
     imported.answer = importedAnswer(prompt, seeds, history)
     imported.seededText = seededUserText(history)
+    const retainedSeeds = new Set(history)
+    imported.seededShellNotices = prompt.slice(0, historyImport.hostMessageCount).flatMap((message, index) => {
+      const seed = seeds.get(index)
+      if (message.role !== "user" || !seed || !retainedSeeds.has(seed)) return []
+      return (hostTailNote(message)?.notes ?? []).filter(isShellCompletionNote)
+    })
   }
 
   // Freeze RequestContext per conversation_id (CLI parity). Rebuilding every
@@ -3998,7 +4028,9 @@ export async function preparePriorSessionForFreshTurn(
     return "none"
   }
 
+  const stepExecs = new Set(prior.pending.keys())
   const settledBridged = sessionManager.settleBridgedPending(prior)
+  const settledExecs = new Set([...stepExecs].filter((execId) => !prior.pending.has(execId)))
   if (settledBridged > 0) {
     trace(
       `fresh turn: settled ${settledBridged} bridged pending on prior session ${prior.sessionId} ` +
@@ -4023,20 +4055,25 @@ export async function preparePriorSessionForFreshTurn(
 
   if (prior.closed) return "none"
 
-  const historicalPending = (opts?.toolResults ?? []).filter(
-    (result) => result.sessionId === prior.sessionId && prior.pending.has(result.execId),
-  )
-  if (historicalPending.length > 0) {
-    trace(
-      `fresh turn: delivering ${historicalPending.length} historical tool result(s) ` +
-        `for pending exec(s) on prior session ${prior.sessionId}`,
-    )
-    await deliverContinuationResults(prior, historicalPending, {
+  const historicalStep = (opts?.toolResults ?? []).filter((result) => result.sessionId === prior.sessionId
+    && (prior.pending.has(result.execId) || settledExecs.has(result.execId)))
+  const hasPendingResults = historicalStep.some((result) => prior.pending.has(result.execId))
+  if (hasPendingResults) {
+    trace(`fresh turn: delivering historical tool results on prior session ${prior.sessionId}`)
+    // Delivery picks the pending results and takes the notes from the whole
+    // step in host order, including results that needed no Cursor reply.
+    await deliverContinuationResults(prior, historicalStep, {
       hostAgent: opts?.hostAgent,
       sessionEditsDenied: opts?.sessionEditsDenied,
       sessionPermissionsUnavailable: opts?.sessionPermissionsUnavailable,
     })
     if (prior.closed) return "settled-only"
+  } else if (openCodeSessionId && settledBridged > 0) {
+    // All of this step's replies were settled locally. Its notes still have
+    // to survive the drain and a summary that replaces the host transcript.
+    const notes = filterHostBackgroundResultNotes(openCodeSessionId,
+      collectHostNoteBodies(historicalStep.flatMap((result) => result.notes ?? [])))
+    if (notes.length) appendUndeliveredHostNotes(openCodeSessionId, [{ notes, order: nextHostNoteOrder++ }])
   }
 
   // A real new user turn abandons the prior review. A historical writer
@@ -4088,7 +4125,7 @@ export async function preparePriorSessionForFreshTurn(
   let outcome = await drainSessionUntilTurnEnded(prior, {
     timeoutMs: opts?.timeoutMs ?? FRESH_TURN_DRAIN_TIMEOUT_MS,
   })
-  if (outcome === "busy" && (historicalPending.length > 0 || cancelled > 0)) {
+  if (outcome === "busy" && (hasPendingResults || cancelled > 0)) {
     // The host ended that turn (rejection, interruption, or an abandoned
     // call) before its next model call; OpenCode 1.x and a restarted host do
     // not say which. Cursor started a follow-up nobody will read. Cancel it

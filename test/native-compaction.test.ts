@@ -67,6 +67,7 @@ import { hasLostRequest, rememberLostRequest, resetLostRequestsForTests } from "
 import { recordEarlySteer, resetHostSteersForTests, serializeEarlySteers } from "../src/host-steer.js"
 import { sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { seedText } from "./seed-text.js"
+import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
 
 const ORIGIN = "https://agentn.native-compaction-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -1420,6 +1421,128 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(again.conversation_id).toBe(imported.conversation_id)
     expect(again.conversation_group_id).toBe(group)
     expect(again.action.user_message_action).toBeUndefined()
+  })
+
+  it.each([
+    { scenario: "the host replaces its history", restarted: false },
+    { scenario: "the provider restarts", restarted: true },
+    { scenario: "the host retries the wake after restart", restarted: true, repeatsWake: true },
+    { scenario: "the summary fails and is retried", restarted: false, failsFirst: true },
+    { scenario: "the notice was already reported", restarted: true, reported: true },
+  ])("keeps an idle shell notice across in-place compaction when $scenario", async ({ restarted, repeatsWake, failsFirst, reported }) => {
+    script = failsFirst ? failFirstSummary() : (run, message) => answer(run, message)
+    const start = user("Start the server")
+    const hostShellId = "sh_idle"
+    trackNativeShellNotice({ sessionKey: SESSION, shellId: 9, command: "serve", hostShellId })
+    if (reported) markShellCompletionSeen(SESSION, 9)
+    expect(textOf(await read({ prompt: [start], tools }))).toBe("Cursor answer")
+    expect(sessionManager.findOpenByOpenCodeSessionId(SESSION)).toBeUndefined()
+    const notice = `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nIDLE-COMPACTION-MARKER\n</background-result>`
+    const history = [start, assistant("Cursor answer"), user(notice)]
+    if (failsFirst) {
+      await expect(compaction(history, hook)).rejects.toThrow()
+      expect((await getPersistedConversation(root, SESSION))?.hostNote).toBeUndefined()
+    }
+    expect(textOf(await compaction(history, hook))).toBe("CURSOR SUMMARY")
+    const firstContinuation = runs.length
+    expect(firstContinuation).toBe(failsFirst ? 3 : 2)
+    expect(runs.at(-1)!.request.action.summarize_action).toEqual({})
+
+    if (restarted) await restart()
+    const carrier = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+    await read({ prompt: repeatsWake ? [carrier, assistant("Cursor answer"), user(notice)] : [carrier], tools })
+    const resumed = runs[firstContinuation]!.request
+    expect(resumed.conversation_id).toBe(runs[0]!.request.conversation_id)
+    expect(resumed.action.user_message_action.user_message.text.split("IDLE-COMPACTION-MARKER")).toHaveLength(reported ? 1 : 2)
+    await read({ prompt: [carrier, assistant("Cursor answer"), user(notice), user("Next")], tools })
+    expect(runs[firstContinuation + 1]!.request.action.user_message_action.user_message.text).not.toContain("IDLE-COMPACTION-MARKER")
+  })
+
+  it.each([
+    { restarted: false, imports: false },
+    { restarted: true, imports: false },
+    { restarted: true, imports: true },
+  ])("delivers once a notice that trailed the held step compaction ended (restart: $restarted, import: $imports)", async ({ restarted, imports }) => {
+    script = heldFirst({ endsWithoutTurnEnded: imports })
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    trackNativeShellNotice({ sessionKey: SESSION, shellId: 9, command: "serve", hostShellId: "sh_bg9" })
+    const notice = '<background-result kind="shell" id="sh_bg9" state="completed" command="serve">\nBG-OUTPUT-9999\n</background-result>'
+    const hookPrompt: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+      user(notice),
+    ]
+    expect(textOf(await compaction(hookPrompt, hook))).toBe("CURSOR SUMMARY")
+    expect(runs[imports ? 2 : 1]!.request.action.summarize_action).toEqual({})
+    await Bun.sleep(0)
+    if (restarted) await restart()
+
+    const carrier = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+    await read({ prompt: [carrier], tools })
+    await read({ prompt: [carrier, assistant("Cursor answer"), user("Next")], tools })
+    const sent = runs.map((run) => JSON.stringify(run.request) + JSON.stringify(run.received))
+    expect(sent.join("\n").split("BG-OUTPUT-9999")).toHaveLength(2)
+    expect(sent[imports ? 1 : 2]).toContain("BG-OUTPUT-9999")
+  })
+
+  it.each(["a bridged todowrite", "an aborted bash", "only a bridged todowrite"])("delivers once after the compaction a notice that trailed a held step ending in %s", async (last) => {
+    const todo = { update_todos_tool_call: { args: { todos: [{ id: "todo", content: "Review the logs", status: 1 }] } } }
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 0) return answer(run, message)
+      if (message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(1) })
+        const onlyMirror = last === "only a bridged todowrite"
+        run.send({ interaction_update: { tool_requests_listed: { call_count: onlyMirror ? 1 : 2 } } })
+        if (!onlyMirror) run.send({ exec_server_message: { id: 1, shell_args: { command: "ls -la", tool_call_id: "call-make" } } })
+        if (last.includes("todowrite")) {
+          run.send({ interaction_update: { tool_call_started: { call_id: "todo-call", tool_call: todo } } })
+          run.send({ interaction_update: { tool_call_completed: { call_id: "todo-call", tool_call: todo } } })
+        } else {
+          // Read-only, so the step's two shells run together instead of the second waiting for the first's result.
+          run.send({ exec_server_message: { id: 2, shell_args: { command: "ls -la src", tool_call_id: "call-list" } } })
+        }
+      } else if (message.exec_client_message) {
+        run.send({ interaction_update: { tool_call_completed: {
+          call_id: "call-make", tool_call: { shell_tool_call: { args: { command: "make" } } },
+        } } })
+        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+      }
+    }
+    const todoTool = { type: "function" as const, name: "todowrite", inputSchema: { type: "object", properties: { todos: { type: "array" } } } }
+    const first = await read({ prompt: [user("Run make")], tools: [...tools, todoTool] })
+    const calls = first.flatMap((part) => part.type === "tool-call" ? [part] : [])
+    expect(calls).toHaveLength(last === "only a bridged todowrite" ? 1 : 2)
+    if (last === "only a bridged todowrite") {
+      const held = runs[0]!
+      held.send({ conversation_checkpoint_update: checkpoint(2) })
+      held.send({ interaction_update: { turn_ended: {} } })
+    }
+    if (last === "an aborted bash") {
+      expect(sessionManager.markExecAborted(sessionManager.findOpenByOpenCodeSessionId(SESSION)!, 2)).toBe(true)
+    }
+    trackNativeShellNotice({ sessionKey: SESSION, shellId: 9, command: "serve", hostShellId: "sh_bg9" })
+    const notice = '<background-result kind="shell" id="sh_bg9" state="completed" command="serve">\nBG-OUTPUT-9999\n</background-result>'
+    const hookPrompt: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: calls.map((call) => ({ type: "tool-call" as const, toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.parse(call.input) })) },
+      { role: "tool", content: calls.map((call) => ({ type: "tool-result" as const, toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "text" as const, value: "done" } })) },
+      user(notice),
+    ]
+    expect(textOf(await compaction(hookPrompt, hook))).toBe("CURSOR SUMMARY")
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    await Bun.sleep(0)
+
+    const carrier = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+    await read({ prompt: [carrier], tools })
+    await read({ prompt: [carrier, assistant("Cursor answer"), user("Next")], tools })
+    const sent = runs.map((run) => JSON.stringify(run.request) + JSON.stringify(run.received))
+    expect(sent.join("\n").split("BG-OUTPUT-9999")).toHaveLength(2)
+    expect(sent[2]).toContain("BG-OUTPUT-9999")
   })
 
   it("recognizes the assistant answer included in the imported history after restart", async () => {
