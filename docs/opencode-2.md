@@ -382,7 +382,7 @@ output, or a read of the record that found its process running. The notice
 also says when the provider found the job gone.
 
 OpenCode posts
-[`<background-result kind="shell" …>`](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell/result.ts#L79-L100)
+[`<background-result kind="shell" …>`](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/shell/result.ts#L79-L100)
 for native background jobs; the provider treats final-state wrappers (all kinds)
 as host notes and filters them for #150 (one report; suppress after AwaitShell
 final or Stop). OpenCode starts a turn for each notice. When every notice of that
@@ -400,16 +400,16 @@ results; distinct command output remains on stdout.
 
 The shell integration follows each host's execution order. OpenCode 1.18.31
 [checks permissions before `shell.env`](https://github.com/anomalyco/opencode/blob/v1.18.31/packages/opencode/src/tool/shell.ts#L599-L637).
-OpenCode 2.0.27 [runs `create.before` before its permission callback and then spawns the selected executable](https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/shell.ts#L263-L307),
+OpenCode 2.5.1 [runs `create.before` before its permission callback and then spawns the selected executable](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/shell.ts#L960-L985),
 so the adapter keeps the original command and shell basename intact for
-[the native scanner](https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/tool/plugin/shell.ts#L125-L145).
-OpenCode 2.x's [AI SDK conversion lowers tool errors to ordinary text](https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/aisdk.ts#L652-L685).
+[the native scanner](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/tool/plugin/shell.ts#L376-L411).
+OpenCode 2.x's [AI SDK conversion lowers tool errors to ordinary text](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/aisdk.ts#L694-L712).
 The session hooks preserve the native result status in each tool part's provider
 metadata before conversion, so reads, writes, deletes and other tools remain
 failures in continuations and replayed history. The tool after hook retains typed
 permission causes to distinguish configured denials from user rejection;
 successful output that resembles an error is left successful.
-A [decline without feedback bypasses the tool after hook](https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/permission.ts#L244-L255).
+A [decline without feedback bypasses the tool after hook](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/permission.ts#L363-L369).
 The permission and terminal-failure events release unstarted shell reservations
 immediately; running jobs retain their records. Disposing another project's setup
 keeps pending shell approvals while an event observer remains. A replacement

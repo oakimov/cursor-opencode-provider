@@ -519,7 +519,7 @@ const postCompactionRebaseBySession = new Set<string>()
  * The summary each session's last compaction returned to the host, with the
  * Cursor checkpoint that holds it: sessionKey → { checkpointKey, summary }.
  * OpenCode 2 opens its next request with that summary as a user message
- * (upstream 2.4.2 `session/runner/to-llm-message.ts`, `<conversation-checkpoint>`);
+ * (upstream 2.5.1 `session/runner/to-llm-message.ts`, `<conversation-checkpoint>`);
  * every turn that starts on that checkpoint leaves the message out, also when
  * an earlier one failed before Cursor saved a newer checkpoint. Plain data
  * shared by every copy of this module, since OpenCode 2 can load one per
@@ -1210,8 +1210,7 @@ export function createCursorLanguageModel(
   // Both public entrypoints must project those failures just like pump errors.
   const doStream = async (callOptions: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> => {
     const retryPolicy = resolveRetryPolicy(options.retry)
-    const retryBudget = turnRetryBudget(opencodeSessionKey(callOptions),
-      retryTurnKey(callOptions.prompt), retryTurnKey(callOptions.prompt, true))
+    const retryBudget = turnRetryBudget(opencodeSessionKey(callOptions), retryTurnKey(callOptions.prompt))
     const requestedAt = Date.now()
     let outage: OfflineWait | undefined
     for (;;) {
@@ -1253,7 +1252,6 @@ export function createCursorLanguageModel(
           }
           if (!failure.transient) throw failure
           reserveRetry(retryBudget, failure, retryPolicy.maxAttempts)
-          retryBudget.hostRetryPending = true
           throw hostRetryError(failure, true)
         } catch (terminal) {
           throw hostFacingError(terminal)
@@ -2831,7 +2829,6 @@ export async function pumpWithRecovery(input: {
         if (failure.replayBarrier === "output-only" && !pumpedSession.checkpointRevoked) {
           trace(`Run interrupted after output only: sessionId=${pumpedSession.sessionId} — leaving the retry to the host`)
           reserveRetry(retryBudget, failure, retryPolicy.maxAttempts)
-          retryBudget.hostRetryPending = true
           throw hostRetryError(failure)
         }
         trace(`recovery: suppressed hostSessionId=${pumpedSession.openCodeSessionId} sessionId=${pumpedSession.sessionId}`)
@@ -9876,15 +9873,10 @@ export function cursorTurnEndedProviderMetadata(
 }
 
 /** Partial assistant output may grow on a host retry; it is not a new user turn. */
-export function retryTurnKey(prompt: LanguageModelV3CallOptions["prompt"], withoutLastInterruptionNotice = false): string {
-  // OpenCode 2 runner/llm.ts emits this synthetic after an incomplete stream;
-  // runner/to-llm-message.ts lowers it to an ordinary user text part. Limit
-  // recognition to exact, standalone text after assistant output. A plugin's
-  // trailing host-note parts do not identify a user turn: they may appear only
-  // on this request and disappear from the next request's history. Normalize
-  // them for hashing only. The budget admits the continuation only after a
-  // requested host retry and remembers its full key across tool steps.
-  const interrupted = "The previous response was interrupted. Continue from where you left off without repeating completed content."
+export function retryTurnKey(prompt: LanguageModelV3CallOptions["prompt"]): string {
+  // A plugin's trailing host-note parts do not identify a user turn: they may
+  // appear only on this request and disappear from the next request's history.
+  // Normalize them for hashing only.
   const messages = prompt.filter(message => message.role !== "system" && !hostTailNote(message)).map(message => {
     if (message.role !== "user") return message
     let end = message.content.length
@@ -9893,14 +9885,6 @@ export function retryTurnKey(prompt: LanguageModelV3CallOptions["prompt"], witho
   })
   let end = messages.length
   while (end > 0 && messages[end - 1]!.role !== "user") end--
-  const last = messages[end - 1]
-  if (withoutLastInterruptionNotice && last?.role === "user" && last.content.length === 1
-    && last.content[0]?.type === "text" && last.content[0].text === interrupted
-    && messages[end - 2]?.role === "assistant") {
-    // Remove only this continuation, retaining earlier literal user requests.
-    end--
-    while (end > 0 && messages[end - 1]!.role !== "user") end--
-  }
   return createHash("sha256").update(JSON.stringify(messages.slice(0, end))).digest("hex")
 }
 

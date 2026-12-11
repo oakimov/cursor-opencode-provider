@@ -659,15 +659,15 @@ function canonicalDirectory(directory: string): string {
 }
 
 /**
- * OpenCode 2.0.27 calls create.before before its permission scanner, then
- * spawns the selected executable with [-c, command]; since 2.2.7 zsh gets
+ * OpenCode 2.5.1 calls create.before before its permission scanner, then
+ * spawns the selected executable with [-c, command], or for zsh with
  * [+o, nomatch, -c, command] (`ShellSelect.args`). Preserve that command
  * and the shell basename the scanner uses. The adapter runs only after host
  * approval, and uses the host's selected executable and options for the
  * actual payload.
- * Sources: upstream packages/core/src/shell.ts:274-305 and
- * packages/core/src/tool/plugin/shell.ts:125-145 at v2.0.27;
- * packages/core/src/shell/select.ts `args` at v2.2.7.
+ * Sources at upstream v2.5.1: packages/core/src/shell.ts:960-985,
+ * packages/core/src/tool/plugin/shell.ts:376-411 (`prepare`) and
+ * packages/core/src/shell/select.ts:173-180 (`args`).
  */
 export function prepareCursorShellCreate(event: {
   command: string; cwd: string; shell: string; env: Record<string, string | undefined>
@@ -921,7 +921,7 @@ function hasHostBackgroundNotice(output: string): boolean {
 
 /**
  * Handle, PID and output path come only from OpenCode's structured result
- * (`backgroundResult`, packages/core/src/tool/plugin/shell.ts, v2.4.5), which
+ * (`backgroundResult`, packages/core/src/tool/plugin/shell.ts, v2.5.1), which
  * always names the handle and path. The provider reads that path without a
  * host permission prompt, so it must never come from text: a command can print
  * a line shaped like the host notice.
@@ -1193,7 +1193,7 @@ export function captureCursorShellFailure(toolCallId: string, error: unknown): v
 /**
  * OpenCode 2 appends `Exit code: N` as the result's last text block, and shows
  * a placeholder for a command that printed nothing
- * (packages/core/src/shell/result.ts `notice` and `noOutput`, v2.4.5). Cursor
+ * (packages/core/src/shell/result.ts `notice` and `noOutput`, v2.5.1). Cursor
  * gets the code structurally and its stdout is only what the command printed,
  * so the live result drops both, or the suffix the classic projection adds,
  * when they match the captured exit. Stored history keeps them: a rebuilt
