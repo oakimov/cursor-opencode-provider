@@ -187,7 +187,9 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   updated shell watch with settled-replay / quiet-wake snapshot writes so a
   restart does not restore an older `watching` phase, and forget the notice once
   the request is written (`persistSettledToolReplay`, `test/host-notes.test.ts`,
-  `test/host-notes-run.test.ts`).
+  `test/host-notes-run.test.ts`). When a continuation write fails, let its
+  replacement record a completion only after uploading the seed that contains
+  it. Otherwise a later host copy reports the same completion again.
 - **Filtering a notice does not cancel its turn.** OpenCode starts a turn for
   each completion. With the notice filtered out, the request held only `.` and
   the model replied again. End the host step without a Run when every notice in

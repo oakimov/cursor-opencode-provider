@@ -3406,6 +3406,7 @@ async function startSession(
     ephemeralRun,
     resuming,
     seedHistory: history,
+    ...(continueInterruptedTurn ? { seededStepNotes: liveTail(prompt).notes } : {}),
     liveTurnStart: liveTurn?.start,
   })
   const editGuidance = isCompaction || lifecycle || resuming
@@ -5036,11 +5037,8 @@ async function deliverContinuationResultsNow(
       `pending={${[...session.pending.keys()].join(",")}}`,
   )
   // Host notes that trailed this step: injected once, after its results.
-  // Native 2.x background-result notices are filtered for #150 one-report rules.
   const rawStepNotes = collectHostNoteBodies(trailingToolResults.flatMap((r) => r.notes ?? []))
-  const stepNotes = session.openCodeSessionId
-    ? filterHostBackgroundResultNotes(session.openCodeSessionId, rawStepNotes)
-    : rawStepNotes
+  const stepNotes: string[] = []
   const approvedModeUpdates: Array<{ target: string; emulated?: boolean }> = []
   let deliveredResults = 0
   for (const original of pendingResults) {
@@ -5466,6 +5464,13 @@ async function deliverContinuationResultsNow(
         `frames=${outcome.framesWritten} outLen=${r.output.length}`,
     )
   }
+  // Native 2.x background-result notices are filtered for #150 one-report rules only once this step's results
+  // reached the Run: a delivery that stopped early leaves them unreported for the retry.
+  if (deliveredResults > 0) {
+    stepNotes.unshift(...(session.openCodeSessionId
+      ? filterHostBackgroundResultNotes(session.openCodeSessionId, rawStepNotes)
+      : rawStepNotes))
+  }
   if (deliveredResults > 0 && stepNotes.length > 0) {
     const noteHashes = session.continuationNoteHashes ??= new Set()
     for (const note of stepNotes) noteHashes.add(hostNoteHash(note))
@@ -5767,6 +5772,8 @@ export function prepareUserTurnHostNotes(input: {
   resuming: boolean
   /** The history actually seeded by a Run without a checkpoint. */
   seedHistory?: readonly SeedHistoryMessage[]
+  /** Notes trailing the interrupted tool step in a history rebuild. */
+  seededStepNotes?: readonly string[]
   /** Messages carried as the live action, rather than replayed in seed history. */
   liveTurnStart?: number
 }): { reminders: string[]; carriedNotes: HostNoteBatch[]; sent: (run: CursorSession) => void } {
@@ -5823,6 +5830,15 @@ export function prepareUserTurnHostNotes(input: {
     sent: (run) => {
       if (sessionKey) {
         for (const { notes, order } of carriedNotes) trackHostNoteInjection(sessionKey, crypto.randomUUID(), notes, run, order, true)
+        const seeded = input.seededStepNotes?.filter((note) =>
+          isShellCompletionNote(note) && seededText.includes(note.trim())
+          && !carriedNotes.some((batch) => batch.notes.includes(note)))
+        if (seeded?.length) {
+          // A rebuilt request can deliver the notice in its seed rather than
+          // injecting it. Only report it once that request reached the Run.
+          const notes = filterHostBackgroundResultNotes(sessionKey, seeded)
+          if (notes.length) trackHostNoteInjection(sessionKey, crypto.randomUUID(), notes, run, nextHostNoteOrder++, true)
+        }
       }
       const sentNotes = [...(undelivered ?? []), ...unsent]
       if (sessionKey && sentNotes.length > 0) {
