@@ -205,6 +205,12 @@ await check("opencode2-entrypoint", async () => {
     session: {
       hook: async (name, callback) => registration(`session.${name}`, callback),
       get: async () => { throw new Error("no session") },
+      context: async () => [{
+        id: "latest-answer",
+        type: "assistant",
+        model: { providerID: shared.CURSOR_PROVIDER_ID },
+        tokens: { input: 1 },
+      }],
     },
   }
   const cleanup = await plugin.default.setup(ctx)
@@ -214,19 +220,6 @@ await check("opencode2-entrypoint", async () => {
     }
     const languageHook = hooks.get("language")
     if (typeof languageHook !== "function") throw new Error("aisdk language hook was not registered")
-    await languageHook({
-      model: { providerID: shared.CURSOR_PROVIDER_ID, id: "composer-2.5", modelID: "composer-2.5" },
-      language: {
-        doStream: async () => ({
-          stream: new ReadableStream({
-            start(controller) {
-              controller.enqueue({ type: "text-delta", id: "contract", delta: "CONTRACT SUMMARY" })
-              controller.close()
-            },
-          }),
-        }),
-      },
-    })
     const event = {
       sessionID: "contract-session",
       agent: "compaction",
@@ -236,8 +229,10 @@ await check("opencode2-entrypoint", async () => {
       options: {},
     }
     await hooks.get("session.compaction")(event)
-    if (event.result?.summary !== "CONTRACT SUMMARY") {
-      throw new Error(`hook result was ${JSON.stringify(event.result ?? null)}`)
+    // A background prefix lacks the measured assistant message. The positive
+    // foreground case runs through the fake Run peer in review-compaction-retry.mjs.
+    if (event.options[shared.CURSOR_COMPACTION_HOOK_OPTION] !== "declined" || event.result) {
+      throw new Error("compaction hook did not decline the background prefix")
     }
   } finally {
     if (typeof cleanup === "function") await cleanup()

@@ -83,6 +83,7 @@ import { isExchangeableApiKey } from "./auth.js"
 import { resolveBearerToken } from "./auth-renewal.js"
 import { buildRunRequest, buildHeartbeat, buildCancelAction, buildExecHeartbeat } from "./protocol/request.js"
 import { onHostInterrupt } from "./host-interrupt.js"
+import { onRunHandoff, requestRunHandoff } from "./run-handoff.js"
 import { decodeFramePayload } from "./protocol/framing.js"
 import { debugWalkTurnEnded, decodeMessage, encodeMessage } from "./protocol/messages.js"
 import {
@@ -270,7 +271,14 @@ import {
   inspectConversationBlobGraph,
   type ConversationBlobGraphStats,
 } from "./protocol/blob-store.js"
-import { CursorSummarizeError, CursorUnusableSummaryError, pumpSummarizeRun } from "./compaction-run.js"
+import {
+  compactionFailureMessages,
+  CursorSummarizeError,
+  CursorUnusableSummaryError,
+  markCompactionFailure,
+  pumpSummarizeRun,
+  type CompactionFailure,
+} from "./compaction-run.js"
 import { CURSOR_EFFECTIVE_CONTEXT, MEASURED_CONTEXT_SHARE } from "./effective-context-data.js"
 import {
   bindConversationId,
@@ -369,6 +377,7 @@ import {
 import { resolveAgentUrl } from "./agent-url.js"
 import {
   CURSOR_API_HOST,
+  CURSOR_COMPACTION_FAILURE_OPTION,
   CURSOR_COMPACTION_HOOK_OPTION,
   CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
@@ -1525,7 +1534,7 @@ async function runSummarizeAction(input: {
     || postCompactionRebaseBySession.has(sessionKey)
     || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
     || sessionManager.hasOpenRunElsewhere(sessionKey))) {
-    throw new CursorSummarizeError("Cursor compaction: this session changed during the summary")
+    throw new CursorSummarizeError("Cursor compaction: this session changed during the summary", { failure: "session-changed" })
   }
   if (latestCheckpoint) setCheckpoint(conversationId, latestCheckpoint)
   trace(`summarize: done conversationId=${conversationId} source=${result.source} chars=${result.summary.length}`)
@@ -1608,7 +1617,10 @@ export async function summarizeForHostCompaction(input: {
   if (sessionKey) beginShellCompletionCompaction(sessionKey)
   try {
     assertNotStopped()
-    const target = await resolveCompactionTarget(modelId, options, callOptions, credential)
+    const target = await resolveCompactionTarget(modelId, options, callOptions, credential).catch((error: unknown) => {
+      markCompactionFailure(error, "run-target")
+      throw error
+    })
     assertNotStopped()
     return await summarizeForHostCompactionBody(input, {
       sessionKey, cacheDir, credential, target, signal, assertNotStopped, requestedAt,
@@ -1657,30 +1669,39 @@ async function summarizeForHostCompactionBody(
     if (rewrite !== undefined) {
       await awaitHostHistoryRewrite(cacheDir, sessionKey)
       if (pendingHostHistoryRewrite(cacheDir, sessionKey) !== rewrite) {
-        throw new CursorSummarizeError("Cursor compaction: the history rewrite changed before import")
+        throw new CursorSummarizeError("Cursor compaction: the history rewrite changed before import", { failure: "session-changed" })
       }
     }
     assertNotStopped()
-    const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+    // Another module copy holds this session's Run: one from an earlier plugin
+    // load, or another Location's. Its checkpoint and blobs are not here, so it
+    // saves and closes its Run first, and this copy reads the snapshot it left.
+    // A Run that was waiting on tool results is not complete: import.
+    let handedOverUnfinished = false
     if (sessionManager.hasOpenRunElsewhere(sessionKey)) {
-      // Another OpenCode Location's copy holds this session's Run; its
-      // checkpoint and blobs are not here, and summarizing in place would race
-      // that Run.
-      throw new CursorSummarizeError("Cursor compaction: this session's Run is open in another OpenCode location")
+      const handoff = await requestRunHandoff(MODULE_COPY_ID, sessionKey)
+      trace(`summarize: run hand-off sessionKey=${sessionKey} released=${handoff.released} busy=${handoff.busy} unfinished=${handoff.unfinished}`)
+      if (handoff.busy || sessionManager.hasOpenRunElsewhere(sessionKey)) {
+        throw new CursorSummarizeError("Cursor compaction: this session's Run is open in another OpenCode location", { failure: "run-owner" })
+      }
+      handedOverUnfinished = handoff.unfinished
+      await restoreSessionState(sessionKey, cacheDir)
+      assertNotStopped()
     }
+    const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
     // A rewrite the turn path would reset for: still pending, restored from a
     // snapshot, or announced on this call. The host replaced the history, so a
     // Run still waiting on tools belongs to the discarded conversation.
     historyReplaced = rewrite !== undefined || postCompactionRebaseBySession.has(sessionKey)
       || cursorOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
-    let unfinished = false
+    let unfinished = handedOverUnfinished
     // A held turn can end without incorporating the host's tool results.
     let drainedHeldTurn = false
     if (held && !held.closed && historyReplaced) {
       const superseded = sessionManager.openSessionsStoppedWith(sessionKey)
         .filter((open) => open.openCodeSessionId === sessionKey)
       if (superseded.some((open) => sessionManager.isActivelyPumping(open))) {
-        throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy")
+        throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy", { failure: "run-busy" })
       }
       for (const open of superseded) {
         appendUndeliveredHostNotes(sessionKey, takeHostNoteInjections(open))
@@ -1698,15 +1719,18 @@ async function summarizeForHostCompactionBody(
         // Neither plugin reads session permissions for a compaction call; the held turn's still apply.
         sessionEditsDenied: held.sessionEditsDenied,
         sessionPermissionsUnavailable: held.sessionPermissionsUnavailable,
+      }).catch((error: unknown) => {
+        markCompactionFailure(error, "held-run")
+        throw error
       })
       trace(`summarize: ended the held turn sessionKey=${sessionKey} outcome=${prepared}`)
       if (prepared === "busy") {
-        throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy")
+        throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy", { failure: "run-busy" })
       }
       // Even a terminal drain needs a checkpoint after the acknowledgements
       // for delivered tool results. Import if the checkpoint still lacks them.
       drainedHeldTurn = prepared === "drained" && !held.checkpointMissingToolResults
-      unfinished = prepared === "settled-only" || (prepared === "drained" && !drainedHeldTurn)
+      unfinished ||= prepared === "settled-only" || (prepared === "drained" && !drainedHeldTurn)
       if (prepared === "settled-only") {
         // Only the import brings the host's results over. Should it fail or be
         // stopped, the next turn rebuilds from host history, after a restart too.
@@ -1854,6 +1878,7 @@ async function summarizeForHostCompactionBody(
       }
     }
   }
+  let phase: CompactionFailure = "history-import"
   try {
     const session = await pumpWithRecovery({
       initialSession: await openInitialImport(),
@@ -1882,7 +1907,7 @@ async function summarizeForHostCompactionBody(
         || peekLostRequest(sessionKey) !== previous.lost
         || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
         || sessionManager.hasOpenRunElsewhere(sessionKey)) {
-        throw new CursorSummarizeError("Cursor compaction: this session changed during the history import")
+        throw new CursorSummarizeError("Cursor compaction: this session changed during the history import", { failure: "session-changed" })
       }
       restoreConversationBinding(sessionKey, conversationId)
       const imported = imports.get(conversationId)
@@ -1904,11 +1929,15 @@ async function summarizeForHostCompactionBody(
       rememberPromptIdentity(sessionKey, { hostAgent: session.hostAgent, systemPromptHash: session.stableSystemPromptHash })
       await persistTerminalCheckpoint({ ...session, openCodeSessionId: sessionKey })
     }
+    phase = "summary-run"
     const summary = await runSummarizeAction({
       target, credential, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
       ...(input.recordStep ? { recordStepFor: conversationId } : {}),
     })
     return { summary, mode: "import", conversationId }
+  } catch (error) {
+    markCompactionFailure(error, phase)
+    throw error
   } finally {
     // A host Stop can take ownership of the stream from pumpWithRecovery. Its
     // final drain may still update the staged checkpoint.
@@ -2072,8 +2101,15 @@ async function compactionStream(
     // 2.x: the compaction hook declined (background precompute) or failed. A
     // final error, never a 413 or an overflow phrase, so OpenCode neither
     // shrinks nor retries and records `compaction.failed`.
-    trace(`compaction: host model call after hook=${hookMark} — failing without a Run`)
-    throw new CursorSummarizeError(`Cursor compaction ${hookMark}`)
+    const reason = cursorOptions?.[CURSOR_COMPACTION_FAILURE_OPTION]
+    const failure = hookMark === "failed" && typeof reason === "string" && Object.hasOwn(compactionFailureMessages, reason)
+      ? reason as CompactionFailure
+      : undefined
+    const message = failure
+      ? compactionFailureMessages[failure]
+      : hookMark === "declined" ? "Cursor compaction declined" : "Cursor compaction failed"
+    trace(`compaction: host model call after hook=${hookMark} reason=${failure ?? "-"} — failing without a Run`)
+    throw new CursorSummarizeError(message, { failure })
   }
   // Failures reject like any Run setup failure (doStream's wrapper): host-shaped,
   // final unless replay-safe and offline, and a Stop is a local cancellation.
@@ -4588,6 +4624,35 @@ onHostInterrupt(async (openCodeSessionId, reason, at) => {
   for (const session of sessionManager.openSessionsStoppedWith(openCodeSessionId)) {
     if (requestedBefore(session, at)) cancelForHostInterrupt(session, reason)
   }
+})
+
+/** This module copy's id among the copies OpenCode evaluated (`run-handoff.ts`). */
+const MODULE_COPY_ID = crypto.randomUUID()
+
+// Another copy compacts this session: hand it the conversation. Save each idle
+// Run, as a compaction does to a held turn it cannot end, and close it.
+onRunHandoff(MODULE_COPY_ID, async (openCodeSessionId) => {
+  const open = () => sessionManager.openSessionsStoppedWith(openCodeSessionId)
+    .filter((session) => session.openCodeSessionId === openCodeSessionId)
+  const busy = () => open().some((session) => sessionManager.isActivelyPumping(session))
+  if (busy()) return { released: 0, busy: true, unfinished: false }
+  let released = 0
+  let unfinished = false
+  for (const session of open()) {
+    const missing = !!session.checkpointMissingToolResults
+    const waiting = session.pending.size > 0
+    if (waiting) markCheckpointMissingToolResults(session, true)
+    await persistRunInProgress(session, "hand-off")
+    if (sessionManager.isActivelyPumping(session)) {
+      markCheckpointMissingToolResults(session, missing)
+      return { released, busy: true, unfinished }
+    }
+    unfinished ||= waiting
+    trace(`run hand-off: released Run ${session.sessionId} sessionKey=${openCodeSessionId} pending=${session.pending.size}`)
+    sessionManager.close(session, "superseded-by-new-run")
+    released++
+  }
+  return { released, busy: busy(), unfinished }
 })
 
 async function waitUntilNotPumping(

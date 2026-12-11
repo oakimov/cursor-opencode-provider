@@ -65,9 +65,14 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   assistant had started replying after the tool result. If that turn never
   ended (a Run error, a shutdown, a failed or stopped import), the next turn
   rebuilds from the host history.
-- The summary runs with the selected model and variant. If the plugin has not
-  seen the model yet, it uses OpenCode's catalog and provider settings. A
-  session can compact as its first request after a plugin reload.
+- The plugin resolves the selected model and variant from OpenCode's current
+  catalog and provider settings. This works as the first request after a
+  plugin reload, even when OpenCode has cached the language model.
+- After a plugin reload, turns can keep running on the provider copy the host
+  cached while the compaction hook comes from the new one. The compaction asks
+  the copy that holds the session's Run to save and close it, then imports the
+  hook's messages if that Run still waited on tool results. It fails only while
+  that Run is mid-step, or when the copy predates this hand-off.
 - **History Cursor does not hold** (another model answered, no checkpoint, an
   uncheckpointed request, an unanswered steer, a history rewrite, or a restart
   with unanswered tool calls): the hook's messages are imported into a fresh
@@ -97,9 +102,11 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   `compaction.background: false` to skip them.
 - A summary Cursor reports as failed, or that is empty, model marker tokens
   or under 100 characters, is asked for once more.
-- A failed summary fails the compaction (`compaction.failed`) without a 413 or
-  an overflow message, so OpenCode neither shrinks nor retries it. The
-  conversation keeps its checkpoint.
+- A failed compaction records where it stopped, such as model resolution,
+  the held Run, history import or the summary Run. OpenCode records the failure
+  without shrinking or retrying the request. The session keeps its latest
+  valid checkpoint. With `CURSOR_PROVIDER_DEBUG=1`, the provider trace includes
+  the original error.
 - A Stop cancels a summary in progress; the conversation keeps its checkpoint.
 
 ## Compaction with another provider

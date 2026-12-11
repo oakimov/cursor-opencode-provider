@@ -16,7 +16,7 @@
  */
 
 import type { BidiStream } from "./transport/connect.js"
-import { CursorLocalCancellationError, CursorProviderError } from "./errors.js"
+import { CursorAuthError, CursorLocalCancellationError, CursorProviderError } from "./errors.js"
 import { decodeFramePayload } from "./protocol/framing.js"
 import { decodeMessage } from "./protocol/messages.js"
 import { handleKvServerMessage } from "./protocol/kv.js"
@@ -64,11 +64,46 @@ export type SummarizeRunDeps = {
   endStreamError: (payload: string) => CursorProviderError
 }
 
+export const compactionFailureMessages = {
+  "model-resolution": "Cursor compaction could not resolve the selected model and variant",
+  "run-target": "Cursor compaction could not prepare its Run",
+  "run-owner": "Cursor compaction could not proceed while another provider instance owns the session's Run",
+  "run-busy": "Cursor compaction could not proceed while the session's Run is busy",
+  "held-run": "Cursor compaction could not finish the held Run",
+  "history-import": "Cursor compaction could not import the session history",
+  "session-changed": "Cursor compaction stopped because the session changed",
+  "summary-run": "Cursor compaction could not complete its summary Run",
+  "login": "Cursor compaction could not authenticate the request",
+  "cancelled": "Cursor compaction was cancelled",
+} as const
+
+export type CompactionFailure = keyof typeof compactionFailureMessages
+
+// Record where the failure occurred without wrapping it or changing its retry classification.
+const compactionFailures = new WeakMap<Error, CompactionFailure>()
+
+export function markCompactionFailure(error: unknown, failure: CompactionFailure): void {
+  if (error instanceof Error && !compactionFailures.has(error)) compactionFailures.set(error, failure)
+}
+
+/** The host receives only an enumerated reason. The detailed cause stays in the provider trace. */
+export function compactionFailure(error: unknown, fallback: CompactionFailure): CompactionFailure {
+  let reason: CompactionFailure | undefined
+  for (let depth = 0; depth < 8 && error instanceof Error; depth++) {
+    if (error instanceof CursorLocalCancellationError) return "cancelled"
+    if (error instanceof CursorAuthError) return "login"
+    reason ??= compactionFailures.get(error)
+    error = error.cause
+  }
+  return reason ?? fallback
+}
+
 /** A summarize Run that ended without a usable summary. Final: the compaction fails. */
 export class CursorSummarizeError extends CursorProviderError {
-  constructor(message: string, options?: { cause?: unknown }) {
+  constructor(message: string, options?: { cause?: unknown; failure?: CompactionFailure }) {
     super(message, { ...options, origin: "server", transient: false, replaySafe: false, retryable: false })
     this.name = "CursorSummarizeError"
+    if (options?.failure) markCompactionFailure(this, options.failure)
   }
 }
 

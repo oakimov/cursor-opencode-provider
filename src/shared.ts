@@ -25,6 +25,8 @@ export const CURSOR_HISTORY_REWRITE_OPTION = "opencodeHistoryRewrite"
  * once, without a Run. `"hook"` marks the hook's own call into the model.
  */
 export const CURSOR_COMPACTION_HOOK_OPTION = "opencodeCompactionHook"
+/** A safe, fixed failure reason for the host request after a failed compaction hook. */
+export const CURSOR_COMPACTION_FAILURE_OPTION = "opencodeCompactionFailure"
 /**
  * OpenCode 1.x compaction: which provider gave the session's latest answer
  * before the compaction (`"cursor"`, `"other"`, or `"unknown"` when the
