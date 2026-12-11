@@ -377,6 +377,7 @@ export async function persistSettledToolReplay(
       ...snapshot,
       hostNote: update.hostNote,
       turnProvenance: serializeTurnProvenance(provenance),
+      shellCompletions: encodeShellCompletions(sessionKey),
     })
     return true
   })

@@ -210,6 +210,7 @@ function finishClassicShell(root: string, sessionKey: string, shellId: number, o
 function restartProcess(): void {
   sessionManager.dispose()
   resetTurnStateForTests()
+  resetNativeShellViews()
   resetTurnProvenanceForTests()
   resetConversationPersistenceForTests()
   resetConversationBindingsForTests()
@@ -1171,13 +1172,13 @@ describe("host notes through a full provider Run", () => {
         run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x10 + runs.length]) })
         endTurn(run, "Ready.")
       }
-      const initial = [user("Start the server.")]
-      expect(textOf(await collect(model, initial, sessionKey))).toBe("Ready.")
       const hostShellId = "sh_wake"
       const view = registerNativeBackgroundedShell({
         sessionKey, hostShellId, outputFile: path.join(root, "output"), command: "serve", workingDirectory: root, terminalsRoot: root,
       })!
       trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "serve", hostShellId, view })
+      const initial = [user("Start the server.")]
+      expect(textOf(await collect(model, initial, sessionKey))).toBe("Ready.")
       if (settle === "killed") beginShellKillCall("cursor_kill_1", sessionKey, "kill 4242")
       recordNativeShellExit(hostShellId, "exited", settle === "killed" ? undefined : 0)
       endShellKillCall("cursor_kill_1")
@@ -1193,7 +1194,11 @@ describe("host notes through a full provider Run", () => {
       expect(runs).toHaveLength(opensRun ? 2 : 1)
       await settleRunSavesForTests()
       // Holding a notice back has to survive a restart without another turn.
-      if (settle === "killed") restartProcess()
+      if (settle === "killed") {
+        restartProcess()
+        expect(textOf(await collect(model, wake, sessionKey))).toBe("")
+        expect(runs).toHaveLength(1)
+      }
 
       // OpenCode 2 leaves an empty assistant message out of the next request.
       await collect(model, [...wake, ...(opensRun ? [assistant("Ready.")] : []), user("Thanks.")], sessionKey)
@@ -1275,6 +1280,7 @@ describe("host notes through a full provider Run", () => {
       const initial = [user("Read probe.txt.")]
       const call = (await collect(model, initial, sessionKey)).find(part => part.type === "tool-call")
       if (call?.type !== "tool-call") throw new Error("Expected read")
+      trackNativeShellNotice({ sessionKey, shellId: 7, command: "echo READY", hostShellId: "sh_settled" })
       const step: Prompt = [...initial,
         { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "read", input: JSON.parse(call.input) }] },
         { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "read", output: { type: "text", value: "alpha" } }] },
@@ -1347,7 +1353,13 @@ describe("host notes through a full provider Run", () => {
       expect(original.filter(message => message.conversation_action?.inject_context_action)
         .map(message => message.conversation_action.inject_context_action.user_context.user_message.text)).toEqual([instructions])
       await settleRunSavesForTests()
-      if (!failsSave) restartProcess()
+      if (!failsSave) {
+        restartProcess()
+        const wake = [...step, assistant(anotherCopy ? "Neweranswer." : "Read complete."), user(delayed)]
+        expect(textOf(await collect(model, wake, sessionKey))).toBe("")
+        expect(runs).toHaveLength(1)
+        expect(textOf(await collect(model, replay, sessionKey))).toBe(notice)
+      }
 
       const followup: Prompt = [
         ...replay, assistant(keepsNotice ? notice : "Read complete."), user("What happened?"),

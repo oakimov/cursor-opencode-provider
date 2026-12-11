@@ -2148,6 +2148,9 @@ async function doStreamImpl(
           last.noteHashes.add(hash)
           if (seen.has(hash)) continue
           seen.add(hash)
+          // The replay keeps this note for a real user turn. A wake repeating
+          // it can also finish quietly, including after a restart.
+          deferShellNotice(sessionKey, note)
           notes.push(note)
         }
         if (notes.length) {

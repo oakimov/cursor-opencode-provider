@@ -183,12 +183,16 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `Instructions from:` block (`test/host-notes.test.ts`).
 - **Report a completion only where it is kept.** The filter marks a notice
   reported and drops the host's later copies, so a Run that failed to open, or a
-  stopped replay, lost it. Store the notice in the same step and forget it once
-  the request is written (`test/host-notes.test.ts`, `test/host-notes-run.test.ts`).
+  stopped replay, lost it. Store the notice in the same step, persist the
+  updated shell watch with settled-replay / quiet-wake snapshot writes so a
+  restart does not restore an older `watching` phase, and forget the notice once
+  the request is written (`persistSettledToolReplay`, `test/host-notes.test.ts`,
+  `test/host-notes-run.test.ts`).
 - **Filtering a notice does not cancel its turn.** OpenCode starts a turn for
   each completion. With the notice filtered out, the request held only `.` and
   the model replied again. End the host step without a Run when every notice in
-  it is settled, but open one again when the host retries a turn whose Run
+  it is settled, including a late notice saved by a settled tool replay. Open
+  one again when the host retries a turn whose Run
   failed (`endQuietShellWake`, `test/host-notes-run.test.ts`).
 - **A dead server reports no exit.** A job that died with it stayed `running`.
   Derive the end from the PID only for a restored view whose PID was alive here
