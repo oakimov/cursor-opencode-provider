@@ -241,8 +241,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   A >100 MiB or incomplete transfer graph warns and warm-reuses; it never remints.
   Track the host notes the checkpoint holds (field 22), across turns, deduplicated
   and bounded, and send them again when it is replaced. A note counts as held once
-  Cursor took it and a changed checkpoint followed; until then its Run owns it. A reset saves steer receipts and waiting notes
-  with the new conversation before its Run opens.
+  Cursor took it and a changed checkpoint followed; until then its Run owns it. A reset saves steer receipts, waiting notes
+  and shell watches with the new conversation before its Run opens.
 - Skip a history image only when the checkpoint being sent is known to hold it
   (`sent-history-images.ts`; hashes per conversation id + checkpoint SHA-256,
   snapshot fields 16/17). A Run's own images count once its turn ends with

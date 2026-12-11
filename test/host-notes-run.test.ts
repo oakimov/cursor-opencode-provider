@@ -10,7 +10,7 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
-import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { createCursor } from "../src/index.js"
 import { CursorPlugin } from "../src/plugin.js"
 import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION, CURSOR_HOST_AGENT_OPTION, CURSOR_SESSION_EDITS_DENIED_OPTION, MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
@@ -38,7 +38,7 @@ import {
   setConversationPersistenceHookForTests,
 } from "../src/protocol/conversation-persistence.js"
 import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
-import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
+import { MAX_FROZEN_REQUEST_CONTEXTS, resetFrozenRequestContextsForTests, setFrozenRequestContext } from "../src/context/frozen.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import {
   beginShellKillCall, encodeShellCompletions, endShellKillCall, markShellCompletionSeen, restoreShellCompletions,
@@ -1537,6 +1537,88 @@ describe("host notes through a full provider Run", () => {
           .toContain("<system_reminder>\nUse bazel for builds.\n</system_reminder>")
       }
     } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it.each([
+    { evicted: false, failedSave: false },
+    { evicted: true, failedSave: false },
+    { evicted: true, failedSave: true },
+  ])("keeps background shell watches across a failed reset (evicted base: $evicted, failed prior save: $failedSave)", async ({ evicted, failedSave }) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cursor-reset-shell-watches-")))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const sessionKey = "ses_reset_shell_watches"
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root })
+        .languageModel("claude-sonnet-4-5")
+      const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+      const assistant = (text: string): Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
+      onRun = (run, message) => {
+        if (!message.run_request) return
+        run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x11]) })
+        endTurn(run, "Started.")
+      }
+      const hostShellId = "sh_reset_watch"
+      const view = registerNativeBackgroundedShell({
+        sessionKey, hostShellId, outputFile: path.join(root, "output"), command: "serve", workingDirectory: root, terminalsRoot: root,
+      })!
+      trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "serve", hostShellId, view })
+      markShellCompletionSeen(sessionKey, view.shellId)
+      const initial = [user("Start the server.")]
+      if (failedSave) {
+        setConversationPersistenceHookForTests((stage) => {
+          if (stage === "before-write") throw new Error("Initial snapshot write failed")
+        })
+      }
+      expect(textOf(await collect(model, initial, sessionKey))).toBe("Started.")
+      await settleRunSavesForTests()
+      setConversationPersistenceHookForTests()
+      expect(Boolean(await getPersistedConversation(root, sessionKey))).toBe(!failedSave)
+
+      if (evicted) {
+        for (let index = 0; index < MAX_FROZEN_REQUEST_CONTEXTS; index++) {
+          setFrozenRequestContext(`other-conversation-${index}`, {})
+        }
+      }
+
+      // Foreign assistant history forces a conversation reset; the measured gpt-5.4-mini
+      // seed is oversized so the turn fails with 413 before its Run opens.
+      const rebuilt = [
+        { role: "system", content: "Additional context. ".repeat(12_000) } as Prompt[number],
+        ...initial,
+        assistant("Reply from another model"),
+        user("Next"),
+      ]
+      const failed = await collect(model, rebuilt, sessionKey, undefined, {
+        cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" },
+      }).then(() => undefined, (error: unknown) => error)
+      expect(APICallError.isInstance(failed) && failed.statusCode).toBe(413)
+      expect(failed).toMatchObject({ message: expect.stringMatching(/^prompt is too long/i) })
+      expect(runs).toHaveLength(1)
+      await settleRunSavesForTests()
+      // The reset kept field 24 even though there were no steers or waiting notes.
+      const saved = await getPersistedConversation(root, sessionKey)
+      expect(saved?.conversationId).not.toBe(runs[0]!.received[0]!.run_request.conversation_id)
+      expect(saved?.checkpoint).toBeUndefined()
+      expect(JSON.parse(saved?.shellCompletions ?? "{}").watches).toMatchObject([
+        { shellId: view.shellId, hostShellId, phase: "reported", quiet: true },
+      ])
+
+      restartProcess()
+      const notice = `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nDone.\n</background-result>`
+      const next = [...initial, assistant("Reply from another model"), user(notice), user("Next")]
+      expect(textOf(await collect(model, next, sessionKey))).toBe("Started.")
+      expect(JSON.parse(encodeShellCompletions(sessionKey)!).watches).toMatchObject([
+        { shellId: view.shellId, hostShellId, phase: "reported", quiet: true },
+      ])
+      const request = runs[1]!.received[0]!.run_request
+      expect(request.conversation_id).not.toBe(runs[0]!.received[0]!.run_request.conversation_id)
+      expect(seedText(request.action.user_message_action)).toContain("Reply from another model")
+      expect(seedText(request.action.user_message_action)).not.toContain(notice)
+    } finally {
+      setConversationPersistenceHookForTests()
+      resetNativeShellViews()
       fs.rmSync(root, { recursive: true, force: true })
     }
   }, 30_000)

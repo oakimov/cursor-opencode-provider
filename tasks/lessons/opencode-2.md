@@ -315,6 +315,7 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   the conversation the steers waited in: clear them when the turn consumes it,
   not after its Run opens. A turn that then failed with 413 left receipts whose
   copies no longer existed, and compaction refused to discard them (#232). Any
-  other reset keeps receipts and waiting notes until its Run opens: deleting
-  the old snapshot deleted them too, and a restart after a 413 lost them (#242,
-  `replaceSavedConversation`).
+  other reset keeps receipts, waiting notes and shell watches until its Run
+  opens: deleting the old snapshot deleted them too, and a restart after a 413
+  lost them (#242, #252, `replaceSavedConversation`). Reload the saved workspace
+  base when the context cache evicts it before the reset.
