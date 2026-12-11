@@ -5,6 +5,7 @@ import {
   CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
   CURSOR_COMPACTION_OPTION,
+  CURSOR_DROPPED_VARIANT_OPTION,
   CURSOR_HOST_AGENT_OPTION,
   CURSOR_PROVIDER_ID,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
@@ -58,6 +59,24 @@ type ApiCredential = { type: "api"; key: string; metadata?: Record<string, strin
 type SessionCredential = Extract<CursorAuth, { type: "oauth" }>
 
 type StepToolResult = { toolCallId: string; toolName: string; output: { type: "text" | "error-text"; value: string } }
+
+/**
+ * The variant a user message names that its model no longer offers. OpenCode
+ * 1.x then sends the model's options without any variant (upstream
+ * `session/llm/request.ts`, `input.model.variants[input.user.model.variant]`),
+ * which would run the default variant in its place. The title agent's small
+ * call never applies the variant, so it is not dropped there.
+ */
+function droppedVariant(input: { agent: string; model: unknown; message: unknown }): string | undefined {
+  if (input.agent === "title") return undefined
+  const model = input.model as { id?: unknown; providerID?: unknown; variants?: unknown }
+  const named = (input.message as { model?: { providerID?: unknown; modelID?: unknown; variant?: unknown } })?.model
+  const variant = named?.variant
+  if (typeof variant !== "string" || variant === "" || variant === "default") return undefined
+  if (named?.providerID !== model.providerID || named?.modelID !== model.id) return undefined
+  const variants = model.variants
+  return variants && typeof variants === "object" && Object.hasOwn(variants, variant) ? undefined : variant
+}
 
 /**
  * The tool results of one OpenCode 1.x assistant message, as the request path
@@ -520,6 +539,9 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
       // Carry the canonical OpenCode id so an incompatible Cursor checkpoint
       // is rotated instead of resuming the prior agent's prompt.
       output.options[CURSOR_HOST_AGENT_OPTION] = hookInput.agent
+      const dropped = droppedVariant(hookInput)
+      if (dropped === undefined) delete output.options[CURSOR_DROPPED_VARIANT_OPTION]
+      else output.options[CURSOR_DROPPED_VARIANT_OPTION] = dropped
       delete output.options[CURSOR_SESSION_EDITS_DENIED_OPTION]
       delete output.options[CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION]
       // First Cursor request: the host now serves its API, so read its agents

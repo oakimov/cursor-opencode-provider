@@ -152,6 +152,43 @@ describe("Cursor provider errors", () => {
     expect(sanitizeHostTerminalMessage("Request blocked by Anthropic")).toBe("Request blocked by Anthropic")
   })
 
+  it("reports a resource_exhausted reason other than a limit as a final server error, not a 429", () => {
+    // ErrorDetails{error #1, details #2{title #1, is_retryable #4}}
+    const exhausted = (error: number, retryable?: boolean) => {
+      const title = Buffer.from("Stop")
+      const details = [0x0a, title.length, ...title, ...(retryable === undefined ? [] : [0x20, retryable ? 1 : 0])]
+      const value = Buffer.from([...(error ? [0x08, error] : []), 0x12, details.length, ...details]).toString("base64")
+      return connectFrameError(JSON.stringify({
+        error: { code: "resource_exhausted", details: [{ type: "aiserver.v1.ErrorDetails", value }] },
+      }))
+    }
+    const final = { isRetryable: false, responseHeaders: { "x-should-retry": "false" } }
+
+    // PROVIDER_ERROR ends the turn at once.
+    const provider = exhausted(57, false)
+    expect(provider).toMatchObject({ code: "resource_exhausted", cursorError: 57, retryable: false })
+    expect(hostFacingError(provider)).toMatchObject({ ...final, statusCode: 400 })
+
+    // High Load (RESOURCE_EXHAUSTED) is retried, and ends the turn once retrying stops.
+    const highLoad = exhausted(41, true)
+    expect(hostFacingError(highLoad)).toBe(highLoad)
+    const stopped = [
+      new CursorRetryExhaustedError(4, highLoad),
+      retrySuppressedError(highLoad, "after visible output", 1, 4),
+      noProgressResumeError(highLoad, 2),
+    ]
+    expect(stopped.map(failure => [failure.cursorError, (hostFacingError(failure) as APICallError).statusCode]))
+      .toEqual(stopped.map(() => [41, 400]))
+    expect(hostRetryError(highLoad).cursorError).toBe(41)
+
+    // Usage, rate, plan and pricing limits, and a reason Cursor left unnamed or
+    // gave only as text, still read as a limit.
+    const limits = [7, 8, 9, 10, 14, 22, 23, 28, 34, 44, 45, 50, 51, 67, 0, 29, 52]
+    expect(limits.map(error => (hostFacingError(exhausted(error, false)) as APICallError).statusCode))
+      .toEqual(limits.map(() => 429))
+    expect(exhausted(0, false).cursorError).toBeUndefined()
+  })
+
   it("follows Cursor CLI's verdict for error codes, required actions and permission_denied", () => {
     // Hand-encoded ErrorDetails{error #1, details #2{title #1, is_retryable #4,
     // analytics_metadata #10{action_required #1}}} per aiserver.v1.
@@ -170,7 +207,7 @@ describe("Cursor provider errors", () => {
     }
     // Cursor CLI ends the request on usage/rate limits, login, pricing and API-key
     // errors and on cancellation, even when is_retryable says true.
-    const terminalCodes = [51, 50, 10, 2, 44, 1, 30, 21, 35]
+    const terminalCodes = [51, 50, 10, 67, 2, 44, 1, 30, 21, 35]
     expect(terminalCodes.filter(error => errorFor("resource_exhausted", error, { retryable: true }).retryable !== false))
       .toEqual([])
     expect(errorFor("internal", 0, { retryable: true, action: "upgrade" }).retryable).toBe(false)

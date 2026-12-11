@@ -836,7 +836,7 @@ function decodeCursorErrorDetails(encoded: string): CursorErrorDetails | undefin
 const CURSOR_FINAL_ERRORS = new Set([
   21, 35,
   2, 18, 11, 12, 3, 38, 46, 47,
-  9, 7, 23, 10, 8, 50, 51, 22,
+  9, 7, 23, 67, 10, 8, 50, 51, 22,
   44, 45,
   1, 42, 30,
 ])
@@ -911,6 +911,7 @@ export function connectFrameError(payload: string): CursorProviderError {
       retryable,
       replaySafe: true,
       code,
+      cursorError: cursorDetails?.error || undefined,
       retryAfterMs: retryAfterMs === undefined
         ? undefined
         : Math.min(MAX_RETRY_DELAY_MS, retryAfterMs),
@@ -2661,6 +2662,9 @@ export async function pumpWithRecovery(input: {
         // Only the pass that opened a Run sees a gzip refusal. A Run held for tools must not keep its request.
         pumpedSession.resendRunRequest = undefined
       }
+      // The host received a step, so a later stall is not consecutive with an
+      // earlier one: the 180 s stall window starts again at the next stall.
+      retryBudget.stallStartedAt = undefined
       if (pumpedSession.closed && pumpedSession.pending.size === 0) {
         forgetRetryBudget(pumpedSession.openCodeSessionId, retryBudget)
       }

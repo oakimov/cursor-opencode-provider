@@ -68,6 +68,13 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   verdicts. An output-only failure needs `x-should-retry: true` and no status:
   2.x then continues after the shown output (`hostFacingError`,
   `test/errors.test.ts`, `test/run-error-host.test.ts`).
+- **A final 429 reads as the user's limit.** 2.x classifies it as
+  `provider.rate-limit`, and clients title it "Usage limit reached". Cursor
+  sends its provider errors and High Load with `resource_exhausted`, like usage
+  and rate limits, so a Connect code alone mislabels them (#246). Keep 429 only
+  when `ErrorDetails.error` names a limit (Cursor CLI's upgrade and payment
+  actions, or a named rate limit) or names no reason; any other named reason is
+  a final server error. Every wrapper that copies `code` copies `cursorError`.
 - **A new plugin header does not prove a new SDK.** Pin the intended binary,
   isolate config, use the 2.1.4 `plugins` configuration key and a local wrapper
   directory with an index entry, check the `package` that `provider.list`

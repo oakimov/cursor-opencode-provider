@@ -17,13 +17,13 @@ function variant(context: string, effort: string, fast = false): ModelVariant {
 
 describe("effort and tuple validation", () => {
   it.each(["effort", "reasoning", "reasoning_effort"])(
-    "does not fabricate an unavailable %s tuple from an unsupported hint",
+    "refuses an unsupported %s hint instead of fabricating a tuple or running the default",
     (id) => {
       const declared = { ...variant("256k", "high"), isDefaultNonMax: true,
         parameterValues: [{ id, value: "high" }] }
       const model: ModelInfo = { id: "bounded-effort", variants: [declared] }
-      expect(resolveVariantParameters(model, { reasoningEffort: "ultra" }))
-        .toEqual(declared.parameterValues)
+      expect(() => resolveVariantParameters(model, { reasoningEffort: "ultra" }))
+        .toThrow('reasoning effort "ultra" is not offered; pick a variant')
     },
   )
 

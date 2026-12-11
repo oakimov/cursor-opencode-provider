@@ -136,6 +136,16 @@ These are failure lessons shared by both hosts, not a replacement for
   narrate unavailability while host `question` remained unused. Preserve CLI
   catch-all/freeform mapping; async completion must echo the original argument
   bytes, while synchronous questions wait for the host (`test/ask-question.test.ts`).
+  A label is free text: splitting every answer at ", " sent labels such as
+  "Yes, lower it" as typed answers, OpenCode 2's separate choices included
+  ([#244](https://github.com/oakimov/cursor-opencode-provider/issues/244)). Keep
+  structured choices apart, read a single-select answer whole, and split 1.x
+  multi-select prose only where a label ends (`option labels that contain a comma`).
+  Match labels case-insensitively without lowercasing the answer for offsets:
+  "İ" lowercases to two code units, so "İstanbul, Redis" lost both choices.
+  Labels come from the model and the answer from the user, both unbounded:
+  trying every label at every position froze the host on a pasted log. Match
+  whole segments in one Aho-Corasick pass (`longestLabelAt`).
 - **HTTP 200 and EOF are not completion.** Require Cursor's terminal event and
   retain trailer/GOAWAY evidence (`test/run-interruption.test.ts`).
 - **Keep one iterator and dispatch serially.** Concurrent reads crossed handoff
@@ -300,7 +310,12 @@ These are failure lessons shared by both hosts, not a replacement for
   during credential renewal and endless mode (`test/run-interruption.test.ts`).
   Endless mode bypasses counts only, preserving replay guards and CLI's 180 s
   consecutive-stall retry window (`src/retry-budget.ts`,
-  `test/retry-budget.test.ts`, `test/run-error-host.test.ts`).
+  `test/retry-budget.test.ts`, `test/run-error-host.test.ts`). The budget lives
+  for the whole turn, across host steps, so a stall minutes of steps after the
+  first one ended the turn on its own
+  ([#245](https://github.com/oakimov/cursor-opencode-provider/issues/245)). A
+  step the host receives ends the window, like the per-step no-progress cutoff
+  (`starts the stall window again after the host received a step`).
   Record every barrier, not the first:
   text before a stateful frame must not read as output-only. Keep stateful
   barriers on the Run across tool-step pumps, and retain checkpoints before
@@ -954,6 +969,23 @@ These are failure lessons shared by both hosts, not a replacement for
   legacy selections usable with their old static budget; dedicated entries
   provide the larger budget (`test/model-selection-review.test.ts`,
   `test/model-selection-run.test.ts`).
+  A pick outlives the list it came from: a Location publishes its catalog for
+  24 h while each Run reads the shared model file again, so a parameter Cursor
+  added (Gemini 4 Neon's `context`) made every older pick stale (#247). Match
+  changed or removed values exactly. Fill only parameters the pick never had,
+  and only with values that cannot raise spend: `fast: false`, a non-max
+  context, or the tier the pick named (a 1m pick keeps 1m). A max-only model
+  runs every tier in max mode, so there only a sole tier is filled; inferring
+  max mode from `1m` there filled 1m over an unmarked 300k. Cursor's default
+  for effort or thinking still changes spend, so those stay the user's pick
+  (`test/models.test.ts`, `test/model-selection-run.test.ts`).
+  The same holds for every choice that can change spend: no fallback runs
+  another variant. OpenCode 1.x applies a saved variant key only when the
+  model still lists it and otherwise silently runs the entry default, so
+  `chat.params` marks the missing key; an effort hint the model lacks would
+  run the default effort. Both, and a stale pick, are final 400s that ask for
+  a pick (a retryable protocol error let OpenCode 2 retry a stale pick)
+  (`test/plugin.test.ts`, `test/model-selection-run.test.ts`).
   Compare accepted discovery tuples against each catalog independently.
   Object-key collisions can drop a choice before either host sees it.
   Preserve the wire id and tuple when escaping a key, and use own properties

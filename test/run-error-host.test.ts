@@ -1187,6 +1187,22 @@ describe("Run errors as the host sees them", () => {
     expect(runs).toBe(2)
   }, 30_000)
 
+  it("reports High Load as a final server error once the Run retries are spent, not as a usage limit", async () => {
+    // ErrorDetails{error:RESOURCE_EXHAUSTED, details{title:"High Load", is_retryable:true}}
+    const title = Buffer.from("High Load")
+    const details = [0x0a, title.length, ...title, 0x20, 0x01]
+    const value = Buffer.from([0x08, 41, 0x12, details.length, ...details]).toString("base64")
+    trailer = { error: { code: "resource_exhausted", message: "Error", details: [{ type: "aiserver.v1.ErrorDetails", value }] } }
+    const error = await streamError("ses_high_load")
+
+    expect(APICallError.isInstance(error)).toBe(true)
+    expect(error).toMatchObject({ statusCode: 400, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+    const cause = (error as APICallError).cause
+    expect(cause).toBeInstanceOf(CursorRetryExhaustedError)
+    expect(cause).toMatchObject({ code: "resource_exhausted", cursorError: 41 })
+    expect(runs).toBe(2)
+  }, 30_000)
+
   // Cursor CLI sends the same action again. The provider cannot, because the
   // host already shows the reasoning, so the host retries the turn.
   it("leaves the retry to the host after output only, before any checkpoint", async () => {

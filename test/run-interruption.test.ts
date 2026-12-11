@@ -12,6 +12,7 @@ import {
   snapshotMirroredTodosBySession,
 } from "../src/language-model.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
+import { toolsToDescriptors } from "../src/protocol/tools.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { CursorRunInterruptedError } from "../src/transport/connect.js"
 import { CursorAuthError, CursorLocalCancellationError, CursorRetryExhaustedError, CursorServerError, CursorTransportError, hostFacingError } from "../src/errors.js"
@@ -581,6 +582,45 @@ describe("interrupted Cursor Run handling", () => {
       expect(finalSession.sessionId).toBe("back-online")
     } finally {
       setOfflineClockForTests(undefined)
+    }
+  })
+
+  // #245: one stall, minutes of steps, then a single stall ended the turn.
+  it("starts the stall window again after the host received a step", async () => {
+    const stalled = () => new CursorTransportError("Cursor Run sent no frames for 30000ms", {
+      transient: true,
+      replaySafe: true,
+      code: "CURSOR_SEMANTIC_IDLE_TIMEOUT",
+    })
+    const retryBudget = newRetryBudget()
+    retryBudget.stallStartedAt = Date.now() - 200_000
+    const tools = [{ name: "bash", description: "Run shell command" }]
+    const stepped = fakeSession("stepped", [
+      serverFrame({ interaction_update: { tool_requests_listed: { call_count: 1 } } }),
+      serverFrame({ exec_server_message: { id: 1, shell_stream_args: { command: "echo test", tool_call_id: "call-1" } } }),
+    ])
+    stepped.toolCatalog = tools
+    stepped.toolDescriptors = toolsToDescriptors(tools, "opencode")
+    const parts: Array<{ type: string }> = []
+    try {
+      expect(await pumpWithRecovery({
+        initialSession: stepped,
+        controller: controller(parts),
+        retryBudget,
+        recover: async () => { throw new Error("the step needs no recovery") },
+      })).toBe(stepped)
+      expect(parts.filter((part) => part.type === "tool-call")).toHaveLength(1)
+      expect(retryBudget.stallStartedAt).toBeUndefined()
+      const finalSession = await pumpWithRecovery({
+        initialSession: droppedBy("stalled", stalled),
+        controller: controller([]),
+        retryPolicy: { baseDelayMs: 1, maxDelayMs: 1 },
+        retryBudget,
+        recover: async () => fakeSession("recovered", [turnEnded()]),
+      })
+      expect(finalSession.sessionId).toBe("recovered")
+    } finally {
+      sessionManager.close(stepped)
     }
   })
 
