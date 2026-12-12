@@ -119,15 +119,14 @@ describe("lost requests", () => {
     })).toBe("hello\n\nnext\n\nthird")
   })
 
-  it("does not pile up a note the host repeats on every failed retry", () => {
+  it("does not pile up a request the host repeats on every failed retry", () => {
     const checkpoint = Uint8Array.from([5])
-    const note = "The previous response was interrupted. Continue from where you left off."
     const carry = attempts(checkpoint)
     expect(carry("the request")).toBe("the request")
-    for (let attempt = 0; attempt < 10; attempt++) expect(carry(note)).toBe(`the request\n\n${note}`)
-    expect(carry("next message")).toBe(`the request\n\n${note}\n\nnext message`)
+    for (let attempt = 0; attempt < 10; attempt++) expect(carry("the request")).toBe("the request")
+    expect(carry("next message")).toBe("the request\n\nnext message")
     // Only a repeat of the previous attempt is a retry.
-    expect(carry("next message")).toBe(`the request\n\n${note}\n\nnext message`)
+    expect(carry("next message")).toBe("the request\n\nnext message")
   })
 
   it("keeps a repeated request that follows a different one", () => {

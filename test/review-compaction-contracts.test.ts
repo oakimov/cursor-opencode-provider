@@ -208,7 +208,7 @@ test("compaction contracts flag independent import failures even when ordinary r
     const baseline = runRetryContract()
     expect(baseline.status, baseline.stderr).toBe(0)
     for (const scenario of [
-      "import-replay-classic", "import-replay-hook", "import-setup-retry", "import-setup-shared-budget",
+      "opencode2-foreground-hook", "import-replay-classic", "import-replay-hook", "import-setup-retry", "import-setup-shared-budget",
       "import-stop-during-backoff", "import-discarded-finish", "import-failed-refusal",
     ]) {
       expect(baseline.stdout).toContain(`COMPACTION_RETRY_CONTRACT=${scenario}:passed`)

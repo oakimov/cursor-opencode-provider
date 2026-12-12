@@ -175,7 +175,7 @@ async function checkCompactionRetries() {
             reject(new Error("compaction scenario exceeded its deadline"))
           }, 4000)
         })
-        running = runScenario({ sessionKey, runs, read, receive: (next) => { receive = next } })
+        running = runScenario({ sessionKey, root, runs, read, receive: (next) => { receive = next } })
         await Promise.race([running, deadline])
         assert.deepEqual(networkAttempts, [], "compaction probe attempted external networking")
       } finally {
@@ -197,6 +197,73 @@ async function checkCompactionRetries() {
       }
     })
   }
+
+  await scenario("opencode2-foreground-hook", async ({ sessionKey, root, runs, read }) => {
+    await read([user("Check the build")], { compact: false })
+    const { default: plugin } = await load("plugin-opencode2")
+    const providerID = shared.CURSOR_PROVIDER_ID
+    const model = {
+      providerID, id: "composer-long", modelID: "composer-2.5",
+      settings: { reasoningEffort: "low" },
+      variants: [{ id: "high", settings: { reasoningEffort: "high", maxMode: true } }],
+    }
+    const hooks = new Map()
+    const registration = async () => ({ dispose: async () => {} })
+    const hook = async (name, callback) => {
+      hooks.set(name, callback)
+      return registration()
+    }
+    let connected = false
+    const cleanup = await plugin.setup({
+      location: { directory: root },
+      event: { subscribe() {} },
+      aisdk: { hook },
+      integration: {
+        transform: registration,
+        reload: async () => {},
+        connection: {
+          active: async () => connected ? { type: "credential", id: "review", label: "Cursor" } : undefined,
+          resolve: async () => ({ type: "key", key: "review-fixture-token" }),
+        },
+      },
+      provider: {
+        transform: registration,
+        reload: async () => {},
+        get: async () => ({ data: { settings: { agentBaseURL: ORIGIN, cacheDir: root } } }),
+      },
+      model: { list: async () => ({ data: [model] }) },
+      tool: { transform: registration, hook: registration },
+      session: {
+        hook,
+        get: async () => ({ id: sessionKey, location: { directory: root } }),
+      },
+    })
+    try {
+      connected = true
+      await hooks.get("language")({
+        model: { ...model, variant: "default" },
+        language: { doStream: async () => { throw new Error("stale language model") } },
+      })
+      const event = {
+        sessionID: sessionKey,
+        agent: "compaction",
+        model: { providerID, id: model.id, variant: "high" },
+        system: [],
+        messages: [user("Check the build")],
+      }
+      await hooks.get("compaction")(event)
+      assert.equal(event.result?.summary, SUMMARY)
+      assert.equal(runs.length, 2)
+      const [ordinary, summary] = runs.map((run) => run.request)
+      assert.deepEqual(summary.action.summarize_action, {})
+      assert.equal(summary.conversation_id, ordinary.conversation_id)
+      assert.equal(summary.requested_model.model_id, model.modelID)
+      assert.equal(summary.requested_model.max_mode, true)
+      assert.deepEqual(summary.requested_model.parameters, [{ id: "effort", value: "high" }])
+    } finally {
+      await cleanup?.()
+    }
+  })
 
   for (const classic of [true, false]) {
     await scenario(classic ? "import-replay-classic" : "import-replay-hook", async ({ runs, read, receive }) => {

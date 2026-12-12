@@ -18,7 +18,9 @@
 
 ### Fixed
 
+- OpenCode 2.x compaction resolves the current Cursor model and variant on every attempt. Failures identify the stage that stopped compaction in the session error.
 - OpenCode 2.x can compact a Cursor session before the plugin has cached the selected model, including after a plugin reload. This fixes the local `Cursor compaction capacity_limit` error.
+- OpenCode 2.x compaction no longer fails with "another provider instance owns the session's Run" after a plugin reload during a tool step. The reloaded provider takes the session's Run over from the one it replaced and imports host history with the step's tool results. It still refuses while that Run is mid-step.
 - A model choice Cursor cannot run as asked ends the turn with a request to pick a variant, instead of running another variant that may cost more: an OpenCode 1.x saved variant the model no longer lists, a `reasoningEffort` the model does not offer, and a stale pick. OpenCode 2 no longer retries a stale pick.
 - A variant picked from a model list that predates a parameter Cursor added to the model, such as Gemini 4 Neon's context tier, runs with the picked values instead of failing every turn as stale, when the new parameter cannot raise spend: a context tier outside max mode, or `fast: false`. A pick that names its context tier keeps it. Any other new parameter, or a value Cursor changed or removed, still fails until a variant is picked again ([#247](https://github.com/oakimov/cursor-opencode-provider/issues/247), [@nkoynov](https://github.com/nkoynov)).
 - Cursor's provider errors and High Load end the turn as a 400, not a 429, so OpenCode 2 no longer reports them as a rate or usage limit. Usage, rate and plan limits keep 429. Cursor's free-tier upgrade requirement now ends the turn without a retry, as in Cursor CLI ([#246](https://github.com/oakimov/cursor-opencode-provider/issues/246), [@nkoynov](https://github.com/nkoynov)).

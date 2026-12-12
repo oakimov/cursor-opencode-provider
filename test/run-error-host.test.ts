@@ -1315,10 +1315,9 @@ describe("retry limits across OpenCode calls", () => {
             isRetryable: error?.isRetryable ?? null,
             retry: error?.responseHeaders?.["x-should-retry"] ?? null,
           })
-          // Canonical OpenCode 2 runner/llm.ts Continue outcome, lowered by
-          // runner/to-llm-message.ts as a plain user message (no reminder wrapper).
-          prompt.push({ role: "assistant", content: [{ type: "text", text: `partial ${i}` }] })
-          prompt.push({ role: "user", content: [{ type: "text", text: "The previous response was interrupted. Continue from where you left off without repeating completed content." }] })
+          // OpenCode 2.5.1 retries a failed stream with the turn's own prompt:
+          // `runner/to-llm-message.ts` cuts the failed reply back to its last
+          // tool result that ran, here none, and adds no message of its own.
         }
         expect(continued).toEqual(Array.from({ length: retries }, (_, i) => ({
           i,
@@ -1332,22 +1331,15 @@ describe("retry limits across OpenCode calls", () => {
         } else {
           expect(await attempt()).toMatchObject({ isRetryable: false, statusCode: 400, responseHeaders: { "x-should-retry": "false" } })
           expect(runs).toBe(retries + 1)
-          // After a final error, typing the exact same text is a genuine new
-          // request: there is no pending provider-requested host retry.
-          prompt.push({ role: "assistant", content: [{ type: "text", text: "final partial answer" }] })
-          prompt.push({ role: "user", content: [{ type: "text", text: "The previous response was interrupted. Continue from where you left off without repeating completed content." }] })
-          expect(await attempt()).toMatchObject({ isRetryable: true })
-          const literal = []
-          for (let i = 1; i < retries; i++) {
-            prompt.push({ role: "assistant", content: [{ type: "text", text: `literal request partial ${i}` }] })
-            prompt.push({ role: "user", content: [{ type: "text", text: "The previous response was interrupted. Continue from where you left off without repeating completed content." }] })
+          // After a final error the user's next message is a new turn with its
+          // own allowance, which its host retries share.
+          prompt.push({ role: "user", content: [{ type: "text", text: "Please continue" }] })
+          const next = []
+          for (let i = 0; i < retries; i++) {
             const error = await attempt() as { isRetryable?: boolean }
-            literal.push({ i, isRetryable: error?.isRetryable ?? null })
+            next.push({ i, isRetryable: error?.isRetryable ?? null })
           }
-          expect(literal).toEqual(Array.from({ length: Math.max(0, retries - 1) }, (_, offset) => ({
-            i: offset + 1,
-            isRetryable: true,
-          })))
+          expect(next).toEqual(Array.from({ length: retries }, (_, i) => ({ i, isRetryable: true })))
           expect(await attempt()).toMatchObject({ isRetryable: false })
           // A later identical user message is a new turn, even in the same session.
           prompt.push({ role: "user", content: [{ type: "text", text: "Hello" }] })

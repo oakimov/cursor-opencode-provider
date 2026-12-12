@@ -51,7 +51,7 @@ describe("native OpenCode result status", () => {
     expect(extractPromptHistory(lower(messages), { toolResults: "all", preserveTrailingUser: true }).at(-1)!.content).toEndWith(output)
   })
 
-  // OpenCode 2.4.5 stores a failed shell's exit, signal or timeout as its own text
+  // OpenCode 2.5.1 stores a failed shell's exit, signal or timeout as its own text
   // block after the output: packages/core/src/tool/plugin/shell.ts resultMessages, shell/result.ts notice.
   test.each([
     ["unterminated output", "partial", "Exit code: 3", "partial\nExit code: 3"],

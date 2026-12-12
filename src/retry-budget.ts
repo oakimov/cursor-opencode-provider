@@ -7,9 +7,6 @@ export type RetryBudget = {
   transport: number
   retries: number
   stallStartedAt?: number
-  /** A plain-text host continuation is admitted only after we requested a host retry. */
-  hostRetryPending?: boolean
-  hostRetryKey?: string
 }
 
 const budgets = () => processShared("run-retry-budgets.v1", () => new Map<string, Map<string, RetryBudget>>())
@@ -20,37 +17,19 @@ export function newRetryBudget(): RetryBudget {
   return { server: 0, transport: 0, retries: 0 }
 }
 
-/** A host retry or tool continuation must not mint a fresh retry allowance. */
-export function turnRetryBudget(sessionKey: string | undefined, turnKey: string, continuationKey?: string): RetryBudget {
+/**
+ * A host retry or tool continuation must not mint a fresh retry allowance. The
+ * turn key covers the prompt up to its last user message (`retryTurnKey`), so
+ * tool steps keep it, and so does a host retry: OpenCode 2.5.1 cuts a failed
+ * reply back to its last tool result that ran, adding no message of its own.
+ */
+export function turnRetryBudget(sessionKey: string | undefined, turnKey: string): RetryBudget {
   if (!sessionKey) return newRetryBudget()
   const sessions = budgets()
-  let turns = sessions.get(sessionKey)
-  if (!turns) {
-    turns = new Map()
-  }
+  const turns = sessions.get(sessionKey) ?? new Map<string, RetryBudget>()
   sessions.delete(sessionKey)
   sessions.set(sessionKey, turns)
-  const lookup = (key: string): [string, RetryBudget] | undefined => {
-    const direct = turns.get(key)
-    return direct ? [key, direct] : [...turns].find(([, budget]) => budget.hostRetryKey === key)
-  }
-  let entry = lookup(turnKey)
-  let budget = entry?.[1]
-  const currentKey = turnKey
-  if (entry) turnKey = entry[0]
-  if (!budget && continuationKey !== undefined) {
-    entry = lookup(continuationKey)
-    const previous = entry?.[1]
-    if (previous?.hostRetryPending) {
-      budget = previous
-      budget.hostRetryKey = currentKey
-      turnKey = entry![0]
-    }
-  }
-  if (!budget) {
-    budget = newRetryBudget()
-  }
-  budget.hostRetryPending = false
+  const budget = turns.get(turnKey) ?? newRetryBudget()
   turns.delete(turnKey)
   turns.set(turnKey, budget)
   // Abandoned host retries and ephemeral helpers never reach turn_ended.

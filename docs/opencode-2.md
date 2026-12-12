@@ -65,9 +65,14 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   assistant had started replying after the tool result. If that turn never
   ended (a Run error, a shutdown, a failed or stopped import), the next turn
   rebuilds from the host history.
-- The summary runs with the selected model and variant. If the plugin has not
-  seen the model yet, it uses OpenCode's catalog and provider settings. A
-  session can compact as its first request after a plugin reload.
+- The plugin resolves the selected model and variant from OpenCode's current
+  catalog and provider settings. This works as the first request after a
+  plugin reload, even when OpenCode has cached the language model.
+- After a plugin reload, turns can keep running on the provider copy the host
+  cached while the compaction hook comes from the new one. The compaction asks
+  the copy that holds the session's Run to save and close it, then imports the
+  hook's messages if that Run still waited on tool results. It fails only while
+  that Run is mid-step, or when the copy predates this hand-off.
 - **History Cursor does not hold** (another model answered, no checkpoint, an
   uncheckpointed request, an unanswered steer, a history rewrite, or a restart
   with unanswered tool calls): the hook's messages are imported into a fresh
@@ -97,9 +102,11 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   `compaction.background: false` to skip them.
 - A summary Cursor reports as failed, or that is empty, model marker tokens
   or under 100 characters, is asked for once more.
-- A failed summary fails the compaction (`compaction.failed`) without a 413 or
-  an overflow message, so OpenCode neither shrinks nor retries it. The
-  conversation keeps its checkpoint.
+- A failed compaction records where it stopped, such as model resolution,
+  the held Run, history import or the summary Run. OpenCode records the failure
+  without shrinking or retrying the request. The session keeps its latest
+  valid checkpoint. With `CURSOR_PROVIDER_DEBUG=1`, the provider trace includes
+  the original error.
 - A Stop cancels a summary in progress; the conversation keeps its checkpoint.
 
 ## Compaction with another provider
@@ -375,7 +382,7 @@ output, or a read of the record that found its process running. The notice
 also says when the provider found the job gone.
 
 OpenCode posts
-[`<background-result kind="shell" …>`](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell/result.ts#L79-L100)
+[`<background-result kind="shell" …>`](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/shell/result.ts#L79-L100)
 for native background jobs; the provider treats final-state wrappers (all kinds)
 as host notes and filters them for #150 (one report; suppress after AwaitShell
 final or Stop). OpenCode starts a turn for each notice. When every notice of that
@@ -393,16 +400,16 @@ results; distinct command output remains on stdout.
 
 The shell integration follows each host's execution order. OpenCode 1.18.31
 [checks permissions before `shell.env`](https://github.com/anomalyco/opencode/blob/v1.18.31/packages/opencode/src/tool/shell.ts#L599-L637).
-OpenCode 2.0.27 [runs `create.before` before its permission callback and then spawns the selected executable](https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/shell.ts#L263-L307),
+OpenCode 2.5.1 [runs `create.before` before its permission callback and then spawns the selected executable](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/shell.ts#L960-L985),
 so the adapter keeps the original command and shell basename intact for
-[the native scanner](https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/tool/plugin/shell.ts#L125-L145).
-OpenCode 2.x's [AI SDK conversion lowers tool errors to ordinary text](https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/aisdk.ts#L652-L685).
+[the native scanner](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/tool/plugin/shell.ts#L376-L411).
+OpenCode 2.x's [AI SDK conversion lowers tool errors to ordinary text](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/aisdk.ts#L694-L712).
 The session hooks preserve the native result status in each tool part's provider
 metadata before conversion, so reads, writes, deletes and other tools remain
 failures in continuations and replayed history. The tool after hook retains typed
 permission causes to distinguish configured denials from user rejection;
 successful output that resembles an error is left successful.
-A [decline without feedback bypasses the tool after hook](https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/permission.ts#L244-L255).
+A [decline without feedback bypasses the tool after hook](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/permission.ts#L363-L369).
 The permission and terminal-failure events release unstarted shell reservations
 immediately; running jobs retain their records. Disposing another project's setup
 keeps pending shell approvals while an event observer remains. A replacement
