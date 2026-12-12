@@ -1,0 +1,378 @@
+import { afterEach, describe, expect, it } from "bun:test"
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { resetClientVersionCache } from "../src/protocol/client-version.js"
+import { registerCursorUsage } from "../src/opencode2/usage.js"
+import { cursorUsageRpc } from "../src/opencode2/usage-rpc.js"
+import type { PluginContext } from "../src/opencode2/types.js"
+import { resetUsageCacheForTests, usageAccountKey, type UsageState } from "../src/usage-cache.js"
+import { USAGE_CACHE_DIR } from "../src/shared.js"
+import { processShared } from "../src/process-shared.js"
+import { useTempHostCache } from "./host-cache.js"
+
+useTempHostCache()
+
+const roots: string[] = []
+const realFetch = globalThis.fetch
+
+afterEach(async () => {
+  globalThis.fetch = realFetch
+  resetClientVersionCache()
+  resetUsageCacheForTests()
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
+})
+
+function jwt(sub: string): string {
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url")
+  return `${part({ alg: "none" })}.${part({ sub, exp: 9_999_999_999 })}.sig`
+}
+
+const usage = {
+  billingCycleStart: "1900000000000",
+  billingCycleEnd: "1902592000000",
+  planUsage: { includedSpend: 500, limit: 1000 },
+}
+
+/** Answers DashboardService calls; `status` may vary per call. */
+function serveDashboard(status: () => number = () => 200) {
+  const calls: { url: string; token: string | null }[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    calls.push({ url, token: new Headers(init?.headers).get("authorization") })
+    const code = status()
+    if (code !== 200) return new Response("refused", { status: code })
+    return Response.json(url.endsWith("/GetPlanInfo") ? { planInfo: { planName: "Pro" } } : usage)
+  }) as typeof fetch
+  return calls
+}
+
+interface Harness {
+  readonly ctx: Pick<PluginContext, "rpc" | "integration" | "session">
+  readonly handlers: () => { get: (input: unknown, context: { signal: AbortSignal }) => Promise<unknown> }
+  readonly emitted: UsageState[]
+  readonly definitions: unknown[]
+  disposed: number
+  token: string | undefined
+  provider: string
+  /** Makes the credential lookup fail. */
+  loadFailure?: Error
+  /** Makes `changed` events fail to send. */
+  emitFailure?: Error
+}
+
+function harness(): Harness {
+  let registered: Harness["handlers"] extends () => infer H ? H : never
+  const state: Harness = {
+    handlers: () => registered,
+    emitted: [],
+    definitions: [],
+    disposed: 0,
+    token: jwt("auth0|user-a"),
+    provider: "cursor",
+    ctx: undefined as never,
+  }
+  ;(state as { ctx: Harness["ctx"] }).ctx = {
+    rpc: {
+      register: async (definition, handlers) => {
+        state.definitions.push(definition)
+        registered = handlers as typeof registered
+        return {
+          dispose: async () => { state.disposed++ },
+          events: {
+            emit: async (_name: string, data: Record<string, unknown>) => {
+              if (state.emitFailure) throw state.emitFailure
+              state.emitted.push(data as unknown as UsageState)
+            },
+          },
+        }
+      },
+    },
+    integration: {
+      connection: {
+        active: async () => state.token === undefined ? undefined : { type: "credential", id: "c1", label: "Cursor" },
+        resolve: async () => {
+          if (state.loadFailure) throw state.loadFailure
+          return state.token === undefined ? undefined : { type: "key", key: state.token }
+        },
+      },
+    } as unknown as PluginContext["integration"],
+    session: {
+      get: async () => ({ id: "s", location: { directory: "/w" }, model: { providerID: state.provider, id: "auto" } }),
+    } as unknown as PluginContext["session"],
+  }
+  return state
+}
+
+async function root(): Promise<string> {
+  const value = await mkdtemp(path.join(os.tmpdir(), "cursor-usage-rpc-"))
+  roots.push(value)
+  return value
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 5))
+}
+
+describe("cursor.usage RPC", () => {
+  it("is skipped by a host without an RPC domain", async () => {
+    const { ctx } = harness()
+    expect(await registerCursorUsage({ ...ctx, rpc: undefined })).toBeUndefined()
+  })
+
+  it("registers the definition and serves the shared snapshot", async () => {
+    const calls = serveDashboard()
+    const h = harness()
+    let now = 1_900_000_000_000
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root(), now: () => now }))!
+    expect(h.definitions).toEqual([cursorUsageRpc])
+    const signal = new AbortController().signal
+    const first = await h.handlers().get({}, { signal }) as UsageState
+    expect(first.snapshot?.lanes).toEqual([{ id: "total", label: "Total", usedPercent: 50, spentUsd: 5, limitUsd: 10 }])
+    expect(first.snapshot?.plan).toEqual({ name: "Pro" })
+    expect(calls).toHaveLength(3)
+    expect(calls.every((call) => call.token === `Bearer ${h.token}`)).toBe(true)
+    // Within the refresh window a read serves the cache; an explicit refresh past 30 s fetches.
+    now += 60_000
+    await h.handlers().get(undefined, { signal })
+    expect(calls).toHaveLength(3)
+    await h.handlers().get({ refresh: true }, { signal })
+    expect(calls).toHaveLength(6)
+    await service.dispose()
+    expect(h.disposed).toBe(1)
+  })
+
+  it("asks for a connection when there is no Cursor login", async () => {
+    serveDashboard()
+    const h = harness()
+    h.token = undefined
+    await registerCursorUsage(h.ctx, { cacheRoot: await root() })
+    expect(await h.handlers().get({}, { signal: new AbortController().signal }))
+      .toEqual({ snapshot: null, error: "Connect Cursor to see its usage" })
+  })
+
+  it("reports a login that cannot be loaded", async () => {
+    const calls = serveDashboard()
+    const h = harness()
+    h.loadFailure = new Error("keychain locked")
+    await registerCursorUsage(h.ctx, { cacheRoot: await root() })
+    const state = await h.handlers().get({}, { signal: new AbortController().signal }) as UsageState
+    expect(state.snapshot).toBeNull()
+    expect(state.error).toContain("keychain locked")
+    expect(calls).toHaveLength(0)
+  })
+
+  it("keeps serving when a changed event cannot be sent", async () => {
+    const calls = serveDashboard()
+    const h = harness()
+    h.emitFailure = new Error("event stream closed")
+    let now = 1_900_000_000_000
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root(), now: () => now }))!
+    await h.handlers().get({}, { signal: new AbortController().signal })
+    now += 31_000
+    service.executionEnded("s")
+    await settle()
+    expect(calls).toHaveLength(6)
+    expect(h.emitted).toHaveLength(0)
+    const state = await h.handlers().get({}, { signal: new AbortController().signal }) as UsageState
+    expect(state.snapshot).not.toBeNull()
+    await service.dispose()
+  })
+
+  it("renews a rejected token once", async () => {
+    let call = 0
+    const calls = serveDashboard(() => (++call <= 3 ? 401 : 200))
+    const h = harness()
+    await registerCursorUsage(h.ctx, { cacheRoot: await root() })
+    const state = await h.handlers().get({}, { signal: new AbortController().signal }) as UsageState
+    expect(state.error).toBeUndefined()
+    expect(state.snapshot).not.toBeNull()
+    expect(calls).toHaveLength(6)
+  })
+
+  it("reads the new account again when a renewal finds the login switched", async () => {
+    const h = harness()
+    const first = h.token!
+    const second = jwt("auth0|user-b")
+    const calls = serveDashboard(() => {
+      if (calls.at(-1)!.token !== `Bearer ${first}`) return 200
+      h.token = second
+      return 401
+    })
+    const cacheRoot = await root()
+    await registerCursorUsage(h.ctx, { cacheRoot })
+    const state = await h.handlers().get({}, { signal: new AbortController().signal }) as UsageState
+    expect(state.error).toBeUndefined()
+    expect(state.snapshot).not.toBeNull()
+    expect(calls.slice(-3).map((call) => call.token)).toEqual(Array(3).fill(`Bearer ${second}`))
+    // Only the second account's usage is stored, under its own key.
+    expect(await readdir(path.join(cacheRoot, USAGE_CACHE_DIR))).toEqual([`${usageAccountKey(second).key}.json`])
+  })
+
+  it("reads again when another package copy's shared read found the login switched", async () => {
+    const calls = serveDashboard()
+    const h = harness()
+    const token = h.token!
+    // Another Location's copy started this read; its error has that copy's class.
+    class OtherCopyAccountChanged extends Error {
+      readonly code = "cursor_usage_account_changed"
+    }
+    const shared = processShared("usage-limits.v1", () => ({
+      records: new Map(),
+      inflight: new Map<string, Promise<unknown>>(),
+      watchers: new Map(),
+    }))
+    const { key } = usageAccountKey(token)
+    let fail!: () => void
+    const pending = new Promise<never>((_, reject) => {
+      fail = () => {
+        shared.inflight.delete(key)
+        reject(new OtherCopyAccountChanged("The Cursor login changed to another account"))
+      }
+    })
+    shared.inflight.set(key, pending)
+    await registerCursorUsage(h.ctx, { cacheRoot: await root() })
+    const reading = h.handlers().get({}, { signal: new AbortController().signal })
+    await settle()
+    // The read joined the other copy's instead of fetching.
+    expect(calls).toHaveLength(0)
+    fail()
+    const state = await reading as UsageState
+    expect(state.error).toBeUndefined()
+    expect(state.snapshot).not.toBeNull()
+    expect(calls.map((call) => call.token)).toEqual(Array(3).fill(`Bearer ${token}`))
+  })
+
+  it("never shows the previous account's usage from a read the switch overtook", async () => {
+    const h = harness()
+    const first = h.token!
+    const second = jwt("auth0|user-b")
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let hold = false
+    const tokens: (string | null)[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const token = new Headers(init?.headers).get("authorization")
+      tokens.push(token)
+      if (hold && token === `Bearer ${first}`) await gate
+      const includedSpend = token === `Bearer ${first}` ? 500 : 900
+      return Response.json(url.endsWith("/GetPlanInfo")
+        ? { planInfo: { planName: "Pro" } }
+        : { ...usage, planUsage: { includedSpend, limit: 1000 } })
+    }) as typeof fetch
+    let now = 1_900_000_000_000
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root(), now: () => now }))!
+    const used = (state: UsageState | undefined) => state?.snapshot?.lanes.find((lane) => lane.id === "total")?.usedPercent
+    expect(used(await h.handlers().get({}, { signal: new AbortController().signal }) as UsageState)).toBe(50)
+
+    // A turn ends: its refresh for the first account is slow.
+    now += 31_000
+    hold = true
+    service.executionEnded("s")
+    await settle()
+    expect(tokens).toHaveLength(6)
+    // The login switches meanwhile; the second account's usage is shown.
+    const switched = h.emitted.length
+    h.token = second
+    service.credentialChanged()
+    await settle()
+    const shown = () => h.emitted.slice(switched).map(used)
+    expect(shown().at(-1)).toBe(90)
+
+    // The slow read ends: it is read again for the second account, never shown as the first's.
+    const before = shown().length
+    release()
+    await settle()
+    expect(shown().length).toBeGreaterThan(before)
+    expect(new Set(shown())).toEqual(new Set([90]))
+    await service.dispose()
+  })
+
+  it("reads nothing more for a read that ends after disposal", async () => {
+    const h = harness()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      await gate
+      return Response.json(String(input).endsWith("/GetPlanInfo") ? { planInfo: { planName: "Pro" } } : usage)
+    }) as typeof fetch
+    let lookups = 0
+    const active = h.ctx.integration.connection.active
+    ;(h.ctx.integration.connection as { active: typeof active }).active = (...args) => {
+      lookups++
+      return active(...args)
+    }
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root() }))!
+    const reading = h.handlers().get({}, { signal: new AbortController().signal }) as Promise<UsageState>
+    await settle()
+    expect(lookups).toBe(1)
+    await service.dispose()
+    release()
+    expect((await reading).snapshot).not.toBeNull()
+    expect(lookups).toBe(1)
+  })
+
+  it("stops following the last account's usage once Cursor is disconnected", async () => {
+    serveDashboard()
+    const h = harness()
+    const cacheRoot = await root()
+    const file = path.join(cacheRoot, USAGE_CACHE_DIR, `${usageAccountKey(h.token!).key}.json`)
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot }))!
+    const get = () => h.handlers().get({}, { signal: new AbortController().signal }) as Promise<UsageState>
+    const snapshot = (await get()).snapshot!
+    const write = (updatedAt: number) =>
+      writeFile(file, JSON.stringify({ version: 1, updatedAt, snapshot: { ...snapshot, fetchedAt: updatedAt } }))
+    await mkdir(path.dirname(file), { recursive: true })
+    await write(Date.now() + 60_000)
+    const deadline = Date.now() + 8_000
+    while (h.emitted.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(h.emitted).toHaveLength(1)
+
+    h.token = undefined
+    expect(await get()).toEqual({ snapshot: null, error: "Connect Cursor to see its usage" })
+    await write(Date.now() + 120_000)
+    // Past the watch's 2 s re-read.
+    await new Promise((resolve) => setTimeout(resolve, 2_500))
+    expect(h.emitted).toHaveLength(1)
+    await service.dispose()
+  }, 15_000)
+
+  it("refreshes after a Cursor turn only while a client watches", async () => {
+    const calls = serveDashboard()
+    const h = harness()
+    let now = 1_900_000_000_000
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root(), now: () => now }))!
+    service.executionEnded("s")
+    service.credentialChanged()
+    await settle()
+    expect(calls).toHaveLength(0)
+    expect(h.emitted).toHaveLength(0)
+
+    await h.handlers().get({}, { signal: new AbortController().signal })
+    expect(calls).toHaveLength(3)
+    now += 31_000
+    service.executionEnded("s")
+    await settle()
+    expect(calls).toHaveLength(6)
+    expect(h.emitted.at(-1)?.snapshot).not.toBeNull()
+
+    h.provider = "anthropic"
+    now += 31_000
+    service.executionEnded("s")
+    await settle()
+    expect(calls).toHaveLength(6)
+
+    const emitted = h.emitted.length
+    service.credentialChanged()
+    await settle()
+    expect(h.emitted.length).toBeGreaterThan(emitted)
+
+    now += 11 * 60_000
+    h.provider = "cursor"
+    service.executionEnded("s")
+    await settle()
+    expect(calls).toHaveLength(6)
+    await service.dispose()
+  })
+})

@@ -111,6 +111,7 @@ The executable publish surface is `dist/`; rebuild before testing a local
 | Pricing, billing, shared plain data | `src/pricing.ts`, `src/pricing-data.ts`, `src/billing.ts`, `src/process-shared.ts` |
 | HTTP/2, proxy, ordered writes | `src/transport/`, `src/stream-write.ts` |
 | Planning, image staging/save | `src/host-agent-mode.ts`, `src/host-plan-file.ts`, `src/image-staging.ts`, `src/image-save.ts` |
+| Plan usage limits (2.x): fetch, shared cache, text, RPC, TUI and desktop display | `src/usage-limits.ts`, `src/usage-fetch.ts`, `src/usage-cache.ts`, `src/usage-format.ts`, `src/usage-feed.ts`, `src/opencode2/usage.ts`, `src/opencode2/usage-rpc.ts`, `src/tui/`, `src/gui/` |
 
 Package exports are defined in `package.json`. Root exports `createCursor` and
 classic `CursorPlugin`; `CursorPluginV2` stays off the root. Auxiliary APIs stay
@@ -424,6 +425,18 @@ unsettled balances. 1.x supports `copilot.totalNanoAiu`; 2.x prices tokens, so
 both projections must agree without host detection. Do not invent per-call tier
 attribution or bill unpriced Auto. Use the [log runbook](docs/cache-log-runbook.md)
 for cache, token and billing claims.
+
+Plan usage limits (2.x) come from Cursor IDE's `DashboardService`
+(`GetCurrentPeriodUsage`, `GetPlanInfo`) on `apiBaseURL`; recent spend from its
+`GetFilteredUsageEvents`, paged over a fixed window and kept only when the
+pages add up to Cursor's count. One account-keyed snapshot (hash of the token's
+`sub`, no token on disk) is shared by every session, Location and process: atomic newer-only writes, one leased fetcher,
+shared failure backoff, watched files re-read periodically. Refresh only while a
+client watches. The `./tui` entry imports only host-provided `@opentui/solid`
+and `solid-js`, the RPC definition and transport-free modules. The desktop
+`./gui-experimental` entry is one CommonJS file `bun build` bundles from those
+modules, requiring only the app's `solid-js`; it names the app's registries by
+id and exports a plain definition, never the host SDK.
 
 ## HARD STOP — release / version bump / tag gate (non-optional)
 

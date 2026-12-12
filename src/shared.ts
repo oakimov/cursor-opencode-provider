@@ -62,6 +62,8 @@ export const MODEL_CACHE_FILE = "cursor-models.json"
 export const MODEL_CACHE_SCHEMA_VERSION = 6
 export const MODEL_CACHE_TTL_MS = 86_400_000
 export const CONVERSATION_CACHE_DIR = "cursor-conversations"
+/** Account usage snapshots shared by every session and process, one file per account. */
+export const USAGE_CACHE_DIR = "cursor-usage"
 export const CONVERSATION_CACHE_SCHEMA_VERSION = 4
 /** Default retention for a persisted conversation snapshot (24 h). */
 export const CONVERSATION_CACHE_TTL_MS = 86_400_000

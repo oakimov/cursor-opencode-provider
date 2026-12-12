@@ -2232,6 +2232,41 @@ describe("opencode2 setup", () => {
     }
   })
 
+  test("registers the usage RPC, hands it ended executions, and keeps the provider when a host refuses it", async () => {
+    const executions = [
+      { type: "session.execution.succeeded", data: { sessionID: "ses_done" } },
+      { type: "session.execution.failed", data: { sessionID: "ses_failed", error: { type: "unknown", message: "x" } } },
+    ]
+    const served = fakeContext(executions)
+    const registeredRpc: string[] = []
+    served.ctx.rpc = {
+      register: async (definition: { id: string }) => {
+        registeredRpc.push(definition.id)
+        return { dispose: async () => void served.disposed.push("rpc"), events: { emit: async () => {} } }
+      },
+    }
+    const cleanup = await setupPlugin(served.ctx)
+    try {
+      expect(registeredRpc).toEqual(["cursor.usage"])
+      // The turn ends reach the usage service; with no client watching it fetches nothing.
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    } finally {
+      await cleanup()
+      sessionActivity.clear()
+    }
+    expect(served.disposed).toContain("rpc")
+
+    const refused = fakeContext()
+    refused.ctx.rpc = { register: async () => { throw new Error("rpc domain closed") } }
+    const second = await setupPlugin(refused.ctx)
+    try {
+      expect(refused.registered).toContain("provider.transform")
+    } finally {
+      await second()
+      sessionActivity.clear()
+    }
+  })
+
   test("the session hook records the compaction agent", async () => {
     clearCompactionSessions()
     const { ctx, hooks, sessionLocations } = fakeContext()

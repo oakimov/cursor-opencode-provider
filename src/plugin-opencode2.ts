@@ -49,6 +49,7 @@ import {
 import { exposeDirectMcpTools, rememberDirectMcpNamespaces } from "./opencode2/mcp-direct.js"
 import { registerTodoTools } from "./opencode2/todo-tools.js"
 import { registerCursorImageSaveTool } from "./opencode2/image-save-tool.js"
+import { registerCursorUsage } from "./opencode2/usage.js"
 import { OPENCODE_2_TOOL_DIALECT } from "./protocol/tools.js"
 import { clearSessionTodos } from "./todo-store.js"
 import { markCompactionSession } from "./compaction-marker.js"
@@ -57,7 +58,7 @@ import { compactionModelSettings, hookPrompt, isBackgroundCompaction, modelReque
 import { awaitHostHistoryRewrite, noteHostHistoryRewrite } from "./host-history-rewrite.js"
 import { getSessionDirectory, markSessionDirectory } from "./session-directory.js"
 import { rememberHostSkillFiles } from "./context/skills.js"
-import { trace } from "./debug.js"
+import { errorMessage, trace } from "./debug.js"
 import { withAbortDeadline } from "./deadline.js"
 import { CursorAuthError, CursorTransportError } from "./errors.js"
 import { processShared } from "./process-shared.js"
@@ -824,16 +825,33 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     }, RETRY_INTERVAL_MS)
     ;(retry as unknown as { unref?: () => void }).unref?.()
 
+    // ── Usage limits ────────────────────────────────────────
+    const usage = await registerCursorUsage(ctx).catch((error: unknown) => {
+      // Usage is a display aid: a host that refuses the RPC keeps the provider.
+      trace(`opencode2 usage: rpc registration failed: ${errorMessage(error)}`)
+      return undefined
+    })
+    if (usage) registrations.push(usage)
+
     const onCredentialSwitch = () => {
       loadedCatalog = undefined
       resetRefreshBackoff()
       credentialGeneration++
+      usage?.credentialChanged()
+    }
+    const onHostEvent = (event: unknown) => {
+      toolLifecycle(event)
+      const type = (event as { type?: unknown } | null)?.type
+      if (usage && typeof type === "string" && EXECUTION_ENDED.has(type)) {
+        const sessionID = eventPayload(event)?.sessionID
+        if (typeof sessionID === "string") usage.executionEnded(sessionID)
+      }
     }
 
     // Own the observer before iteration: an iterator can throw synchronously
     // and invoke onStreamClosed before subscribeSessionActivity returns.
     observePermissionCalls()
-    const unsubscribe = subscribeSessionActivity(ctx, refreshModels, onCredentialSwitch, toolLifecycle, () => {
+    const unsubscribe = subscribeSessionActivity(ctx, refreshModels, onCredentialSwitch, onHostEvent, () => {
       hostEventsObserved = false
       releasePermissionCalls()
     })
@@ -866,6 +884,8 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
   },
 }
 
+/** Host events that end a session turn (opencode `packages/core/src/plugin/warming.ts`). */
+const EXECUTION_ENDED = new Set(["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"])
 const SHUTDOWN_SAVE_TIMEOUT_MS = 2_000
 const MODEL_READINESS_TIMEOUT_MS = 10_000
 const MODEL_REFRESH_RETRY_MIN_MS = 60_000

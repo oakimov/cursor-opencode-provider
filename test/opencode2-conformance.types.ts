@@ -22,6 +22,8 @@ import { exposeDirectMcpTools, rememberDirectMcpNamespaces } from "../src/openco
 import { assertToolPermission } from "../src/opencode2/permissions.js"
 import { registerCursorImageSaveTool } from "../src/opencode2/image-save-tool.js"
 import { registerTodoTools } from "../src/opencode2/todo-tools.js"
+import { registerCursorUsage } from "../src/opencode2/usage.js"
+import { cursorUsageRpc } from "../src/opencode2/usage-rpc.js"
 import { rememberHostSkillFiles } from "../src/context/skills.js"
 import type { HostModelInfo, HostPluginContext, HostProviderEditor, HostProviderInfo } from "./opencode2-host-contract.js"
 
@@ -144,6 +146,8 @@ void (async () => {
   const info = await ctx.session.get({ sessionID: "s" })
   const directory: string = info.location.directory
   const permissions = info.permissions
+  const provider: string | undefined = info.model?.providerID
+  void provider
   const loc: string = ctx.location.directory
   await ctx.session.switchAgent({ sessionID: "s", agent: "build" })
   await ctx.session.synthetic({ sessionID: "s", text: "go" })
@@ -169,3 +173,13 @@ void (() =>
 void (() => assertToolPermission(ctx, {
   sessionID: "s", agent: "plan", messageID: "m", id: "call", progress: async () => {},
 }, { action: "edit", resources: ["assets/image.png"], save: ["*"] }))
+
+void (async () => {
+  const usage = await registerCursorUsage(ctx)
+  usage?.executionEnded("s")
+  usage?.credentialChanged()
+  await usage?.dispose()
+  const registration = await ctx.rpc.register(cursorUsageRpc, { get: async () => ({ snapshot: null }) })
+  await registration.events.emit("changed", { snapshot: null })
+  await registration.dispose()
+})
