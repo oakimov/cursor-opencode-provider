@@ -608,6 +608,10 @@ These are failure lessons shared by both hosts, not a replacement for
   exposed ordinary reasoning and missed marked first blocks. Preserve optional
   field presence and check the final host order in both streaming and generated
   results (`test/narration.test.ts`, `test/generate-early-row.test.ts`).
+  A final transcript could pass even when the explanation was missing while
+  the question waited. An early setup check also missed a second plugin
+  initialization after the answer. Check visibility and plugin setup at both
+  points and reject ambiguous wire markers (`test/live_question_test.py`, `test/review-scripts.test.ts`).
 - **Tool-less narration can pollute the answer.** Give explicit context-only
   guidance and suppress narration before a refused call; otherwise it becomes
   the session title (`test/prompt-history.test.ts`).
@@ -1042,6 +1046,10 @@ These are failure lessons shared by both hosts, not a replacement for
   `pivot_root`. The nested-entry regression also creates a raw child
   namespace to prove it cannot remount or modify an ancestor read-only
   bind (`runs nested isolation with no capabilities and keeps ancestor binds read-only`).
+  In the macOS question tests, a restricted PATH selected the Xcode Python
+  launcher. The system Git launcher needed the same blocked library.
+  Resolve both executables before restricting their environment
+  (`questionCli`, `isolate_darwin_launched_file`).
 - **`/usr/bin` is not where every Linux keeps its tools.** NixOS has only `env`
   there and `sh` in `/bin`, so the boundary and every test with a fixed
   `/usr/bin:/bin` failed. Detect it by the missing tools, not by `/nix/store`,
@@ -1223,6 +1231,9 @@ These are failure lessons shared by both hosts, not a replacement for
   on an exception. Record signals for safe checkpoints so a second cancellation
   cannot bypass escalation; confirm no live group member remains before
   releasing the snapshot (`Lifecycles` in `test/test_harness_test.py`).
+  The question eval also lost its server on a malformed shutdown reply.
+  Keep group cleanup independent of the API response and protect it from
+  cancellation (`test/live_question_test.py`).
 - **Exercise review tooling from the reviewer's actual inputs.** A calibration
   test passed with unrelated PR objects in the developer's Git database but
   failed in shallow CI. Test archive preparation with local commits and missing

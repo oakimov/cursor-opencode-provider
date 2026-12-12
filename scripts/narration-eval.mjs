@@ -19,6 +19,18 @@ export function fingerprint(body) {
   return digest(body) + " " + [...normalize(body)].length
 }
 
+// Read the completion independently of the subject schema. A malformed
+// optional bool is neither evidence of promotion nor an absent marker.
+function completionKind(bytes, fields) {
+  const updates = fields(bytes)?.filter(field => field.fn === 1)
+  const blocks = updates?.[0]?.bytes && fields(updates[0].bytes)?.filter(field => field.fn === 5)
+  if (!blocks?.length) return undefined
+  const flags = blocks[0].bytes && fields(blocks[0].bytes)?.filter(field => field.fn === 2)
+  if (updates.length !== 1 || blocks.length !== 1 || !flags || flags.length > 1) return "invalid"
+  if (!flags.length) return "unmarked"
+  return flags[0].varint === 1n ? "marked" : flags[0].varint === 0n ? "negative" : "invalid"
+}
+
 // onBlock(kind, body) receives each completed thinking block ("marked",
 // "unmarked" or "negative"), each nonblank text run ("text") and each
 // question in wire order: "question" with body "ask" for Cursor's AskQuestion,
@@ -47,9 +59,8 @@ export function observeBlocks(type, fields, onBlock) {
                (!exec?.mcp_args?.tool_name && exec?.mcp_args?.name === "opencode-question")) onBlock("question", "tool")
       return message
     }
-    const field = (buffer, id) => buffer && fields(buffer)?.find(f => f.fn === id)
     // A subject built before ThinkingCompletedUpdate existed decodes it as an empty update.
-    const completion = !update.thinking_delta && !update.text_delta ? field(field(bytes, 1)?.bytes, 5) : undefined
+    const completion = update.thinking_delta || update.text_delta ? undefined : completionKind(bytes, fields)
     if (update.thinking_delta) {
       flush()
       thinking += update.thinking_delta.text
@@ -57,8 +68,7 @@ export function observeBlocks(type, fields, onBlock) {
       thinking = ""
       text += update.text_delta.text
     } else if (update.thinking_completed || completion) {
-      const flag = field(completion?.bytes, 2)?.varint
-      onBlock(flag === 1n ? "marked" : flag === undefined ? "unmarked" : "negative", thinking)
+      onBlock(completion ?? "invalid", thinking)
       thinking = ""
     } else if (update.partial_tool_call || update.tool_call_started || update.turn_ended || update.step_completed) {
       flush()
@@ -71,7 +81,8 @@ export function observeBlocks(type, fields, onBlock) {
 export function observe(type, fields, record) {
   observeBlocks(type, fields, (kind, body) => {
     const mine = body?.trim() === note
-    if (kind === "text") {
+    if (kind === "invalid") record(kind)
+    else if (kind === "text") {
       if (mine) record(kind)
     } else if (kind !== "question") record(mine ? kind : "other-" + kind)
   })

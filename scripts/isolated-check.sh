@@ -356,6 +356,10 @@ check_run_live_narration() {
 # process daemon needs a short socket path, as in the shell scenario.
 check_run_live_question() {
   local worktree="$1"
+  # The control may take minutes. Verify the head again before forwarding
+  # the key to a second boundary, even when the control failed.
+  git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head" || return 2
+  check_refuse_moved_commit "$check_fetched" || return 2
   TMPDIR=/tmp check_supervise --src "$worktree" \
     --tool bun --tool node --tool git --tool python3 --tool ps --tool opencode --tool opencode1 \
     --ro-bind "$ROOT/scripts:/opt/harness/scripts" \

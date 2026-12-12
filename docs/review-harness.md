@@ -185,8 +185,9 @@ printing the note or answer.
 Use the independent bytes in `test/narration.test.ts` to challenge the negative
 and missing flags even when a live model produces only text controls.
 
-`--live-narration` then runs `scripts/live-question.py`, which checks an
-explanation before a question. Locally, run
+After the read-only control, `--live-narration` fetches the PR head again.
+If it still matches the trusted commit, the harness runs
+`scripts/live-question.py` in a fresh sandbox. Locally, run
 `python3 scripts/live-question.py` on a trusted build. Each run copies
 `eval/narration/loader.py` and `settings.json` into a fresh workspace, starts
 its own `opencode serve` with its own config, and sends the same prompt:
@@ -195,8 +196,12 @@ read, glob, grep, list, question and edit. The script answers the first
 option of every question through the host's own API (`/question` on 1.x,
 session forms on 2.x) and waits for the turn to end.
 
-A run passes when the question is answered and the text just before it is a
-single visible part. That text must appear only once and never in reasoning.
+The grader reads the transcript while the question is pending and again
+after the turn ends. At both points it checks that the expected plugin
+initialized exactly once. Both views must show the same explanation in one
+visible text part before the question, without repeats. A note added after the
+reply fails as `not-visible-before-answer`. The host must record the chosen
+answers, and the explanation must never appear in reasoning.
 The model must not edit before the answer, nor in the same step as the
 question, and must edit `loader.py` after it. Whether the edit matches the
 chosen option is not checked. Reasoning parts count as hidden. The wire
@@ -204,8 +209,9 @@ observer records the marker, a short hash and the length of each thinking
 block and text run, plus the question, which comes from Cursor's AskQuestion
 (`ask`) or a direct call to the host's question tool (`tool`). The observer
 reads the marker from the original bytes, so it also works on a build whose
-schema predates the field. The visible text is matched to its source by that
-hash. A marked block found anywhere in a reasoning part, or a block marked
+schema predates the field. The grader matches the normalized text by hash
+and length. Duplicate or malformed markers make the result inconclusive.
+A marked block found anywhere in a reasoning part, or a block marked
 `narration: false` found in visible text, fails the run, also when the host
 joined it to the blocks around it. Blocks shorter than 24 characters are
 left out of that search, since they can occur in other text by chance.

@@ -937,13 +937,17 @@ while pending:
   done <<< "$listing"
 }
 
-# macOS's own python3 launches an interpreter outside the system directories.
-isolate_darwin_python_file() {
+# Resolve developer tool launchers before entering Seatbelt. The shims
+# need Xcode libraries outside the profile. Allow only the selected file.
+isolate_darwin_launched_file() {
   case "$1" in
-    python|python3|python3.*) ;;
+    python|python3|python3.*)
+      "$1" -c 'import os, sys; print(os.path.realpath(sys.executable))' 2>/dev/null ;;
+    git)
+      [[ "$(command -v git)" == /usr/bin/git ]] || return 1
+      xcrun --find git 2>/dev/null ;;
     *) return 1 ;;
   esac
-  "$1" -c 'import os, sys; print(os.path.realpath(sys.executable))' 2>/dev/null
 }
 
 # Seatbelt refuses setuid ps. This stand-in prints arguments, never the
@@ -1194,7 +1198,7 @@ isolate_darwin_prepare() {
     name="$(isolate_at tools "$i")"
     i=$((i + 1))
     isolate_darwin_allow_python_runtime "$name" || return 2
-    real="$(isolate_tool_file "$name" || isolate_darwin_python_file "$name" || true)"
+    real="$(isolate_tool_file "$name" || isolate_darwin_launched_file "$name" || true)"
     [[ -n "$real" ]] || continue
     ln -sfn "$real" "$darwin_tools/$name"
     isolate_darwin_allow_file "$real" || return 2
@@ -1301,6 +1305,7 @@ isolate_darwin() {
     "CURSOR_ISOLATE_SANDBOX=1"
     # Git's system config can be outside the readable trees.
     "GIT_CONFIG_NOSYSTEM=1"
+    "GIT_ATTR_NOSYSTEM=1"
     "GIT_TEMPLATE_DIR=${darwin_tmp}/git-templates"
   )
   n="$(isolate_count env_names)"

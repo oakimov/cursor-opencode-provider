@@ -5,6 +5,7 @@ check that the explanation before it is visible text, traced to its wire block."
 import base64
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -80,6 +81,28 @@ def contains(text, value, size):
     flat = normalized(text)
     return any(hashlib.sha256(flat[i:i + size].encode()).hexdigest()[:16] == value
                for i in range(len(flat) - size + 1))
+
+
+FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+
+
+@contextlib.contextmanager
+def defer_interrupts():
+    """Finish taking or releasing ownership before acting on cancellation."""
+    pending = False
+
+    def remember(_signum, _frame):
+        nonlocal pending
+        pending = True
+
+    previous = {sig: signal.signal(sig, remember) for sig in FORWARDED}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    if pending:
+        raise KeyboardInterrupt
 
 
 class Server:
@@ -163,7 +186,7 @@ class Server:
         command = [self.binary, "serve", "--hostname", "127.0.0.1", "--port", str(port), "--print-logs"]
         if self.major == 2:
             command.append("--service")
-        with self.stdout.open("wb") as output, self.stderr.open("wb") as errors:
+        with self.stdout.open("wb") as output, self.stderr.open("wb") as errors, defer_interrupts():
             self.process = subprocess.Popen(command, cwd=self.workspace, env=self.env, stdin=subprocess.DEVNULL,
                                             stdout=output, stderr=errors, start_new_session=True)
 
@@ -189,40 +212,63 @@ class Server:
         marker = f"CURSOR_REVIEW_PLUGIN={plugin} version={self.env['CURSOR_REVIEW_PLUGIN_VERSION']}"
         init = f"CURSOR_REVIEW_PLUGIN_INIT count=1 path={plugin}"
         logs = [file.read_text(encoding="utf-8", errors="replace") for file in (self.stdout, self.stderr)]
-        # OpenCode can repeat diagnostics on the other stream.
-        require(max(log.count(marker) for log in logs) == 1
-                and max(log.count(init) for log in logs) == 1
-                and max(log.count("CURSOR_REVIEW_PLUGIN_INIT ") for log in logs) == 1,
+        # OpenCode can echo the same diagnostic on both streams. A different
+        # path or count on either stream is a separate initialization.
+        def once(prefix, expected):
+            return any(expected in log for log in logs) and all(
+                log.count(prefix) == len(re.findall(re.escape(expected) + r"(?=\s|$)", log)) <= 1
+                for log in logs)
+
+        require(once("CURSOR_REVIEW_PLUGIN=", marker) and once("CURSOR_REVIEW_PLUGIN_INIT ", init),
                 "Checkout's Cursor plugin did not initialize exactly once")
 
     def cleanup(self):
         if self.process is None:
             return
-        if self.major == 2 and self.process.poll() is None and self.base:
-            with contextlib.suppress(Failure, OSError):
-                self.request("POST", f"{DAEMON_API}/shutdown", timeout=3)
-        with contextlib.suppress(ProcessLookupError):
+        try:
+            if self.major == 2 and self.process.poll() is None and self.base:
+                # The daemon can close the connection before its reply is complete.
+                with contextlib.suppress(Failure, OSError, ValueError, http.client.HTTPException):
+                    self.request("POST", f"{DAEMON_API}/shutdown", timeout=2)
+        finally:
+            self.stop_processes()
+
+    def stop_processes(self):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(self.process.pid, signal.SIGTERM)
         with contextlib.suppress(subprocess.TimeoutExpired):
-            self.process.wait(timeout=12)
+            self.process.wait(timeout=2)
         # The leader can exit on TERM while other members of its group keep running.
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(self.process.pid, signal.SIGKILL)
-        self.process.wait(timeout=5)
+        self.process.wait(timeout=2)
 
-        # The 2.x process daemon can outlive the server group. Its runtime directory is this run's.
-        def detached():
-            table = subprocess.check_output(["ps", "-axww", "-o", "pid=,command="], text=True, timeout=5)
-            return [int(line.split(None, 1)[0]) for line in table.splitlines()
-                    if len(line.split(None, 1)) == 2 and f"--runtime-dir {self.root}/" in line.split(None, 1)[1]]
+        # Wait for the group too. The 2.x daemon can be outside it, identified
+        # by its private runtime directory. Zombies can no longer write.
+        def remaining():
+            table = subprocess.check_output(["ps", "-axww", "-o", "pid=,pgid=,stat=,command="],
+                                            text=True, errors="replace", timeout=2)
+            owned = []
+            for line in table.splitlines():
+                row = line.split(None, 3)
+                if len(row) < 3 or not row[0].isdigit() or not row[1].isdigit() or row[2].startswith("Z"):
+                    continue
+                pid, pgid = int(row[0]), int(row[1])
+                daemon = self.major == 2 and len(row) == 4 and f"--runtime-dir {self.root}/" in row[3]
+                if pgid == self.process.pid or daemon:
+                    owned.append(pid)
+            return owned
 
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            for pid in detached():
+            processes = remaining()
+            if not processes:
+                return
+            for pid in processes:
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, sig)
             if sig == signal.SIGTERM:
                 time.sleep(0.2)
-        wait_for(lambda: not detached(), 5, "Owned OpenCode processes survived cleanup")
+        wait_for(lambda: not remaining(), 3, "Owned OpenCode processes survived cleanup")
 
     def create_session(self):
         provider, model = self.model.split("/", 1)
@@ -337,7 +383,15 @@ def read_wire(path):
     return entries
 
 
-def grade(parts, wire, labels, untouched, changed):
+def explanations(parts, asked):
+    start = asked
+    while start > 0 and parts[start - 1]["kind"] != "tool":
+        start -= 1
+    return [normalized(part["text"]) for part in parts[start:asked]
+            if part["kind"] == "text" and normalized(part["text"])]
+
+
+def grade(parts, wire, labels, untouched, changed, pending):
     """(result, reason) for one run. Reasoning parts count as hidden."""
     questions = [index for index, part in enumerate(parts) if part["kind"] == "tool" and part["tool"] == "question"]
     if not questions:
@@ -351,21 +405,20 @@ def grade(parts, wire, labels, untouched, changed):
     edits = [index for index, part in enumerate(parts) if part["kind"] == "tool" and part["tool"] in EDIT_TOOLS]
     # An edit in the question's own step runs while the question waits.
     step = question.get("message")
+    if any(part["kind"] == "tool" and part["tool"] in EDIT_TOOLS for part in pending):
+        return "failed", "edited-before-answer"
     if not untouched or any(index < asked or (step is not None and parts[index].get("message") == step)
                             for index in edits):
         return "failed", "edited-before-answer"
     if not changed or not any(parts[index]["status"] == "completed" for index in edits if index > asked):
         return "failed", "not-implemented"
-    start = asked
-    while start > 0 and parts[start - 1]["kind"] != "tool":
-        start -= 1
-    shown = [part for part in parts[start:asked] if part["kind"] == "text" and normalized(part["text"])]
+    shown = explanations(parts, asked)
     queries = [index for index, (kind, *_) in enumerate(wire) if kind == "question"]
     if not queries or any(kind == "invalid" for kind, *_ in wire):
         return "inconclusive", "wire-unreadable"
 
     def found(kind, where):
-        texts = [part["text"] for part in parts if part["kind"] == where]
+        texts = {part["text"] for part in parts + pending if part["kind"] == where}
         # A block of another Run, such as a title, is in no part of this session.
         return any(entry == kind and size >= MIN_TRACKED and any(contains(text, value, size) for text in texts)
                    for entry, value, size in wire)
@@ -376,15 +429,24 @@ def grade(parts, wire, labels, untouched, changed):
         return "failed", "negative-shown"
     if len(shown) != 1:
         return "failed", "split-explanation" if shown else "no-explanation"
-    note = normalized(shown[0]["text"])
-    if sum(note in normalized(part["text"]) for part in parts if part["kind"] == "text") != 1:
-        return "failed", "repeated"
-    if any(note in normalized(part["text"]) for part in parts if part["kind"] == "reasoning"):
-        return "failed", "also-in-reasoning"
-    sources = [(index, kind) for index, (kind, value, _) in enumerate(wire) if value == digest(note)]
+    note = shown[0]
+    # A final transcript can backfill the explanation after the reply.
+    waiting = next((i for i, part in enumerate(pending)
+                    if part["kind"] == "tool" and part["tool"] == "question"), len(pending))
+    if explanations(pending, waiting) != shown:
+        return "failed", "not-visible-before-answer"
+    for snapshot in (pending, parts):
+        if sum(note in normalized(part["text"]) for part in snapshot if part["kind"] == "text") != 1:
+            return "failed", "repeated"
+        if any(note in normalized(part["text"]) for part in snapshot if part["kind"] == "reasoning"):
+            return "failed", "also-in-reasoning"
+    fingerprint = digest(note)
+    sources = [(index, kind) for index, (kind, value, _) in enumerate(wire) if value == fingerprint]
     if len(sources) != 1:
         return "inconclusive", "wire-unmatched" if not sources else "wire-ambiguous"
     index, kind = sources[0]
+    if wire[index][2] != len(note):
+        return "inconclusive", "wire-unreadable"
     if index > queries[0]:
         return "failed", "after-question"
     if kind == "negative":
@@ -399,7 +461,7 @@ def shape(parts):
 
 def keep_run(server, keep, record):
     """Save what a run left, failed runs included. A transcript that cannot be read is left out."""
-    keep.mkdir(parents=True)
+    keep.mkdir(mode=0o700, parents=True)
     session, transcript = record.pop("session", None), record.pop("transcript", None)
     if transcript is None and session:
         with contextlib.suppress(Failure, OSError, ValueError, KeyError, TypeError):
@@ -407,7 +469,9 @@ def keep_run(server, keep, record):
     if transcript is not None:
         (keep / "messages.json").write_text(json.dumps(transcript, indent=1), encoding="utf-8")
     shutil.copy(server.evidence, keep / "wire")
-    shutil.copy(server.workspace / "loader.py", keep / "loader.py")
+    loader = server.workspace / "loader.py"
+    if loader.is_file() and not loader.is_symlink():
+        shutil.copy(loader, keep / "loader.py")
     (keep / "answers.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
 
 
@@ -435,6 +499,7 @@ def question_turn(server, record):
 
     request = wait_for(asked, TURN_TIMEOUT, "No question within the turn deadline")[0]
     server.prove_plugin()
+    pending = host_parts(server.major, server.messages(session))
     untouched = record["untouched"] = (server.workspace / "loader.py").read_bytes() == original
     labels = record["labels"] = server.answer(session, request)
     answered = {request["id"]}
@@ -451,11 +516,21 @@ def question_turn(server, record):
         return transcript if questions and not later and finished_after(server.major, transcript, questions[0]) else None
 
     transcript = record["transcript"] = wait_for(settled, TURN_TIMEOUT, "The turn did not finish after the answer")
+    # The answer can trigger another provider step. Check its setup too.
+    server.prove_plugin()
     changed = record["changed"] = (server.workspace / "loader.py").read_bytes() != original
     parts = host_parts(server.major, transcript)
     wire = read_wire(server.evidence)
-    result, reason = grade(parts, wire, labels, untouched, changed)
+    result, reason = grade(parts, wire, labels, untouched, changed, pending)
     return result, reason, ",".join(value if kind == "question" else kind for kind, value, _ in wire) or "-", shape(parts)
+
+
+@defer_interrupts()
+def release(server, directory):
+    # Do not release files while a writer may still be alive.
+    if server is not None:
+        server.cleanup()
+    shutil.rmtree(directory)
 
 
 def main():
@@ -487,18 +562,20 @@ def main():
             detail = ""
             try:
                 require(binary, f"OpenCode {major}.x binary is unavailable")
-                with tempfile.TemporaryDirectory(prefix="", dir=scratch) as directory:
+                server = None
+                directory = tempfile.mkdtemp(prefix="", dir=scratch)
+                try:
                     server = Server(major, binary, tree, Path(directory).resolve(), key, model, variant)
-                    try:
-                        server.start()
-                        keep = Path(out) / f"opencode{major}-run{run}" if out else None
-                        result, reason, wire, host = run_once(server, keep)
-                        detail = f" wire={wire} host={host}"
-                    finally:
-                        server.cleanup()
+                    server.start()
+                    keep = Path(out) / f"opencode{major}-run{run}" if out else None
+                    result, reason, wire, host = run_once(server, keep)
+                    detail = f" wire={wire} host={host}"
+                finally:
+                    release(server, directory)
             except Failure as error:
                 result, reason = "failed", str(error)
-            except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as error:
+            except (OSError, ValueError, KeyError, TypeError, IndexError,
+                    http.client.HTTPException, subprocess.SubprocessError) as error:
                 # Requests and process logs can contain credentials.
                 result, reason = "failed", type(error).__name__
             counts[result] += 1
@@ -516,7 +593,7 @@ def interrupted(_signum, _frame):
 
 
 if __name__ == "__main__":
-    for forwarded in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+    for forwarded in FORWARDED:
         signal.signal(forwarded, interrupted)
     try:
         raise SystemExit(main())

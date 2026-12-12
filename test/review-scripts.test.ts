@@ -169,6 +169,31 @@ describe("live narration eval", () => {
     expect(result.status, result.stderr).toBe(0)
   })
 
+  it("checks pending question visibility and reaps server groups on shutdown failures", () => {
+    const result = run("python3", ["-B", "-W", "error", "test/live_question_test.py"], {
+      env: without(["CURSOR_API_KEY"]),
+    })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("does not certify conflicting or non-boolean narration markers", () => {
+    const result = run("bun", ["--no-env-file", "-e", `
+      import assert from "node:assert/strict"
+      import { observeBlocks } from "./scripts/narration-eval.mjs"
+      import { createMessageTypes, encodeMessage } from "./src/protocol/messages.ts"
+      import { readAllFieldsStrict } from "./src/protocol/struct.ts"
+      const type = createMessageTypes().lookupType("AgentServerMessage")
+      const seen = []
+      observeBlocks(type, readAllFieldsStrict, kind => seen.push(kind))
+      for (const flags of [[16,1,16,0], [16,0,16,1], [16,2]]) {
+        type.decode(encodeMessage("AgentServerMessage", { interaction_update: { thinking_delta: { text: "Choice." } } }))
+        type.decode(Uint8Array.of(10, flags.length+2, 42, flags.length, ...flags))
+      }
+      assert.deepEqual(seen, ["invalid", "invalid", "invalid"])
+    `])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
   it("installs a question observer whose digests the Python grader reproduces", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "question-wire-"))
     try {
@@ -179,7 +204,7 @@ describe("live narration eval", () => {
       fs.writeFileSync(path.join(config, "plugins/cursor/index.js"), "export default {}\n")
       fs.writeFileSync(path.join(protocol, "messages.js"),
         "export function getMessageTypes() { return { lookupType: () => globalThis.reviewType } }\n")
-      fs.writeFileSync(path.join(protocol, "struct.js"), "export function readAllFieldsStrict() { return undefined }\n")
+      fs.writeFileSync(path.join(protocol, "struct.js"), "export function readAllFieldsStrict(input) { return input.interaction_update ? [{fn:1,bytes:1}] : input === 1 ? [{fn:5,bytes:2}] : [] }\n")
       const evidence = path.join(directory, "wire")
       const installed = run("node", ["scripts/narration-eval.mjs", "instrument-question", config, "2",
         path.join(directory, "tree"), evidence])
@@ -229,8 +254,10 @@ good = [thought("Look first."), text(look), read, thought("Options."), text(note
 def wire(kind, *after): return [block("unmarked", "Look first."), block("text", look),
                                 block("unmarked", "Options."), block(kind, note), question(), *after]
 def score(parts=good, observed=None, untouched=True, changed=True):
-    return grade(parts, wire("marked") if observed is None else observed, labels, untouched, changed)
+    end = next((i for i, part in enumerate(parts) if part.get("tool") == "question"), len(parts))
+    return grade(parts, wire("marked") if observed is None else observed, labels, untouched, changed, parts[:end])
 assert score() == ("marked", "-")
+assert score(observed=wire("marked")[:3] + [("marked", digest(note), 1), question()]) == ("inconclusive", "wire-unreadable")
 assert score(observed=wire("unmarked")) == ("fallback", "-")
 assert score(observed=wire("text")) == ("text-control", "-")
 assert score(observed=wire("negative")) == ("failed", "negative-shown")
@@ -333,15 +360,21 @@ fails(lambda: classic.answer("ses_b", {"id": "que_c", "questions": []}), "The qu
     expect(result.status, result.stderr).toBe(0)
   })
 
+  // Keep the host binaries off PATH while retaining the sandbox's Python.
+  function questionCli(settings: Record<string, string>) {
+    const env = without(["OPENCODE_LIVE_MODEL", "NARRATION_QUESTION_RUNS", "NARRATION_QUESTION_OUT"])
+    return run(selectedPython(), ["-B", "scripts/live-question.py"], {
+      env: { ...env, CURSOR_API_KEY: "not-a-real-key", PATH: SYSTEM_PATH, ...settings },
+    })
+  }
+
   it("rejects a non-Cursor model or an unusable run count before starting a host", () => {
     for (const [name, value, message] of [
       ["OPENCODE_LIVE_MODEL", "openai/gpt", "NARRATION_QUESTION=failed (select a Cursor model)"],
       ["NARRATION_QUESTION_RUNS", "0", "NARRATION_QUESTION=failed (NARRATION_QUESTION_RUNS must be a positive integer)"],
       ["NARRATION_QUESTION_RUNS", "²", "NARRATION_QUESTION=failed (NARRATION_QUESTION_RUNS must be a positive integer)"],
     ]) {
-      const result = run("python3", ["-B", "scripts/live-question.py"], {
-        env: without([], { CURSOR_API_KEY: "not-a-real-key", [name]: value, PATH: SYSTEM_PATH }),
-      })
+      const result = questionCli({ [name]: value })
       expect(result.status, result.stderr).toBe(1)
       expect(result.stdout.trim()).toBe(message)
     }
@@ -395,9 +428,7 @@ for major, failed in ((2, native[:4] + [{"type": "idle", "outcome": "failed"}]),
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "question-out-"))
     try {
       fs.writeFileSync(path.join(directory, "earlier"), "")
-      const result = run("python3", ["-B", "scripts/live-question.py"], {
-        env: without([], { CURSOR_API_KEY: "not-a-real-key", NARRATION_QUESTION_OUT: directory, PATH: SYSTEM_PATH }),
-      })
+      const result = questionCli({ NARRATION_QUESTION_OUT: directory })
       expect(result.status).toBe(1)
       expect(result.stdout).toContain("NARRATION_QUESTION=failed (NARRATION_QUESTION_OUT must be a new or empty directory)")
     } finally {
@@ -1673,7 +1704,7 @@ exit 0
 
     function checkLive(
       selected: ReadonlyArray<keyof typeof runners>,
-      { pushWhileChecking = false, changed = "src/compaction-run.ts", trust = true, before = "" } = {},
+      { pushWhileChecking = false, pushDuringControl = false, changed = "src/compaction-run.ts", trust = true, before = "" } = {},
     ) {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-live-fetch-"))
       const origin = path.join(directory, "origin")
@@ -1720,7 +1751,7 @@ exit 0
             [[ "$PWD" == "$2" && ! -e "$2/.git" ]] || return 1
             echo "$1 tree=$(cat "$2/$CHANGED") key=\${CURSOR_API_KEY:+present}"
           }
-          ${Object.values(runners).map((name) => `${name}() { live_stub ${name} "$1"; }`).join("\n")}
+          ${Object.values(runners).filter(name => !pushDuringControl || name !== "check_run_live_narration").map((name) => `${name}() { live_stub ${name} "$1"; }`).join("\n")}
           ${before}
           check_main 156 ${selected.join(" ")}
         `, {
@@ -1730,6 +1761,7 @@ exit 0
           ORIGIN: origin,
           BASE_SHA: base,
           PUSHED_SHA: pushWhileChecking ? pushed : "",
+          DURING_CONTROL: pushDuringControl ? pushed : "",
           CURSOR_REVIEW_TRUST: trust ? "1" : "",
           CURSOR_REVIEW_TRUST_SHA: trust ? reviewed : "",
           CURSOR_API_KEY: "harmless",
@@ -1759,6 +1791,19 @@ exit 0
       expect(result.stdout).not.toContain("key=")
     })
 
+    it("rechecks the trusted head before the second narration boundary", () => {
+      const result = checkLive(["--live-narration"], {
+        pushDuringControl: true,
+        before: `
+          check_run_live() { git -C "$ORIGIN" update-ref refs/pull/156/head "$DURING_CONTROL"; }
+          check_supervise() { echo "question boundary entered"; }
+        `,
+      })
+      expect(result.stdout).not.toContain("question boundary entered")
+      expect(result.stderr).toContain(`Refusing to forward the key. Fetched ${result.pushed}`)
+      expect(result.status).not.toBe(0)
+    })
+
     it("withholds the key from the narration eval without trust", () => {
       const result = checkLive(["--live-narration"], { trust: false })
       expect(result.stdout).toContain("NARRATION_EVAL=skipped (skip-untrusted)")
@@ -1783,6 +1828,8 @@ exit 0
       const result = bashHere(`
         source scripts/isolated-check.sh
         check_supervise() { printf '%s\\n' "$@"; }
+        git() { return 0; }
+        check_refuse_moved_commit() { return 0; }
         OPENCODE_LIVE_MODEL=cursor/composer-2.5 check_run_live_question /archive
       `, { PATH: SYSTEM_PATH })
       expect(result.status, result.stderr).toBe(0)
@@ -2083,6 +2130,17 @@ exit 0
     }
   })
 
+  it("resolves the Xcode Git launcher before entering the macOS sandbox", () => {
+    const result = bashHere(`
+      source scripts/isolate-run.sh
+      command() { [[ "$*" == "-v git" ]] && echo /usr/bin/git; }
+      xcrun() { [[ "$*" == "--find git" ]] && echo selected-git; }
+      isolate_darwin_launched_file git
+    `, { PATH: SYSTEM_PATH })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout.trim()).toBe("selected-git")
+  })
+
   it("links the interpreter a system python3 launches and writes ps for it", () => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-syspy-")))
     const src = path.join(directory, "src")
@@ -2101,6 +2159,7 @@ exit 0
       darwin_profile=""
       trap isolate_darwin_cleanup EXIT
       isolate_tool_file() { return 1; }
+      xcrun() { return 1; }
       tools=(python3 git)
       ro_binds=()
       command=(true)
