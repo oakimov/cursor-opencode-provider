@@ -19,6 +19,11 @@
 # The key is then given to this checkout's scripts/live-test.sh and the
 # built plugin, still inside the boundary. The revision's shell is not run.
 #
+# --live-narration uses that same trust decision. It runs this checkout's
+# scripts/live-test.sh --narration as the read-only control, then
+# scripts/live-question.py, which answers a native question. Only
+# eval/narration is mounted beside the scripts for its fixtures.
+#
 # --live-compaction uses that same trust decision and this checkout's
 # scripts/live-compaction.sh. It runs only when the diff touches compaction
 # (src/compaction-run.ts, src/opencode2/compaction-hook.ts,
@@ -338,8 +343,30 @@ check_run_live() {
     -- bash /opt/harness/scripts/live-test.sh "$@"
 }
 
+# The read-only control, then the explanation before a native question.
 check_run_live_narration() {
-  check_run_live "$1" --narration
+  local code=0 question=0
+  check_run_live "$1" --narration || code=$?
+  check_run_live_question "$1" || question=$?
+  if [[ "$question" -gt "$code" ]]; then code="$question"; fi
+  return "$code"
+}
+
+# Only the eval's own fixtures are mounted beside the scripts. The 2.x
+# process daemon needs a short socket path, as in the shell scenario.
+check_run_live_question() {
+  local worktree="$1"
+  TMPDIR=/tmp check_supervise --src "$worktree" \
+    --tool bun --tool node --tool git --tool python3 --tool ps --tool opencode --tool opencode1 \
+    --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
+    --ro-bind "$ROOT/eval/narration:/opt/harness/eval/narration" \
+    --env CURSOR_API_KEY \
+    --set OPENCODE_CONFIG_ROOT=/src \
+    --set OPENCODE_REVIEW_SHELL_TMP=/tmp \
+    --set "OPENCODE_LIVE_MODEL=${OPENCODE_LIVE_MODEL:-}" \
+    --set "OPENCODE_LIVE_VARIANT=${OPENCODE_LIVE_VARIANT:-}" \
+    --set "NARRATION_QUESTION_RUNS=${NARRATION_QUESTION_RUNS:-}" \
+    -- python3 -B /opt/harness/scripts/live-question.py
 }
 
 # Same trust boundary as check_run_live. The script is this checkout's.
@@ -917,6 +944,7 @@ check_main() {
       if [[ "$narration_code" -gt "$live_code" ]]; then live_code="$narration_code"; fi
     else
       echo "NARRATION_EVAL=skipped ($action)"
+      echo "NARRATION_QUESTION=skipped ($action)"
     fi
   fi
 

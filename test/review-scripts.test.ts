@@ -118,6 +118,329 @@ describe("live narration eval", () => {
     expect(result.status, result.stderr).toBe(0)
   })
 
+  it("records every block, text run and question route in wire order for the question eval", () => {
+    const result = run("bun", ["--no-env-file", "-e", `
+      import assert from "node:assert/strict"
+      import { observeBlocks } from "./scripts/narration-eval.mjs"
+      import { createMessageTypes, encodeMessage } from "./src/protocol/messages.ts"
+      import { readAllFieldsStrict } from "./src/protocol/struct.ts"
+      const type = createMessageTypes().lookupType("AgentServerMessage")
+      const seen = []
+      observeBlocks(type, readAllFieldsStrict, (kind, body) => seen.push(body === undefined ? [kind] : [kind, body]))
+      const send = message => type.decode(encodeMessage("AgentServerMessage", message))
+      const update = interaction_update => send({ interaction_update })
+      const done = flag => type.decode(Uint8Array.from(flag === undefined ? [10, 2, 42, 0] : [10, 4, 42, 2, 16, flag]))
+      update({ thinking_delta: { text: "Read " } })
+      send({ exec_server_message: { id: 1, request_context_args: {} } })
+      update({ thinking_delta: { text: "first." } })
+      done()
+      update({ text_delta: { text: "I'll " } })
+      update({ text_delta: { text: "look." } })
+      update({ tool_call_started: { call_id: "read", tool_call: {} } })
+      update({ thinking_delta: { text: "Two options." } })
+      done(1)
+      send({ interaction_query: { id: 2, ask_question_interaction_query: encodeMessage("AskQuestionInteractionQuery", { tool_call_id: "q" }) } })
+      update({ thinking_delta: { text: "Not this." } })
+      done(0)
+      update({ text_delta: { text: " \\n" } })
+      update({ turn_ended: {} })
+      send({ exec_server_message: { id: 3, mcp_args: { name: "opencode-read", tool_name: "read" } } })
+      send({ exec_server_message: { id: 4, mcp_args: { name: "opencode-question", tool_name: "question" } } })
+      send({ exec_server_message: { id: 5, mcp_args: { name: "opencode-question" } } })
+      send({ exec_server_message: { id: 6, mcp_args: { name: "opencode-question", tool_name: "read" } } })
+      assert.deepEqual(seen, [["unmarked", "Read first."], ["text", "I'll look."], ["marked", "Two options."],
+        ["question", "ask"], ["negative", "Not this."], ["question", "tool"], ["question", "tool"]])
+      // A subject whose schema predates ThinkingCompletedUpdate decodes it as an empty update.
+      const fresh = createMessageTypes().lookupType("AgentServerMessage")
+      const old = { setup() {}, decode(bytes) {
+        const message = fresh.decode(bytes)
+        delete message.interaction_update?.thinking_completed
+        return message
+      } }
+      const before = []
+      observeBlocks(old, readAllFieldsStrict, (kind, body) => before.push([kind, body]))
+      for (const [body, flag] of [["Marked.", 1], ["Plain.", undefined]]) {
+        old.decode(encodeMessage("AgentServerMessage", { interaction_update: { thinking_delta: { text: body } } }))
+        const update = old.decode(Uint8Array.from(flag === undefined ? [10, 2, 42, 0] : [10, 4, 42, 2, 16, flag])).interaction_update
+        assert.ok(!update.thinking_completed)
+      }
+      assert.deepEqual(before, [["marked", "Marked."], ["unmarked", "Plain."]])
+    `])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("installs a question observer whose digests the Python grader reproduces", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "question-wire-"))
+    try {
+      const config = path.join(directory, "config")
+      const protocol = path.join(directory, "tree/dist/protocol")
+      fs.mkdirSync(path.join(config, "plugins/cursor"), { recursive: true })
+      fs.mkdirSync(protocol, { recursive: true })
+      fs.writeFileSync(path.join(config, "plugins/cursor/index.js"), "export default {}\n")
+      fs.writeFileSync(path.join(protocol, "messages.js"),
+        "export function getMessageTypes() { return { lookupType: () => globalThis.reviewType } }\n")
+      fs.writeFileSync(path.join(protocol, "struct.js"), "export function readAllFieldsStrict() { return undefined }\n")
+      const evidence = path.join(directory, "wire")
+      const installed = run("node", ["scripts/narration-eval.mjs", "instrument-question", config, "2",
+        path.join(directory, "tree"), evidence])
+      expect(installed.status, installed.stderr).toBe(0)
+      // The rocket is two UTF-16 units and one Python character.
+      const body = "  Caching\\ttrades\\n\\nfreshness  for speed 🚀 "
+      const host = run("node", ["--input-type=module", "-e", `
+        globalThis.reviewType = { setup() {}, decode: message => message }
+        await import(${JSON.stringify(path.join(config, "plugins/cursor/index.js"))})
+        for (const message of [
+          { interaction_update: { thinking_delta: { text: "${body}" } } },
+          { interaction_update: { thinking_completed: {} } },
+          { interaction_query: { ask_question_interaction_query: {} } },
+        ]) globalThis.reviewType.decode(message)
+      `])
+      expect(host.status, host.stderr).toBe(0)
+      const graded = run("python3", ["-B", "-c", `
+from pathlib import Path
+from runpy import run_path
+harness = run_path("scripts/live-question.py")
+wire = harness["read_wire"](Path(${JSON.stringify(evidence)}))
+assert wire == [("unmarked", harness["digest"]("Caching trades freshness for speed 🚀"), 36), ("question", "ask", None)], wire
+assert harness["digest"]("${body}") == wire[0][1]
+`])
+      expect(graded.status, graded.stderr).toBe(0)
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("grades where the explanation before a native question landed", () => {
+    const result = run("python3", ["-B", "-c", `
+from runpy import run_path
+harness = run_path("scripts/live-question.py")
+grade, digest, normalized = harness["grade"], harness["digest"], harness["normalized"]
+note = "Caching trades freshness for speed.\\n\\n"
+look = "I'll look at the loader before I ask."
+labels = [["lru_cache (Recommended)"]]
+def text(value): return {"kind": "text", "text": value}
+def thought(value): return {"kind": "reasoning", "text": value}
+def tool(name, status="completed", answers=None): return {"kind": "tool", "tool": name, "status": status, "answers": answers}
+def asked(answers=labels): return tool("question", answers=answers)
+def block(kind, value): return (kind, digest(value), len(normalized(value)))
+def question(path="ask"): return ("question", path, None)
+read, edit = tool("read"), tool("edit")
+good = [thought("Look first."), text(look), read, thought("Options."), text(note), asked(), edit, text("Done.")]
+def wire(kind, *after): return [block("unmarked", "Look first."), block("text", look),
+                                block("unmarked", "Options."), block(kind, note), question(), *after]
+def score(parts=good, observed=None, untouched=True, changed=True):
+    return grade(parts, wire("marked") if observed is None else observed, labels, untouched, changed)
+assert score() == ("marked", "-")
+assert score(observed=wire("unmarked")) == ("fallback", "-")
+assert score(observed=wire("text")) == ("text-control", "-")
+assert score(observed=wire("negative")) == ("failed", "negative-shown")
+assert score(observed=wire("marked")[:3] + [question("tool"), block("marked", note)]) == ("failed", "after-question")
+assert score(observed=wire("marked") + [block("text", note)]) == ("inconclusive", "wire-ambiguous")
+assert score(observed=wire("marked")[:3] + [question("tool")]) == ("inconclusive", "wire-unmatched")
+assert score(observed=wire("marked")[:4]) == ("inconclusive", "wire-unreadable")
+assert score(observed=wire("marked") + [("invalid", None, None)]) == ("inconclusive", "wire-unreadable")
+hidden = [thought("Look first."), read, thought("Options.\\n\\n" + note), asked(), edit, text("Done.")]
+assert score(hidden) == ("failed", "hidden-marked")
+assert score(hidden, wire("unmarked")) == ("failed", "no-explanation")
+assert score(hidden, wire("text")) == ("failed", "no-explanation")
+# The host joins consecutive blocks without a separator.
+assert score([thought("Options." + note), asked(), edit]) == ("failed", "hidden-marked")
+# Other visible text must not cover a marked block kept as reasoning, before or beside the shown one.
+secret = "This hidden note explains the choice."
+covered = [read, thought("Prior." + secret), text("Here you go."), asked(), edit]
+assert score(covered, [block("text", "Here you go."), block("marked", secret), question()]) == ("failed", "hidden-marked")
+other = "Another note that compares the options."
+assert score(good[:3] + [thought("Options. " + other)] + good[4:],
+             wire("marked")[:2] + [block("marked", other), block("marked", note), question()]) == ("failed", "hidden-marked")
+assert score(observed=[block("negative", look)] + wire("marked")) == ("failed", "negative-shown")
+# A block this short can occur by chance in a longer part, but not as the explanation itself.
+assert score(observed=[block("negative", "Done.")] + wire("marked")) == ("marked", "-")
+short = "Pick one of these."
+assert score(good[:4] + [text(short)] + good[5:], wire("marked")[:3] + [block("negative", short), question()]) == ("failed", "negative-shown")
+# A block from another Run, such as a title, is in no part of this session.
+assert score(observed=[block("marked", "Caching for the settings loader")] + wire("marked")) == ("marked", "-")
+assert score([read, text(note), text("More."), asked(), edit]) == ("failed", "split-explanation")
+assert score(good + [text(note)]) == ("failed", "repeated")
+assert score(good + [text(note + "Done.")]) == ("failed", "repeated")
+def at(part, message): return dict(part, message=message)
+assert score(good[:5] + [at(asked(), 3), at(edit, 3)] + good[7:]) == ("failed", "edited-before-answer")
+assert score(good[:5] + [at(asked(), 3), at(edit, 4)] + good[7:]) == ("marked", "-")
+assert score(good[:3] + [thought("Options. " + note)] + good[4:]) == ("failed", "hidden-marked")
+assert score(good[:3] + [thought("Options. " + note)] + good[4:], wire("text")) == ("failed", "also-in-reasoning")
+assert score([text(note), read, asked(), edit, text("Done.")], [block("text", note), question()]) == ("failed", "no-explanation")
+assert score(good, untouched=False) == ("failed", "edited-before-answer")
+assert score([edit] + good) == ("failed", "edited-before-answer")
+assert score(good, changed=False) == ("failed", "not-implemented")
+assert score(good[:-2] + [tool("edit", "error"), text("Done.")]) == ("failed", "not-implemented")
+assert score(good[:5] + [asked([["Other"]])] + good[6:]) == ("failed", "answer-not-delivered")
+assert score(good[:5] + [tool("question", "error")] + good[6:]) == ("failed", "question-failed")
+assert score(good[:5] + [tool("question", "error")] + good[5:]) == ("failed", "question-failed")
+assert score([read, text(note), edit]) == ("failed", "no-question")
+assert score(good[:6] + [tool("question", answers=[["Again"]])] + good[6:]) == ("marked", "-")
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("creates, prompts and answers through each major's native API", () => {
+    const result = run("python3", ["-B", "-c", `
+from pathlib import Path
+from runpy import run_path
+harness = run_path("scripts/live-question.py")
+Server, Failure = harness["Server"], harness["Failure"]
+def server(major, replies=()):
+    host = object.__new__(Server)
+    host.major, host.model, host.variant, host.workspace = major, "cursor/claude-opus-5-5", "High", Path("/work")
+    host.calls, replies = [], list(replies)
+    host.request = lambda method, route, data=None, timeout=10: host.calls.append((method, route, data)) or (replies.pop(0) if replies else None)
+    return host
+def fails(call, message):
+    try:
+        call()
+    except Failure as error:
+        assert str(error) == message, error
+    else:
+        raise AssertionError("passed: " + message)
+
+native = server(2, [{"data": {"id": "ses_a"}}])
+assert native.create_session() == "ses_a"
+assert native.calls[0][2] == {"title": "Narration before a question", "agent": "build", "location": {"directory": "/work"},
+                              "model": {"providerID": "cursor", "id": "claude-opus-5-5", "variant": "High"}}
+native.prompt("ses_a")
+assert native.calls[1][:2] == ("POST", "/api/session/ses_a/prompt") and set(native.calls[1][2]) == {"text"}
+form = {"id": "frm_a", "fields": [
+    {"key": "how", "type": "string", "options": [{"value": "lru", "label": "lru_cache"}, {"value": "mtime", "label": "mtime"}]},
+    {"key": "extras", "type": "multiselect", "options": [{"value": "clear", "label": "cache_clear()"}]},
+    {"key": "note", "type": "string"},
+]}
+assert native.answer("ses_a", form) == [["lru_cache"], ["cache_clear()"]]
+assert native.calls[2] == ("POST", "/api/session/ses_a/form/frm_a/reply", {"answer": {"how": "lru", "extras": ["clear"]}})
+fails(lambda: native.answer("ses_a", {"id": "frm_b", "fields": [{"key": "path", "type": "string", "required": True}]}),
+      "A required form field offered no options")
+fails(lambda: native.answer("ses_a", {"id": "frm_c", "fields": [{"key": "note", "type": "string"}]}), "The form offered no options")
+
+classic = server(1, [{"id": "ses_b"}, None, [{"id": "que_x", "sessionID": "other"}, {"id": "que_a", "sessionID": "ses_b"}]])
+assert classic.create_session() == "ses_b"
+assert classic.calls[0][:2] == ("POST", "/session") and "model" not in classic.calls[0][2]
+classic.prompt("ses_b")
+assert classic.calls[1][2]["model"] == {"providerID": "cursor", "modelID": "claude-opus-5-5"} and classic.calls[1][2]["variant"] == "High"
+assert [request["id"] for request in classic.pending("ses_b")] == ["que_a"]
+asked = {"id": "que_a", "questions": [{"question": "How?", "header": "Cache", "options": [{"label": "lru_cache"}, {"label": "mtime"}]}]}
+assert classic.answer("ses_b", asked) == [["lru_cache"]]
+assert classic.calls[-1] == ("POST", "/question/que_a/reply", {"answers": [["lru_cache"]]})
+fails(lambda: classic.answer("ses_b", {"id": "que_b", "questions": [{"question": "Path?", "options": []}]}), "A question offered no options")
+fails(lambda: classic.answer("ses_b", {"id": "que_c", "questions": []}), "The question request held no questions")
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("rejects a non-Cursor model or an unusable run count before starting a host", () => {
+    for (const [name, value, message] of [
+      ["OPENCODE_LIVE_MODEL", "openai/gpt", "NARRATION_QUESTION=failed (select a Cursor model)"],
+      ["NARRATION_QUESTION_RUNS", "0", "NARRATION_QUESTION=failed (NARRATION_QUESTION_RUNS must be a positive integer)"],
+      ["NARRATION_QUESTION_RUNS", "²", "NARRATION_QUESTION=failed (NARRATION_QUESTION_RUNS must be a positive integer)"],
+    ]) {
+      const result = run("python3", ["-B", "scripts/live-question.py"], {
+        env: without([], { CURSOR_API_KEY: "not-a-real-key", [name]: value, PATH: SYSTEM_PATH }),
+      })
+      expect(result.status, result.stderr).toBe(1)
+      expect(result.stdout.trim()).toBe(message)
+    }
+  })
+
+  it("reads both majors' transcripts and turn ends for the question eval", () => {
+    const result = run("python3", ["-B", "-c", `
+from runpy import run_path
+harness = run_path("scripts/live-question.py")
+parts, finished, Failure = harness["host_parts"], harness["finished_after"], harness["Failure"]
+answers = [["lru_cache"]]
+native = [
+    {"type": "user", "text": "go"},
+    {"type": "assistant", "content": [{"type": "reasoning", "text": "r"}, {"type": "text", "text": "t"},
+        {"type": "tool", "name": "question", "state": {"status": "completed", "metadata": {"answers": answers}}}]},
+    {"type": "synthetic", "text": "note"},
+    {"type": "assistant", "content": [{"type": "text", "text": "done"}]},
+    {"type": "idle", "outcome": "succeeded"},
+]
+classic = [
+    {"info": {"role": "user"}, "parts": [{"type": "text", "text": "go"}]},
+    {"info": {"role": "assistant", "finish": "tool-calls"}, "parts": [{"type": "step-start"}, {"type": "reasoning", "text": "r"},
+        {"type": "text", "text": "t"}, {"type": "text", "text": "x", "synthetic": True},
+        {"type": "tool", "tool": "question", "state": {"status": "completed", "metadata": {"answers": answers}}}]},
+    {"info": {"role": "assistant", "finish": "stop"}, "parts": [{"type": "text", "text": "done"}]},
+]
+expected = [{"kind": "reasoning", "text": "r", "message": 1}, {"kind": "text", "text": "t", "message": 1},
+            {"kind": "tool", "tool": "question", "status": "completed", "answers": answers, "message": 1}]
+assert parts(2, native) == expected + [{"kind": "text", "text": "done", "message": 3}]
+assert parts(1, classic) == expected + [{"kind": "text", "text": "done", "message": 2}]
+assert finished(2, native, 1) and not finished(2, native[:4], 1) and not finished(2, native, 4)
+assert finished(1, classic, 1) and not finished(1, classic[:2], 1)
+for major, failed in ((2, native[:4] + [{"type": "idle", "outcome": "failed"}]),
+                      (1, classic[:2] + [{"info": {"role": "assistant", "error": {"name": "APIError"}}}])):
+    try:
+        finished(major, failed, 1)
+    except Failure:
+        continue
+    raise AssertionError("a failed turn passed")
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("skips the question eval before starting either host without a key", () => {
+    const result = run("python3", ["-B", "scripts/live-question.py"], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status).toBe(0)
+    expect(result.stdout.trim()).toBe("NARRATION_QUESTION=skipped (no credential)")
+  })
+
+  it("refuses an output directory that already holds runs before starting a host", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "question-out-"))
+    try {
+      fs.writeFileSync(path.join(directory, "earlier"), "")
+      const result = run("python3", ["-B", "scripts/live-question.py"], {
+        env: without([], { CURSOR_API_KEY: "not-a-real-key", NARRATION_QUESTION_OUT: directory, PATH: SYSTEM_PATH }),
+      })
+      expect(result.status).toBe(1)
+      expect(result.stdout).toContain("NARRATION_QUESTION=failed (NARRATION_QUESTION_OUT must be a new or empty directory)")
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps the transcript and wire record of a run that fails before the question", () => {
+    const result = run("python3", ["-B", "-c", `
+from pathlib import Path
+from runpy import run_path
+from tempfile import TemporaryDirectory
+import json
+harness = run_path("scripts/live-question.py")
+class Server:
+    major = 2
+    def __init__(self, root):
+        self.workspace = root / "work"
+        self.workspace.mkdir()
+        (self.workspace / "loader.py").write_text("original")
+        self.evidence = root / "wire"
+        self.evidence.write_text("unmarked 0123456789abcdef\\n")
+    def create_session(self): return "ses_a"
+    def prompt(self, session): pass
+    def pending(self, session): return []
+    def messages(self, session): return [{"type": "idle", "outcome": "succeeded"}]
+with TemporaryDirectory() as root:
+    root = Path(root)
+    keep = root / "out" / "opencode2-run1"
+    try:
+        harness["run_once"](Server(root), keep)
+    except harness["Failure"] as error:
+        assert str(error) == "The turn ended without a question", error
+    else:
+        raise AssertionError("a turn without a question passed")
+    assert json.loads((keep / "messages.json").read_text()) == [{"type": "idle", "outcome": "succeeded"}]
+    assert (keep / "wire").read_text() == "unmarked 0123456789abcdef\\n"
+    assert (keep / "loader.py").read_text() == "original"
+    assert json.loads((keep / "answers.json").read_text()) == {}
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
   it("separates wire evidence from ordinary text and rejects hidden, repeated or late notes", () => {
     const result = run("node", ["--input-type=module", "-e", `
       import assert from "node:assert/strict"
@@ -1439,7 +1762,35 @@ exit 0
     it("withholds the key from the narration eval without trust", () => {
       const result = checkLive(["--live-narration"], { trust: false })
       expect(result.stdout).toContain("NARRATION_EVAL=skipped (skip-untrusted)")
+      expect(result.stdout).toContain("NARRATION_QUESTION=skipped (skip-untrusted)")
       expect(result.stdout).not.toContain("key=")
+    })
+
+    it("runs the read-only control and the question eval for --live-narration and keeps the worse exit", () => {
+      for (const [control, question, expected] of [[0, 0, 0], [1, 0, 1], [0, 1, 1], [2, 1, 2]]) {
+        const result = bashHere(`
+          source scripts/isolated-check.sh
+          check_run_live() { echo "control $*"; return ${control}; }
+          check_run_live_question() { echo "question $*"; return ${question}; }
+          check_run_live_narration /archive
+        `, { PATH: SYSTEM_PATH })
+        expect(result.status, result.stderr).toBe(expected)
+        expect(result.stdout.trim().split("\n")).toEqual(["control /archive --narration", "question /archive"])
+      }
+    })
+
+    it("mounts only the question fixtures beside the harness scripts", () => {
+      const result = bashHere(`
+        source scripts/isolated-check.sh
+        check_supervise() { printf '%s\\n' "$@"; }
+        OPENCODE_LIVE_MODEL=cursor/composer-2.5 check_run_live_question /archive
+      `, { PATH: SYSTEM_PATH })
+      expect(result.status, result.stderr).toBe(0)
+      const args = result.stdout.trim().split("\n")
+      const mounts = args.flatMap((arg, index) => (args[index - 1] === "--ro-bind" ? [arg.split(":")[1]] : []))
+      expect(mounts).toEqual(["/opt/harness/scripts", "/opt/harness/eval/narration"])
+      expect(args).toContain("OPENCODE_LIVE_MODEL=cursor/composer-2.5")
+      expect(args.slice(-3)).toEqual(["python3", "-B", "/opt/harness/scripts/live-question.py"])
     })
 
     it("selects the shell modules, every file that imports one, and the notice parser", () => {
