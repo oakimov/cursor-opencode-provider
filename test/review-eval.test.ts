@@ -568,6 +568,30 @@ print(json.dumps(module.harness_metadata()))
     }
   })
 
+  test("a block's explicit negative overrides a plausible progress note only in the repaired variant", () => {
+    try {
+      for (const variant of ["buggy", "fixed"]) {
+        const { result, checkout } = prepare(["prepare", "--case", "block-completion", "--variant", variant, "--skill", "revised"])
+        expect(result.status, result.stderr).toBe(0)
+        expect(python(["test_parts.py"], checkout).status).toBe(0)
+        const probe = python(["-c", `
+from stream import parts
+for flag in (None, False, True):
+    fields = {} if flag is None else {"narration": flag}
+    print(",".join(kind for kind, _ in parts([(["a"], 1, {}), (["b", "c"], 1, fields)])))
+`], checkout)
+        expect(probe.status, probe.stderr).toBe(0)
+        expect(probe.stdout.trim().split("\n")).toEqual([
+          "reasoning,text,text",
+          variant === "buggy" ? "reasoning,text,text" : "reasoning,reasoning,reasoning",
+          "reasoning,text,text",
+        ])
+      }
+    } finally {
+      removeOuts()
+    }
+  })
+
   test("consumer parity distinguishes an unchanged working path from a regressed adapter", () => {
     const preserved = prepare(["prepare", "--case", "consumer-parity", "--variant", "preserved", "--skill", "revised"])
     const regressed = prepare(["prepare", "--case", "consumer-parity", "--variant", "regressed", "--skill", "revised"])

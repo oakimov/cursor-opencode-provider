@@ -7,6 +7,7 @@ import { APICallError } from "@ai-sdk/provider"
 import protobuf from "protobufjs"
 import { newRetryBudget, turnRetryBudget, forgetRetryBudget, reserveRetry, resetRetryBudgetsForTests, type RetryBudget } from "./retry-budget.js"
 import { isOfflineFailure, startOfflineWait, waitOffline, type OfflineWait } from "./offline.js"
+import { ThinkingBlocks } from "./narration.js"
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3StreamResult, LanguageModelV3GenerateResult, LanguageModelV3StreamPart, LanguageModelV3Usage, LanguageModelV3FinishReason } from "@ai-sdk/provider"
 import type { CreateCursorOptions, CursorRetryOptions } from "./index.js"
 import {
@@ -6612,10 +6613,13 @@ export async function pump(
     }
     return replaySafety.applyTo(failure)
   }
-  const { reasoningId } = ids
-  // Rotated when a plan review must be its own fragment (see `emitPlanReview`).
+  // Rotated whenever a span ends mid-Run, so a later span never reuses an ended
+  // id, and when a plan review must be its own fragment (see `emitPlanReview`).
   let textId = ids.textId
+  let reasoningId = ids.reasoningId
   let planReviewTextId = 0
+  let endedSpans = 0
+  const nextSpanId = (id: string) => `${id}:${++endedSpans}`
   const advertisedToolNames = advertisedToolNamesFromDescriptors(session.toolDescriptors)
   const advertisedToolNameSet = new Set(
     advertisedToolNames.map((name) => resolveCustomWebToolAlias(name, session.toolAliases)),
@@ -7012,9 +7016,12 @@ export async function pump(
 
   /** AI SDK V3 requires text-end / reasoning-end before finish or tool-call. */
   const closeOpenSpans = () => {
+    thinking.boundary()
     for (const part of spanEndParts({ textStarted, reasoningStarted, textId, reasoningId })) {
       safeEnqueue(part as V3Part)
     }
+    if (reasoningStarted) reasoningId = nextSpanId(ids.reasoningId)
+    if (textStarted) textId = nextSpanId(ids.textId)
     reasoningStarted = false
     textStarted = false
   }
@@ -7054,13 +7061,15 @@ export async function pump(
     emitVisibleText(text)
   }
   const emitVisibleText = (input: string, modelOutput = true) => {
-    const text = withParagraphBreak(assistantText, input)
-    assistantText += text
+    const broken = withParagraphBreak(assistantText, input)
+    assistantText += broken
+    const text = textStarted ? broken : input
     if (controller) replaySafety.markBarrier("visible-text")
     // Close reasoning before text (hosts expect reasoning-end before text-start).
     if (reasoningStarted && !textStarted) {
       safeEnqueue({ type: "reasoning-end", id: reasoningId } as V3Part)
       reasoningStarted = false
+      reasoningId = nextSpanId(ids.reasoningId)
     }
     if (!textStarted) {
       safeEnqueue({ type: "text-start", id: textId } as V3Part)
@@ -7086,6 +7095,12 @@ export async function pump(
   const emitReasoning = (text: string) => {
     if (!text) return
     if (controller) replaySafety.markBarrier("visible-reasoning")
+    // Text after this reasoning must show below it, not join the text above.
+    if (textStarted) {
+      safeEnqueue({ type: "text-end", id: textId } as V3Part)
+      textStarted = false
+      textId = nextSpanId(ids.textId)
+    }
     if (!reasoningStarted) {
       safeEnqueue({ type: "reasoning-start", id: reasoningId } as V3Part)
       reasoningStarted = true
@@ -7093,6 +7108,11 @@ export async function pump(
     session.usageEstimate.outputTokens += estimateTokens(text.length)
     safeEnqueue({ type: "reasoning-delta", id: reasoningId, delta: text } as V3Part)
   }
+  const thinking = new ThinkingBlocks(emitReasoning, (note) => {
+    textBreakPending = true
+    emitText(note)
+    textBreakPending = true
+  })
   const owedPendingCount = (): number => {
     let owed = 0
     for (const pending of session.pending.values()) if (isOwedCursorExec(pending)) owed++
@@ -7565,6 +7585,11 @@ export async function pump(
     if (next.done) {
       settleOpenEarlyRows()
       closeOpenSpans()
+      if (streamClosed) {
+        clearParallelStep()
+        sessionManager.closeUnlessPending(session)
+        return
+      }
       trace("pump: frames iterator ended before turn_ended")
       if (finishInterruptedTools("remote-clean-close")) return
       const failure = new CursorRunInterruptedError()
@@ -7625,6 +7650,7 @@ export async function pump(
     try {
       payload = decodeFramePayload(frame)
     } catch (e) {
+      thinking.boundary()
       replaySafety.markBarrier("unknown-or-malformed-frame")
       onlyControlFrames = false
       trace(`gunzip FAILED (skipping frame): flags=0x${frame.flags.toString(16)} len=${frame.payload.length} err=${(e as Error).message}`)
@@ -7637,6 +7663,7 @@ export async function pump(
       // A single malformed/truncated frame must not abort the whole turn
       // (protobufjs throws "index out of range: …" on length overruns). Log it
       // and keep pumping.
+      thinking.boundary()
       replaySafety.markBarrier("unknown-or-malformed-frame")
       onlyControlFrames = false
       const channel = responseRequiredChannel(payload)
@@ -7709,7 +7736,8 @@ export async function pump(
       )
     }
 
-    if (iu?.tool_call_started || iu?.tool_call_completed || iu?.step_completed || interactionQuery || esm) {
+    const newExec = !!esm && !isExecRequestWithoutNewCall(detectExecVariantField(payload))
+    if (iu?.tool_call_started || iu?.tool_call_completed || iu?.step_completed || interactionQuery || newExec) {
       textBreakPending = true
     }
 
@@ -7724,7 +7752,7 @@ export async function pump(
         // Setup probes and requests about a call already sent (Cursor retries
         // force-background while a held shell runs) are control traffic, like
         // heartbeat/KV.
-        exec: !!esm && !isExecRequestWithoutNewCall(detectExecVariantField(payload)),
+        exec: newExec,
         interactionQuery: !!interactionQuery,
         textDelta: !!iu?.text_delta,
         thinkingDelta: !!iu?.thinking_delta,
@@ -7778,10 +7806,22 @@ export async function pump(
       }
     }
 
+    const malformed = replayFrame?.barrier === "unknown-or-malformed-frame"
+    const beforeOutput = !!(iu?.partial_tool_call || iu?.tool_call_started || iu?.tool_call_delta
+      || iu?.tool_requests_listed || iu?.text_delta || iu?.turn_ended || interactionQuery || newExec)
+    if (malformed || beforeOutput || iu?.tool_call_completed || iu?.user_message_appended
+      || iu?.step_started || iu?.step_completed || iu?.summary_started || iu?.summary || iu?.summary_completed) {
+      thinking.boundary(beforeOutput && !malformed)
+    }
     if (iu?.text_delta && !session.planReviewDeclined) {
       emitText(((iu.text_delta as Record<string, unknown>).text as string) ?? "")
     } else if (iu?.thinking_delta && !session.planReviewDeclined) {
-      emitReasoning(((iu.thinking_delta as Record<string, unknown>).text as string) ?? "")
+      const delta = iu.thinking_delta as { text: string; thinking_style: number }
+      // A title or summary must never acquire a progress note as its first line.
+      if (session.allowTools && controller && !malformed) thinking.append(delta.text, delta.thinking_style)
+      else emitReasoning(delta.text)
+    } else if (iu?.thinking_completed && !malformed) {
+      thinking.complete((iu.thinking_completed as { narration?: boolean }).narration)
     } else if (iu?.turn_ended) {
       if (emittedHostTools > 0) {
         // Cursor ended before receiving the emitted calls' results. Let the
@@ -7867,6 +7907,7 @@ export async function pump(
           )
           invalidateResumeCheckpoint(session, beforeFollowup)
           endingTurns.delete(session)
+          closeOpenSpans()
           assistantText = ""
           continue
         } catch (error) {
@@ -10497,9 +10538,8 @@ function extractUserText(lastUser: Record<string, unknown> | undefined): string 
 }
 
 function foldStreamParts(parts: V3Part[]): LanguageModelV3GenerateResult {
-  let text = ""
-  let reasoning = ""
   const content: LanguageModelV3GenerateResult["content"] = []
+  let span: { type: "text" | "reasoning"; text: string } | undefined
   let finishReason: LanguageModelV3FinishReason = { unified: "stop", raw: undefined }
   let providerMetadata: LanguageModelV3GenerateResult["providerMetadata"]
   let usage: LanguageModelV3Usage = {
@@ -10508,9 +10548,16 @@ function foldStreamParts(parts: V3Part[]): LanguageModelV3GenerateResult {
   }
 
   for (const part of parts) {
-    if (part.type === "text-delta") text += part.delta
-    else if (part.type === "reasoning-delta") reasoning += part.delta
-    else if (part.type === "tool-call") {
+    if (part.type === "text-delta" || part.type === "reasoning-delta") {
+      const type = part.type === "text-delta" ? "text" : "reasoning"
+      if (span?.type !== type) {
+        span = { type, text: "" }
+        content.push(span)
+      }
+      span.text += part.delta
+    } else if (part.type === "text-end" || part.type === "reasoning-end") {
+      span = undefined
+    } else if (part.type === "tool-call") {
       if (part.providerExecuted) continue
       content.push({
         type: "tool-call",
@@ -10524,9 +10571,6 @@ function foldStreamParts(parts: V3Part[]): LanguageModelV3GenerateResult {
       providerMetadata = part.providerMetadata
     }
   }
-
-  if (reasoning) content.unshift({ type: "reasoning", text: reasoning })
-  if (text) content.unshift({ type: "text", text })
 
   return {
     content,

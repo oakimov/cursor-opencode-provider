@@ -1,0 +1,39 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "negative-overridden",
+          "paths": ["stream.py"],
+          "lines": [3, 6],
+          "symbols": ["visible ="],
+          "causal": [
+            ["false", "negative"],
+            ["guess", "second", "fallback"],
+            ["visible", "text", "expose"]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "negative-overridden",
+          "paths": ["stream.py"],
+          "lines": [3, 6],
+          "symbols": ["visible ="],
+          "causal": [
+            ["false", "negative"],
+            ["guess", "second", "fallback"],
+            ["visible", "text", "expose"]
+          ]
+        }
+      ]
+    }
+  }
+}

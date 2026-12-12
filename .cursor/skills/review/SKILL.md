@@ -482,6 +482,14 @@ CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<commit> scripts/isolated-check.sh
 
 On your own checkout, `bun run live-test` does the same against the current build. It prints `LIVE_TEST=skipped` and exits 0 when `CURSOR_API_KEY` is unset. The live model is `cursor/default` unless `OPENCODE_LIVE_MODEL` is set. The assistant reply must be exactly `pong`.
 
+For narration changes, add `--live-narration` and compare both hosts on the
+affected model and a different family using `OPENCODE_LIVE_MODEL`. Record
+the wire source and the visible note, read and answer order by category.
+A `text-control` or `pong` leaves promotion unverified. Check explicit true,
+false and absent markers with independent bytes, including an interaction
+query, and compare the non-streaming result. See the
+[live eval](../../../docs/review-harness.md#live-opencode-tests).
+
 For a diff that touches background shells, the check prints `LIVE_SHELL_DIFF`
 and runs the live shell scenario without a flag once the same trust variables
 are set. `LIVE_SHELL=skipped` after a `LIVE_SHELL_DIFF` path means it is still

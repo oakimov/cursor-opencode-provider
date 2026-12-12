@@ -164,11 +164,33 @@ under the boundary temp). Passing unit tests never sets the trust variables. A
 failed check never receives the key. The PR's own `scripts/live-test.sh` is not
 executed.
 
+For narration changes, add `--live-narration` with the same trust variables.
+On a trusted local build, run
+`OPENCODE_LIVE_MODEL=cursor/default bash scripts/live-test.sh --narration`.
+Repeat with the affected model and a different model family. Each host gets a
+fresh sample file and permission to read only that file. The model must select
+it, give a specific progress update, read it once and return the random value.
+The review wrapper observes the original completion field and the grader
+checks the order of the host's JSON events. It reports categories without
+printing the note or answer.
+
+| `NARRATION_EVAL` | Evidence |
+|---|---|
+| `marked` | A thinking block with a positive marker became the visible note. |
+| `fallback` | An unmarked thinking block became the visible note. |
+| `text-control` | Cursor sent ordinary text. The display worked but promotion was untested. |
+| `inconclusive` | The host output matched but the source was missing or ambiguous. |
+| `failed` | Check model compliance, read status, event order and wire evidence before attributing a defect. |
+
+Use the independent bytes in `test/narration.test.ts` to challenge the negative
+and missing flags even when a live model produces only text controls.
+
 Use `--live-compaction` with the same trust variables to exercise changes to
 compaction. The harness checks the PR diff before forwarding the key. The
 boundary mounts this checkout's `src` and `node_modules` beside `scripts`
-so the context helper loads this checkout's catalog; it does not import the
-archived subject's TypeScript. The
+so the context helper loads this checkout's catalog. On macOS, the harness
+stages these three directories under a private parent so Bun can resolve
+dependencies without access to the rest of the checkout. The
 local equivalent, `scripts/live-compaction.sh`, plants facts, forces two
 summaries and checks that the original conversation answers the recall prompt.
 `scripts/compaction-eval.sh` additionally scores the stored summary and the

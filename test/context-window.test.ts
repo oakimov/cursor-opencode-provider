@@ -84,6 +84,31 @@ test("the compact turn uses that model's limit, not another model's checkpoint",
   }
 })
 
+test.skipIf(process.platform === "win32")("the macOS compaction mount groups only trusted catalog inputs", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-mount-"))
+  try {
+    for (const name of ["scripts", "src", "node_modules", "private"]) {
+      fs.mkdirSync(path.join(dir, name))
+      fs.writeFileSync(path.join(dir, name, "input"), name)
+    }
+    const result = spawnSync("bash", ["-c", `
+      source scripts/isolated-check.sh
+      ROOT="$1"
+      compare_dir="$1/stage"
+      mkdir "$compare_dir"
+      uname() { echo Darwin; }
+      check_supervise() { printf '%s\\n' "$@"; }
+      check_run_live_compaction subject
+    `, "probe", dir], { cwd: root, encoding: "utf8" })
+    expect(result.status, result.stderr).toBe(0)
+    const mount = path.join(dir, "stage", "compaction-harness")
+    expect(result.stdout.split("\n").filter(arg => arg.includes(":/opt/harness"))).toEqual([`${mount}:/opt/harness`])
+    expect(fs.readdirSync(mount).sort()).toEqual(["node_modules", "scripts", "src"])
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test("the harness layout loads this checkout's catalog, including a generated long-context id", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "context-window-harness-"))
   const harness = path.join(dir, "opt", "harness")

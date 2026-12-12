@@ -22,6 +22,7 @@ const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as con
 let server: http2.Http2Server
 let client: http2.ClientHttp2Session
 let editPath = ""
+let withNarration = false
 const savedProxy: Record<string, string | undefined> = {}
 
 function frame(message: Record<string, unknown>): Buffer {
@@ -49,6 +50,13 @@ beforeAll(async () => {
         const message = decodeMessage<Record<string, unknown>>("AgentClientMessage", decodeFramePayload({ flags: pending[0]!, payload: pending.subarray(5, 5 + length) }))
         pending = pending.subarray(5 + length)
         if (!message.run_request) continue
+        if (withNarration) {
+          for (const interaction_update of [
+            { thinking_delta: { text: "First" } }, { thinking_completed: { narration: false } },
+            { thinking_delta: { text: "Note" } }, { thinking_completed: { narration: true } },
+            { thinking_delta: { text: "Last" } }, { thinking_completed: { narration: false } },
+          ]) stream.write(frame({ interaction_update }))
+        }
         // Cursor announces an edit, then answers in text without ever running it.
         stream.write(frame({
           interaction_update: {
@@ -98,7 +106,8 @@ afterEach(() => {
 })
 
 describe("doGenerate with an announced edit that never runs", () => {
-  it("returns the text without the closed row's tool call", async () => {
+  it.each([false, true])("preserves order without the closed row's tool call (narration %s)", async (narrated) => {
+    withNarration = narrated
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-generate-row-"))
     try {
       editPath = path.join(root, "notes.txt")
@@ -113,7 +122,12 @@ describe("doGenerate with an announced edit that never runs", () => {
         headers: { "x-opencode-session-id": "ses_generate_row" },
       } as LanguageModelV3CallOptions)
 
-      expect(result.content).toEqual([{ type: "text", text: "No change was needed." }])
+      expect(result.content).toEqual([
+        ...(narrated ? [
+          { type: "reasoning", text: "First" }, { type: "text", text: "Note" }, { type: "reasoning", text: "Last" },
+        ] as const : []),
+        { type: "text", text: "No change was needed." },
+      ])
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }

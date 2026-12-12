@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- Cursor progress notes now appear in order as visible text across models, including explanations before questions. Explicit narration markers take priority over the two-block fallback ([#265](https://github.com/oakimov/cursor-opencode-provider/pull/265), [@nkoynov](https://github.com/nkoynov)).
 - OpenCode 2.x compaction resolves the current Cursor model and variant on every attempt. Failures identify the stage that stopped compaction in the session error.
 - OpenCode 2.x can compact a Cursor session before the plugin has cached the selected model, including after a plugin reload. This fixes the local `Cursor compaction capacity_limit` error.
 - OpenCode 2.x compaction no longer fails with "another provider instance owns the session's Run" after a plugin reload during a tool step. The reloaded provider takes the session's Run over from the one it replaced and imports host history with the step's tool results. It still refuses while that Run is mid-step.

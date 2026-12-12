@@ -33,7 +33,15 @@ export function createMessageTypes(): protobuf.Root {
 
   addType(root, "ThinkingDeltaUpdate", [
     { id: 1, name: "text", type: "string" },
+    // agent.v1 ThinkingStyle: 0 unspecified, 1 default, 2 codex, 3 gpt5.
+    { id: 2, name: "thinking_style", type: "uint32" },
   ])
+
+  // Proto3 optional: keep absence distinct from false even with defaults enabled.
+  addType(root, "ThinkingCompletedUpdate", [
+    { id: 1, name: "thinking_duration_ms", type: "int32" },
+    { id: 2, name: "narration", type: "bool" },
+  ], [{ name: "_narration", fields: ["narration"] }])
 
   addType(root, "TurnEnded", [
     { id: 1, name: "input_tokens", type: "uint32" },
@@ -540,6 +548,7 @@ export function createMessageTypes(): protobuf.Root {
       { id: 2, name: "tool_call_started", type: "ToolCallStarted" },
       { id: 3, name: "tool_call_completed", type: "ToolCallCompleted" },
       { id: 4, name: "thinking_delta", type: "ThinkingDeltaUpdate" },
+      { id: 5, name: "thinking_completed", type: "ThinkingCompletedUpdate" },
       { id: 6, name: "user_message_appended", type: "UserMessageAppendedUpdate" },
       { id: 7, name: "partial_tool_call", type: "PartialToolCall" },
       { id: 9, name: "summary", type: "SummaryUpdate" },
@@ -553,7 +562,7 @@ export function createMessageTypes(): protobuf.Root {
       { id: 23, name: "context_injection_state", type: "ContextInjectionStateUpdate" },
       { id: 27, name: "tool_requests_listed", type: "ToolRequestsListedUpdate" },
     ],
-    [{ name: "update", fields: ["text_delta", "tool_call_started", "tool_call_completed", "thinking_delta", "user_message_appended", "partial_tool_call", "summary", "summary_started", "summary_completed", "heartbeat", "turn_ended", "tool_call_delta", "step_started", "step_completed", "context_injection_state", "tool_requests_listed"] }],
+    [{ name: "update", fields: ["text_delta", "tool_call_started", "tool_call_completed", "thinking_delta", "thinking_completed", "user_message_appended", "partial_tool_call", "summary", "summary_started", "summary_completed", "heartbeat", "turn_ended", "tool_call_delta", "step_started", "step_completed", "context_injection_state", "tool_requests_listed"] }],
   )
 
   // Server status for an `inject_context_action` (InteractionUpdate #23).

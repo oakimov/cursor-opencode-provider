@@ -604,6 +604,10 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Lifecycle interactions must not mutate state.** Hard SwitchMode rejection
   polluted the real turn; soft-ack it without changing mode. Do not let a title
   turn write a plan (`test/switch-mode.test.ts`).
+- **Completion can change the display channel.** Guessing from block order
+  exposed ordinary reasoning and missed marked first blocks. Preserve optional
+  field presence and check the final host order in both streaming and generated
+  results (`test/narration.test.ts`, `test/generate-early-row.test.ts`).
 - **Tool-less narration can pollute the answer.** Give explicit context-only
   guidance and suppress narration before a refused call; otherwise it becomes
   the session title (`test/prompt-history.test.ts`).

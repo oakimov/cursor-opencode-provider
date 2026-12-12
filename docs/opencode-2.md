@@ -272,6 +272,11 @@ opencode2 api provider.list
 - **Rebuild after every change** (`bun run build`). The daemon reads `dist/`, not `src/`.
 - **Plugin reload does not refresh the running AI SDK.** The daemon caches SDKs and language models separately from plugin hooks. A new plugin `copy=#…` header can therefore appear while turns still use earlier code. Fully restart the daemon after rebuilding; for cost-reporting changes, confirm fresh `billing: step=` records on tool and final finishes.
 
+## Progress notes
+
+[Progress notes](../README.md#progress-notes) appear as assistant text in the
+timeline. Hiding reasoning leaves these notes visible.
+
 ## Usage and cost
 
 Tool steps report estimates of streamed output and reasoning; the final step

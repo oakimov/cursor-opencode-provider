@@ -18,8 +18,11 @@ export PYTHONDONTWRITEBYTECODE=1
 exec 3>&2
 SCRIPT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TREE="${OPENCODE_CONFIG_ROOT:-$SCRIPT_ROOT}"
+scenario=pong
+if [[ "${1:-}" == "--narration" ]]; then scenario=narration; fi
 
 if [[ -z "${CURSOR_API_KEY:-}" ]]; then
+  if [[ "$scenario" == narration ]]; then echo "NARRATION_EVAL=skipped (no credential)"; fi
   cat <<'EOF'
 LIVE_TEST=skipped
 Live OpenCode test skipped.
@@ -199,6 +202,13 @@ if [[ "$(live_count missing)" -gt 0 ]]; then
   exit 1
 fi
 
+if [[ "$scenario" == narration ]]; then
+  owned_tmp="$(mktemp -d "${TMPDIR:-/tmp}/cursor-narration.XXXXXX")"
+  owned_tmp="$(cd "$owned_tmp" && pwd -P)"
+  mkdir "$owned_tmp/home"
+  export OPENCODE_REVIEW_HOME="$owned_tmp/review" HOME="$owned_tmp/home"
+  unset OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT
+fi
 OPENCODE_CONFIG_ROOT="$TREE" bash "$SCRIPT_ROOT/scripts/configure-opencode.sh"
 if [[ -n "${OPENCODE_REVIEW_HOME:-}" ]]; then
   env_opencode2="$OPENCODE_REVIEW_HOME/env"
@@ -211,7 +221,9 @@ fi
 source "$env_opencode2"
 # The native runtime also extracts libraries and creates scratch directories.
 # Own their whole directory, without deleting anything from another run.
-owned_tmp="$(mktemp -d "${TMPDIR:-/tmp}/cursor-live.XXXXXX")"
+if [[ -z "$owned_tmp" ]]; then
+  owned_tmp="$(mktemp -d "${TMPDIR:-/tmp}/cursor-live.XXXXXX")"
+fi
 export TMPDIR="$owned_tmp"
 
 if ! DEADLINE_BIN="$(live_deadline_bin)"; then
@@ -264,13 +276,19 @@ run_major() {
   marker="CURSOR_REVIEW_PLUGIN=${CURSOR_REVIEW_PLUGIN_PATH} version=${CURSOR_REVIEW_PLUGIN_VERSION}"
   init_line="CURSOR_REVIEW_PLUGIN_INIT count=1 path=${CURSOR_REVIEW_PLUGIN_PATH}"
 
-  echo "OPENCODE_CONFIG_BEGIN"
-  cat "$OPENCODE_CONFIG_DIR/opencode.json"
-  echo "OPENCODE_CONFIG_END"
-
   cd "$TREE"
   model="${OPENCODE_LIVE_MODEL:-cursor/default}"
   prompt='Reply with exactly the word pong and nothing else.'
+  local evidence="$owned_tmp/wire-$major"
+  if [[ "$scenario" == narration ]]; then
+    mkdir "$owned_tmp/sample-$major"
+    cd "$owned_tmp/sample-$major"
+    : > "$evidence"
+    prompt="$(node "$SCRIPT_ROOT/scripts/narration-eval.mjs" prepare "$OPENCODE_CONFIG_DIR" "$PWD" "$major" "$TREE" "$evidence")"
+  fi
+  echo "OPENCODE_CONFIG_BEGIN"
+  cat "$OPENCODE_CONFIG_DIR/opencode.json"
+  echo "OPENCODE_CONFIG_END"
   stdout_file="$(mktemp "${TMPDIR:-/tmp}/cursor-live-stdout.XXXXXX")"
   stderr_file="$(mktemp "${TMPDIR:-/tmp}/cursor-live-stderr.XXXXXX")"
   owned_files+=("$stdout_file" "$stderr_file")
@@ -325,7 +343,11 @@ PY
   echo "PLUGIN_INIT_COUNT=1"
 
   set +e
-  "$(live_python)" "$SCRIPT_ROOT/scripts/live-reply.py" "$stdout_file" "$stderr_file" "$code" "$model"
+  if [[ "$scenario" == narration ]]; then
+    node "$SCRIPT_ROOT/scripts/narration-eval.mjs" score "$stdout_file" "$evidence" "$PWD/sample.txt" "$code"
+  else
+    "$(live_python)" "$SCRIPT_ROOT/scripts/live-reply.py" "$stdout_file" "$stderr_file" "$code" "$model"
+  fi
   status=$?
   set -e
   if [[ "$status" -ne 0 ]]; then
@@ -346,7 +368,7 @@ record_live_stats() {
     --jsonl "$owned_tmp/model-stats.jsonl" \
     --stdout "$stdout" \
     --script live-test \
-    --scenario pong \
+    --scenario "$scenario" \
     --run 1 \
     --role "$role" \
     --model "$model" \
