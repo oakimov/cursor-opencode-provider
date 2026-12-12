@@ -7,6 +7,7 @@ import { APICallError } from "@ai-sdk/provider"
 import protobuf from "protobufjs"
 import { newRetryBudget, turnRetryBudget, forgetRetryBudget, reserveRetry, resetRetryBudgetsForTests, type RetryBudget } from "./retry-budget.js"
 import { isOfflineFailure, startOfflineWait, waitOffline, type OfflineWait } from "./offline.js"
+import { canBeProgressUpdate } from "./narration.js"
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3StreamResult, LanguageModelV3GenerateResult, LanguageModelV3StreamPart, LanguageModelV3Usage, LanguageModelV3FinishReason } from "@ai-sdk/provider"
 import type { CreateCursorOptions, CursorRetryOptions } from "./index.js"
 import {
@@ -6550,10 +6551,13 @@ export async function pump(
     }
     return replaySafety.applyTo(failure)
   }
-  const { reasoningId } = ids
-  // Rotated when a plan review must be its own fragment (see `emitPlanReview`).
+  // Rotated whenever a span ends mid-Run, so a later span never reuses an ended
+  // id, and when a plan review must be its own fragment (see `emitPlanReview`).
   let textId = ids.textId
+  let reasoningId = ids.reasoningId
   let planReviewTextId = 0
+  let endedSpans = 0
+  const nextSpanId = (id: string) => `${id}:${++endedSpans}`
   const advertisedToolNames = advertisedToolNamesFromDescriptors(session.toolDescriptors)
   const advertisedToolNameSet = new Set(
     advertisedToolNames.map((name) => resolveCustomWebToolAlias(name, session.toolAliases)),
@@ -6618,6 +6622,12 @@ export async function pump(
   /** Model output this step streamed to the host: its output estimate until `TurnEnded`. */
   let stepOutputChars = 0
   let stepReasoningChars = 0
+  /** Thinking blocks since the model's last text or tool call. */
+  const thinkingBlock = { open: false, indexInStep: 0, narration: false }
+  const endThinkingRun = () => {
+    thinkingBlock.open = false
+    thinkingBlock.indexInStep = 0
+  }
   const safeEnqueue = (part: V3Part, modelOutput = true): boolean => {
     if (streamClosed || !controller) return false
     try {
@@ -6953,6 +6963,8 @@ export async function pump(
     for (const part of spanEndParts({ textStarted, reasoningStarted, textId, reasoningId })) {
       safeEnqueue(part as V3Part)
     }
+    if (reasoningStarted) reasoningId = nextSpanId(ids.reasoningId)
+    if (textStarted) textId = nextSpanId(ids.textId)
     reasoningStarted = false
     textStarted = false
   }
@@ -6992,13 +7004,15 @@ export async function pump(
     emitVisibleText(text)
   }
   const emitVisibleText = (input: string, modelOutput = true) => {
-    const text = withParagraphBreak(assistantText, input)
-    assistantText += text
+    const broken = withParagraphBreak(assistantText, input)
+    assistantText += broken
+    const text = textStarted ? broken : input
     if (controller) replaySafety.markBarrier("visible-text")
     // Close reasoning before text (hosts expect reasoning-end before text-start).
     if (reasoningStarted && !textStarted) {
       safeEnqueue({ type: "reasoning-end", id: reasoningId } as V3Part)
       reasoningStarted = false
+      reasoningId = nextSpanId(ids.reasoningId)
     }
     if (!textStarted) {
       safeEnqueue({ type: "text-start", id: textId } as V3Part)
@@ -7024,6 +7038,12 @@ export async function pump(
   const emitReasoning = (text: string) => {
     if (!text) return
     if (controller) replaySafety.markBarrier("visible-reasoning")
+    // Text after this reasoning must show below it, not join the text above.
+    if (textStarted) {
+      safeEnqueue({ type: "text-end", id: textId } as V3Part)
+      textStarted = false
+      textId = nextSpanId(ids.textId)
+    }
     if (!reasoningStarted) {
       safeEnqueue({ type: "reasoning-start", id: reasoningId } as V3Part)
       reasoningStarted = true
@@ -7716,10 +7736,32 @@ export async function pump(
       }
     }
 
+    if (
+      iu?.partial_tool_call || iu?.tool_call_started || iu?.text_delta || iu?.user_message_appended || iu?.step_started
+      || iu?.step_completed || iu?.summary_started || iu?.turn_ended || interactionQuery || esm
+    ) {
+      endThinkingRun()
+    }
     if (iu?.text_delta && !session.planReviewDeclined) {
       emitText(((iu.text_delta as Record<string, unknown>).text as string) ?? "")
     } else if (iu?.thinking_delta && !session.planReviewDeclined) {
-      emitReasoning(((iu.thinking_delta as Record<string, unknown>).text as string) ?? "")
+      const delta = iu.thinking_delta as Record<string, unknown>
+      if (!thinkingBlock.open) {
+        thinkingBlock.open = true
+        thinkingBlock.indexInStep += 1
+        // Opus 5.5 sends at most one progress update per tool call, after its reasoning block.
+        // A tool-less turn's text is its title or summary, where a progress update doesn't belong.
+        thinkingBlock.narration = session.allowTools && thinkingBlock.indexInStep > 1
+          && canBeProgressUpdate(delta.thinking_style)
+        trace(`thinking block start: index=${thinkingBlock.indexInStep} style=${delta.thinking_style ?? "-"} ` +
+          `as=${thinkingBlock.narration ? "text" : "reasoning"}`)
+      }
+      const text = (delta.text as string) ?? ""
+      if (thinkingBlock.narration) emitText(text)
+      else emitReasoning(text)
+    } else if (iu?.thinking_completed) {
+      if (thinkingBlock.narration) textBreakPending = true
+      thinkingBlock.open = false
     } else if (iu?.turn_ended) {
       if (emittedHostTools > 0) {
         // Cursor ended before receiving the emitted calls' results. Let the
