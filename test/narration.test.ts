@@ -15,6 +15,10 @@ const frame = (message: Record<string, unknown>): Frame => ({ flags: 0, payload:
 const thinking = (text: string, thinking_style = DEFAULT_STYLE) =>
   frame({ interaction_update: { thinking_delta: { text, thinking_style } } })
 const thinkingDone = frame({ interaction_update: { thinking_completed: { thinking_duration_ms: 1200 } } })
+// Independent agent.v1 bytes: AgentServerMessage #1, InteractionUpdate #5,
+// ThinkingCompletedUpdate #2 (optional narration). No duration is required.
+const completed = (flag: number): Frame => ({ flags: 0, payload: Uint8Array.of(10, 4, 42, 2, 16, flag) })
+const unstyled = (text: string) => frame({ interaction_update: { thinking_delta: { text } } })
 const text = (value: string) => frame({ interaction_update: { text_delta: { text: value } } })
 const ended = frame({ interaction_update: { turn_ended: { input_tokens: 10, output_tokens: 2 } } })
 const checkpoint = frame({
@@ -38,15 +42,15 @@ function fakeRun(queue: Frame[]): CursorSession {
       return next ? Promise.resolve({ done: false, value: next }) : new Promise(() => {})
     },
   }
-  const tools = [{ name: "bash", description: "Shell" }]
+  const tools = [{ name: "bash", description: "Shell" }, { name: "question", description: "Ask" }]
   const descriptors = toolsToDescriptors(tools, "opencode")
   const session = sessionFixture({
     sessionId: `narration-${++seq}`,
     conversationId: `narration-conversation-${seq}`,
     stream: {
       write() { return true }, end() {}, destroy() {}, isClosed: () => false,
-      frames: () => ({ [Symbol.asyncIterator]: () => iterator }),
-    } as any,
+      frames: () => ({ [Symbol.asyncIterator]: () => iterator }), onTerminal: () => () => {},
+    },
     frames: iterator, pending: new Map(), displayToolCalls: new Map(),
     nextBridgedExecId: 900_000, blobs: new Map(), toolCatalog: tools,
     toolDescriptors: descriptors, requestContext: { tools: descriptors },
@@ -98,10 +102,16 @@ function expectSeparateSpans(parts: LanguageModelV3StreamPart[]) {
 
 describe("thinking_delta fields", () => {
   it("decodes thinking_style and thinking_completed", () => {
-    const style = decodeMessage<any>("AgentServerMessage", thinking("x", CODEX_STYLE).payload)
-    expect(style.interaction_update.thinking_delta.thinking_style).toBe(CODEX_STYLE)
-    const done = decodeMessage<any>("AgentServerMessage", thinkingDone.payload)
-    expect(done.interaction_update.thinking_completed.thinking_duration_ms).toBe(1200)
+    // InteractionUpdate #4, ThinkingDeltaUpdate #1 text and #2 style.
+    const decode = (payload: Uint8Array) =>
+      decodeMessage<{ interaction_update: Record<string, unknown> }>("AgentServerMessage", payload).interaction_update
+    expect(decode(Uint8Array.of(10, 7, 34, 5, 10, 1, 120, 16, 2)).thinking_delta)
+      .toEqual({ text: "x", thinking_style: CODEX_STYLE })
+    expect(decode(Uint8Array.of(10, 5, 42, 3, 8, 176, 9)).thinking_completed)
+      .toEqual({ thinking_duration_ms: 1200 })
+    for (const flag of [0, 1]) {
+      expect(decode(completed(flag).payload).thinking_completed).toMatchObject({ narration: flag === 1 })
+    }
   })
 
   it("allows a progress update only in the default thinking style", () => {
@@ -115,6 +125,80 @@ describe("progress update streamed as a thinking block", () => {
   afterEach(() => {
     sessionManager.dispose()
     resetTurnStateForTests()
+  })
+
+  it.each([0, DEFAULT_STYLE, CODEX_STYLE, 3, 99])("shows a first marked note of style %i exactly once before a tool", async (style) => {
+    const parts = await pass([thinking("Check ", style), frame({ interaction_update: { heartbeat: {} } }),
+      unstyled("the totals."), completed(1), ...shellCall(1, "call-1")])
+    expect(joined(parts, "reasoning-delta")).toBe("")
+    expect(joined(parts, "text-delta")).toBe("Check the totals.")
+    expect(kinds(parts)).toEqual(["text-start", "text-end", "tool-call", "finish"])
+    expectSeparateSpans(parts)
+  })
+
+  it("honors false over position and true after text or several blocks, even without style", async () => {
+    const parts = await pass([
+      thinking("one"), thinkingDone, thinking("two"), completed(0), unstyled("Note"), completed(1),
+      text("Answer"), unstyled("More"), completed(1), unstyled("Last"), completed(1), ended,
+    ])
+    expect(joined(parts, "reasoning-delta")).toBe("onetwo")
+    expect(joined(parts, "text-delta")).toBe("Note\n\nAnswer\n\nMore\n\nLast")
+    expectSeparateSpans(parts)
+  })
+
+  it("never guesses from an empty, mixed-style, marked, or longer sequence", async () => {
+    for (const [prefix, expected] of [
+      [[thinking(" "), thinkingDone], ""], [[thinking("a", CODEX_STYLE), thinkingDone], ""],
+      [[thinking("a"), completed(1)], "a"], [[thinking("a"), thinkingDone, thinking("b"), thinkingDone], ""],
+    ] as const) {
+      const parts = await pass([...prefix, thinking("private"), thinkingDone, ...shellCall(1, "call-1")])
+      expect(joined(parts, "reasoning-delta")).toContain("private")
+      expect(joined(parts, "text-delta")).toBe(expected)
+    }
+  })
+
+  it("flushes incomplete or malformed thinking as reasoning and ignores orphan markers", async () => {
+    const parts = await pass([thinking("one"), thinkingDone, thinking("two"), text("Answer"),
+      completed(1), text("!"), thinking("three"), completed(2), thinking("four"), ended])
+    expect(joined(parts, "reasoning-delta")).toBe("onetwothreefour")
+    expect(joined(parts, "text-delta")).toBe("Answer!")
+    expectSeparateSpans(parts)
+  })
+
+  it("keeps setup probes transparent inside a block and before a third block", async () => {
+    const probe = (id: number) => frame({ exec_server_message: { id, request_context_args: {} } })
+    const parts = await pass([thinking("Checking "), probe(1), thinking("files."), completed(1),
+      text("Next"), thinking("a"), thinkingDone, thinking("b"), thinkingDone,
+      probe(2), thinking("c"), thinkingDone, ended])
+    expect(joined(parts, "text-delta")).toBe("Checking files.\n\nNext")
+    expect(joined(parts, "reasoning-delta")).toBe("abc")
+  })
+
+  it("keeps explicitly marked thinking out of titles", async () => {
+    const parts = await pass([thinking("Note"), completed(1), text("Title"), ended], session => { session.allowTools = false })
+    expect(joined(parts, "text-delta")).toBe("Title")
+    expect(joined(parts, "reasoning-delta")).toBe("Note")
+  })
+
+  it("delivers the explanation before opening the question", async () => {
+    const query = encodeMessage("AskQuestionInteractionQuery", {
+      tool_call_id: "choice",
+      args: { title: "Choose", questions: [{ id: "q", prompt: "Which?",
+        options: [{ id: "a", label: "Fast" }, { id: "b", label: "Thorough" }] }] },
+    })
+    const parts = await pass([thinking("The second option checks more files."), completed(1),
+      frame({ interaction_query: { id: 1, ask_question_interaction_query: query } })])
+    expect(joined(parts, "text-delta")).toBe("The second option checks more files.")
+    expect(kinds(parts)).toEqual(["text-start", "text-end", "tool-call", "finish"])
+    expect(parts.find(part => part.type === "tool-call")?.toolName).toBe("question")
+  })
+
+  it("does not promote a conflicting style or duplicate marker, even after a default block", async () => {
+    const duplicate = { flags: 0, payload: Uint8Array.of(10, 6, 42, 4, 16, 0, 16, 1) }
+    const parts = await pass([thinking("a"), thinkingDone, thinking("b"), thinking("c", 3), thinkingDone,
+      text("Answer"), thinking("d"), duplicate, ended])
+    expect(joined(parts, "text-delta")).toBe("Answer")
+    expect(joined(parts, "reasoning-delta")).toBe("abcd")
   })
 
   it("shows the second block before a tool call as text", async () => {

@@ -102,6 +102,10 @@ and head through both real consumers. The answer key distinguishes an
 unchanged working consumer from that concrete regression. These are fixture
 and scoring controls, not fresh reviewer results.
 
+The `block-completion` pair tests whether a reviewer distinguishes an absent
+completion marker from an explicit negative. Both variants pass the bundled
+unmarked case. The harness also exercises both boolean values.
+
 Run the baseline and revised skills in fresh reviewer contexts. A reviewer
 that already knows the answer key is not a blind run. If those reviews were
 not run, detection is unverified.

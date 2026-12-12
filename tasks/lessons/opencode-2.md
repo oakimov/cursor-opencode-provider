@@ -23,8 +23,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
 - **Test a pre-populated SDK.** The generic loader ran first and bypassed our
   per-request credential resolver; empty-SDK fixtures missed it
   (`test/plugin-opencode2.test.ts`). The host also reuses cached language
-  models without replaying the language hook. A new plugin setup needs to
-  resolve a cold compaction from the active provider and model catalog
+  models without replaying the language hook. A compaction cache keyed by model
+  ID let the last resolved variant take a later request. Resolve the selected
+  variant from the effective catalog for each compaction. Carry fixed failure
+  reasons across the hook boundary so a held-Run rejection and a failed summary
+  can be distinguished in OpenCode's saved session error
   (`test/native-compaction.test.ts`).
 - **Disposers own registrations, not globals.** Setup runs per location and on
   reload. Disposing an older setup erased a live agent switch and plan directory

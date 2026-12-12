@@ -91,6 +91,57 @@ function reply(stdout: string, code: string | number = 0): { status: number; out
   }
 }
 
+describe("live narration eval", () => {
+  it("observes original completion bytes without changing what the host decodes", () => {
+    const result = run("bun", ["--no-env-file", "-e", `
+      import assert from "node:assert/strict"
+      import { observe } from "./scripts/narration-eval.mjs"
+      import { createMessageTypes, encodeMessage } from "./src/protocol/messages.ts"
+      import { readAllFieldsStrict } from "./src/protocol/struct.ts"
+      const type = createMessageTypes().lookupType("AgentServerMessage")
+      const seen = []
+      observe(type, readAllFieldsStrict, kind => seen.push(kind))
+      const send = interaction_update => type.decode(encodeMessage("AgentServerMessage", { interaction_update }))
+      for (const flag of [1, 0, undefined]) {
+        send({ thinking_delta: { text: "Checking " } })
+        type.decode(encodeMessage("AgentServerMessage", { exec_server_message: { id: 1, request_context_args: {} } }))
+        send({ thinking_delta: { text: "the sample." } })
+        const bytes = flag === undefined ? [10, 2, 42, 0] : [10, 4, 42, 2, 16, flag]
+        const block = type.decode(Uint8Array.from(bytes)).interaction_update.thinking_completed
+        assert.equal(Object.hasOwn(block, "narration"), flag !== undefined)
+      }
+      send({ text_delta: { text: "Checking the sample." } })
+      send({ thinking_delta: { text: "other" } })
+      send({ thinking_completed: {} })
+      assert.deepEqual(seen, ["marked", "negative", "unmarked", "text", "other-unmarked"])
+    `])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("separates wire evidence from ordinary text and rejects hidden, repeated or late notes", () => {
+    const result = run("node", ["--input-type=module", "-e", `
+      import assert from "node:assert/strict"
+      import { grade } from "./scripts/narration-eval.mjs"
+      const note = ${textEvent("Checking the sample.")}
+      const read = { type: "tool_use", part: { type: "tool", tool: "read", state: { status: "completed" } } }
+      const answer = ${textEvent("sample-value")}
+      const events = [note, read, answer]
+      const score = (wire, parts = events) => grade(parts, wire, "sample-value")
+      assert.equal(score(["marked"]), "marked")
+      assert.equal(score(["other-unmarked", "unmarked"]), "fallback")
+      assert.equal(score(["text"]), "text-control")
+      assert.equal(score(["negative"]), "failed")
+      assert.equal(score([]), "inconclusive")
+      assert.equal(score(["marked", "text"]), "inconclusive")
+      for (const bad of [[read, answer], [read, note, answer], [note, note, read, answer],
+                         [note, read, note], [...events, { type: "error" }]]) {
+        assert.equal(score(["marked"], bad), "failed")
+      }
+    `])
+    expect(result.status, result.stderr).toBe(0)
+  })
+})
+
 describe("live reply", () => {
   it("accepts a complete assistant reply of pong", () => {
     const judged = reply([textEvent("pon"), textEvent("g")].join("\n"))
@@ -806,6 +857,7 @@ describe("isolated check", () => {
         const mount = tool(path.join(store, "util-linux/bin/mount"))
         const gh = tool(path.join(store, "gh/bin/gh"))
         tool(path.join(wrappers, "mount"))
+        fs.symlinkSync(selectedPython(), path.join(wrappers, "python3"))
         fs.mkdirSync(profile)
         for (const name of ["cat", "true"]) fs.symlinkSync(coreutils, path.join(profile, name))
         fs.symlinkSync(mount, path.join(profile, "mount"))
@@ -1290,6 +1342,7 @@ exit 0
     // Real git: a stubbed one answers from any directory, and the archive has no .git.
     const runners = {
       "--live": "check_run_live",
+      "--live-narration": "check_run_live_narration",
       "--live-compaction": "check_run_live_compaction",
       "--live-shell": "check_run_live_shell",
     } as const
@@ -1380,6 +1433,12 @@ exit 0
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(2)
       expect(result.stdout).toContain("UNIT_TESTS=passed")
       expect(result.stderr).toContain(`Refusing to forward the key. Fetched ${result.pushed}; trusted ${result.reviewed}`)
+      expect(result.stdout).not.toContain("key=")
+    })
+
+    it("withholds the key from the narration eval without trust", () => {
+      const result = checkLive(["--live-narration"], { trust: false })
+      expect(result.stdout).toContain("NARRATION_EVAL=skipped (skip-untrusted)")
       expect(result.stdout).not.toContain("key=")
     })
 
@@ -1856,6 +1915,7 @@ exit 0
       status=$?
       stat="$("$darwin_tools/ps" -o stat= -p "$child" | tr -d '[:space:]')"
       pgid="$("$darwin_tools/ps" -o pgid= -p "$child" | tr -d '[:space:]')"
+      elapsed="$("$darwin_tools/ps" -o etime= -p "$child")"
       wide="$("$darwin_tools/ps" -axo pid=,ppid=,command=)"
       set +e
       "$darwin_tools/ps" -o pid= -p 2147483646 >/dev/null 2>&1
@@ -1865,6 +1925,7 @@ exit 0
       printf 'status=%s\n' "$status"
       printf 'stat=%s\n' "$stat"
       printf 'pgid=%s\n' "$pgid"
+      printf 'elapsed=%s\n' "$elapsed"
       printf 'missing=%s\n' "$missing"
       printf 'ppid=%s\n' "$$"
       case "$wide" in
@@ -1890,6 +1951,7 @@ exit 0
       expect(fields.status).toBe("0")
       expect(fields.stat).toBe("S")
       expect(Number(fields.pgid)).toBeGreaterThan(0)
+      expect(fields.elapsed).toMatch(/^00:[0-2]\d$/)
       expect(fields.missing).toBe("1")
       expect(fields.wide).toBe("yes")
       expect(fields.leaked).toBe("no")

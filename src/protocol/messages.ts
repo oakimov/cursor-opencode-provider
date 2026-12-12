@@ -37,9 +37,11 @@ export function createMessageTypes(): protobuf.Root {
     { id: 2, name: "thinking_style", type: "uint32" },
   ])
 
+  // Proto3 optional: keep absence distinct from false even with defaults enabled.
   addType(root, "ThinkingCompletedUpdate", [
     { id: 1, name: "thinking_duration_ms", type: "int32" },
-  ])
+    { id: 2, name: "narration", type: "bool" },
+  ], [{ name: "_narration", fields: ["narration"] }])
 
   addType(root, "TurnEnded", [
     { id: 1, name: "input_tokens", type: "uint32" },

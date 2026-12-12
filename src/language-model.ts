@@ -7,7 +7,7 @@ import { APICallError } from "@ai-sdk/provider"
 import protobuf from "protobufjs"
 import { newRetryBudget, turnRetryBudget, forgetRetryBudget, reserveRetry, resetRetryBudgetsForTests, type RetryBudget } from "./retry-budget.js"
 import { isOfflineFailure, startOfflineWait, waitOffline, type OfflineWait } from "./offline.js"
-import { canBeProgressUpdate } from "./narration.js"
+import { ThinkingBlocks } from "./narration.js"
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3StreamResult, LanguageModelV3GenerateResult, LanguageModelV3StreamPart, LanguageModelV3Usage, LanguageModelV3FinishReason } from "@ai-sdk/provider"
 import type { CreateCursorOptions, CursorRetryOptions } from "./index.js"
 import {
@@ -84,6 +84,7 @@ import { isExchangeableApiKey } from "./auth.js"
 import { resolveBearerToken } from "./auth-renewal.js"
 import { buildRunRequest, buildHeartbeat, buildCancelAction, buildExecHeartbeat } from "./protocol/request.js"
 import { onHostInterrupt } from "./host-interrupt.js"
+import { onRunHandoff, requestRunHandoff } from "./run-handoff.js"
 import { decodeFramePayload } from "./protocol/framing.js"
 import { debugWalkTurnEnded, decodeMessage, encodeMessage } from "./protocol/messages.js"
 import {
@@ -271,7 +272,14 @@ import {
   inspectConversationBlobGraph,
   type ConversationBlobGraphStats,
 } from "./protocol/blob-store.js"
-import { CursorSummarizeError, CursorUnusableSummaryError, pumpSummarizeRun } from "./compaction-run.js"
+import {
+  compactionFailureMessages,
+  CursorSummarizeError,
+  CursorUnusableSummaryError,
+  markCompactionFailure,
+  pumpSummarizeRun,
+  type CompactionFailure,
+} from "./compaction-run.js"
 import { CURSOR_EFFECTIVE_CONTEXT, MEASURED_CONTEXT_SHARE } from "./effective-context-data.js"
 import {
   bindConversationId,
@@ -370,6 +378,7 @@ import {
 import { resolveAgentUrl } from "./agent-url.js"
 import {
   CURSOR_API_HOST,
+  CURSOR_COMPACTION_FAILURE_OPTION,
   CURSOR_COMPACTION_HOOK_OPTION,
   CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
@@ -511,7 +520,7 @@ const postCompactionRebaseBySession = new Set<string>()
  * The summary each session's last compaction returned to the host, with the
  * Cursor checkpoint that holds it: sessionKey → { checkpointKey, summary }.
  * OpenCode 2 opens its next request with that summary as a user message
- * (upstream 2.4.2 `session/runner/to-llm-message.ts`, `<conversation-checkpoint>`);
+ * (upstream 2.5.1 `session/runner/to-llm-message.ts`, `<conversation-checkpoint>`);
  * every turn that starts on that checkpoint leaves the message out, also when
  * an earlier one failed before Cursor saved a newer checkpoint. Plain data
  * shared by every copy of this module, since OpenCode 2 can load one per
@@ -1202,8 +1211,7 @@ export function createCursorLanguageModel(
   // Both public entrypoints must project those failures just like pump errors.
   const doStream = async (callOptions: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> => {
     const retryPolicy = resolveRetryPolicy(options.retry)
-    const retryBudget = turnRetryBudget(opencodeSessionKey(callOptions),
-      retryTurnKey(callOptions.prompt), retryTurnKey(callOptions.prompt, true))
+    const retryBudget = turnRetryBudget(opencodeSessionKey(callOptions), retryTurnKey(callOptions.prompt))
     const requestedAt = Date.now()
     let outage: OfflineWait | undefined
     for (;;) {
@@ -1245,7 +1253,6 @@ export function createCursorLanguageModel(
           }
           if (!failure.transient) throw failure
           reserveRetry(retryBudget, failure, retryPolicy.maxAttempts)
-          retryBudget.hostRetryPending = true
           throw hostRetryError(failure, true)
         } catch (terminal) {
           throw hostFacingError(terminal)
@@ -1526,7 +1533,7 @@ async function runSummarizeAction(input: {
     || postCompactionRebaseBySession.has(sessionKey)
     || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
     || sessionManager.hasOpenRunElsewhere(sessionKey))) {
-    throw new CursorSummarizeError("Cursor compaction: this session changed during the summary")
+    throw new CursorSummarizeError("Cursor compaction: this session changed during the summary", { failure: "session-changed" })
   }
   if (latestCheckpoint) setCheckpoint(conversationId, latestCheckpoint)
   trace(`summarize: done conversationId=${conversationId} source=${result.source} chars=${result.summary.length}`)
@@ -1609,7 +1616,10 @@ export async function summarizeForHostCompaction(input: {
   if (sessionKey) beginShellCompletionCompaction(sessionKey)
   try {
     assertNotStopped()
-    const target = await resolveCompactionTarget(modelId, options, callOptions, credential)
+    const target = await resolveCompactionTarget(modelId, options, callOptions, credential).catch((error: unknown) => {
+      markCompactionFailure(error, "run-target")
+      throw error
+    })
     assertNotStopped()
     return await summarizeForHostCompactionBody(input, {
       sessionKey, cacheDir, credential, target, signal, assertNotStopped, requestedAt,
@@ -1658,30 +1668,39 @@ async function summarizeForHostCompactionBody(
     if (rewrite !== undefined) {
       await awaitHostHistoryRewrite(cacheDir, sessionKey)
       if (pendingHostHistoryRewrite(cacheDir, sessionKey) !== rewrite) {
-        throw new CursorSummarizeError("Cursor compaction: the history rewrite changed before import")
+        throw new CursorSummarizeError("Cursor compaction: the history rewrite changed before import", { failure: "session-changed" })
       }
     }
     assertNotStopped()
-    const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+    // Another module copy holds this session's Run: one from an earlier plugin
+    // load, or another Location's. Its checkpoint and blobs are not here, so it
+    // saves and closes its Run first, and this copy reads the snapshot it left.
+    // A Run that was waiting on tool results is not complete: import.
+    let handedOverUnfinished = false
     if (sessionManager.hasOpenRunElsewhere(sessionKey)) {
-      // Another OpenCode Location's copy holds this session's Run; its
-      // checkpoint and blobs are not here, and summarizing in place would race
-      // that Run.
-      throw new CursorSummarizeError("Cursor compaction: this session's Run is open in another OpenCode location")
+      const handoff = await requestRunHandoff(MODULE_COPY_ID, sessionKey)
+      trace(`summarize: run hand-off sessionKey=${sessionKey} released=${handoff.released} busy=${handoff.busy} unfinished=${handoff.unfinished}`)
+      if (handoff.busy || sessionManager.hasOpenRunElsewhere(sessionKey)) {
+        throw new CursorSummarizeError("Cursor compaction: this session's Run is open in another OpenCode location", { failure: "run-owner" })
+      }
+      handedOverUnfinished = handoff.unfinished
+      await restoreSessionState(sessionKey, cacheDir)
+      assertNotStopped()
     }
+    const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
     // A rewrite the turn path would reset for: still pending, restored from a
     // snapshot, or announced on this call. The host replaced the history, so a
     // Run still waiting on tools belongs to the discarded conversation.
     historyReplaced = rewrite !== undefined || postCompactionRebaseBySession.has(sessionKey)
       || cursorOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
-    let unfinished = false
+    let unfinished = handedOverUnfinished
     // A held turn can end without incorporating the host's tool results.
     let drainedHeldTurn = false
     if (held && !held.closed && historyReplaced) {
       const superseded = sessionManager.openSessionsStoppedWith(sessionKey)
         .filter((open) => open.openCodeSessionId === sessionKey)
       if (superseded.some((open) => sessionManager.isActivelyPumping(open))) {
-        throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy")
+        throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy", { failure: "run-busy" })
       }
       for (const open of superseded) {
         appendUndeliveredHostNotes(sessionKey, takeHostNoteInjections(open))
@@ -1699,15 +1718,18 @@ async function summarizeForHostCompactionBody(
         // Neither plugin reads session permissions for a compaction call; the held turn's still apply.
         sessionEditsDenied: held.sessionEditsDenied,
         sessionPermissionsUnavailable: held.sessionPermissionsUnavailable,
+      }).catch((error: unknown) => {
+        markCompactionFailure(error, "held-run")
+        throw error
       })
       trace(`summarize: ended the held turn sessionKey=${sessionKey} outcome=${prepared}`)
       if (prepared === "busy") {
-        throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy")
+        throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy", { failure: "run-busy" })
       }
       // Even a terminal drain needs a checkpoint after the acknowledgements
       // for delivered tool results. Import if the checkpoint still lacks them.
       drainedHeldTurn = prepared === "drained" && !held.checkpointMissingToolResults
-      unfinished = prepared === "settled-only" || (prepared === "drained" && !drainedHeldTurn)
+      unfinished ||= prepared === "settled-only" || (prepared === "drained" && !drainedHeldTurn)
       if (prepared === "settled-only") {
         // Only the import brings the host's results over. Should it fail or be
         // stopped, the next turn rebuilds from host history, after a restart too.
@@ -1855,6 +1877,7 @@ async function summarizeForHostCompactionBody(
       }
     }
   }
+  let phase: CompactionFailure = "history-import"
   try {
     const session = await pumpWithRecovery({
       initialSession: await openInitialImport(),
@@ -1883,7 +1906,7 @@ async function summarizeForHostCompactionBody(
         || peekLostRequest(sessionKey) !== previous.lost
         || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
         || sessionManager.hasOpenRunElsewhere(sessionKey)) {
-        throw new CursorSummarizeError("Cursor compaction: this session changed during the history import")
+        throw new CursorSummarizeError("Cursor compaction: this session changed during the history import", { failure: "session-changed" })
       }
       restoreConversationBinding(sessionKey, conversationId)
       const imported = imports.get(conversationId)
@@ -1905,11 +1928,15 @@ async function summarizeForHostCompactionBody(
       rememberPromptIdentity(sessionKey, { hostAgent: session.hostAgent, systemPromptHash: session.stableSystemPromptHash })
       await persistTerminalCheckpoint({ ...session, openCodeSessionId: sessionKey })
     }
+    phase = "summary-run"
     const summary = await runSummarizeAction({
       target, credential, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
       ...(input.recordStep ? { recordStepFor: conversationId } : {}),
     })
     return { summary, mode: "import", conversationId }
+  } catch (error) {
+    markCompactionFailure(error, phase)
+    throw error
   } finally {
     // A host Stop can take ownership of the stream from pumpWithRecovery. Its
     // final drain may still update the staged checkpoint.
@@ -2073,8 +2100,15 @@ async function compactionStream(
     // 2.x: the compaction hook declined (background precompute) or failed. A
     // final error, never a 413 or an overflow phrase, so OpenCode neither
     // shrinks nor retries and records `compaction.failed`.
-    trace(`compaction: host model call after hook=${hookMark} — failing without a Run`)
-    throw new CursorSummarizeError(`Cursor compaction ${hookMark}`)
+    const reason = cursorOptions?.[CURSOR_COMPACTION_FAILURE_OPTION]
+    const failure = hookMark === "failed" && typeof reason === "string" && Object.hasOwn(compactionFailureMessages, reason)
+      ? reason as CompactionFailure
+      : undefined
+    const message = failure
+      ? compactionFailureMessages[failure]
+      : hookMark === "declined" ? "Cursor compaction declined" : "Cursor compaction failed"
+    trace(`compaction: host model call after hook=${hookMark} reason=${failure ?? "-"} — failing without a Run`)
+    throw new CursorSummarizeError(message, { failure })
   }
   // Failures reject like any Run setup failure (doStream's wrapper): host-shaped,
   // final unless replay-safe and offline, and a Stop is a local cancellation.
@@ -2796,7 +2830,6 @@ export async function pumpWithRecovery(input: {
         if (failure.replayBarrier === "output-only" && !pumpedSession.checkpointRevoked) {
           trace(`Run interrupted after output only: sessionId=${pumpedSession.sessionId} — leaving the retry to the host`)
           reserveRetry(retryBudget, failure, retryPolicy.maxAttempts)
-          retryBudget.hostRetryPending = true
           throw hostRetryError(failure)
         }
         trace(`recovery: suppressed hostSessionId=${pumpedSession.openCodeSessionId} sessionId=${pumpedSession.sessionId}`)
@@ -4589,6 +4622,35 @@ onHostInterrupt(async (openCodeSessionId, reason, at) => {
   for (const session of sessionManager.openSessionsStoppedWith(openCodeSessionId)) {
     if (requestedBefore(session, at)) cancelForHostInterrupt(session, reason)
   }
+})
+
+/** This module copy's id among the copies OpenCode evaluated (`run-handoff.ts`). */
+const MODULE_COPY_ID = crypto.randomUUID()
+
+// Another copy compacts this session: hand it the conversation. Save each idle
+// Run, as a compaction does to a held turn it cannot end, and close it.
+onRunHandoff(MODULE_COPY_ID, async (openCodeSessionId) => {
+  const open = () => sessionManager.openSessionsStoppedWith(openCodeSessionId)
+    .filter((session) => session.openCodeSessionId === openCodeSessionId)
+  const busy = () => open().some((session) => sessionManager.isActivelyPumping(session))
+  if (busy()) return { released: 0, busy: true, unfinished: false }
+  let released = 0
+  let unfinished = false
+  for (const session of open()) {
+    const missing = !!session.checkpointMissingToolResults
+    const waiting = session.pending.size > 0
+    if (waiting) markCheckpointMissingToolResults(session, true)
+    await persistRunInProgress(session, "hand-off")
+    if (sessionManager.isActivelyPumping(session)) {
+      markCheckpointMissingToolResults(session, missing)
+      return { released, busy: true, unfinished }
+    }
+    unfinished ||= waiting
+    trace(`run hand-off: released Run ${session.sessionId} sessionKey=${openCodeSessionId} pending=${session.pending.size}`)
+    sessionManager.close(session, "superseded-by-new-run")
+    released++
+  }
+  return { released, busy: busy(), unfinished }
 })
 
 async function waitUntilNotPumping(
@@ -6622,12 +6684,6 @@ export async function pump(
   /** Model output this step streamed to the host: its output estimate until `TurnEnded`. */
   let stepOutputChars = 0
   let stepReasoningChars = 0
-  /** Thinking blocks since the model's last text or tool call. */
-  const thinkingBlock = { open: false, indexInStep: 0, narration: false }
-  const endThinkingRun = () => {
-    thinkingBlock.open = false
-    thinkingBlock.indexInStep = 0
-  }
   const safeEnqueue = (part: V3Part, modelOutput = true): boolean => {
     if (streamClosed || !controller) return false
     try {
@@ -6960,6 +7016,7 @@ export async function pump(
 
   /** AI SDK V3 requires text-end / reasoning-end before finish or tool-call. */
   const closeOpenSpans = () => {
+    thinking.boundary()
     for (const part of spanEndParts({ textStarted, reasoningStarted, textId, reasoningId })) {
       safeEnqueue(part as V3Part)
     }
@@ -7051,6 +7108,11 @@ export async function pump(
     session.usageEstimate.outputTokens += estimateTokens(text.length)
     safeEnqueue({ type: "reasoning-delta", id: reasoningId, delta: text } as V3Part)
   }
+  const thinking = new ThinkingBlocks(emitReasoning, (note) => {
+    textBreakPending = true
+    emitText(note)
+    textBreakPending = true
+  })
   const owedPendingCount = (): number => {
     let owed = 0
     for (const pending of session.pending.values()) if (isOwedCursorExec(pending)) owed++
@@ -7523,6 +7585,11 @@ export async function pump(
     if (next.done) {
       settleOpenEarlyRows()
       closeOpenSpans()
+      if (streamClosed) {
+        clearParallelStep()
+        sessionManager.closeUnlessPending(session)
+        return
+      }
       trace("pump: frames iterator ended before turn_ended")
       if (finishInterruptedTools("remote-clean-close")) return
       const failure = new CursorRunInterruptedError()
@@ -7583,6 +7650,7 @@ export async function pump(
     try {
       payload = decodeFramePayload(frame)
     } catch (e) {
+      thinking.boundary()
       replaySafety.markBarrier("unknown-or-malformed-frame")
       onlyControlFrames = false
       trace(`gunzip FAILED (skipping frame): flags=0x${frame.flags.toString(16)} len=${frame.payload.length} err=${(e as Error).message}`)
@@ -7595,6 +7663,7 @@ export async function pump(
       // A single malformed/truncated frame must not abort the whole turn
       // (protobufjs throws "index out of range: …" on length overruns). Log it
       // and keep pumping.
+      thinking.boundary()
       replaySafety.markBarrier("unknown-or-malformed-frame")
       onlyControlFrames = false
       const channel = responseRequiredChannel(payload)
@@ -7667,7 +7736,8 @@ export async function pump(
       )
     }
 
-    if (iu?.tool_call_started || iu?.tool_call_completed || iu?.step_completed || interactionQuery || esm) {
+    const newExec = !!esm && !isExecRequestWithoutNewCall(detectExecVariantField(payload))
+    if (iu?.tool_call_started || iu?.tool_call_completed || iu?.step_completed || interactionQuery || newExec) {
       textBreakPending = true
     }
 
@@ -7682,7 +7752,7 @@ export async function pump(
         // Setup probes and requests about a call already sent (Cursor retries
         // force-background while a held shell runs) are control traffic, like
         // heartbeat/KV.
-        exec: !!esm && !isExecRequestWithoutNewCall(detectExecVariantField(payload)),
+        exec: newExec,
         interactionQuery: !!interactionQuery,
         textDelta: !!iu?.text_delta,
         thinkingDelta: !!iu?.thinking_delta,
@@ -7736,32 +7806,22 @@ export async function pump(
       }
     }
 
-    if (
-      iu?.partial_tool_call || iu?.tool_call_started || iu?.text_delta || iu?.user_message_appended || iu?.step_started
-      || iu?.step_completed || iu?.summary_started || iu?.turn_ended || interactionQuery || esm
-    ) {
-      endThinkingRun()
+    const malformed = replayFrame?.barrier === "unknown-or-malformed-frame"
+    const beforeOutput = !!(iu?.partial_tool_call || iu?.tool_call_started || iu?.tool_call_delta
+      || iu?.tool_requests_listed || iu?.text_delta || iu?.turn_ended || interactionQuery || newExec)
+    if (malformed || beforeOutput || iu?.tool_call_completed || iu?.user_message_appended
+      || iu?.step_started || iu?.step_completed || iu?.summary_started || iu?.summary || iu?.summary_completed) {
+      thinking.boundary(beforeOutput && !malformed)
     }
     if (iu?.text_delta && !session.planReviewDeclined) {
       emitText(((iu.text_delta as Record<string, unknown>).text as string) ?? "")
     } else if (iu?.thinking_delta && !session.planReviewDeclined) {
-      const delta = iu.thinking_delta as Record<string, unknown>
-      if (!thinkingBlock.open) {
-        thinkingBlock.open = true
-        thinkingBlock.indexInStep += 1
-        // Opus 5.5 sends at most one progress update per tool call, after its reasoning block.
-        // A tool-less turn's text is its title or summary, where a progress update doesn't belong.
-        thinkingBlock.narration = session.allowTools && thinkingBlock.indexInStep > 1
-          && canBeProgressUpdate(delta.thinking_style)
-        trace(`thinking block start: index=${thinkingBlock.indexInStep} style=${delta.thinking_style ?? "-"} ` +
-          `as=${thinkingBlock.narration ? "text" : "reasoning"}`)
-      }
-      const text = (delta.text as string) ?? ""
-      if (thinkingBlock.narration) emitText(text)
-      else emitReasoning(text)
-    } else if (iu?.thinking_completed) {
-      if (thinkingBlock.narration) textBreakPending = true
-      thinkingBlock.open = false
+      const delta = iu.thinking_delta as { text: string; thinking_style: number }
+      // A title or summary must never acquire a progress note as its first line.
+      if (session.allowTools && controller && !malformed) thinking.append(delta.text, delta.thinking_style)
+      else emitReasoning(delta.text)
+    } else if (iu?.thinking_completed && !malformed) {
+      thinking.complete((iu.thinking_completed as { narration?: boolean }).narration)
     } else if (iu?.turn_ended) {
       if (emittedHostTools > 0) {
         // Cursor ended before receiving the emitted calls' results. Let the
@@ -7847,6 +7907,7 @@ export async function pump(
           )
           invalidateResumeCheckpoint(session, beforeFollowup)
           endingTurns.delete(session)
+          closeOpenSpans()
           assistantText = ""
           continue
         } catch (error) {
@@ -9853,15 +9914,10 @@ export function cursorTurnEndedProviderMetadata(
 }
 
 /** Partial assistant output may grow on a host retry; it is not a new user turn. */
-export function retryTurnKey(prompt: LanguageModelV3CallOptions["prompt"], withoutLastInterruptionNotice = false): string {
-  // OpenCode 2 runner/llm.ts emits this synthetic after an incomplete stream;
-  // runner/to-llm-message.ts lowers it to an ordinary user text part. Limit
-  // recognition to exact, standalone text after assistant output. A plugin's
-  // trailing host-note parts do not identify a user turn: they may appear only
-  // on this request and disappear from the next request's history. Normalize
-  // them for hashing only. The budget admits the continuation only after a
-  // requested host retry and remembers its full key across tool steps.
-  const interrupted = "The previous response was interrupted. Continue from where you left off without repeating completed content."
+export function retryTurnKey(prompt: LanguageModelV3CallOptions["prompt"]): string {
+  // A plugin's trailing host-note parts do not identify a user turn: they may
+  // appear only on this request and disappear from the next request's history.
+  // Normalize them for hashing only.
   const messages = prompt.filter(message => message.role !== "system" && !hostTailNote(message)).map(message => {
     if (message.role !== "user") return message
     let end = message.content.length
@@ -9870,14 +9926,6 @@ export function retryTurnKey(prompt: LanguageModelV3CallOptions["prompt"], witho
   })
   let end = messages.length
   while (end > 0 && messages[end - 1]!.role !== "user") end--
-  const last = messages[end - 1]
-  if (withoutLastInterruptionNotice && last?.role === "user" && last.content.length === 1
-    && last.content[0]?.type === "text" && last.content[0].text === interrupted
-    && messages[end - 2]?.role === "assistant") {
-    // Remove only this continuation, retaining earlier literal user requests.
-    end--
-    while (end > 0 && messages[end - 1]!.role !== "user") end--
-  }
   return createHash("sha256").update(JSON.stringify(messages.slice(0, end))).digest("hex")
 }
 
@@ -10490,9 +10538,8 @@ function extractUserText(lastUser: Record<string, unknown> | undefined): string 
 }
 
 function foldStreamParts(parts: V3Part[]): LanguageModelV3GenerateResult {
-  let text = ""
-  let reasoning = ""
   const content: LanguageModelV3GenerateResult["content"] = []
+  let span: { type: "text" | "reasoning"; text: string } | undefined
   let finishReason: LanguageModelV3FinishReason = { unified: "stop", raw: undefined }
   let providerMetadata: LanguageModelV3GenerateResult["providerMetadata"]
   let usage: LanguageModelV3Usage = {
@@ -10501,9 +10548,16 @@ function foldStreamParts(parts: V3Part[]): LanguageModelV3GenerateResult {
   }
 
   for (const part of parts) {
-    if (part.type === "text-delta") text += part.delta
-    else if (part.type === "reasoning-delta") reasoning += part.delta
-    else if (part.type === "tool-call") {
+    if (part.type === "text-delta" || part.type === "reasoning-delta") {
+      const type = part.type === "text-delta" ? "text" : "reasoning"
+      if (span?.type !== type) {
+        span = { type, text: "" }
+        content.push(span)
+      }
+      span.text += part.delta
+    } else if (part.type === "text-end" || part.type === "reasoning-end") {
+      span = undefined
+    } else if (part.type === "tool-call") {
       if (part.providerExecuted) continue
       content.push({
         type: "tool-call",
@@ -10517,9 +10571,6 @@ function foldStreamParts(parts: V3Part[]): LanguageModelV3GenerateResult {
       providerMetadata = part.providerMetadata
     }
   }
-
-  if (reasoning) content.unshift({ type: "reasoning", text: reasoning })
-  if (text) content.unshift({ type: "text", text })
 
   return {
     content,

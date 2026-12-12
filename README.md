@@ -135,6 +135,20 @@ On a Cursor model, OpenCode compaction uses Cursor's own `summarize_action`. Mid
 
 A history import follows the provider's Run retry policy. Its reply is discarded.
 
+### Progress notes
+
+On OpenCode 1.x and 2.x, a progress note appears as ordinary assistant text
+even with reasoning hidden. This works across models. Cursor can mark a note
+only at the end of a thinking block, so on tool-enabled turns thinking appears
+one block at a time. An explicit `narration: false` keeps the block in reasoning.
+
+When the marker is absent, the provider infers a note only from a pair of
+completed, nonempty default-style blocks just before a tool, question, answer
+or turn end. The second can still be a reasoning summary. Other unmarked
+styles and incomplete blocks stay in reasoning. Tool-free titles and summaries
+never promote thinking. As with other text, a visible note can enter assistant
+history when a conversation is rebuilt.
+
 ## Programmatic usage
 
 ```ts

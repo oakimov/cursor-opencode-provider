@@ -438,7 +438,7 @@ function appendedEcho(topLevel: StrictRawField | undefined): AppendedUserMessage
 // Field numbers follow Cursor CLI 2026.09.28 `agent.v1`; the extracted
 // agent.proto lags the live server.
 // `InteractionUpdate` oneof members this client recognizes. Besides the
-// declared ones: `thinking_completed` #5 (duration), `token_delta` #8 (count),
+// declared ones: `token_delta` #8 (count),
 // `tool_call_delta` #15 (argument stream, like `partial_tool_call` #7),
 // `context_injection_state` #23 (status of a client injection, which Cursor
 // CLI only shows for queued steers), `routed_model` #24 (display name) and
@@ -515,6 +515,11 @@ function validInteractionUpdateWire(
   const fields = all.filter((field) => field.fn !== INTERACTION_UPDATE_STARTED_AT)
   const update = fields.length === 1 ? fields[0] : undefined
   if (!update || update.wt !== 2 || !INTERACTION_UPDATE_FIELDS.has(update.fn)) return false
+  if (update.fn === 5) {
+    // A duplicate or non-boolean flag must not turn reasoning into text.
+    const completion = onlyFields(update.bytes, { 1: 0, 2: 0 })
+    return !!completion && completion.every(field => field.fn !== 2 || field.varint === 0n || field.varint === 1n)
+  }
   if (update.fn === 6) {
     const appended = update.bytes ? readAllFieldsStrict(update.bytes) : undefined
     return !!decoded.user_message_appended && appended?.length === 1

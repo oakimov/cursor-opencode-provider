@@ -2,7 +2,7 @@
 # Run a contributor tree's install, build, typecheck, and unit tests where
 # the command cannot see reviewer files. This is not the review.
 #
-#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-compaction] [--live-shell]
+#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell]
 #
 # The pull request is fetched and copied with git archive of that commit id,
 # not the moving FETCH_HEAD name. There is no linked worktree and no parent
@@ -139,7 +139,7 @@ check_cleanup() {
 }
 
 usage() {
-  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-compaction] [--live-shell]" >&2
+  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell]" >&2
   exit 2
 }
 
@@ -327,14 +327,19 @@ check_run_isolated() {
 # like any check.
 check_run_live() {
   local worktree="$1"
+  shift
   check_supervise --src "$worktree" \
-    --tool bun --tool node --tool git --tool python3 --tool opencode --tool opencode1 \
+    --tool bun --tool node --tool git --tool python3 --tool opencode --tool opencode1 --tool timeout --tool gtimeout \
     --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
     --env CURSOR_API_KEY \
     --set OPENCODE_CONFIG_ROOT=/src \
     --set OPENCODE_REVIEW_HOME=/tmp/review-opencode \
     --set "OPENCODE_LIVE_MODEL=${OPENCODE_LIVE_MODEL:-}" \
-    -- bash /opt/harness/scripts/live-test.sh
+    -- bash /opt/harness/scripts/live-test.sh "$@"
+}
+
+check_run_live_narration() {
+  check_run_live "$1" --narration
 }
 
 # Same trust boundary as check_run_live. The script is this checkout's.
@@ -343,7 +348,7 @@ check_run_live() {
 check_run_live_compaction() {
   local worktree="$1"
   check_supervise --src "$worktree" \
-    --tool bun --tool node --tool git --tool python3 --tool opencode --tool opencode1 \
+    --tool bun --tool node --tool git --tool python3 --tool opencode --tool opencode1 --tool timeout --tool gtimeout \
     --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
     --ro-bind "$ROOT/src:/opt/harness/src" \
     --ro-bind "$ROOT/node_modules:/opt/harness/node_modules" \
@@ -765,10 +770,11 @@ check_live_pricing() {
 
 check_main() {
   cd "$ROOT"
-  local live=0 live_compaction=0 live_shell=0 target="" arg
+  local live=0 live_narration=0 live_compaction=0 live_shell=0 target="" arg
   for arg in "$@"; do
     case "$arg" in
       --live) live=1 ;;
+      --live-narration) live_narration=1 ;;
       --live-compaction) live_compaction=1 ;;
       --live-shell) live_shell=1 ;;
       --help|-h) usage ;;
@@ -888,6 +894,19 @@ check_main() {
       exit 2
       ;;
   esac
+
+  if [[ "$live_narration" -eq 1 ]]; then
+    action="$(check_live_action "$live_narration" "$checks")"
+    if [[ "$action" == run ]]; then
+      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
+      check_refuse_moved_commit "$fetched"
+      local narration_code=0
+      check_run_live_narration "$worktree" || narration_code=$?
+      if [[ "$narration_code" -gt "$live_code" ]]; then live_code="$narration_code"; fi
+    else
+      echo "NARRATION_EVAL=skipped ($action)"
+    fi
+  fi
 
   local compaction_code=0 compaction_action touched=0
   compaction_action="$(check_live_action "$live_compaction" "$checks")"

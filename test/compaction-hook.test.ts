@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import { hookPrompt, isBackgroundCompaction, modelRequestSettings, summarizeThroughModel } from "../src/opencode2/compaction-hook.js"
+import { compactionModelSettings, hookPrompt, isBackgroundCompaction, modelRequestSettings, summarizeThroughModel } from "../src/opencode2/compaction-hook.js"
 
 // The 2.x hook's messages are `@opencode/ai` Messages: parts `text`, `reasoning`,
 // `tool-call{id,name,input}`, `tool-result{id,name,result{type,value}}` (upstream
@@ -62,29 +62,39 @@ describe("isBackgroundCompaction", () => {
   })
 })
 
-describe("modelRequestSettings", () => {
-  // Upstream 2.4.2 `model-resolver.ts` `withVariant` and `aisdk.ts` `requestSettings`.
-  const model = {
-    settings: { cursorWireModelId: "claude-opus-5-5", apiKey: "k", baseURL: "https://x" },
-    variants: [
-      { id: "fast-high", settings: { reasoningEffort: "high", cursorParameters: [{ id: "fast", value: "true" }], cache: { x: 1 } } },
-      { id: "low" },
-    ],
-  }
-
-  it("puts the variant's settings over the model's, without cache or provider construction settings", () => {
-    expect(modelRequestSettings(model, "fast-high")).toEqual({
-      cursorWireModelId: "claude-opus-5-5",
+describe("compaction model settings", () => {
+  it("preserves inherited SDK settings and applies variant overrides without forwarding credentials", () => {
+    const settings = compactionModelSettings(
+      { retry: { maxAttempts: 1, baseDelayMs: 200 }, cache: { ttl: "5m" }, accessToken: "stale" },
+      { cursorWireModelId: "wire-id", reasoningEffort: "low", baseURL: "https://agent.cursor.sh" },
+      { reasoningEffort: "high", retry: { baseDelayMs: 50 }, cache: { ttl: "10m" }, apiKey: "stale" },
+    )
+    expect(settings).toEqual({
+      retry: { maxAttempts: 1, baseDelayMs: 50 },
+      cache: { ttl: "5m" },
+      cursorWireModelId: "wire-id",
       reasoningEffort: "high",
-      cursorParameters: [{ id: "fast", value: "true" }],
+      baseURL: "https://agent.cursor.sh",
+    })
+    // Upstream 2.5.1 `requestSettings` over `nativeSettings`: OpenCode's own settings stay out too.
+    expect(modelRequestSettings({ ...settings, timeout: 1000, compaction: { type: "native" }, tls: {}, fetch: () => {} })).toEqual({
+      retry: { maxAttempts: 1, baseDelayMs: 50 },
+      cursorWireModelId: "wire-id",
+      reasoningEffort: "high",
     })
   })
 
-  it("keeps the model's settings for the default, an unknown or a settings-less variant, and no model", () => {
-    for (const variant of [undefined, "default", "missing", "low"]) {
-      expect(modelRequestSettings(model, variant)).toEqual({ cursorWireModelId: "claude-opus-5-5" })
-    }
-    expect(modelRequestSettings(undefined, "fast-high")).toEqual({})
+  it("merges nested settings at every depth, as OpenCode's mergeOverlay does", () => {
+    expect(compactionModelSettings(
+      { continuation: { policy: { idle: 1, held: 2 } } },
+      { continuation: { policy: { held: 3 } }, extra: { a: 1 } },
+      { continuation: { policy: { idle: 4 } }, extra: { b: 2 }, reasoningEffort: undefined },
+    )).toEqual({ continuation: { policy: { idle: 4, held: 3 } }, extra: { a: 1, b: 2 } })
+  })
+
+  it("keeps model and provider settings when the request uses the default variant", () => {
+    expect(compactionModelSettings({ reasoningEffort: "low" }, { maxMode: true }, undefined))
+      .toEqual({ reasoningEffort: "low", maxMode: true })
   })
 })
 

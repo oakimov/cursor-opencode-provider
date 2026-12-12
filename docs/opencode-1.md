@@ -103,6 +103,11 @@ reselect the dedicated 500k entry to use its full host context budget.
 Image copies and generation use the classic plugin's permission-gated
 `cursor_image_save`; see [image staging limits](../README.md#saving-cursor-images).
 
+## Progress notes
+
+The classic plugin shows [progress notes](../README.md#progress-notes) as
+assistant text before the tool or question, even with thinking hidden.
+
 ## Usage and cost
 
 Tool steps report estimates of streamed output and reasoning; the final step

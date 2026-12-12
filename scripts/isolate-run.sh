@@ -960,7 +960,7 @@ isolate_darwin_install_ps() {
   {
     printf '#!%s\n' "$py"
     cat << 'EOF'
-import ctypes, struct, sys
+import ctypes, struct, sys, time
 
 lib = libc = ctypes.CDLL(None, use_errno=True)
 PROC_ALL_PIDS = 1
@@ -1003,6 +1003,16 @@ def info(pid):
     data = raw.raw
     pid_v, ppid = struct.unpack_from("<II", data, 12)
     pgid = struct.unpack_from("<I", data, 100)[0]
+    # proc_bsdinfo ends in pbi_start_tvsec and pbi_start_tvusec.
+    started, micros = struct.unpack_from("<QQ", data, INFO_SIZE - 16)
+    minutes, seconds = divmod(max(0, int(time.time() - started - micros / 1_000_000)), 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    elapsed = f"{minutes:02}:{seconds:02}"
+    if days or hours:
+        elapsed = f"{hours:02}:{elapsed}"
+    if days:
+        elapsed = f"{days}-{elapsed}"
     status = struct.unpack_from("<I", data, 4)[0]
     comm = data[48:64].split(b"\0", 1)[0].decode("utf-8", "replace")
     command = arguments(pid_v)
@@ -1018,6 +1028,7 @@ def info(pid):
         "pid": pid_v,
         "ppid": ppid,
         "pgid": pgid,
+        "etime": elapsed if started else "",
         "stat": stat,
         "command": command,
         "args": command,

@@ -17,25 +17,9 @@ const server = () => new CursorServerError("unavailable", { transient: true, rep
 const stall = () => new CursorTransportError("Stalled", { transient: true, replaySafe: true, code: "CURSOR_SEMANTIC_IDLE_TIMEOUT" })
 
 describe("Cursor CLI retry budgets", () => {
-  it("ignores only standalone host interruption notices in an ongoing turn", () => {
-    const notice = "The previous response was interrupted. Continue from where you left off without repeating completed content."
+  it("keys a turn by its prompt up to the last user message, without trailing host-note parts", () => {
     const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
     const prompt: LanguageModelV3Prompt = [user("Continue")]
-    const key = retryTurnKey(prompt)
-    prompt.push({ role: "assistant", content: [{ type: "text", text: "partial answer" }] })
-    prompt.push(user("<system-update>new instructions</system-update>"), user(notice))
-    expect(retryTurnKey(prompt)).not.toBe(key)
-    expect(retryTurnKey(prompt, true)).toBe(key)
-    expect(retryTurnKey([user(notice)])).not.toBe(retryTurnKey([]))
-    expect(retryTurnKey([...prompt, user("Continue")])).not.toBe(key)
-    expect(retryTurnKey([...prompt, user(`${notice}\nPlease inspect the diff`)])).not.toBe(key)
-    expect(retryTurnKey([...prompt, { role: "user", content: [{ type: "text", text: notice },
-      { type: "file", data: new Uint8Array([1]), mediaType: "image/png" }] }])).not.toBe(key)
-  })
-
-  it("recognizes interruption notices with appended host-note parts but not new requests or attachments", () => {
-    const notice = "The previous response was interrupted. Continue from where you left off without repeating completed content."
-    const prompt: LanguageModelV3Prompt = [{ role: "user", content: [{ type: "text", text: "Continue" }] }]
     const key = retryTurnKey(prompt)
     const transformed = structuredClone(prompt)
     const first = transformed[0]!
@@ -43,33 +27,21 @@ describe("Cursor CLI retry budgets", () => {
     first.content.push({ type: "text", text: "<system-reminder>Initial request reminder</system-reminder>" })
     expect(retryTurnKey(transformed)).toBe(key)
     expect(first.content).toHaveLength(2) // identity normalization must not edit the actual prompt
-    prompt.push({ role: "assistant", content: [{ type: "text", text: "partial answer" }] })
-    for (const extra of ["<system-reminder>Check the pending tasks</system-reminder>", "<system-update>Updated instructions</system-update>"]) {
-      const continued: LanguageModelV3Prompt = [...prompt, { role: "user", content: [
-        { type: "text", text: notice }, { type: "text", text: extra },
-      ] }]
-      expect(retryTurnKey(continued)).not.toBe(key)
-      expect(retryTurnKey(continued, true)).toBe(key)
-    }
-    for (const extra of [
-      { type: "text" as const, text: "Actually inspect another file" },
-      { type: "file" as const, data: new Uint8Array([1]), mediaType: "image/png" },
-    ]) {
-      expect(retryTurnKey([...prompt, { role: "user", content: [{ type: "text", text: notice }, extra] }], true)).not.toBe(key)
-    }
+    // Tool steps and a retried reply keep the turn's key.
+    const step: LanguageModelV3Prompt = [...prompt,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "c1", toolName: "read", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "c1", toolName: "read", output: { type: "text", value: "ok" } }] }]
+    expect(retryTurnKey(step)).toBe(key)
+    // A new user message, even the same text, is a new turn.
+    expect(retryTurnKey([...step, user("Continue")])).not.toBe(key)
+    expect(retryTurnKey([...prompt, { role: "user", content: [{ type: "file", data: new Uint8Array([1]), mediaType: "image/png" }] }])).not.toBe(key)
   })
 
-  it("requires a requested host retry before sharing a plain-text continuation's budget", () => {
+  it("shares a turn's budget across its host retries", () => {
     const original = turnRetryBudget("session", "original")
     reserveRetry(original, server())
-    expect(turnRetryBudget("session", "user-quote", "original")).not.toBe(original)
-    original.hostRetryPending = true
-    expect(turnRetryBudget("session", "host-notice", "original")).toBe(original)
-    // The admitted prompt still owns the same budget during later tool steps.
-    expect(turnRetryBudget("session", "host-notice", "original")).toBe(original)
-    original.hostRetryPending = true
-    expect(turnRetryBudget("session", "next-host-notice", "host-notice")).toBe(original)
-    expect(turnRetryBudget("session", "later-user-quote", "next-host-notice")).not.toBe(original)
+    expect(turnRetryBudget("session", "original")).toBe(original)
+    expect(turnRetryBudget("session", "next")).not.toBe(original)
   })
 
   it("allows ten transport retries and three server retries independently", () => {
