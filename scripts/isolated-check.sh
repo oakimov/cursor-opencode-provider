@@ -347,11 +347,23 @@ check_run_live_narration() {
 # this checkout's catalog, not the archived subject at /src.
 check_run_live_compaction() {
   local worktree="$1"
+  local -a mounts=(
+    --ro-bind "$ROOT/scripts:/opt/harness/scripts"
+    --ro-bind "$ROOT/src:/opt/harness/src"
+    --ro-bind "$ROOT/node_modules:/opt/harness/node_modules"
+  )
+  if [[ "$(uname -s)" == Darwin ]]; then
+    # Seatbelt translates paths in place. Bun then tries to read the parent
+    # checkout's inaccessible package.json during catalog resolution. Give it
+    # the same three directories under a private parent owned by check_cleanup.
+    local harness="${compare_dir:?}/compaction-harness"
+    mkdir "$harness" || return 2
+    cp -R "$ROOT/scripts" "$ROOT/src" "$ROOT/node_modules" "$harness/" || return 2
+    mounts=(--ro-bind "$harness:/opt/harness")
+  fi
   check_supervise --src "$worktree" \
     --tool bun --tool node --tool git --tool python3 --tool opencode --tool opencode1 --tool timeout --tool gtimeout \
-    --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
-    --ro-bind "$ROOT/src:/opt/harness/src" \
-    --ro-bind "$ROOT/node_modules:/opt/harness/node_modules" \
+    "${mounts[@]}" \
     --env CURSOR_API_KEY \
     --set OPENCODE_CONFIG_ROOT=/src \
     --set OPENCODE_REVIEW_HOME=/tmp/review-opencode \

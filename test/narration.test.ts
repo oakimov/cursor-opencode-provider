@@ -165,6 +165,17 @@ describe("progress update streamed as a thinking block", () => {
     expectSeparateSpans(parts)
   })
 
+  it("never applies a later marker across corrupt gzip or truncated protobuf", async () => {
+    for (const damaged of [
+      { flags: 1, payload: Uint8Array.of(0x1f, 0x8b) },
+      { flags: 0, payload: Uint8Array.of(10, 4, 42) },
+    ]) {
+      const parts = await pass([thinking("partial"), damaged, completed(1), text("Answer"), ended])
+      expect(joined(parts, "reasoning-delta")).toBe("partial")
+      expect(joined(parts, "text-delta")).toBe("Answer")
+    }
+  })
+
   it("keeps setup probes transparent inside a block and before a third block", async () => {
     const probe = (id: number) => frame({ exec_server_message: { id, request_context_args: {} } })
     const parts = await pass([thinking("Checking "), probe(1), thinking("files."), completed(1),
