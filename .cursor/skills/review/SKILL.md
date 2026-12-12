@@ -485,7 +485,10 @@ On your own checkout, `bun run live-test` does the same against the current buil
 For narration changes, add `--live-narration` and compare both hosts on the
 affected model and a different family using `OPENCODE_LIVE_MODEL`. Record
 the wire source and the visible note, read and answer order by category.
-A `text-control` or `pong` leaves promotion unverified. Check explicit true,
+A `text-control` or `pong` leaves promotion unverified. The same flag runs
+the question case (`NARRATION_QUESTION`), which answers a native question;
+record `marked`, `fallback` and `text-control` separately, and count only
+`marked` as live marker coverage. Check explicit true,
 false and absent markers with independent bytes, including an interaction
 query, and compare the non-streaming result. See the
 [live eval](../../../docs/review-harness.md#live-opencode-tests).

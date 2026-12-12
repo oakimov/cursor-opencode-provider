@@ -185,6 +185,53 @@ printing the note or answer.
 Use the independent bytes in `test/narration.test.ts` to challenge the negative
 and missing flags even when a live model produces only text controls.
 
+After the read-only control, `--live-narration` fetches the PR head again.
+If it still matches the trusted commit, the harness runs
+`scripts/live-question.py` in a fresh sandbox. Locally, run
+`python3 scripts/live-question.py` on a trusted build. Each run copies
+`eval/narration/loader.py` and `settings.json` into a fresh workspace, starts
+its own `opencode serve` with its own config, and sends the same prompt:
+look at the loader, then ask before changing anything. The host allows only
+read, glob, grep, list, question and edit. The script answers the first
+option of every question through the host's own API (`/question` on 1.x,
+session forms on 2.x) and waits for the turn to end.
+
+The grader reads the transcript while the question is pending and again
+after the turn ends. At both points it checks that the expected plugin
+initialized exactly once. Both views must show the same explanation in one
+visible text part before the question, without repeats. A note added after the
+reply fails as `not-visible-before-answer`. The host must record the chosen
+answers, and the explanation must never appear in reasoning.
+The model must not edit before the answer, nor in the same step as the
+question, and must edit `loader.py` after it. Whether the edit matches the
+chosen option is not checked. Reasoning parts count as hidden. The wire
+observer records the marker, a short hash and the length of each thinking
+block and text run, plus the question, which comes from Cursor's AskQuestion
+(`ask`) or a direct call to the host's question tool (`tool`). The observer
+reads the marker from the original bytes, so it also works on a build whose
+schema predates the field. The grader matches the normalized text by hash
+and length. Duplicate or malformed markers make the result inconclusive.
+A marked block found anywhere in a reasoning part, or a block marked
+`narration: false` found in visible text, fails the run, also when the host
+joined it to the blocks around it. Blocks shorter than 24 characters are
+left out of that search, since they can occur in other text by chance.
+
+Defaults: `cursor/claude-opus-5-5` with variant `High`, one run per major.
+Set `OPENCODE_LIVE_MODEL` (with `OPENCODE_LIVE_VARIANT`, if needed),
+`NARRATION_QUESTION_RUNS` and, for a local run, `NARRATION_QUESTION_OUT`: a
+new or empty directory that keeps each run's transcript, wire record and
+edited file, failed runs included. The isolated check does not keep them.
+Each run prints `NARRATION_QUESTION_RUN` with its result and the host and
+wire order, and each major prints a count per result.
+
+| Result | Evidence |
+|---|---|
+| `marked` | The visible explanation came from a thinking block with `narration: true`. Only this counts as live marker coverage. |
+| `fallback` | It came from an unmarked thinking block. |
+| `text-control` | Cursor sent it as ordinary text. Promotion was untested. |
+| `inconclusive` | The visible text matched no single wire block, or the wire record was unreadable. |
+| `failed` | The reason says what failed. `hidden-marked` means a marked block was kept as reasoning. `no-explanation` can also be the model asking without explaining, and `question-failed` the host rejecting its question call. |
+
 Use `--live-compaction` with the same trust variables to exercise changes to
 compaction. The harness checks the PR diff before forwarding the key. The
 boundary mounts this checkout's `src` and `node_modules` beside `scripts`

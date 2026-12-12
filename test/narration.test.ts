@@ -3,6 +3,7 @@ import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { pump, resetTurnStateForTests } from "../src/language-model.js"
 import { canBeProgressUpdate } from "../src/narration.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
+import { encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
 import { toolsToDescriptors } from "../src/protocol/tools.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
@@ -33,6 +34,19 @@ const shellCall = (id: number, callId: string, command = "echo hi") => [
   frame({ interaction_update: { tool_requests_listed: { call_count: 1 } } }),
   frame({ exec_server_message: { id, shell_stream_args: { command, tool_call_id: callId } } }),
 ]
+const choice = { question: "Which?", header: "Cache", options: [{ label: "Fast" }, { label: "Thorough" }] }
+const askQuestion = () => frame({ interaction_query: { id: 1, ask_question_interaction_query: encodeMessage("AskQuestionInteractionQuery", {
+  tool_call_id: "choice",
+  args: { title: "Choose", questions: [{ id: "q", prompt: choice.question,
+    options: [{ id: "a", label: "Fast" }, { id: "b", label: "Thorough" }] }] },
+}) } })
+const questionTool = () => {
+  const struct = readAllFields(encodeJsonAsValue({ questions: [choice] })).find((field) => field.fn === 5)!.bytes!
+  const args = readAllFields(struct).map((field) => field.bytes!)
+  return [frame({ exec_server_message: { id: 1, mcp_args: {
+    name: "opencode-question", tool_name: "question", provider_identifier: "opencode", tool_call_id: "choice", args,
+  } } })]
+}
 
 let seq = 0
 function fakeRun(queue: Frame[]): CursorSession {
@@ -192,16 +206,26 @@ describe("progress update streamed as a thinking block", () => {
   })
 
   it("delivers the explanation before opening the question", async () => {
-    const query = encodeMessage("AskQuestionInteractionQuery", {
-      tool_call_id: "choice",
-      args: { title: "Choose", questions: [{ id: "q", prompt: "Which?",
-        options: [{ id: "a", label: "Fast" }, { id: "b", label: "Thorough" }] }] },
-    })
-    const parts = await pass([thinking("The second option checks more files."), completed(1),
-      frame({ interaction_query: { id: 1, ask_question_interaction_query: query } })])
+    const parts = await pass([thinking("The second option checks more files."), completed(1), askQuestion()])
     expect(joined(parts, "text-delta")).toBe("The second option checks more files.")
     expect(kinds(parts)).toEqual(["text-start", "text-end", "tool-call", "finish"])
     expect(parts.find(part => part.type === "tool-call")?.toolName).toBe("question")
+  })
+
+  // The live question eval's shape: reasoning, then the note, then the question.
+  it.each([
+    ["AskQuestion", 1, true], ["AskQuestion", 0, false], ["AskQuestion", undefined, true],
+    ["question tool", 1, true], ["question tool", 0, false], ["question tool", undefined, true],
+  ] as const)("routes a note before a %s with marker %p to text: %p", async (route, flag, shown) => {
+    const note = "Caching trades freshness for speed."
+    const parts = await pass([thinking("Read the loader first. "), thinkingDone, thinking(note),
+      flag === undefined ? thinkingDone : completed(flag), ...(route === "AskQuestion" ? [askQuestion()] : questionTool())])
+    expect(joined(parts, "text-delta")).toBe(shown ? note : "")
+    expect(joined(parts, "reasoning-delta")).toBe("Read the loader first. " + (shown ? "" : note))
+    const noteSpan = shown ? (["text-start", "text-end"] as const) : []
+    expect(kinds(parts)).toEqual(["reasoning-start", "reasoning-end", ...noteSpan, "tool-call", "finish"])
+    expect(parts.find(part => part.type === "tool-call")?.toolName).toBe("question")
+    expectSeparateSpans(parts)
   })
 
   it("does not promote a conflicting style or duplicate marker, even after a default block", async () => {
