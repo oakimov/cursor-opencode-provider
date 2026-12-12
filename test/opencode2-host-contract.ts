@@ -133,7 +133,26 @@ export type HostPermissionAssertInput = {
   readonly source?: { readonly type: "tool"; readonly messageID: string; readonly id: string }
 }
 
+/** Public RPC domain, matching packages/plugin/src/promise/rpc.ts (JSON Schema definitions only). */
+export type HostRpcDefinition = {
+  readonly id: string
+  readonly methods: Readonly<Record<string, { readonly input: unknown; readonly output: unknown }>>
+  readonly events?: Readonly<Record<string, { readonly schema: unknown }>>
+}
+
+export type HostRpcRegistration<D extends HostRpcDefinition> = HostRegistration & {
+  readonly events: {
+    readonly emit: (name: keyof NonNullable<D["events"]> & string, data: Record<string, unknown>) => Promise<void>
+  }
+}
+
 export type HostPluginContext = {
+  readonly rpc: {
+    readonly register: <const D extends HostRpcDefinition>(
+      definition: D,
+      handlers: { readonly [Name in keyof D["methods"]]: (input: any, context: { readonly signal: AbortSignal }) => Promise<unknown> },
+    ) => Promise<HostRpcRegistration<D>>
+  }
   readonly permission: { readonly assert: (input: HostPermissionAssertInput) => Promise<void> }
   readonly aisdk: {
     readonly hook: HostHooks<{
@@ -225,6 +244,7 @@ export type HostPluginContext = {
     readonly get: (input: { sessionID: string }) => Promise<{
       readonly id: string
       readonly location: { readonly directory: string }
+      readonly model?: { readonly providerID: string; readonly id: string; readonly variant?: string }
       readonly permissions?: readonly {
         readonly action: string
         readonly resource: string

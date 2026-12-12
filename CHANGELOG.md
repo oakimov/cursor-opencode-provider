@@ -7,6 +7,7 @@
 - Tell the model when a Cursor-managed background shell finishes. Completions are delivered as `<background-result>` host notes (held Run or idle synthetic/`promptAsync`), once per shell, with AwaitShell and terminal-record reads suppressing a second report, Stop dropping the queue, and pending watches surviving restart ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
 - Enable image input for GPT-6.3 Astra and Muse Ember 1.1 after live Cursor probes.
 - Muse Ember 1.1 pricing and context metadata from Cursor's model docs (promotional free rates).
+- OpenCode 2.x shows Cursor plan usage: CodexBar-style lane cards (% left, reset countdown, pace, daily share), CodexBar's cost grid for the last 7 days (Cursor-metered, today, token cost, tokens, requests), extra usage and plan in a collapsible TUI sidebar section, and the Cursor and third-party lanes in the prompt footer of Cursor sessions. `/cursor-usage` turns it off and on (on by default). The desktop app shows the same lanes as a composer pill on Cursor sessions, with the cards and cost grid in its popover; its Plugins switch turns it off. One shared, account-keyed cache serves every session and OpenCode process, and the server exposes it as the `cursor.usage` RPC (`./tui`, `./gui-experimental`, `./rpc` exports) ([#267](https://github.com/oakimov/cursor-opencode-provider/pull/267)).
 
 ### Changed
 

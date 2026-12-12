@@ -66,7 +66,7 @@ const PACKAGE_FILES = ["package.json", "bun.lock"].map(name => path.join(ROOT, n
 // `package.json#files` publishes the whole directory, not only compiler output.
 // Include metadata so a stale host-specific build artifact cannot cross the
 // provider / compatibility-layer boundary unnoticed.
-const DIST_FILES = filesUnder("dist", [".js", ".d.ts", ".json"])
+const DIST_FILES = filesUnder("dist", [".js", ".cjs", ".d.ts", ".json"])
 
 describe("provider / compatibility-layer architecture", () => {
   test("provider package and executable surfaces never depend on compatibility packages", () => {
@@ -138,6 +138,15 @@ describe("provider / compatibility-layer architecture", () => {
     }
     expect(deps["@opencode/plugin"]).toBeUndefined()
     expect(pkg.scripts?.typecheck).toContain("tsconfig.test.json")
+  })
+
+  test("the desktop entry needs only the app's own solid-js", () => {
+    const entry = path.join(ROOT, "src/gui/index.ts")
+    expect(staticImports(source(entry), /^[^.]/, true)).toEqual(["solid-js"])
+    const bundle = path.join(ROOT, "dist/gui-experimental.cjs")
+    if (!existsSync(bundle)) return
+    const required = [...source(bundle).matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g)].map(match => match[1])
+    expect([...new Set(required)]).toEqual(["solid-js"])
   })
 
   test("built output preserves the boundary after build", () => {

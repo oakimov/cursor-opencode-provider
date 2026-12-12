@@ -34,6 +34,7 @@ Host guides: [OpenCode clones](https://github.com/oakimov/opencode-plugin-compat
 - Tools from the advertised OpenCode catalog (Task → `task` / `subagent`; OCP translates other host vocabularies)
 - Native Cursor compaction (`summarize_action`) for Cursor models; image input only where live probes recorded a positive result
 - Reasoning deltas, plan/todo display bridges, and priced Fast / long-context catalog entries
+- OpenCode 2.x: Cursor plan usage (lanes, pace, reset, 7-day spend, extra usage) in the TUI sidebar and prompt footer, as a desktop app composer pill, and as the `cursor.usage` RPC ([guide](docs/opencode-2.md#usage-limits))
 
 ## Requirements
 
@@ -97,6 +98,7 @@ Resolved in order: `createCursor({ cacheDir })` → structural host path bridge 
 | Kind | Default (OpenCode) |
 |------|--------------------|
 | Model / conversation cache | `~/.cache/opencode/` |
+| Cursor usage (one file per account, no token) | `~/.cache/opencode/cursor-usage/` |
 | Project metadata (`agent-tools`, terminals, …) | `~/.cache/opencode/projects/<slug>/` |
 | Auth (`auth.json`) | `~/.local/share/opencode/` (`$XDG_DATA_HOME/opencode/` when set) |
 | Config | `~/.config/opencode/` |
@@ -231,6 +233,9 @@ Module ownership and invariants live in [AGENTS.md](AGENTS.md). Cache / token / 
 | `./plugin` | Classic OpenCode 1.x plugin |
 | `./plugin/v2` | OpenCode 1.18 v2 (load beside classic) |
 | `./plugin/opencode2` / `./server` | OpenCode 2.x plugin (`server` also re-exports classic for the 1.18 loader) |
+| `./tui` | OpenCode 2.x TUI plugin: Cursor usage in the sidebar and prompt footer |
+| `./rpc` | `cursorUsageRpc` definition for `client.rpc(...)` callers |
+| `./gui-experimental` | OpenCode 2.x desktop app plugin (experimental host API): Cursor usage as a composer pill |
 | `./errors`, `./models`, `./pricing`, `./auth`, `./image-save` | Subpath APIs |
 
 ## Troubleshooting

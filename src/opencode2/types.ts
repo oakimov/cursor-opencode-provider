@@ -366,6 +366,8 @@ export type SessionHooks = {
 export type SessionInfo = {
   readonly id: string
   readonly location: { readonly directory: string }
+  /** The session's selected model; absent until one is chosen. */
+  readonly model?: { readonly providerID: string; readonly id: string; readonly variant?: string }
   /**
    * Rules evaluated after the agent catalog. The last rule whose action matches
    * `edit` and whose resource is `*` decides whether edits stay denied.
@@ -476,6 +478,31 @@ export type PluginLocation = {
   readonly directory: string
 }
 
+// ── RPC ──
+
+/** A portable RPC definition: plain JSON Schema for every value. */
+export type RpcDefinition = {
+  readonly id: string
+  readonly methods: Readonly<Record<string, { readonly input: unknown; readonly output: unknown }>>
+  readonly events: Readonly<Record<string, { readonly schema: unknown }>>
+}
+
+export type RpcHandlers<D extends RpcDefinition> = {
+  readonly [Name in keyof D["methods"]]: (input: any, context: { readonly signal: AbortSignal }) => Promise<unknown>
+}
+
+export type RpcRegistration<D extends RpcDefinition> = {
+  readonly dispose: () => Promise<void>
+  readonly events: {
+    readonly emit: (name: keyof D["events"] & string, data: Record<string, unknown>) => Promise<void>
+  }
+}
+
+/** The registering half of OpenCode's public `ctx.rpc`. */
+export type RpcDomain = {
+  readonly register: <D extends RpcDefinition>(definition: D, handlers: RpcHandlers<D>) => Promise<RpcRegistration<D>>
+}
+
 export type PluginContext = {
   readonly aisdk: AISDKDomain
   readonly event: EventDomain
@@ -492,6 +519,7 @@ export type PluginContext = {
   readonly websearch?: WebSearchDomain
   readonly mcp?: McpDomain
   readonly skill?: SkillDomain
+  readonly rpc?: RpcDomain
 }
 
 export type Cleanup = () => Promise<void> | void

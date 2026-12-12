@@ -80,63 +80,100 @@ export function buildBaseHeaders(
   return headers
 }
 
-// ── Unary (AvailableModels) ──
+// ── Unary JSON (AvailableModels, DashboardService) ──
+
+interface UnaryJsonOptions {
+  apiBaseURL?: string
+  baseURL?: string
+  headers?: Record<string, string>
+  timeoutMs?: number
+  /** Cancels the call alongside its deadline, for a caller that no longer needs the answer. */
+  signal?: AbortSignal
+}
+
+/** One Connect unary call with a JSON body on `apiBaseURL`, read-only and replay-safe. */
+async function unaryJson(
+  servicePath: string,
+  operation: string,
+  timeoutCode: string,
+  token: string,
+  body: unknown,
+  options: UnaryJsonOptions,
+): Promise<Record<string, unknown>> {
+  const url = `${resolveApiBaseURL(options)}/${servicePath}`
+  const timeoutMs = unaryTimeoutMs(operation, options.timeoutMs)
+  return withUnaryDeadline(operation, timeoutMs, timeoutCode, async (deadline) => {
+    const signal = options.signal ? AbortSignal.any([deadline, options.signal]) : deadline
+    const clientVersion = await resolveClientVersion()
+    const headers = buildBaseHeaders(token, clientVersion, options.headers)
+    let res: Response
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        headers: {
+          ...headers,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify(body),
+        signal,
+      })
+    } catch (cause) {
+      throw new CursorTransportError(`${operation} network request failed`, {
+        transient: true,
+        replaySafe: true,
+        code: errorCode(cause),
+        cause,
+      })
+    }
+
+    if (!res.ok) {
+      throw await cursorHttpResponseError(`${operation} failed:`, res)
+    }
+
+    try {
+      return (await res.json()) as Record<string, unknown>
+    } catch (cause) {
+      throw new CursorProtocolError(`${operation} returned malformed JSON`, { cause })
+    }
+  })
+}
 
 export async function unaryAvailableModels(
   token: string,
-  options: {
-    apiBaseURL?: string
-    baseURL?: string
-    headers?: Record<string, string>
-    timeoutMs?: number
-  } = {},
+  options: UnaryJsonOptions = {},
 ): Promise<Record<string, unknown>> {
-  const base = resolveApiBaseURL(options)
-  const url = `${base}/aiserver.v1.AiService/AvailableModels`
-  const timeoutMs = unaryTimeoutMs("AvailableModels", options.timeoutMs)
-  return withUnaryDeadline(
+  return unaryJson(
+    "aiserver.v1.AiService/AvailableModels",
     "AvailableModels",
-    timeoutMs,
     "CURSOR_AVAILABLE_MODELS_TIMEOUT",
-    async (signal) => {
-      const clientVersion = await resolveClientVersion()
-      const headers = buildBaseHeaders(token, clientVersion, options.headers)
-      let res: Response
-      try {
-        res = await fetch(url, {
-          method: "POST",
-          headers: {
-            ...headers,
-            "content-type": "application/json",
-            accept: "application/json",
-          },
-          // Request parameterized effort/context/fast variants like Cursor IDE.
-          body: JSON.stringify({
-            includeLongContextModels: true,
-            useModelParameters: true,
-            useCloudAgentEffortModes: true,
-          }),
-          signal,
-        })
-      } catch (cause) {
-        throw new CursorTransportError("AvailableModels network request failed", {
-          transient: true,
-          replaySafe: true,
-          code: errorCode(cause),
-          cause,
-        })
-      }
-
-      if (!res.ok) {
-        throw await cursorHttpResponseError("AvailableModels failed:", res)
-      }
-
-      try {
-        return (await res.json()) as Record<string, unknown>
-      } catch (cause) {
-        throw new CursorProtocolError("AvailableModels returned malformed JSON", { cause })
-      }
+    token,
+    // Request parameterized effort/context/fast variants like Cursor IDE.
+    {
+      includeLongContextModels: true,
+      useModelParameters: true,
+      useCloudAgentEffortModes: true,
     },
+    options,
+  )
+}
+
+/** Account usage reads Cursor IDE's usage view makes (`usageDataService`); both take an empty request. */
+export type DashboardUsageMethod = "GetCurrentPeriodUsage" | "GetPlanInfo" | "GetFilteredUsageEvents"
+
+export async function unaryDashboard(
+  method: DashboardUsageMethod,
+  token: string,
+  options: UnaryJsonOptions = {},
+  body: Readonly<Record<string, unknown>> = {},
+): Promise<Record<string, unknown>> {
+  return unaryJson(
+    `aiserver.v1.DashboardService/${method}`,
+    method,
+    "CURSOR_DASHBOARD_TIMEOUT",
+    token,
+    body,
+    options,
   )
 }
 
