@@ -68,6 +68,10 @@
 - `scripts/configure-opencode.sh` writes an OpenCode 1.x profile that loads the plugin without an npm install. A slow or unreachable npm registry made `bun run live-test` time out on 1.x before the plugin loaded ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
 - Update `protobufjs` to 7.6.6 for [GHSA-vr58-973w-rrxh](https://github.com/advisories/GHSA-vr58-973w-rrxh) and [GHSA-85hq-9rm8-3w8q](https://github.com/advisories/GHSA-85hq-9rm8-3w8q).
 
+### Removed
+
+- Drop the recorded image-input results for Claude 4.5 Sonnet (`claude-sonnet-4-5`), Gemini 3.6 Flash, Gemini 3.7 Flash and GPT-5 Mini, which Cursor no longer lists. If one of them is still selected, it runs as text-only.
+
 ## [0.9.1] - 2026-12-05
 
 ### Added
