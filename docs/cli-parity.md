@@ -2,7 +2,7 @@
 
 Historical CLI baseline: **2026.08.25-3e8eec8**, inspected 2026-08-30. The provider column is an implementation inventory, updated from the linked source; this is not a fresh live parity result. Runtime client version is resolved by [`src/protocol/client-version.ts`](../src/protocol/client-version.ts).
 
-Parity target is interactive `cursor-agent` (`Run` client: TUI and `--print`). `cursor-agent worker` / `runBridgeMode` / Cloud Agents are out of scope.
+Parity target is interactive `cursor-agent` (`Run` client: TUI and `--print`). Cloud Agent workers are a separate `cursor-opencode-worker` process, not a `Run` client. My Machines and `--pool` workers are included. The `api.cursor.com` worker controller and desktop/computer-use bridge streams stay out of scope.
 
 **Legend:** ✅ supported behavior in this inventory · 🔶 partial/adapted · ❌ not implemented · ⚪ outside the interactive target. Symbols are not live-test verdicts.
 

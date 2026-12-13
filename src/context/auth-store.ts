@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
+import { readFile, rm, rename, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { resolveDebugLevel } from "../debug.js"
 import { hostGlobalDataDir } from "./paths.js"
@@ -57,6 +58,53 @@ export async function readStoredAuth(providerId: string): Promise<StoredAuth | u
       debugAuthStore(`failed to read auth.json (${code ?? "unknown"})`)
     }
     return undefined
+  }
+}
+
+function sameStoredAuth(latest: StoredAuth | undefined, started: StoredAuth): boolean {
+  if (!latest) return false
+  if (latest.type === "oauth" && started.type === "oauth") {
+    return latest.access === started.access && latest.refresh === started.refresh
+  }
+  if (latest.type === "api" && started.type === "api") return latest.key === started.key
+  return false
+}
+
+/**
+ * Replace one provider entry only when the file still holds `started`.
+ * A re-login or another process's renewal wins. Injected
+ * `OPENCODE_AUTH_CONTENT` is not a file and is left unchanged.
+ */
+export async function writeStoredAuthIfUnchanged(
+  providerId: string,
+  started: StoredAuth,
+  next: StoredAuth,
+): Promise<boolean> {
+  if (process.env.OPENCODE_AUTH_CONTENT) return false
+  const filePath = path.join(hostGlobalDataDir(), "auth.json")
+  let raw: string
+  try {
+    raw = await readFile(filePath, "utf8")
+  } catch {
+    return false
+  }
+  let data: Record<string, unknown>
+  try {
+    data = JSON.parse(raw) as Record<string, unknown>
+  } catch {
+    return false
+  }
+  if (!data || Array.isArray(data) || !sameStoredAuth(asStoredAuth(data[providerId]), started)) return false
+  data[providerId] = next
+  const tmp = `${filePath}.${randomUUID()}.tmp`
+  try {
+    await writeFile(tmp, `${JSON.stringify(data)}\n`, { mode: 0o600, flag: "wx" })
+    // A rename replaces every provider, so compare the entire snapshot.
+    if (await readFile(filePath, "utf8").catch(() => undefined) !== raw) return false
+    await rename(tmp, filePath)
+    return true
+  } finally {
+    await rm(tmp, { force: true })
   }
 }
 

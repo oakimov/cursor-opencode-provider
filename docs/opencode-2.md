@@ -693,3 +693,93 @@ Then `/connect` → **Cursor** if credentials are missing. Filter the picker by 
 | `opencode.json` ballooned to thousands of lines | That was the dump-era `providers.cursor.models` map. Remove `providers.cursor` as above. The current plugin will not recreate it. |
 | `401` / "sign in to Cursor again" | A browser login is renewed through Cursor's `/oauth/token` when a request needs a token and less than 1272 h of the 60-day session remain. The credential stores the JWT expiry as `expires`; the 2.x host refreshes it within five minutes of that and persists the renewal the plugin already holds in memory. A daemon that serves no request for the whole 60 days lets the session expire; reconnect (`/connect` → **Cursor**) then. API keys (`/connect` key or `CURSOR_API_KEY`) are re-exchanged within five minutes of the exchanged JWT's expiry. |
 | Content refusal that looks like auth | When the model's provider refuses the request for its content, Cursor can return the same Connect code and login action as a rejected session. The provider reports that as a refused request and records it as a content-filter failure (final, no token renewal), not as a failed login. Do not reconnect for that message. |
+
+## Cloud Agent worker
+
+Use a dedicated, authenticated OpenCode 2.x server with the Cursor plugin. Set
+`CURSOR_WORKER_HOST=1` on that server to enable `cursor.worker.host`. Anyone
+with RPC access to this server can request an unattended session and execute
+commands as its OS user. Use an isolated machine or container for untrusted
+work. Workspace checks on file operations and working directories do **not**
+sandbox shell commands.
+
+Set the same private `OPENCODE_SERVER_PASSWORD` in both terminals. Start the server
+in one terminal, then run one of the worker commands in the other. From a source
+checkout, run `bun run build` and substitute `node dist/worker/cli.js` for
+`cursor-opencode-worker`.
+
+```bash
+CURSOR_WORKER_HOST=1 opencode serve --hostname 127.0.0.1 --port 4096
+```
+
+```bash
+cursor-opencode-worker start --dir "$PWD" --server http://127.0.0.1:4096
+# Alternatively, set CURSOR_API_KEY in this terminal for a pool worker.
+cursor-opencode-worker start --dir "$PWD" --server http://127.0.0.1:4096 --pool my-pool
+```
+
+```bash
+cursor-opencode-worker status --dir "$PWD"
+cursor-opencode-worker stop --dir "$PWD"
+```
+
+- **My Machines** uses the personal Cursor credential stored by OpenCode.
+  Multiple agents can claim the same workspace. Repeat `--worker-dir` for
+  additional roots available to worker file controls.
+- **Pool mode** accepts one agent. Set `CURSOR_API_KEY` to a service-account
+  key or use `--auth-token-file` for a session token read on each reconnect.
+  Personal and delegated credentials are refused. `--pool` without a name and
+  `--single-use` select `default` unless `--pool-name` or `CURSOR_WORKER_POOL_NAME`
+  supplies a name. Release, reset of a held claim, and renewal exit the worker.
+  Run it under a supervisor for automatic restarts.
+- **Permissions** default to `--permission-mode unattended`. The session allows
+  read, glob, grep, edit and shell and denies external directories. Use
+  `--permission-mode interactive` to keep the agent rules and approve prompts
+  in an attached OpenCode client. The worker streams shell output to Cursor.
+  Stopping waits up to two seconds and reports `stopping` if still running.
+- **Connections** use `https://api2.cursor.sh` unless `--endpoint` or
+  `CURSOR_API_ENDPOINT` selects another trusted origin. The bridge receives the
+  credential, workspace path, repository URLs, machine metadata and command
+  results. Use HTTPS except for local loopback testing.
+
+The worker supports native read, write, edit, grep, glob and shell tools.
+It does not manage MCP installations, fetch Git branches, run the pool controller,
+or serve desktop, computer-use or cursor-server streams.
+
+### Debug a Cloud Agent worker
+
+For a live trace, add `--debug` to `start`. To pause Cloud commands before
+dispatch, use `--debug-intercept` instead. Both modes write JSON lines to stderr
+and print a `listening` event with a private Unix socket path. Without either
+flag the worker opens no debug socket. On macOS or Linux, start the worker
+and connect from a second terminal using the printed `socket` value.
+
+```bash
+cursor-opencode-worker start --dir "$PWD" --server http://127.0.0.1:4096 --debug-intercept
+```
+
+```bash
+nc -U "<socket>"
+```
+
+Follow `id` from `request` through `dispatch`, `result` and `finished`. The
+socket adds decoded commands, file operations, output chunks and errors in
+`detail`. The trace also shows host RPC timings, exit codes, connection attempts,
+heartbeats, retries, cancellation and shutdown. An attached client receives
+the current connection stage and any paused requests.
+
+In intercept mode, inspect each `paused` event and type `allow 1` or `deny 1`,
+substituting its numeric `ticket`. Each decision applies once. This covers both
+Exec services, file access, Git and other control requests. Claims, release,
+connection maintenance, ping and capability checks continue while you decide.
+An allowed request still goes through OpenCode permissions. A ticket expires
+after 60 seconds. Disconnecting refuses outstanding requests. Cancellation or
+claim release invalidates the ticket. At most 16 requests can wait.
+
+Only one client can attach. Treat local processes running under the worker's
+OS account as trusted. Debugging does not isolate a shell from its own user.
+The worker omits auth headers, claim configuration and environment values from
+the trace. **Command arguments, file text and program output can contain
+secrets.** Keep traces private. Binary fields show byte counts. Previews stop
+at 65,536 characters and messages over 1 MiB show only their size. Deny a
+request if its preview is insufficient. The socket is removed on normal exit.

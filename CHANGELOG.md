@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Run Cursor Cloud Agent workers through a dedicated OpenCode 2.x server. Enable `CURSOR_WORKER_HOST=1` on the server and use `cursor-opencode-worker` to start, check or stop a worker. Supports My Machines, single-agent pools, extra workspace roots, streamed command output and local debugging with optional per-request interception.
+
 ### Fixed
 
 - OpenCode 2.x no longer repeats a background shell completion when a session returns from compaction in another location or after a plugin reload. Pending host notes also survive a failed snapshot transfer within the same process ([#269](https://github.com/oakimov/cursor-opencode-provider/issues/269), [@nkoynov](https://github.com/nkoynov)).

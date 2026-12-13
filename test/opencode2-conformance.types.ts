@@ -23,6 +23,7 @@ import { assertToolPermission } from "../src/opencode2/permissions.js"
 import { registerCursorImageSaveTool } from "../src/opencode2/image-save-tool.js"
 import { registerTodoTools } from "../src/opencode2/todo-tools.js"
 import { registerCursorUsage } from "../src/opencode2/usage.js"
+import { registerCursorWorkerHost } from "../src/opencode2/worker-host.js"
 import { cursorUsageRpc } from "../src/opencode2/usage-rpc.js"
 import { rememberHostSkillFiles } from "../src/context/skills.js"
 import type { HostModelInfo, HostPluginContext, HostProviderEditor, HostProviderInfo } from "./opencode2-host-contract.js"
@@ -175,6 +176,8 @@ void (() => assertToolPermission(ctx, {
 }, { action: "edit", resources: ["assets/image.png"], save: ["*"] }))
 
 void (async () => {
+  const worker = await registerCursorWorkerHost(ctx)
+  await worker?.dispose()
   const usage = await registerCursorUsage(ctx)
   usage?.executionEnded("s")
   usage?.credentialChanged()

@@ -227,6 +227,7 @@ export type ToolOptions = {
 
 /** Public OpenCode 2 tool context. It deliberately has no permission `ask`. */
 export type ToolExecutionContext = {
+  readonly signal?: AbortSignal
   readonly sessionID: string
   readonly agent: string
   readonly messageID: string
@@ -298,6 +299,8 @@ export type ToolDomain = {
   readonly transform: Transform<ToolDraft>
   readonly reload: () => Promise<void>
   readonly hook: Hooks<ToolHooks>
+  /** Registered tools, including built-ins, when the host editor exposes `list`. */
+  readonly list?: () => Promise<readonly ToolDefinition[]>
 }
 
 // ── Session ──
@@ -397,6 +400,14 @@ export type SessionDomain = {
     resume?: boolean
   }) => Promise<unknown>
   readonly prompt?: (input: { sessionID: string; text: string }) => Promise<unknown>
+  readonly create?: (input: {
+    title?: string
+    agent?: string
+    metadata?: Record<string, unknown>
+    permissions?: SessionInfo["permissions"]
+  }) => Promise<{ id: string }>
+  readonly update?: (input: { sessionID: string; archived?: boolean }) => Promise<void>
+  readonly remove?: (input: { sessionID: string }) => Promise<void>
 }
 
 // ── Events ──

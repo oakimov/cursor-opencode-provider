@@ -21,6 +21,9 @@
     "provider",
     "plugin"
   ],
+  "bin": {
+    "cursor-opencode-worker": "./dist/worker/cli.js"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -71,6 +74,14 @@
     "./rpc": {
       "types": "./dist/opencode2/usage-rpc.d.ts",
       "import": "./dist/opencode2/usage-rpc.js"
+    },
+    "./worker": {
+      "types": "./dist/worker/index.d.ts",
+      "import": "./dist/worker/index.js"
+    },
+    "./worker-rpc": {
+      "types": "./dist/opencode2/worker-host-rpc.d.ts",
+      "import": "./dist/opencode2/worker-host-rpc.js"
     },
     "./gui-experimental": "./dist/gui-experimental.cjs"
   },

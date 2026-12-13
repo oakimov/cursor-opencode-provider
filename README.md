@@ -80,6 +80,8 @@ From source: `git clone … && bun install && bun run build`. Local clones, `plu
 
 Follow [OpenCode 1.x](docs/opencode-1.md) or [OpenCode 2.x](docs/opencode-2.md) for host config and local wiring.
 
+For [Cloud Agent workers](docs/opencode-2.md#cloud-agent-worker), enable `CURSOR_WORKER_HOST=1` on a dedicated OpenCode 2.x server and run `cursor-opencode-worker start` separately. An unattended claim can execute commands as the server user. Keep the RPC disabled on shared servers. [Trace or intercept Cloud commands](docs/opencode-2.md#debug-a-cloud-agent-worker) with `--debug` or `--debug-intercept`.
+
 ### Authenticate
 
 | Host | How |
@@ -234,6 +236,7 @@ Module ownership and invariants live in [AGENTS.md](AGENTS.md). Cache / token / 
 | `./plugin/v2` | OpenCode 1.18 v2 (load beside classic) |
 | `./plugin/opencode2` / `./server` | OpenCode 2.x plugin (`server` also re-exports classic for the 1.18 loader) |
 | `./tui` | OpenCode 2.x TUI plugin: Cursor usage in the sidebar and prompt footer |
+| `./worker`, `./worker-rpc` | Cloud Agent worker client and OpenCode 2.x host RPC definition |
 | `./rpc` | `cursorUsageRpc` definition for `client.rpc(...)` callers |
 | `./gui-experimental` | OpenCode 2.x desktop app plugin (experimental host API): Cursor usage as a composer pill |
 | `./errors`, `./models`, `./pricing`, `./auth`, `./image-save` | Subpath APIs |

@@ -1165,6 +1165,8 @@ export function createMessageTypes(): protobuf.Root {
     { id: 12, name: "compute_patch_id", type: "bool" },
     { id: 13, name: "return_head_sha", type: "bool" },
     { id: 14, name: "max_response_bytes", type: "int32" },
+    { id: 15, name: "max_files_with_contents", type: "uint32" },
+    { id: 16, name: "max_content_bytes", type: "uint32" },
   ])
   addType(root, "GetDiffResponse", [
     { id: 1, name: "diff", type: "GitDiff" },
@@ -1173,6 +1175,51 @@ export function createMessageTypes(): protobuf.Root {
     { id: 4, name: "head_sha", type: "string" },
     { id: 5, name: "has_uncommitted_changes", type: "bool" },
   ])
+  addType(root, "BatchGetDiffUnchanged", [])
+  addType(root, "BatchGetDiffError", [
+    { id: 1, name: "kind", type: "uint32" },
+    { id: 2, name: "message", type: "string" },
+  ])
+  addType(root, "BatchGetDiffItem", [
+    { id: 1, name: "diff_request", type: "GetDiffRequest" },
+    { id: 2, name: "fetch_branches", type: "string", repeated: true },
+    { id: 3, name: "known_base_sha", type: "string" },
+    { id: 4, name: "known_head_sha", type: "string" },
+    { id: 5, name: "known_workspace_hash", type: "string" },
+    { id: 6, name: "use_cat_file_batch", type: "bool" },
+  ])
+  addType(root, "BatchGetDiffRequest", [
+    { id: 1, name: "items", type: "BatchGetDiffItem", repeated: true },
+  ])
+  addType(
+    root,
+    "BatchGetDiffResult",
+    [
+      { id: 1, name: "item_index", type: "uint32" },
+      { id: 2, name: "diff", type: "GetDiffResponse" },
+      { id: 3, name: "error", type: "BatchGetDiffError" },
+      { id: 4, name: "fetched_branches", type: "string", repeated: true },
+      { id: 5, name: "failed_branches", type: "string", repeated: true },
+      { id: 6, name: "unchanged", type: "BatchGetDiffUnchanged" },
+      { id: 7, name: "resolved_base_sha", type: "string" },
+      { id: 8, name: "resolved_head_sha", type: "string" },
+      { id: 9, name: "resolved_workspace_hash", type: "string" },
+    ],
+    [{ name: "result", fields: ["diff", "error", "unchanged"] }],
+  )
+  addType(root, "BatchGetDiffResponse", [
+    { id: 1, name: "results", type: "BatchGetDiffResult", repeated: true },
+  ])
+  // ExecService/Exec streams this wrapper, not an AgentServerMessage.
+  addType(
+    root,
+    "ExecStreamElement",
+    [
+      { id: 1, name: "exec_client_message", type: "ExecClientMessage" },
+      { id: 2, name: "exec_client_control_message", type: "ExecClientControlMessage" },
+    ],
+    [{ name: "element", fields: ["exec_client_message", "exec_client_control_message"] }],
+  )
 
   // Cursor's non-blocking shell path is a separate exec variant from the
   // foreground ShellStream above. The host only needs the fields used at the
@@ -1622,6 +1669,12 @@ export function createMessageTypes(): protobuf.Root {
       { id: 50, name: "pi_find_args", type: "PiFindToolArgs" },
       { id: 51, name: "pi_ls_args", type: "PiLsToolArgs" },
       { id: 55, name: "accept_hook_additional_contexts", type: "bool" },
+      { id: 57, name: "machine_id", type: "string" },
+      { id: 58, name: "record_agent_view", type: "bool" },
+      { id: 59, name: "refuse_unread_changes", type: "bool" },
+      // Field 60 (computer_use_end_turn_args) stays undeclared. The worker does
+      // not run computer use, and an unknown field is skipped instead of
+      // failing the rest of the exec request.
     ],
     [{ name: "args", fields: [
       "shell_args", "write_args", "delete_args", "grep_args", "read_args", "ls_args",

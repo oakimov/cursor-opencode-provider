@@ -2245,16 +2245,30 @@ describe("opencode2 setup", () => {
         return { dispose: async () => void served.disposed.push("rpc"), events: { emit: async () => {} } }
       },
     }
-    const cleanup = await setupPlugin(served.ctx)
+    const previous = process.env.CURSOR_WORKER_HOST
+    const setup = async (enable: boolean) => {
+      try {
+        if (enable) process.env.CURSOR_WORKER_HOST = "1"
+        else delete process.env.CURSOR_WORKER_HOST
+        return await setupPlugin(served.ctx)
+      } finally {
+        if (previous === undefined) delete process.env.CURSOR_WORKER_HOST
+        else process.env.CURSOR_WORKER_HOST = previous
+      }
+    }
+    const passive = await setup(false)
+    await passive()
+    expect(registeredRpc.splice(0)).toEqual(["cursor.usage"])
+    const cleanup = await setup(true)
     try {
-      expect(registeredRpc).toEqual(["cursor.usage"])
+      expect(registeredRpc).toEqual(["cursor.usage", "cursor.worker.host"])
       // The turn ends reach the usage service; with no client watching it fetches nothing.
       await new Promise((resolve) => setTimeout(resolve, 20))
     } finally {
       await cleanup()
       sessionActivity.clear()
     }
-    expect(served.disposed).toContain("rpc")
+    expect(served.disposed.filter((name) => name === "rpc")).toEqual(["rpc", "rpc", "rpc"])
 
     const refused = fakeContext()
     refused.ctx.rpc = { register: async () => { throw new Error("rpc domain closed") } }
