@@ -1828,6 +1828,11 @@ Muse Wonder runs under Grok Build's standard provider terms. See Meta's [zero da
 * Max context: 1M
 
 
+# GPT-6.3 Astra
+* Context window: 272k
+* Max context: 1M
+
+
 # GPT-6.2 Sol
 * Context window: 272k
 * Max context: 1M

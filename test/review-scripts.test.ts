@@ -1,5 +1,5 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test"
-import { spawn, spawnSync } from "node:child_process"
+import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -13,22 +13,37 @@ const root = path.resolve(import.meta.dir, "..")
 const SYSTEM_PATH = systemPath()
 const secret = "crsr_" + "testsecretvalue"
 
-function run(
-  command: string,
-  args: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string } = {},
-): { status: number; stdout: string; stderr: string } {
-  const result = spawnSync(command, args, {
+type RunOptions = { cwd?: string; env?: NodeJS.ProcessEnv; input?: string }
+type RunResult = { status: number; stdout: string; stderr: string }
+
+function spawnOptions(options: RunOptions) {
+  return {
     cwd: options.cwd ?? root,
-    encoding: "utf8",
+    encoding: "utf8" as const,
     env: { ...(options.env ?? process.env), PYTHONDONTWRITEBYTECODE: "1" },
     input: options.input,
-  })
+  }
+}
+
+function runResult(result: SpawnSyncReturns<string>): RunResult {
   return {
     status: result.status ?? 1,
     stdout: result.stdout ?? "",
     stderr: result.stderr ?? "",
   }
+}
+
+/** Runs a program with its own argv; shells go through `bash`. */
+function run(command: string, args: string[], options: RunOptions = {}): RunResult {
+  return runResult(spawnSync(command, args, spawnOptions(options)))
+}
+
+/**
+ * Runs bash. Its arguments may be read as shell code, so paths reach a script
+ * through `cwd` or `env`, never through `args`.
+ */
+function bash(args: string[], options: RunOptions & { shell?: "bash" | "/bin/bash" } = {}): RunResult {
+  return runResult(spawnSync(options.shell ?? "bash", args, spawnOptions(options)))
 }
 
 function without(names: string[], extra: Record<string, string> = {}): NodeJS.ProcessEnv {
@@ -573,7 +588,7 @@ describe("configure opencode", () => {
     fs.mkdirSync(path.join(directory, "scripts"))
     fs.copyFileSync(path.join(root, "scripts/configure-opencode.sh"), path.join(directory, "scripts/configure-opencode.sh"))
     try {
-      const result = run("bash", [path.join(directory, "scripts/configure-opencode.sh")])
+      const result = bash([path.join(directory, "scripts/configure-opencode.sh")])
       expect(result.status).toBe(1)
       expect(result.stderr).toContain("Missing")
     } finally {
@@ -593,7 +608,7 @@ describe("configure opencode", () => {
     fs.copyFileSync(path.join(root, "scripts/configure-opencode.sh"), path.join(directory, "scripts/configure-opencode.sh"))
     fs.writeFileSync(sentinel, "{\"keep\":true}\n")
     try {
-      const result = run("bash", [path.join(directory, "scripts/configure-opencode.sh")], {
+      const result = bash([path.join(directory, "scripts/configure-opencode.sh")], {
         env: { ...process.env, OPENCODE_CONFIG_DIR: sentinel },
       })
       expect(result.status, result.stderr).toBe(0)
@@ -660,7 +675,7 @@ describe("configure opencode", () => {
     fs.mkdirSync(path.join(directory, "scripts"))
     fs.copyFileSync(path.join(root, "scripts/configure-opencode.sh"), path.join(directory, "scripts/configure-opencode.sh"))
     try {
-      const result = run("bash", [path.join(directory, "scripts/configure-opencode.sh")], {
+      const result = bash([path.join(directory, "scripts/configure-opencode.sh")], {
         env: {
           ...process.env,
           OPENCODE_COMPACTION_BUFFER: "12000",
@@ -687,7 +702,7 @@ describe("configure opencode", () => {
       expect(config.agents.build).toBeUndefined()
       expect(classic.agent).toBeUndefined()
       expect(classic.tools).toBeUndefined()
-      const prompted = run("bash", [path.join(directory, "scripts/configure-opencode.sh")], {
+      const prompted = bash([path.join(directory, "scripts/configure-opencode.sh")], {
         env: { ...process.env, OPENCODE_COMPACTION_AGENT_PROMPT: "Do not call tools." },
       })
       expect(prompted.status, prompted.stderr).toBe(0)
@@ -698,7 +713,7 @@ describe("configure opencode", () => {
       expect(promptedConfig.permission.read["*"]).toBe("allow")
       const promptedClassic = JSON.parse(fs.readFileSync(path.join(directory, ".opencode-local-1/opencode.json"), "utf8"))
       expect(promptedClassic.agent.build).toEqual({ mode: "primary", prompt: "Do not call tools." })
-      const denied = run("bash", [path.join(directory, "scripts/configure-opencode.sh")], {
+      const denied = bash([path.join(directory, "scripts/configure-opencode.sh")], {
         env: { ...process.env, OPENCODE_COMPACTION_DENY_TOOLS: "1" },
       })
       expect(denied.status, denied.stderr).toBe(0)
@@ -725,7 +740,7 @@ describe("configure opencode", () => {
     fs.writeFileSync(path.join(directory, "dist/plugin.js"), "export async function CursorPlugin() { return {} }\n")
     fs.writeFileSync(path.join(directory, "dist/plugin-opencode2.js"), "export default {}\n")
     try {
-      const result = run("bash", ["scripts/configure-opencode.sh"], {
+      const result = bash(["scripts/configure-opencode.sh"], {
         env: { ...process.env, OPENCODE_CONFIG_ROOT: directory },
       })
       expect(result.status, result.stderr).toBe(0)
@@ -870,7 +885,7 @@ with TemporaryDirectory() as root:
   })
 
   it("skips before configure when the key is unset", () => {
-    const result = run("bash", ["scripts/live-test.sh"], { env: without(["CURSOR_API_KEY"]) })
+    const result = bash(["scripts/live-test.sh"], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status).toBe(0)
     expect(result.stdout).toContain("LIVE_TEST=skipped")
   })
@@ -885,7 +900,7 @@ with TemporaryDirectory() as root:
     fs.copyFileSync(path.join(root, "scripts/live-test.sh"), path.join(directory, "scripts/live-test.sh"))
     fs.copyFileSync(path.join(root, "scripts/configure-opencode.sh"), path.join(directory, "scripts/configure-opencode.sh"))
     try {
-      const result = run("bash", [path.join(directory, "scripts/live-test.sh")], {
+      const result = bash([path.join(directory, "scripts/live-test.sh")], {
         env: without([], { CURSOR_API_KEY: "not-a-real-key", PATH: SYSTEM_PATH }),
       })
       expect(result.status).toBe(1)
@@ -903,7 +918,7 @@ with TemporaryDirectory() as root:
     fs.writeFileSync(path.join(bin, "opencode"), "#!/bin/sh\necho should-not-run > \"$HOME/ran\"\nexit 0\n")
     fs.chmodSync(path.join(bin, "opencode"), 0o755)
     try {
-      const result = run("bash", ["scripts/live-test.sh"], {
+      const result = bash(["scripts/live-test.sh"], {
         env: without([], { CURSOR_API_KEY: "not-a-real-key", HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` }),
       })
       expect(result.status).toBe(1)
@@ -1020,7 +1035,7 @@ esac
     )
     fs.chmodSync(path.join(bin, "curl"), 0o755)
     try {
-      const result = run("bash", ["scripts/cloud-agent-install.sh"], {
+      const result = bash(["scripts/cloud-agent-install.sh"], {
         env: without([], { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` }),
       })
       expect(result.status).not.toBe(0)
@@ -1040,7 +1055,7 @@ esac
     fs.writeFileSync(path.join(bin, "curl"), "#!/bin/sh\necho called > \"$HOME/curl-called\"\nexit 1\n")
     fs.chmodSync(path.join(bin, "curl"), 0o755)
     try {
-      const result = run("bash", ["scripts/cloud-agent-install.sh"], {
+      const result = bash(["scripts/cloud-agent-install.sh"], {
         env: without([], { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` }),
       })
       expect(result.status).not.toBe(0)
@@ -1054,13 +1069,13 @@ esac
 
 /** An env without PATH still finds the system tools, NixOS included. */
 function bashHere(script: string, env?: NodeJS.ProcessEnv): { status: number; stdout: string; stderr: string } {
-  return run("bash", ["-c", script], { env: env && !("PATH" in env) ? { PATH: SYSTEM_PATH, ...env } : env })
+  return bash(["-c", script], { env: env && !("PATH" in env) ? { PATH: SYSTEM_PATH, ...env } : env })
 }
 
 describe("isolated check", () => {
   it("rejects missing, injected, and non-GitHub targets before git runs", () => {
-    expect(run("bash", ["scripts/isolated-check.sh"]).status).toBe(2)
-    expect(run("bash", ["scripts/isolated-check.sh", "--live"]).status).toBe(2)
+    expect(bash(["scripts/isolated-check.sh"]).status).toBe(2)
+    expect(bash(["scripts/isolated-check.sh", "--live"]).status).toBe(2)
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-git-"))
     const bin = path.join(directory, "bin")
     fs.mkdirSync(bin)
@@ -1069,7 +1084,7 @@ describe("isolated check", () => {
     try {
       const env = without([], { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` })
       for (const target of ["12;rm -rf /", "https://evil.example/pull/1", "https://github.com/a/b/commit/1", "--local"]) {
-        const result = run("bash", ["scripts/isolated-check.sh", target], { env })
+        const result = bash(["scripts/isolated-check.sh", target], { env })
         expect(result.status, target).toBe(2)
       }
       expect(fs.existsSync(path.join(directory, "git-called"))).toBe(false)
@@ -1178,7 +1193,7 @@ describe("isolated check", () => {
       expect(decision.status, decision.stderr).toBe(0)
       expect(decision.stdout).toBe(`true-visible\n${fs.realpathSync(real)}\n`)
       if (hostKernel() !== "Linux") return
-      const ran = run("bash", ["scripts/isolate-run.sh", "--src", src, "--tool", "opencode", "--", "/bin/sh", "-c", 'printf "where=%s\\n" "$(command -v opencode)"; opencode; if ls "$1" >/dev/null 2>&1; then echo LEAK; else echo hidden; fi', "sh", hidden], {
+      const ran = bash(["scripts/isolate-run.sh", "--src", src, "--tool", "opencode", "--", "/bin/sh", "-c", 'printf "where=%s\\n" "$(command -v opencode)"; opencode; if ls "$1" >/dev/null 2>&1; then echo LEAK; else echo hidden; fi', "sh", hidden], {
         env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` },
       })
       expect(ran.status, `${ran.stdout}\n${ran.stderr}`).toBe(0)
@@ -1248,7 +1263,7 @@ describe("isolated check", () => {
     try {
       // What isolate-run.sh runs before its first python3 step, without python3.
       const names = ["bash", "uname", "mktemp", "rm", "mkdir", process.platform === "darwin" ? "sandbox-exec" : "unshare"]
-      const found = run("bash", ["-c", 'for tool in "$@"; do command -v "$tool" || true; done', "bash", ...names], {
+      const found = bash(["-c", 'for tool in "$@"; do command -v "$tool" || true; done', "bash", ...names], {
         env: { PATH: SYSTEM_PATH },
       })
       const tools = found.stdout.trim().split("\n").filter(Boolean)
@@ -1302,7 +1317,7 @@ describe("isolated check", () => {
     fs.chmodSync(native, 0o755)
     fs.symlinkSync(native, path.join(bin, "opencode"))
     try {
-      const ran = run("bash", ["scripts/isolate-run.sh", "--src", src, "--tool", "opencode", "--", "/bin/sh", "-c", 'printf "where=%s\\n" "$(command -v opencode)"; opencode --version; if ls "$1" >/dev/null 2>&1; then echo LEAK; else echo hidden; fi', "sh", homeInstall], {
+      const ran = bash(["scripts/isolate-run.sh", "--src", src, "--tool", "opencode", "--", "/bin/sh", "-c", 'printf "where=%s\\n" "$(command -v opencode)"; opencode --version; if ls "$1" >/dev/null 2>&1; then echo LEAK; else echo hidden; fi', "sh", homeInstall], {
         env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` },
       })
       expect(ran.status, `${ran.stdout}\n${ran.stderr}`).toBe(0)
@@ -1460,7 +1475,7 @@ exit 1
     fs.writeFileSync(path.join(tempRoot, "preexisting"), "keep")
     let aliasParent: string | undefined
     try {
-      const passed = run("bash", ["scripts/live-test.sh"], { env })
+      const passed = bash(["scripts/live-test.sh"], { env })
       expect(passed.status, `${passed.stdout}\n${passed.stderr}`).toBe(0)
       expect(fs.readdirSync(tempRoot)).toEqual(["preexisting"])
       expect(fs.readFileSync(path.join(tempRoot, "preexisting"), "utf8")).toBe("keep")
@@ -1515,7 +1530,7 @@ exit 0
       fs.symlinkSync(tree, alias)
       expect(fs.realpathSync(alias)).toBe(fs.realpathSync(tree))
       expect(alias).not.toBe(fs.realpathSync(tree))
-      const twice = run("bash", ["scripts/live-test.sh"], { env: { ...env, OPENCODE_CONFIG_ROOT: alias } })
+      const twice = bash(["scripts/live-test.sh"], { env: { ...env, OPENCODE_CONFIG_ROOT: alias } })
       expect(twice.status, `${twice.stdout}\n${twice.stderr}`).toBe(1)
       const opener = twice.stdout.split("OPENCODE_MAJOR=1")[0] ?? ""
       expect(opener).toContain("initialized the provider 2 times")
@@ -1525,7 +1540,7 @@ exit 0
       expect(twice.stdout).toContain("LIVE_TEST=passed")
 
       fs.writeFileSync(path.join(bin, "opencode"), "#!/bin/sh\nmkdir -p \"$TMPDIR/runtime-created\"\nprintf native-library > \"$TMPDIR/runtime-created/library.bin\"\nif [ \"$1\" = run ]; then echo ran > \"$HOME/ran-model\"; fi\nexit 0\n")
-      const failed = run("bash", ["scripts/live-test.sh"], { env: { ...env, HOME: tree } })
+      const failed = bash(["scripts/live-test.sh"], { env: { ...env, HOME: tree } })
       expect(failed.status).toBe(1)
       expect(failed.stdout).toContain("LIVE_TEST=failed")
       expect(failed.stdout).toContain("did not load")
@@ -2060,7 +2075,7 @@ exit 0
       cat "$darwin_profile"
     `
     try {
-      const result = run("bash", ["-c", script], { env: { SRC: src, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` } })
+      const result = bash(["-c", script], { env: { SRC: src, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` } })
       expect(result.status, result.stderr).toBe(0)
       const real = fs.realpathSync(realLib)
       expect(result.stdout).toContain(`(literal "${real}")`)
@@ -2115,7 +2130,7 @@ exit 0
       cat "$darwin_profile"
     `
     try {
-      const result = run("bash", ["-c", script], {
+      const result = bash(["-c", script], {
         env: { ...process.env, SRC: src, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` },
       })
       expect(result.status, result.stderr).toBe(0)
@@ -2170,7 +2185,7 @@ exit 0
       test ! -e "$darwin_tools/git"
     `
     try {
-      const result = run("bash", ["-c", script], {
+      const result = bash(["-c", script], {
         env: { ...process.env, SRC: src, PATH: `${bin}:${process.env.PATH ?? ""}` },
       })
       expect(result.status, result.stderr).toBe(0)
@@ -2191,7 +2206,7 @@ exit 0
     fs.copyFileSync(path.join(root, "bunfig.toml"), bunfig)
     fs.symlinkSync(victim, planted)
     try {
-      const result = run("bash", ["-c", `
+      const result = bash(["-c", `
         set -euo pipefail
         source scripts/isolated-check.sh
         trap 'rm -rf "$isolate_contracts"' EXIT
@@ -2220,7 +2235,7 @@ exit 0
     fs.mkdirSync(temp)
     fs.writeFileSync(victim, "keep\n")
     try {
-      const result = run("bash", ["-c", `
+      const result = bash(["-c", `
         set -euo pipefail
         ln -s "$VICTIM" "$TMPDIR/.cursor-review-write.$$"
         source scripts/isolate-run.sh
@@ -2239,7 +2254,7 @@ exit 0
   it("replaces a temp directory it cannot write to", () => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-tmp-missing-")))
     try {
-      const result = run("bash", ["-c", `
+      const result = bash(["-c", `
         set -euo pipefail
         script="$PWD/scripts/isolate-run.sh"
         cd "$WORK"
@@ -2348,7 +2363,7 @@ exit 0
       esac
     `
     try {
-      const result = run("bash", ["-c", script], {
+      const result = bash(["-c", script], {
         env: { ...process.env, SRC: src, SENTINEL: sentinel },
       })
       expect(result.status, result.stderr).toBe(0)
@@ -2409,8 +2424,8 @@ exit 0
       cat "$darwin_profile"
     `
     try {
-      for (const shell of ["bash", "/bin/bash"].filter((name) => name === "bash" || fs.existsSync(name))) {
-        const result = run(shell, ["-c", script], { env: { SRC: src, PATH: `${bin}:${SYSTEM_PATH}` } })
+      for (const shell of (["bash", "/bin/bash"] as const).filter((name) => name === "bash" || fs.existsSync(name))) {
+        const result = bash(["-c", script], { shell, env: { SRC: src, PATH: `${bin}:${SYSTEM_PATH}` } })
         expect(result.status, `${shell}\n${result.stderr}`).toBe(0)
         expect(result.stdout).toContain('(literal "/")')
         expect(result.stdout).not.toContain('(subpath "/")')
@@ -2424,15 +2439,16 @@ exit 0
       }
       // A sandbox profile cannot be applied inside another.
       if (hostKernel() === "Darwin" && fs.existsSync("/usr/bin/sandbox-exec") && process.env.CURSOR_ISOLATE_SANDBOX !== "1") {
-        for (const shell of ["bash", "/bin/bash"]) {
+        for (const shell of ["bash", "/bin/bash"] as const) {
           for (const args of [["/usr/bin/true"], ["/bin/echo", "ok"], ["/bin/bash", "-c", "exit 0"]]) {
-            const ran = run(shell, ["scripts/isolate-run.sh", "--src", src, "--tool", "mytool", "--", ...args], {
+            const ran = bash(["scripts/isolate-run.sh", "--src", src, "--tool", "mytool", "--", ...args], {
+              shell,
               env: { PATH: `${bin}:${SYSTEM_PATH}` },
             })
             expect(ran.status, `${shell} ${args.join(" ")}\n${ran.stderr}`).toBe(0)
           }
         }
-        const leaked = run("bash", ["scripts/isolate-run.sh", "--src", src, "--tool", "mytool", "--", "/bin/cat", sentinel], {
+        const leaked = bash(["scripts/isolate-run.sh", "--src", src, "--tool", "mytool", "--", "/bin/cat", sentinel], {
           env: { PATH: `${bin}:${SYSTEM_PATH}` },
         })
         expect(leaked.status).not.toBe(0)
@@ -2494,8 +2510,7 @@ print("SOCKET=" + str(pathlib.Path(socket).exists()))
     const marker = `isolate-host-only-${process.pid}`
     let sleeper: ReturnType<typeof spawn> | undefined
     try {
-      const result = run(
-        "bash",
+      const result = bash(
         [
           "scripts/isolate-run.sh",
           "--src",
@@ -2555,8 +2570,7 @@ for child in pathlib.Path("/proc").iterdir():
 print("SAW=" + str(found))
 `,
       )
-      const inside = run(
-        "bash",
+      const inside = bash(
         ["scripts/isolate-run.sh", "--src", src, "--set", `MARKER=${marker}`, "--", "python3", "/src/scan.py"],
       )
       expect(inside.status, inside.stderr).toBe(0)
@@ -2579,8 +2593,7 @@ print("SAW=" + str(found))
     fs.chmodSync(path.join(bin, "uname"), 0o755)
     fs.chmodSync(path.join(bin, "unshare"), 0o755)
     try {
-      const result = run(
-        "bash",
+      const result = bash(
         ["scripts/isolate-run.sh", "--src", src, "--", "python3", "-c", `open(${JSON.stringify(marker)},"w").write("ran")`],
         { env: { ...process.env, PATH: `${bin}:${SYSTEM_PATH}` } },
       )
@@ -2646,7 +2659,7 @@ print("SAW=" + str(found))
       for (const failUpdate of ["0", "1"]) {
         fs.writeFileSync(mirror, "https://archive.ubuntu.com/ubuntu/\n")
         fs.writeFileSync(log, "")
-        const result = run("bash", ["-c", stub + script], {
+        const result = bash(["-c", stub + script], {
           env: { ...process.env, APT_TEST_MIRROR_FILE: mirror, APT_TEST_LOG: log, APT_TEST_FAIL_UPDATE: failUpdate },
         })
         expect(result.status, result.stderr).toBe(failUpdate === "1" ? 100 : 0)
@@ -2668,7 +2681,7 @@ print("SAW=" + str(found))
   it("runs a command when no tools or environment names are passed", () => {
     const src = fs.mkdtempSync(path.join(os.tmpdir(), "review-empty-arrays-"))
     try {
-      const result = run("bash", ["scripts/isolate-run.sh", "--src", src, "--", "/usr/bin/true"])
+      const result = bash(["scripts/isolate-run.sh", "--src", src, "--", "/usr/bin/true"])
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
     } finally {
       fs.rmSync(src, { recursive: true, force: true })
@@ -2680,7 +2693,7 @@ print("SAW=" + str(found))
     // write and the working directory while the run still exited 0.
     const src = fs.mkdtempSync(path.join(os.tmpdir(), "review-writable-"))
     try {
-      const result = run("bash", ["scripts/isolate-run.sh", "--src", src, "--", "/bin/sh", "-c", [
+      const result = bash(["scripts/isolate-run.sh", "--src", src, "--", "/bin/sh", "-c", [
         'cd "$1"',
         'pwd -P >/dev/null',
         'echo source > "$1/written"',
@@ -2731,7 +2744,7 @@ subprocess.run(["unshare","--user","--map-root-user","--mount","--pid","--fork",
 subprocess.run(["bash","/src/isolate-run.sh","--src","/src/inner","--","python3","-c",${JSON.stringify(inner)}], check=True)
 `)
     try {
-      const result = run("bash", ["scripts/isolate-run.sh", "--src", src, "--ro-bind", `${trusted}:/opt/trusted`, "--", "python3", "/src/probe.py"], {
+      const result = bash(["scripts/isolate-run.sh", "--src", src, "--ro-bind", `${trusted}:/opt/trusted`, "--", "python3", "/src/probe.py"], {
         env: { ...process.env, CURSOR_API_KEY: secret },
       })
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
@@ -2760,7 +2773,7 @@ subprocess.run(["bash","/src/isolate-run.sh","--src","/src/inner","--","python3"
       const result = run("unshare", ["--user", "--map-root-user", "--mount", "--pid", "--fork", "--mount-proc", "bash", "-c", `
         set -euo pipefail
         mount --bind "$1/data" "$1/shared/nested"
-        bash "$2/scripts/isolate-run.sh" --src "$1/src" --ro-bind "$1/shared:/opt/shared" -- python3 -c '
+        bash scripts/isolate-run.sh --src "$1/src" --ro-bind "$1/shared:/opt/shared" -- python3 -c '
 import pathlib, sys
 target = pathlib.Path("/opt/shared/nested/value")
 print(target.read_text().strip())
@@ -2771,7 +2784,7 @@ except OSError:
 else:
     sys.exit(4)
 '
-      `, "sh", directory, root])
+      `, "sh", directory])
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
       expect(result.stdout).toBe("preserved\nREADONLY\n")
       expect(fs.readFileSync(data, "utf8")).toBe("preserved\n")
@@ -2810,10 +2823,10 @@ else:
       "",
     ].join("\n"))
     try {
-      const result = run("bash", ["scripts/isolate-run.sh", "--src", src, "--", "python3", "/src/probe.py"])
+      const result = bash(["scripts/isolate-run.sh", "--src", src, "--", "python3", "/src/probe.py"])
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
       expect(result.stdout).toContain("ORPHAN_GONE")
-      const status = run("bash", ["scripts/isolate-run.sh", "--src", src, "--", "python3", "-c", "import sys; sys.exit(7)"])
+      const status = bash(["scripts/isolate-run.sh", "--src", src, "--", "python3", "-c", "import sys; sys.exit(7)"])
       expect(status.status, `${status.stdout}\n${status.stderr}`).toBe(7)
     } finally {
       fs.rmSync(src, { recursive: true, force: true })
@@ -2885,7 +2898,7 @@ describe("effective opencode permissions", () => {
     fs.writeFileSync(path.join(directory, "dist/plugin-opencode2.js"), "export default {}\n")
     fs.writeFileSync(path.join(sibling, "secret.env"), "nope\n")
     try {
-      const configured = run("bash", ["scripts/configure-opencode.sh"], {
+      const configured = bash(["scripts/configure-opencode.sh"], {
         env: { ...process.env, OPENCODE_CONFIG_ROOT: directory, OPENCODE_REVIEW_HOME: reviewHome },
       })
       expect(configured.status, configured.stderr).toBe(0)
@@ -2934,7 +2947,7 @@ describe("effective opencode permissions", () => {
     fs.writeFileSync(path.join(directory, "dist/plugin-opencode2.js"), "export default {}\n")
     fs.copyFileSync(path.join(root, "scripts/configure-opencode.sh"), path.join(directory, "scripts/configure-opencode.sh"))
     try {
-      const result = run("bash", [path.join(directory, "scripts/configure-opencode.sh")])
+      const result = bash([path.join(directory, "scripts/configure-opencode.sh")])
       expect(result.status, result.stderr).toBe(0)
       expect(fs.existsSync(marker)).toBe(false)
       expect(fs.existsSync(path.join(directory, ".opencode-local/opencode.json"))).toBe(true)
@@ -2971,7 +2984,7 @@ describe("live test deadlines and cleanup", () => {
       fs.symlinkSync(selectedPython(), path.join(bin, "python3"))
       fs.chmodSync(path.join(bin, "opencode"), 0o755)
       fs.chmodSync(path.join(bin, "opencode1"), 0o755)
-      const result = run("bash", ["scripts/live-test.sh"], {
+      const result = bash(["scripts/live-test.sh"], {
         env: {
           ...process.env,
           HOME: directory,
@@ -3093,7 +3106,7 @@ describe("live test deadlines and cleanup", () => {
       fs.writeFileSync(path.join(bin, "opencode1"), "#!/bin/sh\nexit 0\n")
       fs.chmodSync(path.join(bin, "opencode"), 0o755)
       fs.chmodSync(path.join(bin, "opencode1"), 0o755)
-      const discovery = run("bash", ["scripts/live-test.sh"], { env })
+      const discovery = bash(["scripts/live-test.sh"], { env })
       expect(discovery.status, `${discovery.stdout}\n${discovery.stderr}`).toBe(1)
       expect(discovery.stdout).toContain("LIVE_TEST=failed")
       expect(discovery.stdout).toContain("opencode_exit=23")
@@ -3112,7 +3125,7 @@ echo deliberate-failure >&2
 exit 23
 `,
       )
-      const model = run("bash", ["scripts/live-test.sh"], { env })
+      const model = bash(["scripts/live-test.sh"], { env })
       expect(model.status, `${model.stdout}\n${model.stderr}`).toBe(1)
       expect(model.stdout).toContain("LIVE_TEST=failed")
       expect(model.stdout).toContain("opencode_exit=23")
@@ -3120,7 +3133,7 @@ exit 23
 
       fs.writeFileSync(path.join(bin, "review-timeout"), "#!/bin/sh\necho deadline-fired >&2\nexit 124\n")
       fs.chmodSync(path.join(bin, "review-timeout"), 0o755)
-      const expired = run("bash", ["scripts/live-test.sh"], { env })
+      const expired = bash(["scripts/live-test.sh"], { env })
       expect(expired.status, `${expired.stdout}\n${expired.stderr}`).toBe(1)
       expect(expired.stdout).toContain("LIVE_TEST=failed")
       expect(expired.stdout).toContain("opencode_exit=124")

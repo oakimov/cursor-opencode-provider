@@ -58,13 +58,20 @@ const tokenA = jwt({ sub: "auth0|user-a", exp: 9_999_999_999 })
 const tokenB = jwt({ sub: "auth0|user-b", exp: 9_999_999_999 })
 
 describe("usage account key", () => {
-  it("hashes the token's subject so a renewed token keeps its account", () => {
+  it("names the file by the token's subject so a renewed token keeps its account", () => {
     const renewed = jwt({ sub: "auth0|user-a", exp: 1 })
     expect(usageAccountKey(tokenA)).toEqual(usageAccountKey(renewed))
     expect(usageAccountKey(tokenA).key).not.toBe(usageAccountKey(tokenB).key)
-    expect(usageAccountKey(tokenA)).toMatchObject({ persistent: true })
-    expect(usageAccountKey(tokenA).key).toMatch(/^[\da-f]{32}$/)
+    expect(usageAccountKey(tokenA)).toEqual({ key: "a-YXV0aDB8dXNlci1h", persistent: true })
+    expect(usageAccountKey(tokenA).key).toMatch(/^a-[\w-]+$/)
     expect(usageAccountKey("opaque-token")).toMatchObject({ persistent: false })
+    // The longest temporary file name, `.<key>.json.<pid>.<uuid>.tmp`, stays within 255 bytes.
+    const longest = usageAccountKey(jwt({ sub: "x".repeat(142), exp: 1 }))
+    expect(longest).toMatchObject({ persistent: true })
+    expect(Buffer.byteLength(`.${longest.key}.json.4194304.${"0".repeat(36)}.tmp`)).toBeLessThanOrEqual(255)
+    expect(usageAccountKey(jwt({ sub: "x".repeat(143), exp: 1 }))).toMatchObject({ persistent: false })
+    // Bounded by the encoded name, not the subject's characters: these 96 take 192 UTF-8 bytes.
+    expect(usageAccountKey(jwt({ sub: "é".repeat(96), exp: 1 }))).toMatchObject({ persistent: false })
   })
 })
 

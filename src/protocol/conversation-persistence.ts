@@ -107,7 +107,7 @@ type LoadedCandidate = PersistedConversationLoad & {
 type MaintenanceState = {
   controller: AbortController
   task?: Promise<void>
-  scheduled?: NodeJS.Immediate
+  scheduled?: ReturnType<typeof setTimeout>
   lastStarted?: number
 }
 const maintenanceRoots = new Map<string, MaintenanceState>()
@@ -1014,16 +1014,18 @@ function scheduleMaintenance(cacheDir: string, now: number, force = false): void
   const current = state
   const signal = current.controller.signal
   const task = (async () => {
+    // A timer, not an immediate: Bun can drop an unref'd immediate that is ref'd
+    // later, and then this task never settles.
     await new Promise<void>((resolve) => {
       const abort = () => {
-        clearImmediate(current.scheduled)
+        clearTimeout(current.scheduled)
         resolve()
       }
-      current.scheduled = setImmediate(() => {
+      current.scheduled = setTimeout(() => {
         signal.removeEventListener("abort", abort)
         current.scheduled = undefined
         resolve()
-      })
+      }, 0)
       current.scheduled.unref()
       signal.addEventListener("abort", abort, { once: true })
     })

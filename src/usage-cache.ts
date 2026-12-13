@@ -20,7 +20,7 @@
 import fs from "node:fs"
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, rmdir, stat, unlink, utimes, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { createHash, randomUUID } from "node:crypto"
+import { randomUUID } from "node:crypto"
 import { decodeJwtPayload } from "./auth.js"
 import { opencodeGlobalCacheDir } from "./context/paths.js"
 import { errorMessage } from "./debug.js"
@@ -122,15 +122,25 @@ function shared(): SharedUsage {
 }
 
 /**
- * The account a token belongs to. A token without `sub` is keyed by its own
- * hash and kept in memory only, so a renewal never strands a file.
+ * Longest account key named on disk. Its temporary file adds 55 bytes
+ * (`.<key>.json.<pid>.<uuid>.tmp`), which keeps it under the usual 255-byte
+ * file name limit.
+ */
+const MAX_PERSISTED_KEY_LENGTH = 192
+
+/**
+ * The account a token belongs to; its file is named by base64url of the
+ * token's `sub`. A token without one, or with one whose name would be too long
+ * for a file, is keyed by itself and kept in memory only, so a renewal never
+ * strands a file.
  */
 export function usageAccountKey(token: string): { readonly key: string; readonly persistent: boolean } {
   const sub = decodeJwtPayload(token)?.sub
   if (typeof sub === "string" && sub !== "") {
-    return { key: createHash("sha256").update(`sub:${sub}`).digest("hex").slice(0, 32), persistent: true }
+    const key = `a-${Buffer.from(sub, "utf8").toString("base64url")}`
+    if (key.length <= MAX_PERSISTED_KEY_LENGTH) return { key, persistent: true }
   }
-  return { key: `t-${createHash("sha256").update(token).digest("hex").slice(0, 32)}`, persistent: false }
+  return { key: `t-${token}`, persistent: false }
 }
 
 function accountFiles(key: string, cacheRoot: string): AccountFiles {

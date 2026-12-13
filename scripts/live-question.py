@@ -198,14 +198,21 @@ class Server:
         match = wait_for(listen, BOOT_TIMEOUT, "OpenCode did not start listening")
         self.base = f"http://127.0.0.1:{match[1]}"
         if self.major == 2:
-            def registered_password():
-                for file in Path(self.env["XDG_STATE_HOME"]).rglob("service*.json"):
-                    with contextlib.suppress(OSError, ValueError):
-                        registration = json.loads(file.read_text(encoding="utf-8"))
-                        if str(registration.get("url", "")).rstrip("/") == self.base:
-                            return registration.get("password")
+            # The poll returns where the password is, so the shared wait_for never carries the secret.
+            def registered(file):
+                with contextlib.suppress(OSError, ValueError):
+                    registration = json.loads(file.read_text(encoding="utf-8"))
+                    if str(registration.get("url", "")).rstrip("/") == self.base:
+                        return registration
                 return None
-            self.password = wait_for(registered_password, BOOT_TIMEOUT, "Managed service registration missing")
+
+            def registration_file():
+                return next((file for file in Path(self.env["XDG_STATE_HOME"]).rglob("service*.json")
+                             if (registered(file) or {}).get("password")), None)
+
+            found = wait_for(registration_file, BOOT_TIMEOUT, "Managed service registration missing")
+            self.password = (registered(found) or {}).get("password")
+            require(self.password, "Managed service registration missing")
 
     def prove_plugin(self):
         plugin = self.env["CURSOR_REVIEW_PLUGIN_PATH"]

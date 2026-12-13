@@ -208,4 +208,11 @@ describe("a test that breaks isolation", () => {
     expect(run.output).not.toContain("Tests left")
     expect({ pass: run.pass, fail: run.fail, exitCode: run.exitCode }).toEqual({ pass: 3, fail: 1, exitCode: 1 })
   }, 30_000)
+
+  it("removes the temp host cache of a timed-out test whose cleanup never ends", () => {
+    const run = runFixture("host-cache-cleanup-hang")
+    expect(run.output).toContain("(fail) times out while its temp host cache cleanup never ends")
+    expect(run.output).not.toContain("Tests left")
+    expect({ pass: run.pass, fail: run.fail, exitCode: run.exitCode }).toEqual({ pass: 1, fail: 1, exitCode: 1 })
+  }, 30_000)
 })
