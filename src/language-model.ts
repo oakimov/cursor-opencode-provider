@@ -3011,6 +3011,13 @@ onCopyStateReplaced((sessionKey) => {
   promptIdentityBySession.delete(sessionKey)
   toolCatalogBySession.delete(sessionKey)
   mirroredTodosBySession.delete(sessionKey)
+  // A closed Run's injections are undelivered notes not yet released, and the new
+  // state supersedes them like those: a hand-off saved them into it
+  // (`persistRunInProgress`). A copy is replaced only while it holds no open Run
+  // for the session (`restoreSessionState`).
+  const injections = hostNoteInjectionsBySession.get(sessionKey)
+  for (const [injectionId, entry] of injections ?? []) if (entry.session.closed) injections!.delete(injectionId)
+  if (injections?.size === 0) hostNoteInjectionsBySession.delete(sessionKey)
 })
 
 async function saveSettledToolReplay(

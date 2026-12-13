@@ -65,7 +65,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   read or still owned by this copy. Tests need a copy
   that served the session before, and one whose record or binding was evicted
   since, not only one that never did (`hydrateConversationState`,
-  `test/host-history-rewrite.test.ts`).
+  `test/host-history-rewrite.test.ts`). The replacement reset
+  (`onCopyStateReplaced`) must cover every per-copy store the new state
+  supersedes: a hand-off left a closed Run's host-note injections behind, and
+  the session's next turn on that copy sent them again after the compaction
+  import had carried them (#269, `test/native-compaction.test.ts`).
 - **`isRetryable: false` does not stop a retry.** 2.x classifies an
   `APICallError` by status and retries 408/409/429/5xx; only `x-should-retry:
   false` overrides it. An unrecognized failure without a status also retries:

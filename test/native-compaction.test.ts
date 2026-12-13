@@ -3665,7 +3665,11 @@ describe("native compaction across OpenCode Locations", () => {
   // OpenCode 2.5.1 loads a fresh copy of the plugin's module graph on every
   // plugin reload (`packages/plugin/src/source.bun.ts` `prepareSource`); the
   // copy it replaced still holds the Run its last step left waiting on tools.
-  it("takes the session's held Run over from an earlier copy, and imports the host's history with its results", async () => {
+  async function withEarlierCopy(body: (copy: {
+    language: ReturnType<typeof model>
+    load: (file: string) => Promise<unknown>
+    sessions: typeof import("../src/session.js")
+  }) => Promise<void>): Promise<void> {
     const globals = globalThis as unknown as Record<symbol, unknown>
     const handoffs = globals[Symbol.for("cursor-opencode-provider.run-handoff-listeners.v1")] as Map<string, unknown>
     const stops = globals[Symbol.for("cursor-opencode-provider.host-interrupt-listeners")] as Set<unknown>
@@ -3681,10 +3685,22 @@ describe("native compaction across OpenCode Locations", () => {
     const earlierSessions = await load("session.ts") as typeof import("../src/session.js")
     earlierConnect.cacheHttp2SessionForTests(ORIGIN, client)
     try {
-      script = heldFirst()
-      const earlierLanguage = earlier.createCursor({
+      const language = earlier.createCursor({
         name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
-      }).languageModel("composer-2.5")
+      }).languageModel("composer-2.5") as unknown as ReturnType<typeof model>
+      await body({ language, load, sessions: earlierSessions })
+    } finally {
+      earlierSessions.sessionManager.dispose()
+      await earlierModel.settleRunSavesForTests()
+      earlierModel.resetTurnStateForTests()
+      for (const id of [...handoffs.keys()]) if (!ownHandoffs.has(id)) handoffs.delete(id)
+      for (const listener of [...stops]) if (!ownStops.has(listener)) stops.delete(listener)
+    }
+  }
+
+  it("takes the session's held Run over from an earlier copy, and imports the host's history with its results", async () => {
+    await withEarlierCopy(async ({ language: earlierLanguage, load, sessions: earlierSessions }) => {
+      script = heldFirst()
       const first = await read({ prompt: [user("Run make")], tools }, SESSION, earlierLanguage as never)
       const call = first.find((part) => part.type === "tool-call")
       const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
@@ -3732,13 +3748,55 @@ describe("native compaction across OpenCode Locations", () => {
       expect(runs[2]!.request.action.summarize_action).toEqual({})
       expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
       expect(runs).toHaveLength(3)
-    } finally {
-      earlierSessions.sessionManager.dispose()
-      await earlierModel.settleRunSavesForTests()
-      earlierModel.resetTurnStateForTests()
-      for (const id of [...handoffs.keys()]) if (!ownHandoffs.has(id)) handoffs.delete(id)
-      for (const listener of [...stops]) if (!ownStops.has(listener)) stops.delete(listener)
-    }
+    })
+  })
+
+  it.each([
+    ["serves the turn after the compaction", 1],
+    ["serves a turn after this copy's", 0],
+    ["serves the turn after a failed import", 1],
+  ] as const)("carries a handed-off Run's note on once when the earlier copy %s", async (next, expected) => {
+    await withEarlierCopy(async ({ language, sessions }) => {
+      const note = "<system-update>BG SHELL DONE</system-update>"
+      const notesIn = (run: Run) => JSON.stringify([run.request, ...run.received]).split("BG SHELL DONE").length - 1
+      script = answer
+      await read({ prompt: [user("Hello")], tools }, SESSION, language)
+      // The Run waits on a shell call before any checkpoint holds the note.
+      script = (run, message) => {
+        if (message.run_request) run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      }
+      const turn: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"), user("Run make"), user(note)]
+      const held = await read({ prompt: turn, tools }, SESSION, language)
+      const call = held.find((part) => part.type === "tool-call")
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+      const history: LanguageModelV3Prompt = [
+        ...turn,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+      ]
+      const failed = next === "serves the turn after a failed import"
+      script = failed ? (run, message) => { if (message.run_request) rejectRun(run, "permission_denied") } : answer
+      const compacted = await compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error)
+      expect(compacted instanceof Error).toBe(failed)
+      expect(sessions.sessionManager.findOpenByOpenCodeSessionId(SESSION)).toBeUndefined()
+      expect(runs[2]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+      expect(notesIn(runs[2]!)).toBe(1)
+      script = answer
+      await settleRunSavesForTests()
+      await settleRunSavesForTests()
+      const summary = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+      if (failed) {
+        // Without the note in the host's history, only the earlier copy's own record can carry it.
+        await read({ prompt: [...history.filter((message) => message !== turn[3]), user("Next")], tools }, SESSION, language)
+      } else if (next === "serves a turn after this copy's") {
+        await read({ prompt: [summary, user("Next")], tools })
+        await settleRunSavesForTests()
+        await read({ prompt: [summary, user("Next"), assistant("Cursor answer"), user("Then")], tools }, SESSION, language)
+      } else {
+        await read({ prompt: [summary, user("Next")], tools }, SESSION, language)
+      }
+      expect(notesIn(runs.at(-1)!)).toBe(expected)
+    })
   })
 })
 
