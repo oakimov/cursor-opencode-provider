@@ -65,8 +65,13 @@ describe("usage account key", () => {
     expect(usageAccountKey(tokenA)).toEqual({ key: "a-YXV0aDB8dXNlci1h", persistent: true })
     expect(usageAccountKey(tokenA).key).toMatch(/^a-[\w-]+$/)
     expect(usageAccountKey("opaque-token")).toMatchObject({ persistent: false })
-    expect(usageAccountKey(jwt({ sub: "x".repeat(129), exp: 1 }))).toMatchObject({ persistent: false })
-    expect(usageAccountKey(jwt({ sub: "x".repeat(128), exp: 1 }))).toMatchObject({ persistent: true })
+    // The longest temporary file name, `.<key>.json.<pid>.<uuid>.tmp`, stays within 255 bytes.
+    const longest = usageAccountKey(jwt({ sub: "x".repeat(142), exp: 1 }))
+    expect(longest).toMatchObject({ persistent: true })
+    expect(Buffer.byteLength(`.${longest.key}.json.4194304.${"0".repeat(36)}.tmp`)).toBeLessThanOrEqual(255)
+    expect(usageAccountKey(jwt({ sub: "x".repeat(143), exp: 1 }))).toMatchObject({ persistent: false })
+    // Bounded by the encoded name, not the subject's characters: these 96 take 192 UTF-8 bytes.
+    expect(usageAccountKey(jwt({ sub: "é".repeat(96), exp: 1 }))).toMatchObject({ persistent: false })
   })
 })
 

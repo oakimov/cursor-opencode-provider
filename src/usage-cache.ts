@@ -121,18 +121,24 @@ function shared(): SharedUsage {
   }))
 }
 
-/** Longest `sub` named on disk; a longer one would not fit a file name. */
-const MAX_PERSISTED_SUB_LENGTH = 128
+/**
+ * Longest account key named on disk. Its temporary file adds 55 bytes
+ * (`.<key>.json.<pid>.<uuid>.tmp`), which keeps it under the usual 255-byte
+ * file name limit.
+ */
+const MAX_PERSISTED_KEY_LENGTH = 192
 
 /**
- * The account a token belongs to; its file is named by the token's `sub`. A
- * token without one, or with one too long for a file name, is keyed by itself
- * and kept in memory only, so a renewal never strands a file.
+ * The account a token belongs to; its file is named by base64url of the
+ * token's `sub`. A token without one, or with one whose name would be too long
+ * for a file, is keyed by itself and kept in memory only, so a renewal never
+ * strands a file.
  */
 export function usageAccountKey(token: string): { readonly key: string; readonly persistent: boolean } {
   const sub = decodeJwtPayload(token)?.sub
-  if (typeof sub === "string" && sub !== "" && sub.length <= MAX_PERSISTED_SUB_LENGTH) {
-    return { key: `a-${Buffer.from(sub, "utf8").toString("base64url")}`, persistent: true }
+  if (typeof sub === "string" && sub !== "") {
+    const key = `a-${Buffer.from(sub, "utf8").toString("base64url")}`
+    if (key.length <= MAX_PERSISTED_KEY_LENGTH) return { key, persistent: true }
   }
   return { key: `t-${token}`, persistent: false }
 }
