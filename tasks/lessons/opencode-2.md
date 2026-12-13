@@ -6,6 +6,12 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
 
 ## Plugin and daemon lifecycle
 
+- **Exercise both sides of the worker RPC.** A cold Location answered before
+  registration, and the native server rejected an unfinished shell poll with
+  an explicit `undefined` exit code. The in-process API accepted both. Keep
+  optional JSON fields absent until populated and check permission order on
+  a real session (`test/worker-host.test.ts`, worker acceptance checklist).
+
 - **Background discovery is outside activation readiness.** The first
   authenticated standalone request could select its model before the cold
   catalog existed (#91). OpenCode 2.1.4 session entry points await plugin

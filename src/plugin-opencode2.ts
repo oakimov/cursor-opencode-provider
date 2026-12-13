@@ -57,6 +57,7 @@ import {
 import { registerTodoTools } from "./opencode2/todo-tools.js"
 import { registerCursorImageSaveTool } from "./opencode2/image-save-tool.js"
 import { registerCursorUsage } from "./opencode2/usage.js"
+import { registerCursorWorkerHost } from "./opencode2/worker-host.js"
 import { OPENCODE_2_TOOL_DIALECT } from "./protocol/tools.js"
 import { clearSessionTodos } from "./todo-store.js"
 import { markCompactionSession } from "./compaction-marker.js"
@@ -912,6 +913,14 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       return undefined
     })
     if (usage) registrations.push(usage)
+
+    if (process.env.CURSOR_WORKER_HOST === "1") {
+      const workerHost = await registerCursorWorkerHost(ctx).catch((error: unknown) => {
+        trace(`opencode2 worker host: rpc registration failed: ${errorMessage(error)}`)
+        return undefined
+      })
+      if (workerHost) registrations.push(workerHost)
+    }
 
     const onCredentialSwitch = () => {
       loadedCatalog = undefined

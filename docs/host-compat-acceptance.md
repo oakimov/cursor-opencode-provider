@@ -22,6 +22,14 @@ Run this checklist for changes to CreatePlan, SwitchMode, file-tool substitution
 - [ ] On plain and video turns, cut the first resume during a replayed prefix. Replay the answer with new chunk boundaries and a suffix. Verify one answer and the suffix in host history.
 - [ ] Reject a changed file and an unauthorized external file. A plain follow-up can use tools. Check provider switches, ordinary 1.x and 2.x requests with the option absent, and both usage sidebars.
 
+## Cloud Agent worker (OpenCode 2.x)
+
+- [ ] Verify ordinary plugin setup exposes no worker RPC. Enable the worker on an isolated authenticated server and exercise a cold start using the installed CLI.
+- [ ] Race two pool claims. Check one session opens and the other claim fails. Check controller-bound tool discovery, a permitted read, an outside-root refusal and two separately received shell chunks before release.
+- [ ] Cancel an active shell with a descendant. Verify both processes exit and the run can no longer be polled. Check release acknowledgment precedes goodbye and sibling workspaces retain independent status.
+- [ ] Verify ordinary startup creates no debug socket. Observe both Exec services, refuse a write, allow a streamed command, then release a claim with a pending decision. Check that approvals cannot be reused and that shutdown removes the socket.
+- [ ] Distinguish a local bridge fixture from a live Cursor claim.
+
 ## OpenCode 2.x model startup
 
 Use stock OpenCode 2.1.4 with the rebuilt local plugin and AI SDK entry. Isolate
