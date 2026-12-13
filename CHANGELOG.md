@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-13
+
 ### Added
 
 - Tell the model when a Cursor-managed background shell finishes. Completions are delivered as `<background-result>` host notes (held Run or idle synthetic/`promptAsync`), once per shell, with AwaitShell and terminal-record reads suppressing a second report, Stop dropping the queue, and pending watches surviving restart ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
