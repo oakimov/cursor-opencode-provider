@@ -690,6 +690,42 @@ export const CURSOR_MODEL_COSTS = {
       }
     ]
   },
+  "gpt-6.3-astra": {
+    "input": 8,
+    "output": 40,
+    "cache_read": 0.4,
+    "cache_write": 10,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 16,
+        "output": 60,
+        "cache_read": 0.8,
+        "cache_write": 20
+      }
+    ]
+  },
+  "gpt-6.3-astra-fast": {
+    "input": 16,
+    "output": 80,
+    "cache_read": 0.8,
+    "cache_write": 20,
+    "tiers": [
+      {
+        "tier": {
+          "type": "context",
+          "size": 272000
+        },
+        "input": 32,
+        "output": 120,
+        "cache_read": 1.6,
+        "cache_write": 40
+      }
+    ]
+  },
   "grok-4.5": {
     "input": 2,
     "output": 6,
@@ -960,6 +996,10 @@ export const CURSOR_MODEL_CONTEXTS = {
     "maxContextForMaxMode": 1000000
   },
   "gpt-6.2-sol": {
+    "maxContext": 272000,
+    "maxContextForMaxMode": 1000000
+  },
+  "gpt-6.3-astra": {
     "maxContext": 272000,
     "maxContextForMaxMode": 1000000
   },

@@ -4,7 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { installNetworkGuard, takeNetworkAttempts } from "./network-guard.js"
 import { SYSTEM_TOOLS } from "./system-path.js"
-import { runTestEnd } from "./test-end.js"
+import { runRunEnd, runTestEnd } from "./test-end.js"
 
 /**
  * Every test run gets a private TMPDIR. Whatever a test leaves in it fails the
@@ -111,7 +111,8 @@ afterEach(() => {
   if (failed.length > 0) throw new Error(`This test ${failed.join(", and ")}.`)
 })
 
-afterAll(() => {
+afterAll(async () => {
+  await runRunEnd()
   const network = networkFailure()
   const left = fs.readdirSync(runTmp).filter((entry) => {
     if (entry === HOST_CACHE_HOME) return hostCacheLeftovers().length > 0

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, mock } from "bun:test"
 import type { UsageState } from "../src/usage-cache.js"
 import { localDay, USAGE_SNAPSHOT_VERSION } from "../src/usage-limits.js"
+import { solidJsStub } from "./solid-js-stub.js"
 
 /**
  * Stand-ins for the modules the OpenCode TUI provides: nodes are plain objects
@@ -11,13 +12,7 @@ mock.module("@opentui/solid", () => ({
   createElement: (tag: string): Node => ({ tag, props: {} }),
   spread: (node: Node, props: Record<string, unknown>) => { node.props = props },
 }))
-mock.module("solid-js", () => ({
-  createSignal: <T>(value: T) => {
-    let current = value
-    return [() => current, (next: T) => (current = next)]
-  },
-  createMemo: <T>(compute: () => T) => compute,
-}))
+mock.module("solid-js", () => solidJsStub)
 
 const { default: plugin, USAGE_SETTINGS_KEY } = await import("../src/tui/index.js")
 

@@ -58,13 +58,15 @@ const tokenA = jwt({ sub: "auth0|user-a", exp: 9_999_999_999 })
 const tokenB = jwt({ sub: "auth0|user-b", exp: 9_999_999_999 })
 
 describe("usage account key", () => {
-  it("hashes the token's subject so a renewed token keeps its account", () => {
+  it("names the file by the token's subject so a renewed token keeps its account", () => {
     const renewed = jwt({ sub: "auth0|user-a", exp: 1 })
     expect(usageAccountKey(tokenA)).toEqual(usageAccountKey(renewed))
     expect(usageAccountKey(tokenA).key).not.toBe(usageAccountKey(tokenB).key)
-    expect(usageAccountKey(tokenA)).toMatchObject({ persistent: true })
-    expect(usageAccountKey(tokenA).key).toMatch(/^[\da-f]{32}$/)
+    expect(usageAccountKey(tokenA)).toEqual({ key: "a-YXV0aDB8dXNlci1h", persistent: true })
+    expect(usageAccountKey(tokenA).key).toMatch(/^a-[\w-]+$/)
     expect(usageAccountKey("opaque-token")).toMatchObject({ persistent: false })
+    expect(usageAccountKey(jwt({ sub: "x".repeat(129), exp: 1 }))).toMatchObject({ persistent: false })
+    expect(usageAccountKey(jwt({ sub: "x".repeat(128), exp: 1 }))).toMatchObject({ persistent: true })
   })
 })
 

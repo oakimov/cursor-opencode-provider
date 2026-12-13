@@ -2,24 +2,14 @@ import { afterEach, describe, expect, it, mock, setSystemTime } from "bun:test"
 import path from "node:path"
 import type { UsageState } from "../src/usage-cache.js"
 import { localDay, USAGE_SNAPSHOT_VERSION } from "../src/usage-limits.js"
+import { renderEffects as effects, solidJsStub } from "./solid-js-stub.js"
 
 /**
  * Stand-ins for what the OpenCode desktop app's window provides: its
- * `solid-js` (signals as plain getters, effects run once and on demand) and a
- * DOM small enough to read back what the popover renders.
+ * `solid-js` (`solidJsStub`) and a DOM small enough to read back what the
+ * popover renders.
  */
-const effects: (() => void)[] = []
-mock.module("solid-js", () => ({
-  createSignal: <T>(value: T) => {
-    let current = value
-    return [() => current, (next: T) => (current = next)]
-  },
-  createMemo: <T>(compute: () => T) => compute,
-  createRenderEffect: (effect: () => void) => {
-    effects.push(effect)
-    effect()
-  },
-}))
+mock.module("solid-js", () => solidJsStub)
 
 class FakeElement {
   readonly attributes: Record<string, string> = {}

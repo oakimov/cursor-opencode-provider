@@ -1084,6 +1084,7 @@ describe("pricing", () => {
     // A 404 page keeps the retained price; a page that states a rate uses that rate.
     expect(priced.pageIds).toContain("gpt-5.5")
     expect(priced.pageIds).toContain("gpt-6.2-astra")
+    expect(priced.pageIds).toContain("gpt-6.3-astra")
     expect(Object.keys(priced.costs).sort()).toEqual(
       Object.keys(CURSOR_MODEL_COSTS).sort(),
     )

@@ -105,6 +105,7 @@ const GPT_6_DISPLAY_NAMES = {
   "GPT-6.1 Terra": "gpt-6.1-terra",
   "GPT-6.2 Astra": "gpt-6.2-astra",
   "GPT-6.2 Sol": "gpt-6.2-sol",
+  "GPT-6.3 Astra": "gpt-6.3-astra",
 }
 const GPT_6_IDS = Object.values(GPT_6_DISPLAY_NAMES)
 

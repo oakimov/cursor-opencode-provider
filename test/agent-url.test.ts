@@ -108,6 +108,16 @@ describe("resolveAgentUrl", () => {
     expect(getServerConfigCalls).toHaveLength(1)
   })
 
+  it("keeps the memo for a renewed token of the same account, not for another account", async () => {
+    const accountToken = (sub: string, ttlS: number) =>
+      `header.${btoa(JSON.stringify({ sub, exp: Math.floor(Date.now() / 1000) + ttlS }))}.sig`
+    expect(await resolveAgentUrl(accountToken("auth0|user-a", 3600))).toBe("https://agentn.us.api5.cursor.sh")
+    expect(await resolveAgentUrl(accountToken("auth0|user-a", 7200))).toBe("https://agentn.us.api5.cursor.sh")
+    expect(getServerConfigCalls).toHaveLength(1)
+    await resolveAgentUrl(accountToken("auth0|user-b", 3600))
+    expect(getServerConfigCalls).toHaveLength(2)
+  })
+
   it("treats omitted apiBaseURL and the default apiBaseURL as the same memo key", async () => {
     const token = fakeJwt(3600)
     expect(await resolveAgentUrl(token)).toBe("https://agentn.us.api5.cursor.sh")

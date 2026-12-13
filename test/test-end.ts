@@ -13,3 +13,17 @@ export function atTestEnd(run: () => void): void {
 export function runTestEnd(): void {
   for (const run of work) run()
 }
+
+/**
+ * Work for the end of the run, before `test/preload.ts` checks TMPDIR: what a
+ * timed-out test left behind is removed here when its own cleanup never ends.
+ */
+const runEnd = new Set<() => Promise<void>>()
+
+export function atRunEnd(run: () => Promise<void>): void {
+  runEnd.add(run)
+}
+
+export async function runRunEnd(): Promise<void> {
+  for (const run of runEnd) await run()
+}

@@ -20,7 +20,7 @@
 import fs from "node:fs"
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, rmdir, stat, unlink, utimes, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { createHash, randomUUID } from "node:crypto"
+import { randomUUID } from "node:crypto"
 import { decodeJwtPayload } from "./auth.js"
 import { opencodeGlobalCacheDir } from "./context/paths.js"
 import { errorMessage } from "./debug.js"
@@ -121,16 +121,20 @@ function shared(): SharedUsage {
   }))
 }
 
+/** Longest `sub` named on disk; a longer one would not fit a file name. */
+const MAX_PERSISTED_SUB_LENGTH = 128
+
 /**
- * The account a token belongs to. A token without `sub` is keyed by its own
- * hash and kept in memory only, so a renewal never strands a file.
+ * The account a token belongs to; its file is named by the token's `sub`. A
+ * token without one, or with one too long for a file name, is keyed by itself
+ * and kept in memory only, so a renewal never strands a file.
  */
 export function usageAccountKey(token: string): { readonly key: string; readonly persistent: boolean } {
   const sub = decodeJwtPayload(token)?.sub
-  if (typeof sub === "string" && sub !== "") {
-    return { key: createHash("sha256").update(`sub:${sub}`).digest("hex").slice(0, 32), persistent: true }
+  if (typeof sub === "string" && sub !== "" && sub.length <= MAX_PERSISTED_SUB_LENGTH) {
+    return { key: `a-${Buffer.from(sub, "utf8").toString("base64url")}`, persistent: true }
   }
-  return { key: `t-${createHash("sha256").update(token).digest("hex").slice(0, 32)}`, persistent: false }
+  return { key: `t-${token}`, persistent: false }
 }
 
 function accountFiles(key: string, cacheRoot: string): AccountFiles {

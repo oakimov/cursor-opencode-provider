@@ -7,6 +7,7 @@
 - Tell the model when a Cursor-managed background shell finishes. Completions are delivered as `<background-result>` host notes (held Run or idle synthetic/`promptAsync`), once per shell, with AwaitShell and terminal-record reads suppressing a second report, Stop dropping the queue, and pending watches surviving restart ([#150](https://github.com/oakimov/cursor-opencode-provider/issues/150)).
 - Enable image input for GPT-6.3 Astra and Muse Ember 1.1 after live Cursor probes.
 - Muse Ember 1.1 pricing and context metadata from Cursor's model docs (promotional free rates).
+- GPT-6.3 Astra pricing and context metadata from Cursor's model docs, including Fast and long-context rates.
 - OpenCode 2.x shows Cursor plan usage: CodexBar-style lane cards (% left, reset countdown, pace, daily share), CodexBar's cost grid for the last 7 days (Cursor-metered, today, token cost, tokens, requests), extra usage and plan in a collapsible TUI sidebar section, and the Cursor and third-party lanes in the prompt footer of Cursor sessions. `/cursor-usage` turns it off and on (on by default). The desktop app shows the same lanes as a composer pill on Cursor sessions, with the cards and cost grid in its popover; its Plugins switch turns it off. One shared, account-keyed cache serves every session and OpenCode process, and the server exposes it as the `cursor.usage` RPC (`./tui`, `./gui-experimental`, `./rpc` exports) ([#267](https://github.com/oakimov/cursor-opencode-provider/pull/267)).
 
 ### Changed
@@ -17,6 +18,7 @@
 - OpenCode 2.x soft-background and background-spawn use the host `shell` tool (`timeout` / `background: true`) instead of the provider supervisor. AwaitShell reads a synthetic terminal view over the native output file, whose path comes only from the host's structured result; past 8 MiB the view keeps the newest output and says what it leaves out; host completion notices are filtered for one report / AwaitShell final / Stop. A deadline after a soft handoff stays with the host-owned command through restart. OpenCode 1.x keeps the classic supervisor fallback (no background jobs). Cancel-on-timeout still uses the host’s authorized shell adapter ([discussion #132](https://github.com/oakimov/cursor-opencode-provider/discussions/132)).
 - `scripts/isolated-check.sh` runs the live shell scenario without `--live-shell` when a trusted pull request changes background shell code, and says so when trust is missing ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
 - `--live-narration` also runs `scripts/live-question.py`: the model explains a choice and asks through each host's native question flow. The eval checks that the explanation shows once as text before the question and reports whether it came from a marked block, the unmarked fallback or ordinary text. Follow-up to [#265](https://github.com/oakimov/cursor-opencode-provider/pull/265).
+- A renewed Cursor session reuses the agent host resolved for its account, instead of asking GetServerConfig again; the in-process memo is no longer keyed by a hash of the access token.
 
 ### Fixed
 
@@ -64,6 +66,7 @@
 - Isolated PR checks on macOS can finish their unit tests ([#234](https://github.com/oakimov/cursor-opencode-provider/pull/234)).
 - `scripts/isolated-check.sh` reaches its trusted live runs again. `--live`, `--live-compaction` and `--live-shell` stopped with "not a git repository" when they fetched the pull request head a second time ([#249](https://github.com/oakimov/cursor-opencode-provider/issues/249)).
 - `scripts/configure-opencode.sh` writes an OpenCode 1.x profile that loads the plugin without an npm install. A slow or unreachable npm registry made `bun run live-test` time out on 1.x before the plugin loaded ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
+- Update `protobufjs` to 7.6.6 for [GHSA-vr58-973w-rrxh](https://github.com/advisories/GHSA-vr58-973w-rrxh) and [GHSA-85hq-9rm8-3w8q](https://github.com/advisories/GHSA-85hq-9rm8-3w8q).
 
 ## [0.9.1] - 2026-12-05
 
