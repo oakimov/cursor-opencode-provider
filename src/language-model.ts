@@ -3003,7 +3003,7 @@ async function writeExecHeartbeats(session: CursorSession, generation: number): 
   }
 }
 
-onCopyStateReplaced((sessionKey) => {
+onCopyStateReplaced((sessionKey, fallback) => {
   postCompactionRebaseBySession.delete(sessionKey)
   undeliveredHostNotesBySession.delete(sessionKey)
   checkpointHostNotesBySession.delete(sessionKey)
@@ -3011,13 +3011,16 @@ onCopyStateReplaced((sessionKey) => {
   promptIdentityBySession.delete(sessionKey)
   toolCatalogBySession.delete(sessionKey)
   mirroredTodosBySession.delete(sessionKey)
-  // A closed Run's injections are undelivered notes not yet released, and the new
-  // state supersedes them like those: a hand-off saved them into it
-  // (`persistRunInProgress`). A copy is replaced only while it holds no open Run
-  // for the session (`restoreSessionState`).
+  // Closed Runs' injections belong to the superseded generation too.
   const injections = hostNoteInjectionsBySession.get(sessionKey)
-  for (const [injectionId, entry] of injections ?? []) if (entry.session.closed) injections!.delete(injectionId)
-  if (injections?.size === 0) hostNoteInjectionsBySession.delete(sessionKey)
+  if (injections) {
+    for (const [id, entry] of injections) if (entry.session.closed) injections.delete(id)
+    if (!injections.size) hostNoteInjectionsBySession.delete(sessionKey)
+  }
+  if (fallback) {
+    restoreCheckpointHostNotes(sessionKey, fallback.runHostNote, fallback.hostNote)
+    restorePersistedHostNotes(sessionKey, fallback.hostNote)
+  }
 })
 
 async function saveSettledToolReplay(
@@ -3059,6 +3062,11 @@ async function restoreSessionState(sessionKey: string | undefined, cacheDir: str
     }
     if (restored?.postCompactionRebase) rememberPostCompactionRebase(sessionKey)
     if (restored) restoreCheckpointHostNotes(sessionKey, restored.runHostNote, restored.hostNote)
+    if (restored?.hostNote && !restored.replacesCopyState) {
+      // Soft eviction can reload this copy's own in-progress save. It folded
+      // the Run's injections into the deferred notes, even on shutdown.
+      releaseHostNoteInjections(sessionKey, "restore")
+    }
     restorePersistedHostNotes(sessionKey, restored?.hostNote)
     if (restored?.toolCatalog.length) restoreTurnToolCatalog(sessionKey, restored.toolCatalog)
     if (restored?.hostAgent || restored?.systemPromptHash) {

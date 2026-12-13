@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- A host note that a Run had not checkpointed, such as a background-shell completion notice, reaches Cursor once when OpenCode 2.x compacts the session in another location or after a plugin reload. It is no longer sent again when the session returns to the location that held the Run ([#269](https://github.com/oakimov/cursor-opencode-provider/issues/269), [@nkoynov](https://github.com/nkoynov)).
+- OpenCode 2.x no longer repeats a background shell completion when a session returns from compaction in another location or after a plugin reload. Pending host notes also survive a failed snapshot transfer within the same process ([#269](https://github.com/oakimov/cursor-opencode-provider/issues/269), [@nkoynov](https://github.com/nkoynov)).
 
 ## [0.10.0] - 2026-12-13
 

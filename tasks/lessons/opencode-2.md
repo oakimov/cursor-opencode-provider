@@ -69,7 +69,12 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   (`onCopyStateReplaced`) must cover every per-copy store the new state
   supersedes: a hand-off left a closed Run's host-note injections behind, and
   the session's next turn on that copy sent them again after the compaction
-  import had carried them (#269, `test/native-compaction.test.ts`).
+  import had carried them (#269). A failed import can also reload the same
+  generation after binding eviction. Release closed injections before restoring
+  that save's deferred notes, even after shutdown. When the snapshot cannot
+  be written or read, only the latest generation's notes can fill gaps in host
+  history. Test the next turn on each copy and distinguish a shell completion
+  from an instruction a summary must reassert (`test/native-compaction.test.ts`).
 - **`isRetryable: false` does not stop a retry.** 2.x classifies an
   `APICallError` by status and retries 408/409/429/5xx; only `x-should-retry:
   false` overrides it. An unrecognized failure without a status also retries:
