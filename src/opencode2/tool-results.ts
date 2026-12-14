@@ -1,3 +1,6 @@
+import { parseEarlyRowToolCallId } from "../early-tool-rows.js"
+import { CURSOR_PROVIDER_ID } from "../shared.js"
+
 /**
  * Preserve native result status before OpenCode's AI SDK lowers errors to text.
  * Upstream: https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/aisdk.ts#L652-L685
@@ -39,13 +42,45 @@ export function nativeToolRefusal(error: unknown): ToolRefusal | undefined {
   return undefined
 }
 
+/**
+ * OpenCode replays a hosted tool as an adjacent call/result inside the
+ * assistant message (session/runner/to-llm-message.ts, assistant). A closed
+ * Cursor edit row is history, never a request for the next provider to edit.
+ * Keep its input and typed outcome together at the original position, even
+ * for protocols that cannot carry a hosted result. Leave local calls and
+ * other providers' hosted tools in their native form.
+ */
+function replayCursorRows(message: Record<string, unknown>, content: readonly unknown[]): unknown {
+  let replay: unknown[] | undefined
+  let start = 0
+  for (let i = 0; i + 1 < content.length; i++) {
+    const call = record(content[i])
+    if (call?.type !== "tool-call" || call.providerExecuted !== true ||
+        typeof call.id !== "string" || !parseEarlyRowToolCallId(call.id)) continue
+    const reply = record(content[i + 1])
+    if (reply?.type !== "tool-result" || reply.providerExecuted !== true ||
+        reply.id !== call.id || reply.name !== call.name || !record(reply.result)) continue
+    const row = { id: call.id, name: call.name, input: call.input, result: reply.result }
+    replay ??= []
+    for (let j = start; j < i; j++) replay.push(content[j])
+    replay.push({ type: "text", text: `\n[Cursor tool history] ${JSON.stringify(row)}\n` })
+    start = i + 2
+    i++
+  }
+  return replay ? { ...message, content: replay.concat(content.slice(start)) } : message
+}
+
 /** Metadata travels with each part, including history and independently loaded SDK copies. */
 export function preserveNativeToolResults(
   messages: readonly unknown[] | undefined, refusals: ReadonlyMap<string, ToolRefusal> = new Map(),
+  providerID?: string,
 ): any[] {
   if (!Array.isArray(messages)) return []
   return messages.map(message => {
     const msg = record(message)
+    if (providerID && providerID !== CURSOR_PROVIDER_ID && msg?.role === "assistant" && Array.isArray(msg.content)) {
+      return replayCursorRows(msg, msg.content)
+    }
     if (msg?.role !== "tool" || !Array.isArray(msg.content)) return message
     return { ...msg, content: msg.content.map(item => {
       const part = record(item)

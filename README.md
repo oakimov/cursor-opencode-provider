@@ -151,6 +151,14 @@ styles and incomplete blocks stay in reasoning. Tool-free titles and summaries
 never promote thinking. As with other text, a visible note can enter assistant
 history when a conversation is rebuilt.
 
+### Edit progress and model switches
+
+OpenCode 1.x and 2.x show pending edits as text. A tool call appears when
+OpenCode has an actual request to run. If Cursor abandons an edit or a patch
+would damage line endings, the explanation stays in the transcript.
+When switching providers, the plugin also presents older Cursor edit status
+rows as text without changing the saved session.
+
 ## Programmatic usage
 
 ```ts

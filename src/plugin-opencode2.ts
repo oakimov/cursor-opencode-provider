@@ -623,7 +623,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       ctx.session.hook("context", async (event) => {
         // Count turns as activity even when the event stream is unavailable.
         refreshModelsOnContext?.()
-        event.messages = preserveNativeToolResults(event.messages, refusals)
+        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
         markCompactionAndOptions(event, event.agent === "compaction")
         event.options ??= {}
         event.options[CURSOR_HOST_AGENT_OPTION] = event.agent
@@ -696,7 +696,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     await track(
       ctx.session.hook("compaction", async (event) => {
-        event.messages = preserveNativeToolResults(event.messages, refusals)
+        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
         markCompactionAndOptions(event, true)
         await rememberSessionDirectory(event.sessionID)
         if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
@@ -706,7 +706,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     await track(
       ctx.session.hook("generate", async (event) => {
-        event.messages = preserveNativeToolResults(event.messages, refusals)
+        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
         markCompactionAndOptions(event, false)
         await rememberSessionDirectory(event.sessionID)
       }),
@@ -714,7 +714,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     await track(
       ctx.session.hook("title", async (event) => {
-        event.messages = preserveNativeToolResults(event.messages, refusals)
+        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
         markCompactionAndOptions(event, false)
         await rememberSessionDirectory(event.sessionID)
       }),

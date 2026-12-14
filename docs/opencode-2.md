@@ -381,14 +381,12 @@ A prompt sent before those servers finish connecting will not see their tools. O
 | — | `ctx.websearch.transform` publishes Exa results as `{url,title,content,time}` for OpenCode 2.x's native permission-gated `websearch` tool |
 | Package root / `plugin` | OpenCode 2.x `Host.resolve` loads `exports["./server"]` → this entry (`{ id, setup }`). The same module dual-exports `server: CursorPlugin` so OpenCode 1.18 still gets the classic plugin. |
 
-Edit rows use Cursor's own result when an edit finishes without a host write,
-including errors after the authorized read. A row still waiting for its exec
-may close as deferred when another tool ends the step; a terminal Run closes it
-as unfinished, and a refused exec as failed with the refusal reason, including
-when other calls are pending or Cursor later reports a different completion.
-A binary write staged for the image save tool hands its row to that tool.
-Failure labels use the permitted catalog without reading target files.
-See [shared early-row behavior](../README.md#known-limitations).
+[Edit progress](../README.md#edit-progress-and-model-switches) appears as text.
+If another call ends the step, the notice says the edit is deferred. A Run
+that ends before the edit finishes leaves an unfinished notice. Refusals
+keep their reason, including after an authorized read. A handoff names the
+actual tool, including `cursor_image_save` for a staged binary write.
+Only an executable request creates a tool row.
 
 Native soft-background and spawn results come from the host shell tool. Cursor
 cancel-on-timeout still wraps the command so the process is killed at Cursor's

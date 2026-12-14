@@ -66,6 +66,7 @@ import type {
   PermissionAssertInput,
 } from "../src/opencode2/types.js"
 import type { ModelInfo } from "../src/models.js"
+import { earlyRowToolCallId } from "../src/early-tool-rows.js"
 import { withTempHostCache } from "./host-cache.js"
 
 const DAY_S = 86_400
@@ -3262,6 +3263,32 @@ describe("opencode2 setup", () => {
         expect(existsSync(ask.shell)).toBe(false)
       } finally { rmSync(cwd, { recursive: true, force: true }) }
     })
+  })
+
+  // OpenCode 2.x session/runner/to-llm-message.ts emits each hosted pair in assistant content.
+  test.each(["context", "compaction", "generate", "title"])("%s replays a saved patch refusal once on a provider switch", async hook => {
+    const { ctx, hooks } = fakeContext()
+    await setupPlugin(ctx)
+    const id = earlyRowToolCallId(crypto.randomUUID(), "edit")
+    const call = { type: "tool-call", name: "patch", id, providerExecuted: true, input: {} }
+    const result = { type: "error", value: { error: { type: "tool.execution", message: "CRLF refused" }, content: [] } }
+    const reply = { type: "tool-result", name: "patch", id, providerExecuted: true, result }
+    const real = { ...call, providerExecuted: false, id: earlyRowToolCallId(crypto.randomUUID(), "real") }
+    const hosted = { ...call, id: "hosted", name: "web_search" }
+    const search = { ...reply, id: hosted.id, name: hosted.name }
+    const history = [{ role: "assistant", content: [hosted, search, call, reply, real] }]
+    const before = structuredClone(history)
+    const send = async (providerID: string, messages: unknown[]) => {
+      const event = { sessionID: "history", agent: "build", model: { providerID, id: "model" }, messages }
+      await hooks.get(`session.${hook}`)!(event)
+      return event.messages
+    }
+    const projected = await send("other", history)
+    const notice = { type: "text", text: expect.stringContaining(JSON.stringify({ id, name: "patch", input: {}, result })) }
+    expect(projected).toEqual([{ role: "assistant", content: [hosted, search, notice, real] }])
+    expect(await send("other", projected)).toEqual(projected)
+    expect(await send("cursor", history)).toEqual(before)
+    expect(history).toEqual(before)
   })
 
   test.each(["context", "compaction", "generate", "title"])("%s preserves authoritative non-shell status and the typed denial", async hook => {

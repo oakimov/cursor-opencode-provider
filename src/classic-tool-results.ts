@@ -1,3 +1,5 @@
+import { parseEarlyRowToolCallId } from "./early-tool-rows.js"
+import { CURSOR_PROVIDER_ID } from "./shared.js"
 import { restoreOpenCodeTimeout, withHostShellExitNotice } from "./shell-timeout.js"
 
 /**
@@ -14,14 +16,41 @@ import { restoreOpenCodeTimeout, withHostShellExitNotice } from "./shell-timeout
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 
+// OpenCode 1.x session/prompt.ts selects the model from the latest user.
+// Cursor needs the original ids to recognize a step in a saved checkpoint.
+function switchingFromCursor(messages: readonly unknown[]): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const info = record(record(messages[i])?.info)
+    if (info?.role !== "user") continue
+    const destination = record(info.model)?.providerID
+    return typeof destination === "string" && destination !== CURSOR_PROVIDER_ID
+  }
+  return false
+}
+
 export function normalizeClassicInterruptedResults(messages: readonly unknown[]): any[] {
+  const switching = switchingFromCursor(messages)
   return messages.map(message => {
     const msg = record(message)
     if (!msg || !Array.isArray(msg.parts)) return message
     return { ...msg, parts: msg.parts.map(item => {
       const part = record(item)
       const state = record(part?.state)
-      if (part?.type !== "tool" || typeof part.callID !== "string" || !part.callID.startsWith("cursor_") || !state) return item
+      if (part?.type !== "tool" || typeof part.callID !== "string" || !state) return item
+      // Replace only our old display rows in the request copy. A real host
+      // execution can have the same id format, but is never provider-executed.
+      if (switching && record(msg.info)?.providerID === CURSOR_PROVIDER_ID
+        && record(part.metadata)?.providerExecuted === true && parseEarlyRowToolCallId(part.callID)) {
+        let text: unknown
+        if (state.status === "error") text = state.error
+        if (state.status === "completed") {
+          text = record(state.time)?.compacted ? "[Old tool result content cleared]" : state.output
+        }
+        if (typeof text === "string") {
+          return { type: "text", id: part.id, sessionID: part.sessionID, messageID: part.messageID, text }
+        }
+      }
+      if (!part.callID.startsWith("cursor_")) return item
       const metadata = record(state.metadata)
       const timeoutMs = metadata?.cursorShellTimeoutMs
       if (state.status === "completed" && part.tool === "bash" && typeof state.output === "string"

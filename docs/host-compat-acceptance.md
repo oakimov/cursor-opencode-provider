@@ -228,7 +228,12 @@ Use `docs/cache-log-runbook.md` for exact fields and handoff evidence.
 4. Switch to a model/turn that permits native edit/write, then back. Verify
    translation follows the current permitted catalog, including edit-only and
    restricted turns; a frozen advertisement must not authorize a forbidden tool.
-5. Compare the next ordinary turn's conversation/checkpoint/RequestContext and
+5. After a refused edit, confirm the explanation appears once and there is no
+   tool call for the refused mutation. Switch the session to an Anthropic
+   Messages model. Check the outgoing request for the explanation alongside
+   genuine host calls and their results. Repeat with a saved Cursor edit
+   placeholder and verify the stored transcript stays unchanged.
+6. Compare the next ordinary turn's conversation/checkpoint/RequestContext and
    raw cache counters. Report refusals separately from unexpected protocol or
    dynamic-wrapper failures ([patch details](../README.md#apply_patch--patch-on-gpt-models)).
 

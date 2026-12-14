@@ -462,8 +462,11 @@ These are failure lessons shared by both hosts, not a replacement for
   tool, hands off its row and releases the edit. Cover those boundaries and
   decode outcome fixtures independently of the local encoder.
   Predicting a completed failure label through the mutation remapper read CRLF
-  content before host authorization. Display-only failures choose a permitted tool
-  without filesystem inspection; execution prediction remains on the authorized path.
+  content before host authorization. Reporting it as a provider-executed call
+  then broke replay on Anthropic Messages (#276). Both hosts persist input
+  starts. OpenCode 2.x also treats every SDK tool result as hosted, while an
+  unflagged call queues local execution. Check the entire stream and replay a
+  saved outcome beside a real call (`test/early-tool-rows.test.ts`).
   A synthetic image-save refusal left its staged bytes in the process registry;
   execute the save tool's denial path and release the owned handle in fixture cleanup
   (`test/early-tool-rows.test.ts`).

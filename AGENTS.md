@@ -266,16 +266,13 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - While tools run, `readHeldRun` answers KV/exec control and queues other frames
   in order for the pump. Recheck queued aborts after registering their exec.
   Preserve iterator ownership across timeouts and handoffs.
-- Respect `tool_requests_listed` when emitting parallel calls. Early edit rows
-  predict the remapped host tool, open none when the edit's private read goes
-  to the host, complete with a hand-off note when the call runs as another
-  host tool, take Cursor's own `EditResult` when Cursor finishes the edit
-  without a write, complete unfailed when another call's exec ends the step
-  first, close as unfinished only when the Run ends and as failed with the
-  refusal reason when the exec is refused, and retain routing after Run
-  closure/restart so a late result can rebuild
-  from history. An edit Cursor fails after its host read, with no row open,
-  gets a failed row with Cursor's error.
+- Respect `tool_requests_listed` when emitting parallel calls. Announce predicted
+  edits as text unless the private read goes to the host. Only a bound exec
+  can start a tool row. Preserve its route for late results after Run closure
+  and rebuild from history after restart. Show a handoff when the actual tool
+  changes, a deferral when another exec ends the step, and an unfinished
+  notice when the Run ends. Keep the refusal reason or Cursor's own
+  `EditResult` when no host mutation ran, including failures after a host read.
 - In a step with a file change, keep `tool_call_started` order
   (`src/step-order.ts`): later calls wait for it, and it waits for earlier
   calls already running or held. Hold the exec frame, owed (heartbeats,
