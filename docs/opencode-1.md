@@ -312,8 +312,11 @@ Question, mode-switch and plan replies use the same acknowledgement guard;
 display-only todo mirrors do not wait for a second completion. Saves of
 Cursor's input-image copies, which name no call and are never completed, do
 not wait either; Cursor gets their reply at once, and a Run it finishes while a
-save waits for approval is kept until the save is answered. A generated image's
-save waits for its GenerateImage completion. A resumed Run counts the images
+save waits for approval is kept until the save is answered. The provider skips
+passive copies into the cache assets folder in the plan agent or under a session-wide
+edit deny. The model still receives the image. Explicit workspace saves use the
+host's native path permissions. A generated image's save waits for its
+GenerateImage completion. A resumed Run counts the images
 the interrupted Run sent. Terminal drains
 recognize matching completions too. Follow-ups retain
 checkpoints received while opening the new Run. Two resumed attempts that stream without saving a

@@ -230,6 +230,7 @@ import {
   queueHostAgentModeSwitch,
 } from "./host-agent-mode.js"
 import {
+  CURSOR_IMAGE_ASSETS_DIR,
   CURSOR_IMAGE_SAVE_TOOL,
   imageMimeForPath,
   remapCursorImageWritePath,
@@ -373,6 +374,7 @@ import { workspaceRootFromRequestContext } from "./context/env.js"
 import {
   ensureOpencodeProjectDir,
   opencodeGlobalCacheDir,
+  opencodeProjectDir,
   setHostCacheDirOverride,
 } from "./context/paths.js"
 import { resolveAgentUrl } from "./agent-url.js"
@@ -5647,37 +5649,36 @@ async function deliverContinuationResultsNow(
   return session
 }
 
-/**
- * Add host notes to the running turn as Cursor SDK `Run.steer` does:
- * `inject_context_action.user_context` with plain text, bound to this Run.
- * Continuations write these after their step's results. An input-image copy
- * refusal sends its notice first because Cursor ignores that copy's result.
- */
-async function injectHostNotes(
-  session: CursorSession, notes: readonly string[], order = nextHostNoteOrder++,
-): Promise<boolean> {
+/** Send a host note as Cursor SDK `Run.steer` does, and track it until checkpointed. */
+async function writeHostNotes(session: CursorSession, notes: readonly string[], order = nextHostNoteOrder++): Promise<void> {
   const text = hostNoteText(notes)
-  if (!text) return true
+  if (!text) return
   const injectionId = crypto.randomUUID()
   const messageId = crypto.randomUUID()
   const sessionKey = session.openCodeSessionId
   if (sessionKey) trackHostNoteInjection(sessionKey, injectionId, [...notes], session, order)
   trackRunInjection(session.injections ??= [], { kind: "note", injectionId, messageId, text, notes: [...notes] })
-  try {
-    await writeWithBackpressure(session.stream, encodeMessage("AgentClientMessage", {
-      conversation_action: {
-        inject_context_action: {
-          injection_id: injectionId,
-          ...(session.runId ? { expected_run_id: session.runId } : {}),
-          user_context: { user_message: { text, message_id: messageId } },
-        },
+  await writeWithBackpressure(session.stream, encodeMessage("AgentClientMessage", {
+    conversation_action: {
+      inject_context_action: {
+        injection_id: injectionId,
+        ...(session.runId ? { expected_run_id: session.runId } : {}),
+        user_context: { user_message: { text, message_id: messageId } },
       },
-    }), "host note injection")
-    trace(`continuation: host notes injected id=${injectionId} count=${notes.length} chars=${text.length}`)
+    },
+  }), "host note injection")
+  trace(`continuation: host notes injected id=${injectionId} count=${notes.length} chars=${text.length}`)
+}
+
+async function injectHostNotes(
+  session: CursorSession, notes: readonly string[], order?: number,
+): Promise<boolean> {
+  try {
+    await writeHostNotes(session, notes, order)
     return true
   } catch (error) {
     // The notes stay tracked against this closed Run and reach the next one.
-    trace(`continuation: host note injection write failed id=${injectionId}: ${(error as Error).message}`)
+    trace(`continuation: host note injection write failed: ${(error as Error).message}`)
     sessionManager.close(session, "result-write-failed", toCursorProviderError(error, {
       replaySafe: false, fallback: "Cursor host note injection write failed",
     }))
@@ -8440,31 +8441,8 @@ export async function pump(
           // that can raise the `edit` permission before anything hits disk.
           const binaryWrite = binaryWritePayload(parsed)
           if (binaryWrite) {
-            if (!advertisedToolNameSet.has(CURSOR_IMAGE_SAVE_TOOL)) {
-              const reason =
-                "This OpenCode agent cannot write binary file content. "
-                + "Do not retry this write with the same bytes."
-              if (!await rejectExec(parsed, reason, "binary write unsupported")) return
-              disposeExecCall()
-              if (closeIfParallelStepComplete()) return
-              continue
-            }
-            const permittedForImage = session.permittedToolNames
-            if (
-              permittedForImage
-              && permittedForImage.size > 0
-              && !permittedForImage.has(CURSOR_IMAGE_SAVE_TOOL)
-            ) {
-              const reason =
-                "This OpenCode agent cannot write binary file content on this turn. "
-                + "Do not retry this write with the same bytes."
-              if (!await rejectExec(parsed, reason, "binary write not permitted")) return
-              disposeExecCall()
-              if (closeIfParallelStepComplete()) return
-              continue
-            }
             const workspaceRoot = workspaceRootFromRequestContext(session.requestContext)
-            const projectDir = ensureOpencodeProjectDir(workspaceRoot)
+            const projectDir = opencodeProjectDir(path.resolve(workspaceRoot))
             const remapped = remapCursorImageWritePath(binaryWrite.path, {
               workspaceRoot,
               projectDir,
@@ -8477,34 +8455,82 @@ export async function pump(
             const generateImageCallId = displayCallId ? undefined : openGenerateImageCallId(session)
             const inputImage = !displayCallId && !generateImageCallId && !!session.historyImages
               && runHasHistoryImage(session.historyImages, imageHash)
+            // Suppress passive copies to the default cache assets folder under edit
+            // restrictions. Explicit targets still go through native path permissions.
+            const defaultInputCopy = inputImage
+              && path.dirname(remapped) === path.join(projectDir, CURSOR_IMAGE_ASSETS_DIR)
+            const inputImageSkipReason = defaultInputCopy
+              ? isHostPlanAgent(session.hostAgent)
+                ? "edits outside the plan file are disabled in plan mode"
+                : session.sessionEditsDenied
+                  ? "session permissions deny edits"
+                  : undefined
+              : undefined
+            const permittedForImage = session.permittedToolNames
             let target = remapped
-            let imageId: string
-            try {
-              if (inputImage) target = distinctInputImagePath(remapped, binaryWrite.data, imageHash)
-              imageId = stageCursorImage({
-                path: target,
-                projectDir,
-                mime: imageMimeForPath(target, binaryWrite.data),
-                data: binaryWrite.data,
-                sessionId: session.openCodeSessionId,
-              })
-            } catch (error) {
-              const reason = (error as Error).message
-              if (inputImage) {
-                // Cursor ignores a copy's WriteResult. Keep its failure notice
-                // before replying, so a failed reply cannot lose the note too.
-                const note = inputImageCopyNote({ path: remapped }, reason, { stagingRefused: true })
-                if (note) {
-                  if (session.stream.isClosed()) {
-                    if (session.openCodeSessionId) {
-                      appendUndeliveredHostNotes(session.openCodeSessionId, [{ notes: [note], order: nextHostNoteOrder++ }])
-                    }
-                  } else if (!await injectHostNotes(session, [note])) return
-                }
+            let imageId = ""
+            let refusal = inputImageSkipReason
+              ? { reason: inputImageSkipReason, label: "input image write skipped" }
+              : undefined
+            if (!refusal && !advertisedToolNameSet.has(CURSOR_IMAGE_SAVE_TOOL)) {
+              refusal = {
+                reason: "This OpenCode agent cannot write binary file content. Do not retry this write with the same bytes.",
+                label: "binary write unsupported",
               }
-              // Queued input copies need no reply once Cursor ended the Run.
-              if (!(inputImage && session.stream.isClosed())
-                && !await rejectExec(parsed, reason, "binary write not staged")) return
+            } else if (!refusal && permittedForImage?.size && !permittedForImage.has(CURSOR_IMAGE_SAVE_TOOL)) {
+              refusal = {
+                reason: "This OpenCode agent cannot write binary file content on this turn. Do not retry this write with the same bytes.",
+                label: "binary write not permitted",
+              }
+            }
+            if (!refusal) {
+              try {
+                ensureOpencodeProjectDir(workspaceRoot)
+                if (inputImage) target = distinctInputImagePath(remapped, binaryWrite.data, imageHash)
+                imageId = stageCursorImage({
+                  path: target,
+                  projectDir,
+                  mime: imageMimeForPath(target, binaryWrite.data),
+                  data: binaryWrite.data,
+                  sessionId: session.openCodeSessionId,
+                })
+              } catch (error) {
+                refusal = { reason: (error as Error).message, label: "binary write not staged" }
+              }
+            }
+            if (refusal) {
+              const beforeReply = lastFrameArrival()
+              let wroteToRun = false
+              try {
+                if (inputImage) {
+                  // Cursor ignores a copy's WriteResult. Track its notice before
+                  // replying so a write failure cannot lose the note as well.
+                  const note = inputImageCopyNote({ path: remapped }, refusal.reason, { stagingRefused: true })
+                  if (note) {
+                    if (session.stream.isClosed()) {
+                      if (session.openCodeSessionId) {
+                        appendUndeliveredHostNotes(session.openCodeSessionId, [{ notes: [note], order: nextHostNoteOrder++ }])
+                      }
+                    } else {
+                      await writeHostNotes(session, [note])
+                      wroteToRun = true
+                    }
+                  }
+                }
+                if (!(inputImage && session.stream.isClosed())) {
+                  if (!await rejectExec(parsed, refusal.reason, refusal.label)) return
+                  wroteToRun = true
+                }
+              } catch (error) {
+                // Both sends are optional for an input copy once Cursor has
+                // ended the response. Let the reader consume its queued finish
+                // or report the interruption if Cursor sent no finish.
+                const responseEnded = session.stream.isClosed() && (error instanceof CursorRunInterruptedError
+                  || (error instanceof StreamWriteDrainError && error.cause instanceof CursorRunInterruptedError))
+                if (!inputImage || !responseEnded) throw error
+              } finally {
+                if (inputImage && wroteToRun) invalidateResumeCheckpoint(session, beforeReply, true)
+              }
               disposeExecCall()
               if (closeIfParallelStepComplete()) return
               continue

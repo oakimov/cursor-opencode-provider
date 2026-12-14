@@ -649,8 +649,10 @@ These are failure lessons shared by both hosts, not a replacement for
   The first refusal regression checked only WriteResult. Cursor ignores that
   result for input-image copies, so a refusal before staging also needs a host
   note; no save-tool result will arrive to create it. Retain it across a closed
-  Run or a failed write, and avoid claiming an existing target is absent
-  (`inputImageCopyNote`, staging-refusal cases in `test/input-image-write.test.ts`).
+  Run or a failed write, and avoid claiming an existing target is absent.
+  Cursor can end the response while either refusal message is being written.
+  Keep reading the queued finish and checkpoint when a closed response prevents
+  either send (`inputImageCopyNote`, `test/input-image-write.test.ts`).
 
 ## Context, caching and accounting
 
