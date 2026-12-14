@@ -413,13 +413,17 @@ describe("Cursor's input-image writes, which Cursor never waits for", () => {
     unstagedTriggers.flatMap(([trigger, setup]) =>
       (["ended", "ending unnoticed"] as const).map(state => [trigger, setup, state] as const),
     ),
-  )("keep a %s note for the next turn when Cursor %s the Run", async (_trigger, setup, state) => {
-    const run = imageRun([imageWrite(1, PNG_A), ended()], [PNG_A])
+  )("keep a %s note for the next turn (%p, %s)", async (_trigger, setup, state) => {
+    const resume = Uint8Array.of(10, 2, 12, 1)
+    const run = imageRun([imageWrite(1, PNG_A), checkpoint(resume), ended()], [PNG_A])
     setup(run)
     if (state === "ended") run.closeCleanly()
     else run.endWithoutNotice()
     const reply = collect()
     await pump(run.session, reply.controller, ids)
+    expect(reply.parts.find(part => part.type === "finish")).toMatchObject({ finishReason: { unified: "stop" } })
+    expect(heldHistoryImageHashes(HOST_SESSION, run.session.conversationId, resume))
+      .toEqual(new Set([imageContentHash(PNG_A)]))
     expect(reply.parts.filter(part => part.type === "tool-call")).toEqual([])
     expect(writeResults(run.writes)).toEqual([])
     expect(injectedNotes(run.writes)).toEqual([])
@@ -445,6 +449,91 @@ describe("Cursor's input-image writes, which Cursor never waits for", () => {
     // The pumping owner closes or replaces the failed attempt.
     sessionManager.close(run.session, "remote-error")
     expect(releaseHostNoteInjectionsForTests(HOST_SESSION).undelivered).toEqual(injectedNotes(run.writes))
+  })
+
+  it.each(["notice drain", "refusal reply"] as const)(
+    "plays the queued finish when Cursor ends during the skipped copy's %s",
+    async phase => {
+      const resume = Uint8Array.of(10, 2, 12, 2)
+      const resumeFrame = checkpoint(resume)
+      const run = imageRun([imageWrite(1, PNG_A), resumeFrame, ended()], [PNG_A])
+      run.session.hostAgent = "plan"
+      const write = run.session.stream.write.bind(run.session.stream)
+      run.session.stream.write = data => {
+        if (injectedNotes([data]).length) {
+          const accepted = write(data)
+          if (phase === "notice drain") return false
+          recordFrameArrivalForTests(resumeFrame)
+          run.endWithoutNotice()
+          return accepted
+        }
+        return write(data)
+      }
+      run.session.stream.waitForDrain = async () => {
+        recordFrameArrivalForTests(resumeFrame)
+        run.endResponse()
+        throw new CursorRunInterruptedError("Cursor Run stream ended before drain")
+      }
+
+      const reply = collect()
+      await pump(run.session, reply.controller, ids)
+      expect(reply.parts.find(part => part.type === "finish")).toMatchObject({ finishReason: { unified: "stop" } })
+      expect(run.session.resumeCheckpoint).toEqual(resume)
+      expect(heldHistoryImageHashes(HOST_SESSION, run.session.conversationId, resume))
+        .toEqual(new Set([imageContentHash(PNG_A)]))
+      expect(releaseHostNoteInjectionsForTests(HOST_SESSION).undelivered).toEqual(injectedNotes(run.writes))
+    },
+  )
+
+  it.each(["unadvertised", "excluded from this turn"] as const)(
+    "reports a passive copy refusal when the save tool is %s",
+    async availability => {
+      const run = imageRun([imageWrite(1, PNG_A), ended()], [PNG_A])
+      if (availability === "unadvertised") {
+        run.session.toolCatalog = []
+        run.session.toolDescriptors = toolsToDescriptors([], "opencode")
+      } else {
+        run.session.permittedToolNames = new Set(["read"])
+      }
+      const reply = collect()
+      await pump(run.session, reply.controller, ids)
+      expect(reply.parts.filter(part => part.type === "tool-call")).toEqual([])
+      expect(injectedNotes(run.writes)).toEqual([
+        expect.stringContaining("The image itself is still in this conversation."),
+      ])
+      expect(writeResults(run.writes)).toMatchObject([{ error: { error: expect.stringContaining("cannot write binary") } }])
+      expect(pendingCursorImageCount()).toBe(0)
+    },
+  )
+
+  it("reports interruption when the optional notice races EOF without a queued finish", async () => {
+    const run = imageRun([imageWrite(1, PNG_A)], [PNG_A])
+    run.session.hostAgent = "plan"
+    run.endWithoutNotice()
+    const reply = collect()
+    await expect(pump(run.session, reply.controller, ids)).rejects.toThrow("ended before turn_ended")
+    expect(reply.parts.find(part => part.type === "finish")).toBeUndefined()
+  })
+
+  it.each([
+    { hostAgent: "plan" },
+    { hostAgent: "build", sessionEditsDenied: true },
+  ])("lets the host authorize identical image bytes for an explicit workspace path under %j", async mode => {
+    const run = imageRun([], [PNG_A])
+    const target = path.join(run.workspace, "explicit.png")
+    run.frames.push(imageWrite(1, PNG_A, target), ended())
+    Object.assign(run.session, mode)
+    const reply = collect()
+    await pump(run.session, reply.controller, ids)
+    const call = reply.parts.find(part => part.type === "tool-call")
+    expect(call?.toolName).toBe(CURSOR_IMAGE_SAVE_TOOL)
+    const permissions: { permission: string; patterns: string[] }[] = []
+    await executeCursorImageSave(JSON.parse(call!.input), {
+      directory: run.workspace, worktree: run.workspace,
+      async ask({ permission, patterns }) { permissions.push({ permission, patterns }) },
+    })
+    expect(permissions).toEqual([{ permission: "edit", patterns: ["explicit.png"] }])
+    expect(fs.readFileSync(target)).toEqual(Buffer.from(PNG_A))
   })
 
   it.each(
