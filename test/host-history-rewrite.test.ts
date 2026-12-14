@@ -27,6 +27,7 @@ import {
 } from "../src/protocol/session-edits.js"
 import { clearCheckpoint, getCheckpoint, resetCheckpointsForTests, setCheckpoint } from "../src/protocol/checkpoint.js"
 import { encodeMessage } from "../src/protocol/messages.js"
+import { resolveConversationCacheTtlMs } from "../src/shared.js"
 
 const roots: string[] = []
 const root = () => {
@@ -315,6 +316,34 @@ test("a copy behind takes what is on disk, also a delete or a snapshot without p
     other.persistence.resetConversationPersistenceForTests()
     resetTurnProvenanceForTests()
     resetCheckpointsForTests()
+  }
+})
+
+test("a failed transfer offers only the current generation's notes, within the retention window", async () => {
+  const cache = root()
+  const reader = await otherGraph()
+  const sessionKey = "failed-note-transfer"
+  const conversationId = peekConversationId(sessionKey)
+  const received: Array<string | undefined> = []
+  reader.state.onCopyStateReplaced((_, notes) => received.push(notes?.hostNote))
+  const save = (hostNote?: string) => persistConversationState(cache, { sessionKey, conversationId, hostNote,
+    requestContext: { rules_info_complete: true } })
+  const now = Date.now()
+  const clock = spyOn(Date, "now").mockReturnValue(now)
+  try {
+    setConversationPersistenceHookForTests(phase => {
+      if (phase === "before-write") throw new Error("write failed")
+    })
+    for (const note of ["first", "replacement", undefined, "expires"]) {
+      expect(await rejectionMessage(save(note))).toContain("write failed")
+      if (note === "expires") clock.mockReturnValue(now + resolveConversationCacheTtlMs() + 1)
+      expect(await reader.state.hydrateConversationState(cache, sessionKey)).toBeUndefined()
+    }
+    expect(received).toEqual(["first", "replacement", undefined, undefined])
+    expect(reader.checkpoint.getCheckpoint(conversationId)).toBeUndefined()
+  } finally {
+    clock.mockRestore()
+    reader.persistence.resetConversationPersistenceForTests()
   }
 })
 
@@ -1248,10 +1277,12 @@ test("at most the cap's worth of unbound failed-save records stay past the cap, 
     const failures = await Promise.all(Array.from({ length: 2 * MAX_ACTIVE_CONVERSATION_BINDINGS + 88 }, (_, index) => {
       const sessionKey = `failed-${index}`
       return rejectionMessage(persistConversationState(cache, { sessionKey, conversationId: sessionIdToUuid(sessionKey),
-        requestContext: { rules_info_complete: true } }))
+        hostNote: `waiting-${index}`, requestContext: { rules_info_complete: true } }))
     }))
     expect(failures.every(message => message.includes("disk full"))).toBe(true)
     expect(snapshotGenerationRecordsForTests()).toBe(MAX_ACTIVE_CONVERSATION_BINDINGS)
+    const notes = (globalThis as Record<symbol, Map<number, unknown>>)[Symbol.for("cursor-opencode-provider.conversation-snapshot-notes.v1")]!
+    expect(notes.size).toBeLessThanOrEqual(MAX_ACTIVE_CONVERSATION_BINDINGS)
   } finally {
     setConversationPersistenceHookForTests()
   }
