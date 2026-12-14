@@ -1,6 +1,6 @@
 import os from "node:os"
 import { debugCode, type WorkerDebug } from "./debug.js"
-import { execFile } from "node:child_process"
+import { runFile } from "../subprocess.js"
 import { createCursorChecksumHeader } from "../protocol/checksum.js"
 import { getDeviceIds } from "../protocol/device-id.js"
 import { resolveClientVersion } from "../protocol/client-version.js"
@@ -14,7 +14,7 @@ import {
   decodeWorker,
   encodeWorker,
 } from "../protocol/worker-messages.js"
-import { claimRejectionPayload, connectErrorPayload, WorkerConnectError } from "./errors.js"
+import { claimRejectionPayload, connectErrorPayload, WorkerConnectError } from "./connect-errors.js"
 import { createHealthSampler } from "./health.js"
 import { openBridgeStream, type BridgeBytes, type ConnectEnd, type ProxyEnv } from "./transport.js"
 
@@ -67,6 +67,8 @@ export type BridgeClientOptions = {
   connectTimeoutMs?: number
   signal?: AbortSignal
   onConnected?: (connected: boolean) => void
+  onCancelController?: (id: string) => Promise<void>
+  onDisconnect?: () => Promise<void>
   /** Called after Cursor rejects the bearer token, before the next attempt. */
   refreshToken?: () => Promise<string>
   /** Re-read a claim session token before each connection. */
@@ -163,6 +165,7 @@ async function runOnce(
     endpoint: options.registration.endpoint,
     headers,
     env: options.registration.env,
+    onResponse: (status) => { options.debug?.event("bridge-http", { status }) },
     signal: AbortSignal.any([stop, AbortSignal.timeout(connectTimeoutMs)]),
   })
   const silenceMs = options.silenceMs ?? silenceDefault()
@@ -185,12 +188,17 @@ async function runOnce(
   }, Math.min(10_000, silenceMs))
   const heartbeat = setInterval(() => {
     if (!connected) return
-    options.debug?.event("heartbeat", { inflight, silenceMs: Date.now() - lastInbound })
+    const silenceMs = Date.now() - lastInbound
     void send(stream, {
       id: "heartbeat",
       kind: FRAME_KIND_RESPONSE,
       worker_health: sample(),
-    }).catch(() => stream.close())
+    }).then(() => {
+      options.debug?.event("heartbeat", { direction: "out", inflight, silenceMs })
+    }).catch((error) => {
+      options.debug?.event("heartbeat-error", { code: debugCode(error) })
+      stream.close()
+    })
   }, heartbeatMs)
   const stopConnect = () => {
     for (const controller of active.values()) controller.abort()
@@ -229,12 +237,28 @@ async function runOnce(
       if (kind === FRAME_KIND_RESPONSE && method.startsWith("/bridge.internal/Cancel")) options.debug?.event("cancel", { id, method })
       if (kind === FRAME_KIND_RESPONSE && method === "/bridge.internal/CancelRequest") {
         active.get(id)?.abort()
+        active.delete(id)
         continue
       }
       if (kind === FRAME_KIND_RESPONSE && method === "/bridge.internal/CancelController") {
         for (const [requestId, controller] of active) {
-          if (requestId === id || requestId.startsWith(`${id}/`)) controller.abort()
+          if (requestId.startsWith(`${id}/`)) {
+            controller.abort()
+            active.delete(requestId)
+          }
         }
+        // Enqueue cleanup before dispatching a later claim on the same connection.
+        if (options.onCancelController) {
+          const cleanup = options.onCancelController(id).catch(error => {
+            options.debug?.event("controller-error", { code: debugCode(error) })
+            stream.close()
+          }).finally(() => tasks.delete(cleanup))
+          tasks.add(cleanup)
+        }
+        continue
+      }
+      if (kind === FRAME_KIND_RESPONSE && id === "heartbeat") {
+        options.debug?.event("heartbeat", { direction: "in", bytes: step.value.length })
         continue
       }
       if (kind !== FRAME_KIND_REQUEST || !id) {
@@ -261,7 +285,7 @@ async function runOnce(
         halt()
       }, options.debug).finally(() => {
         tasks.delete(task)
-        active.delete(id)
+        if (active.get(id) === controller) active.delete(id)
         inflight = Math.max(0, inflight - 1)
         setInflight(inflight)
       })
@@ -276,6 +300,7 @@ async function runOnce(
     for (const controller of active.values()) controller.abort()
     stream.close()
     await Promise.allSettled(tasks)
+    await options.onDisconnect?.()
     options.debug?.connection("disconnected")
     options.onConnected?.(false)
   }
@@ -402,26 +427,22 @@ export function defaultDisplayName(workspace: string): string {
   return `${os.hostname()}#${trimmed}`
 }
 
-export function gitRemoteUrl(workspace: string): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    execFile("git", ["-C", workspace, "remote", "get-url", "origin"], { timeout: 5_000 }, (error, stdout) => {
-      if (error) resolve(undefined)
-      else {
-        const remote = stdout.trim()
-        try {
-          const url = new URL(remote)
-          if (!["http:", "https:", "ssh:", "git:"].includes(url.protocol)) return resolve(undefined)
-          if (url.protocol !== "ssh:") url.username = ""
-          url.password = ""
-          url.search = ""
-          url.hash = ""
-          resolve(url.href)
-        } catch {
-          resolve(/^git@[\w.-]+:[^?#\s]+$/.test(remote) ? remote : undefined)
-        }
-      }
-    })
-  })
+export async function gitRemoteUrl(workspace: string): Promise<string | undefined> {
+  const output = await runFile("git", ["remote", "get-url", "origin"], { cwd: workspace, timeoutMs: 5_000 })
+    .catch(() => undefined)
+  if (!output) return undefined
+  const remote = output.trim()
+  try {
+    const url = new URL(remote)
+    if (!["http:", "https:", "ssh:", "git:"].includes(url.protocol)) return undefined
+    if (url.protocol !== "ssh:") url.username = ""
+    url.password = ""
+    url.search = ""
+    url.hash = ""
+    return url.href
+  } catch {
+    return /^git@[\w.-]+:[^?#\s]+$/.test(remote) ? remote : undefined
+  }
 }
 
 function localIps(): string {

@@ -1,6 +1,7 @@
-import { execFileSync } from "node:child_process"
+import { runFileSync } from "../subprocess.js"
+import { replaceFileSync } from "../fs-replace.js"
 import { createHash, randomUUID } from "node:crypto"
-import { linkSync, mkdirSync, readFileSync, renameSync, writeFileSync, rmSync } from "node:fs"
+import { linkSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs"
 import path from "node:path"
 import { opencodeGlobalCacheDir } from "../context/paths.js"
 
@@ -41,7 +42,7 @@ function writeJson(file: string, value: unknown, exclusive = false): void {
   try {
     writeFileSync(tmp, `${JSON.stringify(value)}\n`, { mode: 0o600, flag: "wx" })
     if (exclusive) linkSync(tmp, file)
-    else renameSync(tmp, file)
+    else replaceFileSync(tmp, file)
   } finally {
     rmSync(tmp, { force: true })
   }
@@ -74,10 +75,9 @@ export function statusPath(workspace: string, cacheDir?: string): string {
 export function processStart(pid: number): string | undefined {
   if (!pidAlive(pid)) return undefined
   try {
-    return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 1_000,
-      env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
-    }).trim() || undefined
+    return runFileSync("ps", ["-p", String(pid), "-o", "lstart="], 1_000, {
+      ...process.env, TZ: "UTC", LC_ALL: "C",
+    })?.trim() || undefined
   } catch { return undefined }
 }
 

@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it } from "bun:test"
+import { afterEach, describe, expect, it, spyOn } from "bun:test"
+import * as files from "node:fs/promises"
+import { onPlatform } from "./platform.js"
 import { mkdir, writeFile, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { asStoredAuth, readStoredAuth } from "../src/context/auth-store.js"
+import { asStoredAuth, readStoredAuth, writeStoredAuthIfUnchanged } from "../src/context/auth-store.js"
 import { HOST_PATH_BRIDGE } from "../src/context/paths.js"
 
 const originalHome = process.env.HOME
@@ -22,6 +24,32 @@ afterEach(() => {
   else process.env.CURSOR_PROVIDER_DEBUG = originalDebug
   if (previousBridge === undefined) delete (globalThis as Record<PropertyKey, unknown>)[HOST_PATH_BRIDGE]
   else (globalThis as Record<PropertyKey, unknown>)[HOST_PATH_BRIDGE] = previousBridge
+})
+
+it("keeps a login made during a Windows sharing retry", async () => {
+  const root = await files.mkdtemp(path.join(os.tmpdir(), "auth-retry-"))
+  const file = path.join(root, "auth.json")
+  const old = { type: "api", key: "old" } as const
+  const login = { type: "api", key: "new-login" } as const
+  delete process.env.OPENCODE_AUTH_CONTENT
+  ;(globalThis as Record<PropertyKey, unknown>)[HOST_PATH_BRIDGE] = {
+    projectConfigDirs: () => [], globalConfigDirs: () => [], globalDataDir: () => root,
+  }
+  const rename = spyOn(files, "rename").mockImplementationOnce(async () => {
+    await writeFile(file, JSON.stringify({ cursor: login }))
+    throw Object.assign(new Error("busy"), { code: "EBUSY" })
+  })
+  try {
+    await writeFile(file, JSON.stringify({ cursor: old }))
+    const result = await onPlatform("win32", () => writeStoredAuthIfUnchanged("cursor", old, { type: "api", key: "renewal" }))
+    expect(result).toBe(false)
+    expect(rename).toHaveBeenCalledTimes(1)
+    expect(await readStoredAuth("cursor")).toEqual(login)
+    expect(await files.readdir(root)).toEqual(["auth.json"])
+  } finally {
+    rename.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 describe("readStoredAuth", () => {

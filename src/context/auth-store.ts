@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
-import { readFile, rm, rename, writeFile } from "node:fs/promises"
+import { readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
+import { replaceFileIf } from "../fs-replace.js"
 import { resolveDebugLevel } from "../debug.js"
 import { hostGlobalDataDir } from "./paths.js"
 
@@ -100,9 +101,7 @@ export async function writeStoredAuthIfUnchanged(
   try {
     await writeFile(tmp, `${JSON.stringify(data)}\n`, { mode: 0o600, flag: "wx" })
     // A rename replaces every provider, so compare the entire snapshot.
-    if (await readFile(filePath, "utf8").catch(() => undefined) !== raw) return false
-    await rename(tmp, filePath)
-    return true
+    return await replaceFileIf(tmp, filePath, async () => await readFile(filePath, "utf8").catch(() => undefined) === raw)
   } finally {
     await rm(tmp, { force: true })
   }

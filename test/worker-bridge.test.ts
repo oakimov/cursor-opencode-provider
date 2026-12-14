@@ -398,3 +398,50 @@ test("pre-aborted worker never opens a connection", async () => {
   })
   expect(opened).toBe(false)
 })
+
+test("controller cancellation retires the binding before a repeated id reaches the new owner", async () => {
+  const stop = new AbortController()
+  const first = Promise.withResolvers<void>()
+  const second = Promise.withResolvers<void>()
+  const replies: string[] = []
+  const actions: string[] = []
+  const request = encodeWorker("Frame", { id: "c/1", kind: FRAME_KIND_REQUEST, method: "/agent.v1.ControlService/Exec" })
+  const cancel = encodeWorker("Frame", { id: "c", kind: FRAME_KIND_RESPONSE, method: "/bridge.internal/CancelController" })
+  await runBridgeClient({
+    registration: {
+      endpoint: "http://127.0.0.1:9", token: "test", workspace: ".", workerId: "test",
+      displayName: "test", idleTimeoutSec: 0, ghostMode: false, labels: [], repositoryUrls: [],
+    },
+    signal: AbortSignal.any([stop.signal, AbortSignal.timeout(2500)]),
+    open: async () => ({
+      async *read() {
+        yield request
+        yield cancel
+        yield request
+        first.resolve()
+        await second.promise
+        return undefined
+      },
+      async write(bytes) {
+        const frame = decodeWorker<{ id: string; data?: Uint8Array }>("Frame", bytes)
+        if (frame.id === "c/1") {
+          replies.push(Buffer.from(frame.data!).toString())
+          second.resolve()
+          stop.abort()
+        }
+      },
+      close: () => second.resolve(),
+      closed: Promise.resolve(),
+    }),
+    onCancelController: async id => { actions.push("cancel " + id) },
+    onDisconnect: async () => { actions.push("disconnect") },
+    handle: async () => {
+      const initial = actions.length === 0
+      actions.push(initial ? "old" : "new")
+      if (initial) await first.promise
+      return { kind: "unary", data: Buffer.from(initial ? "old" : "new") }
+    },
+  })
+  expect(actions).toEqual(["old", "cancel c", "new", "disconnect"])
+  expect(replies).toEqual(["new"])
+})

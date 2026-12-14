@@ -29,9 +29,18 @@ function retryDelay(error: unknown, attempt: number, delays: readonly number[]):
 
 /** Replace `target` with `source`, waiting on Windows for its readers to close it. */
 export async function replaceFile(source: string, target: string): Promise<void> {
+  await replaceFileIf(source, target)
+}
+
+/** Recheck ownership after each wait, before attempting the replacement. */
+export async function replaceFileIf(
+  source: string, target: string, current?: () => Promise<boolean>,
+): Promise<boolean> {
   for (let attempt = 0; ; attempt++) {
+    if (current && !await current()) return false
     try {
-      return await rename(source, target)
+      await rename(source, target)
+      return true
     } catch (error) {
       const delay = retryDelay(error, attempt, RETRY_DELAYS_MS)
       if (delay === undefined) throw error

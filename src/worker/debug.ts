@@ -5,7 +5,7 @@ import path from "node:path"
 import { decodeMessageSparse } from "../protocol/messages.js"
 import { decodeWorker } from "../protocol/worker-messages.js"
 import type { BridgeRequest } from "./bridge-client.js"
-import { WorkerConnectError } from "./errors.js"
+import { WorkerConnectError } from "./connect-errors.js"
 
 export type DebugMode = "observe" | "intercept"
 export type WorkerDebug = Awaited<ReturnType<typeof openWorkerDebug>>
@@ -44,6 +44,7 @@ function preview(value: unknown): unknown {
 
 export function debugCode(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code
+  if (code === "rpc.unavailable") return code
   return typeof code === "string" && /^[a-z_0-9]{1,48}$/i.test(code) ? code : "internal"
 }
 

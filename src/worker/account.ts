@@ -3,7 +3,7 @@ import { isExchangeableApiKey } from "../auth.js"
 import { resolveApiKeyToken } from "../auth-renewal.js"
 import { buildBaseHeaders } from "../transport/connect.js"
 import { resolveClientVersion } from "../protocol/client-version.js"
-import { WorkerConnectError } from "./errors.js"
+import { WorkerConnectError } from "./connect-errors.js"
 import { classifyWorkerAccount, type WorkerAccountKind } from "./pool.js"
 
 const CHECK_TIMEOUT_MS = 10_000

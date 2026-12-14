@@ -7,7 +7,7 @@ import path from "node:path"
 import { collectGit } from "../src/context/git.js"
 import { pidReusedSince } from "../src/process-alive.js"
 import { getDeviceIds, resetDeviceIdsForTests } from "../src/protocol/device-id.js"
-import { runFile, runFileSync } from "../src/subprocess.js"
+import { runFile, runFileSync, spawnWorkerCommand } from "../src/subprocess.js"
 
 type SpawnSyncCall = [string, readonly string[], childProcess.SpawnSyncOptions]
 type ExecFileCall = [string, readonly string[], childProcess.ExecFileOptions, (...args: unknown[]) => void]
@@ -46,6 +46,24 @@ function expectHidden(options: childProcess.SpawnSyncOptions | childProcess.Exec
 }
 
 describe("hidden child processes", () => {
+  test("worker commands keep literal arguments and only open a shell on request", () => {
+    onPlatform("win32")
+    const spy = spyOn(childProcess, "spawn").mockReturnValue({} as never)
+    restores.push(() => spy.mockRestore())
+    const options = { cwd: "/work", env: {}, detached: false }
+    const hidden: childProcess.SpawnOptions = { ...options, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }
+    spawnWorkerCommand("tool", ["a & b"], false, options)
+    expect(spy.mock.calls[0]).toEqual(["tool", ["a & b"], hidden])
+    spawnWorkerCommand("echo a & echo b", [], true, options)
+    expect(spy.mock.calls[1]).toEqual([
+      process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", '"echo a & echo b"'],
+      { ...hidden, windowsVerbatimArguments: true },
+    ])
+    onPlatform("linux")
+    spawnWorkerCommand("echo hi", [], true, options)
+    expect(spy.mock.calls[2]).toEqual(["/bin/sh", ["-c", "echo hi"], hidden])
+  })
+
   test("runFileSync spawns hidden, without a shell, on its own pipes", () => {
     const calls = stubSpawnSync("out\n")
     expect(runFileSync("tool", ["--flag"], 1_000)).toBe("out\n")

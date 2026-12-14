@@ -140,6 +140,27 @@ function createWorkerTypes(): protobuf.Root {
     { id: 4, name: "size_bytes", type: "uint64" },
     { id: 5, name: "modified_at_unix_ms", type: "int64" },
   ])
+  addType(root, "ListArtifactsRequest", [
+    { id: 1, name: "extra_paths", type: "string", repeated: true },
+    { id: 2, name: "skip_root_walk_when_store_backed", type: "bool" },
+  ])
+  addType(root, "ArtifactUploadMetadata", [
+    { id: 1, name: "absolute_path", type: "string" },
+    { id: 2, name: "size_bytes", type: "uint64" },
+    { id: 3, name: "updated_at_unix_ms", type: "int64" },
+    { id: 4, name: "status", type: "uint32" },
+  ])
+  addType(root, "ArtifactPathError", [
+    { id: 1, name: "kind", type: "uint32" },
+    { id: 2, name: "code", type: "string" },
+    { id: 3, name: "message", type: "string" },
+  ])
+  addType(root, "ListArtifactsResponse", [
+    { id: 1, name: "artifacts", type: "ArtifactUploadMetadata", repeated: true },
+    { id: 2, name: "path_errors", type: "ArtifactPathError", map: "string" },
+    { id: 3, name: "root_kind", type: "uint32" },
+    { id: 4, name: "root_walk_skipped", type: "bool" },
+  ])
   addType(root, "ListDirectoryRequest", [
     { id: 1, name: "path", type: "string" },
     { id: 2, name: "include_hidden", type: "bool" },

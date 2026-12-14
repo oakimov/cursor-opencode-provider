@@ -9,7 +9,7 @@ import { CURSOR_PROVIDER_ID } from "../shared.js"
 import { runBridgeClient, defaultDisplayName, gitRemoteUrl, type WorkerRegistration } from "./bridge-client.js"
 import { inspectWorkerAccount, resolvePoolCredential } from "./account.js"
 import { createBridgeHandler } from "./dispatch.js"
-import { WorkerConnectError } from "./errors.js"
+import { WorkerConnectError } from "./connect-errors.js"
 import { liveWorkerStatus, pidAlive, processStart, readWorkerStatus, removeWorkerStatus, workerIdFor, writeWorkerStatus } from "./identity.js"
 import { createHttpWorkerHost } from "./opencode-client.js"
 import type { WorkerHostApi } from "../opencode2/worker-host.js"
@@ -180,6 +180,15 @@ async function runWorker(options: StartWorkerOptions, debug?: WorkerDebug): Prom
     await runBridgeClient({
       debug,
       registration,
+      onCancelController: async (id) => {
+        await bridge.cancelController(id)
+        publish()
+        watchIdle()
+      },
+      onDisconnect: async () => {
+        await bridge.disconnect()
+        watchIdle()
+      },
       handle: async (request, signal) => {
         const reply = await bridge.handle(request, signal)
         if (pooled) registration.claimedBcId = bridge.claims()[0]

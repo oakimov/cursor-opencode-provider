@@ -4,7 +4,7 @@
 
 ### Added
 
-- Run Cursor Cloud Agent workers through a dedicated OpenCode 2.x server. Enable `CURSOR_WORKER_HOST=1` on the server and use `cursor-opencode-worker` to start, check or stop a worker. Supports My Machines, single-agent pools, extra workspace roots, streamed command output and local debugging with optional per-request interception.
+- Run Cursor Cloud Agent workers through a dedicated OpenCode 2.x server. Enable `CURSOR_WORKER_HOST=1` on the server and use `cursor-opencode-worker` to start, check or stop a worker. Supports named My Machines workers, single-agent pools, extra workspace roots for plugin sync, local artifact listing, streamed command output and local debugging with connection traces and optional per-request interception.
 - On OpenCode 2.x, each Run accepts up to 16 concurrent subagent waits. The plugin removes cached transcripts when the parent or child session is deleted. Project cache maintenance also expires transcripts after seven days without an update ([#354](https://github.com/oakimov/cursor-opencode-provider/pull/354)).
 - The review-upkeep skill audits the tests, the review harness, the evals and the reviewer instructions against the changelog and merged pull requests, and fixes the gaps it finds. It continues where the previous audit ended. `scripts/review-upkeep.py sync` checks that the Greptile, Bugbot, Cursor-rule and review-skill copies agree ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - A failed `bun run test`, `scripts/isolated-check.sh` or `scripts/test-harness.py` keeps bounded, redacted diagnostics in `test-results/` and rotates only completed reports ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
