@@ -154,6 +154,11 @@ const writeResults = (writes: readonly Uint8Array[]) => writes
   .map((bytes) => decodeMessage<any>("AgentClientMessage", bytes).exec_client_message?.write_result)
   .filter(Boolean)
 
+const injectedNotes = (writes: readonly Uint8Array[]) => writes
+  .map((bytes) => decodeMessage<any>("AgentClientMessage", bytes).conversation_action?.inject_context_action)
+  .filter(Boolean)
+  .map((action) => action.user_context.user_message.text as string)
+
 function collect() {
   const parts: LanguageModelV3StreamPart[] = []
   const controller = {
@@ -201,14 +206,18 @@ describe("Cursor's input-image writes", () => {
     },
   )
 
-  it("does not count a checkpoint from before the save", async () => {
-    const early = Uint8Array.of(10, 2, 1, 1)
-    const run = imageRun([checkpoint(early), imageWrite(1, PNG_A), ended()], [PNG_A])
-    await saveStep(run, 1, "saved")
-    await pump(run.session, collect().controller, ids)
-    expect(run.session.resumeCheckpoint).toBeUndefined()
-    expect(heldHistoryImageHashes(HOST_SESSION, run.session.conversationId, early)).toBeUndefined()
-  })
+  it.each(["saved", "skipped in plan mode"] as const)(
+    "does not count a checkpoint from before the %s copy",
+    async mode => {
+      const early = Uint8Array.of(10, 2, 1, 1)
+      const run = imageRun([checkpoint(early), imageWrite(1, PNG_A), ended()], [PNG_A])
+      if (mode === "saved") await saveStep(run, 1, "saved")
+      else run.session.hostAgent = "plan"
+      await pump(run.session, collect().controller, ids)
+      expect(run.session.resumeCheckpoint).toBeUndefined()
+      expect(heldHistoryImageHashes(HOST_SESSION, run.session.conversationId, early)).toBeUndefined()
+    },
+  )
 
   it("keeps waiting for any other uncorrelated write, which no completion can acknowledge", async () => {
     const later = Uint8Array.of(10, 2, 3, 3)
@@ -299,11 +308,6 @@ describe("Cursor's input-image writes, which Cursor never waits for", () => {
         .toEqual(new Set([imageContentHash(PNG_A)]))
     },
   )
-
-  const injectedNotes = (writes: readonly Uint8Array[]) => writes
-    .map((bytes) => decodeMessage<any>("AgentClientMessage", bytes).conversation_action?.inject_context_action)
-    .filter(Boolean)
-    .map((action) => action.user_context.user_message.text as string)
 
   it.each(["ended", "ending unnoticed"] as const)(
     "answer a later image's copy queued in a Run Cursor %s, without writing to it",
@@ -400,22 +404,29 @@ describe("Cursor's input-image writes, which Cursor never waits for", () => {
     }
   }
 
-  it.each(["ended", "ending unnoticed"] as const)(
-    "keep a staging-refusal note for the next turn when Cursor %s the Run", async state => {
-      fillImageBudget()
-      const run = imageRun([imageWrite(1, PNG_A), ended()], [PNG_A])
-      if (state === "ended") run.closeCleanly()
-      else run.endWithoutNotice()
-      const reply = collect()
-      await pump(run.session, reply.controller, ids)
-      expect(reply.parts.filter(part => part.type === "tool-call")).toEqual([])
-      expect(writeResults(run.writes)).toEqual([])
-      expect(injectedNotes(run.writes)).toEqual([])
-      expect(releaseHostNoteInjectionsForTests(HOST_SESSION).undelivered).toEqual([
-        expect.stringContaining(`The copy of an attached image meant for ${path.join(run.assets, "cvs.png")} was not saved`),
-      ])
-    },
-  )
+  const unstagedTriggers = [
+    ["staging refusal", () => { fillImageBudget() }],
+    ["plan-mode skip", (run: ReturnType<typeof imageRun>) => { run.session.hostAgent = "plan" }],
+  ] as const
+
+  it.each(
+    unstagedTriggers.flatMap(([trigger, setup]) =>
+      (["ended", "ending unnoticed"] as const).map(state => [trigger, setup, state] as const),
+    ),
+  )("keep a %s note for the next turn when Cursor %s the Run", async (_trigger, setup, state) => {
+    const run = imageRun([imageWrite(1, PNG_A), ended()], [PNG_A])
+    setup(run)
+    if (state === "ended") run.closeCleanly()
+    else run.endWithoutNotice()
+    const reply = collect()
+    await pump(run.session, reply.controller, ids)
+    expect(reply.parts.filter(part => part.type === "tool-call")).toEqual([])
+    expect(writeResults(run.writes)).toEqual([])
+    expect(injectedNotes(run.writes)).toEqual([])
+    expect(releaseHostNoteInjectionsForTests(HOST_SESSION).undelivered).toEqual([
+      expect.stringContaining(`The copy of an attached image meant for ${path.join(run.assets, "cvs.png")} was not saved`),
+    ])
+  })
 
   it("retain a staging-refusal note when its later write-result reply fails", async () => {
     fillImageBudget()
@@ -436,9 +447,13 @@ describe("Cursor's input-image writes, which Cursor never waits for", () => {
     expect(releaseHostNoteInjectionsForTests(HOST_SESSION).undelivered).toEqual(injectedNotes(run.writes))
   })
 
-  it.each([PNG_A, PNG_B])("do not claim an existing target is absent after a staging refusal", async existing => {
-    fillImageBudget()
+  it.each(
+    unstagedTriggers.flatMap(([trigger, setup]) =>
+      ([PNG_A, PNG_B] as const).map(existing => [trigger, setup, existing] as const),
+    ),
+  )("do not claim an existing target is absent after a %s", async (_trigger, setup, existing) => {
     const run = imageRun([imageWrite(1, PNG_A), ended()], [PNG_A])
+    setup(run)
     fs.mkdirSync(run.assets, { recursive: true })
     const target = path.join(run.assets, "cvs.png")
     fs.writeFileSync(target, existing)
@@ -585,6 +600,58 @@ describe("Cursor's input-image writes, which Cursor never waits for", () => {
     run.closeCleanly()
     expect(run.session.closed).toBe(true)
     expect(sessionManager.classify(run.session.sessionId, 1)).toMatchObject({ kind: "terminal", reason: "remote-clean-close" })
+  })
+
+  it.each([
+    ["plan host agent", { hostAgent: "plan" }, "edits outside the plan file are disabled in plan mode"],
+    ["session edits denied", { hostAgent: "build", sessionEditsDenied: true }, "session permissions deny edits"],
+  ] as const)(
+    "skip cursor_image_save under %s, keep later checkpoints, and confirm the image",
+    async (_label, mode, expectedReason) => {
+      const early = Uint8Array.of(10, 2, 11, 1)
+      const resume = Uint8Array.of(10, 2, 11, 2)
+      const run = imageRun([
+        checkpoint(early),
+        imageWrite(1, PNG_A),
+        checkpoint(resume),
+        frame({ interaction_update: { text_delta: { text: "Planned" } } }),
+        ended(),
+      ], [PNG_A])
+      Object.assign(run.session, mode)
+      const reply = collect()
+      await pump(run.session, reply.controller, ids)
+
+      expect(reply.parts.filter(part => part.type === "tool-call")).toEqual([])
+      expect(reply.parts.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual(["Planned"])
+      expect(reply.parts.find(part => part.type === "finish")).toMatchObject({ finishReason: { unified: "stop" } })
+      expect(pendingCursorImageCount()).toBe(0)
+      expect(run.session.pending.size).toBe(0)
+      expect(run.session.unacknowledgedHostResults ?? []).toEqual([])
+      expect(fs.existsSync(run.assets)).toBe(false)
+      expect(writeResults(run.writes)).toMatchObject([{ error: { error: expect.stringContaining(expectedReason) } }])
+      expect(injectedNotes(run.writes)).toEqual([
+        `The copy of an attached image meant for ${path.join(run.assets, "cvs.png")} was not saved (${expectedReason}). `
+          + "The image itself is still in this conversation.",
+      ])
+      expect(run.session.resumeCheckpoint).toEqual(resume)
+      expect(heldHistoryImageHashes(HOST_SESSION, run.session.conversationId, resume))
+        .toEqual(new Set([imageContentHash(PNG_A)]))
+    },
+  )
+
+  it.each([
+    ["a generated image in plan mode", "plan", [generateImageStarted("gen-plan"), imageWrite(1, PNG_A), ended()]],
+    ["non-history bytes in plan mode", "plan", [imageWrite(1, PNG_B), ended()]],
+    ["an input image in build mode", "build", [imageWrite(1, PNG_A), ended()]],
+  ] as const)("still route %s through cursor_image_save", async (_label, hostAgent, frames) => {
+    const run = imageRun([...frames], [PNG_A])
+    run.session.hostAgent = hostAgent
+    const reply = collect()
+    await pump(run.session, reply.controller, ids)
+    expect(reply.parts.filter(part => part.type === "tool-call")).toMatchObject([
+      { toolName: CURSOR_IMAGE_SAVE_TOOL },
+    ])
+    expect(injectedNotes(run.writes)).toEqual([])
   })
 })
 

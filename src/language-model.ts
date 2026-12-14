@@ -373,6 +373,7 @@ import { workspaceRootFromRequestContext } from "./context/env.js"
 import {
   ensureOpencodeProjectDir,
   opencodeGlobalCacheDir,
+  opencodeProjectDir,
   setHostCacheDirOverride,
 } from "./context/paths.js"
 import { resolveAgentUrl } from "./agent-url.js"
@@ -8449,7 +8450,7 @@ export async function pump(
               continue
             }
             const workspaceRoot = workspaceRootFromRequestContext(session.requestContext)
-            const projectDir = ensureOpencodeProjectDir(workspaceRoot)
+            const projectDir = opencodeProjectDir(path.resolve(workspaceRoot))
             const remapped = remapCursorImageWritePath(binaryWrite.path, {
               workspaceRoot,
               projectDir,
@@ -8462,23 +8463,41 @@ export async function pump(
             const generateImageCallId = displayCallId ? undefined : openGenerateImageCallId(session)
             const inputImage = !displayCallId && !generateImageCallId && !!session.historyImages
               && runHasHistoryImage(session.historyImages, imageHash)
+            // OpenCode's plan agent and edit-denied sessions reject `edit` outside
+            // the plan file, so emitting `cursor_image_save` for Cursor's echoed
+            // input-image copies only produces guaranteed permission failures.
+            const inputImageSkipReason = inputImage
+              ? isHostPlanAgent(session.hostAgent)
+                ? "edits outside the plan file are disabled in plan mode"
+                : session.sessionEditsDenied
+                  ? "session permissions deny edits"
+                  : undefined
+              : undefined
             let target = remapped
-            let imageId: string
-            try {
-              if (inputImage) target = distinctInputImagePath(remapped, binaryWrite.data, imageHash)
-              imageId = stageCursorImage({
-                path: target,
-                projectDir,
-                mime: imageMimeForPath(target, binaryWrite.data),
-                data: binaryWrite.data,
-                sessionId: session.openCodeSessionId,
-              })
-            } catch (error) {
-              const reason = (error as Error).message
+            let imageId = ""
+            let refusal = inputImageSkipReason
+              ? { reason: inputImageSkipReason, label: "input image write skipped" }
+              : undefined
+            if (!refusal) {
+              try {
+                ensureOpencodeProjectDir(workspaceRoot)
+                if (inputImage) target = distinctInputImagePath(remapped, binaryWrite.data, imageHash)
+                imageId = stageCursorImage({
+                  path: target,
+                  projectDir,
+                  mime: imageMimeForPath(target, binaryWrite.data),
+                  data: binaryWrite.data,
+                  sessionId: session.openCodeSessionId,
+                })
+              } catch (error) {
+                refusal = { reason: (error as Error).message, label: "binary write not staged" }
+              }
+            }
+            if (refusal) {
               if (inputImage) {
                 // Cursor ignores a copy's WriteResult. Keep its failure notice
                 // before replying, so a failed reply cannot lose the note too.
-                const note = inputImageCopyNote({ path: remapped }, reason, { stagingRefused: true })
+                const note = inputImageCopyNote({ path: remapped }, refusal.reason, { stagingRefused: true })
                 if (note) {
                   if (session.stream.isClosed()) {
                     if (session.openCodeSessionId) {
@@ -8488,8 +8507,11 @@ export async function pump(
                 }
               }
               // Queued input copies need no reply once Cursor ended the Run.
-              if (!(inputImage && session.stream.isClosed())
-                && !await rejectExec(parsed, reason, "binary write not staged")) return
+              if (!(inputImage && session.stream.isClosed())) {
+                const beforeReply = lastFrameArrival()
+                if (!await rejectExec(parsed, refusal.reason, refusal.label)) return
+                if (inputImage) invalidateResumeCheckpoint(session, beforeReply, true)
+              }
               disposeExecCall()
               if (closeIfParallelStepComplete()) return
               continue
