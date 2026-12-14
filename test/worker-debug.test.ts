@@ -1,10 +1,15 @@
 import { expect, test } from "bun:test"
 import { existsSync, statSync } from "node:fs"
 import { connect } from "node:net"
+import http from "node:http"
+import http2 from "node:http2"
 import { dirname } from "node:path"
 import { createInterface } from "node:readline"
 import { encodeMessage } from "../src/protocol/messages.js"
 import { encodeWorker } from "../src/protocol/worker-messages.js"
+import { encodeFrame } from "../src/protocol/framing.js"
+import { runBridgeClient } from "../src/worker/bridge-client.js"
+import { createHttpWorkerHost } from "../src/worker/opencode-client.js"
 import { parseWorkerArgs } from "../src/worker/cli.js"
 import { openWorkerDebug } from "../src/worker/debug.js"
 import { createBridgeHandler } from "../src/worker/dispatch.js"
@@ -111,7 +116,7 @@ local("both Exec services pause before host access and stale decisions cannot au
     expect((await next("paused")).detail.path).toBe("note")
     socket.write("allow " + a.ticket + "\n")
     await next("invalid-decision")
-    await lifecycle("ReleaseWorker")
+    await bridge.cancelController("c")
     await expect(third).rejects.toMatchObject({ code: "canceled" })
     await lifecycle("ClaimWorker")
     const fourth = bridge.handle(write, signal)
@@ -134,4 +139,56 @@ local("an absent debugger times out closed and Cloud cancellation releases the t
     stop.abort()
     await expect(waiting).rejects.toMatchObject({ code: "canceled" })
   } finally { await debug.close() }
+})
+
+local("debugger distinguishes a cold plugin retry from failure and reports bridge status and heartbeat direction", async () => {
+  const events: Record<string, unknown>[] = []
+  const debug = await openWorkerDebug("observe", line => events.push(JSON.parse(line)))
+  const stop = new AbortController()
+  let calls = 0
+  const host = http.createServer((request, response) => {
+    request.resume()
+    if (++calls === 1) {
+      response.writeHead(400).end(JSON.stringify({ type: "rpc.unavailable" }))
+      return
+    }
+    response.end(JSON.stringify({ output: { ok: true, workspaceDir: "." } }))
+  })
+  const peer = http2.createServer()
+  peer.on("stream", stream => {
+    stream.on("error", () => undefined)
+    stream.on("data", () => stop.abort())
+    stream.respond({ ":status": 200 })
+    stream.write(encodeFrame(0, encodeWorker("Frame", { id: "heartbeat", kind: 2 })))
+  })
+  const listen = async (server: http.Server | http2.Http2Server) => {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    const addr = server.address()
+    if (!addr || typeof addr === "string") throw new Error("Missing test listener")
+    return `http://127.0.0.1:${addr.port}`
+  }
+  try {
+    const client = createHttpWorkerHost({ server: await listen(host), directory: ".", debug, authorization: "test-secret" })
+    await client.ping()
+    expect(events.filter(e => e.event === "host-retry")).toMatchObject([
+      { method: "ping", code: "rpc.unavailable", retry: 1, delayMs: 100 },
+    ])
+    expect(events.some(e => e.event === "host-error")).toBe(false)
+    expect(events.some(e => e.event === "host-reply")).toBe(true)
+    await runBridgeClient({
+      debug, heartbeatMs: 25, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(2500)]),
+      registration: {
+        endpoint: await listen(peer), token: "test-secret", workspace: ".", workerId: "test", displayName: "test",
+        idleTimeoutSec: 0, ghostMode: false, labels: [], repositoryUrls: [], env: {},
+      },
+      handle: async () => { throw new Error("Unexpected request") },
+    })
+    expect(events.some(e => e.event === "bridge-http" && e.status === 200)).toBe(true)
+    expect(events.filter(e => e.event === "heartbeat").map(e => e.direction).slice(0, 2)).toEqual(["in", "out"])
+    expect(JSON.stringify(events)).not.toContain("test-secret")
+  } finally {
+    stop.abort()
+    await Promise.all([host, peer].map(server => new Promise<void>(resolve => server.close(() => resolve()))))
+    await debug.close()
+  }
 })

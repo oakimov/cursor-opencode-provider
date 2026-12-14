@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import { execFile, spawn, type ChildProcess } from "node:child_process"
 import { constants } from "node:fs"
-import { lstat, mkdir, open, readdir, readlink, realpath } from "node:fs/promises"
+import { lstat, open, readdir, readlink, realpath } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { missingRequiredToolArguments } from "../protocol/tools.js"
@@ -244,6 +244,8 @@ export function createWorkerHostApi(ctx: HostContext): WorkerHostApi & { dispose
       const claim = claimOf(input.bcId)
       const root = workspace()
       switch (input.op) {
+        case "listArtifacts":
+          return listArtifacts(ctx, claim, root, Array.isArray(input.extraPaths) ? input.extraPaths.map(String) : [])
         case "listDirectory":
           return { entries: await listDirectory(ctx, claim, root, String(input.path ?? ""), input.includeHidden === true) }
         case "readTextFile": {
@@ -304,6 +306,9 @@ export function createWorkerHostApi(ctx: HostContext): WorkerHostApi & { dispose
         }
         case "reloadSkills":
         case "reloadPlugins":
+          // Cursor's bridge control server has no reload callbacks. Both
+          // methods return an empty response without editing host config.
+          return {}
         case "loadMcp":
         case "unloadMcp":
           throw new WorkerConnectError("unimplemented", "The OpenCode worker cannot modify the server plugin or MCP configuration")
@@ -417,6 +422,64 @@ async function listTools(ctx: HostContext): Promise<readonly ToolDefinition[]> {
   return listed.filter((tool) => !tool.options?.namespace && Object.hasOwn(workerSchemas, tool.name))
 }
 
+// Cursor's local artifact manager returns metadata even before any upload.
+// A store-only skip flag never skips a local root. Never follow directory links.
+async function listArtifacts(ctx: HostContext, claim: Claim, root: string, extraPaths: string[]) {
+  const local = path.resolve(process.env.CURSOR_EXEC_DAEMON_DATA_DIR || "/opt/cursor", "artifacts")
+  const artifacts = new Map<string, Record<string, unknown>>()
+  const errors = new Map<string, { kind: number; code: string; message: string }>()
+  const record = (file: string, stat: { size: number; mtimeMs: number }) => {
+    artifacts.set(file, {
+      absolute_path: file, size_bytes: String(stat.size),
+      updated_at_unix_ms: String(Math.trunc(stat.mtimeMs)), status: 1, // NOT_STARTED
+    })
+  }
+  async function walk(dir: string): Promise<void> {
+    const checked = await resolveFile(ctx, claim, root, dir, "read", false, true)
+    for (const entry of await readdir(checked, { withFileTypes: true })) {
+      claim.lifetime.signal.throwIfAborted()
+      const file = path.join(dir, entry.name)
+      if (entry.isDirectory()) await walk(file)
+      else if (entry.isFile() && file !== path.join(local, ".cursor", "exec-daemon-artifacts.json")) {
+        const target = await resolveFile(ctx, claim, root, file, "read")
+        record(file, await regularFile(target))
+      }
+    }
+  }
+  // An unconfigured external artifact tree is outside this worker's claim.
+  const dir = await realpath(local).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error
+  })
+  if (dir && pathInside(dir, claim.folders) && (await lstat(local)).isDirectory()) await walk(local)
+
+  for (const raw of new Set(extraPaths)) {
+    claim.lifetime.signal.throwIfAborted()
+    const file = path.normalize(raw).replace(/[/\\]+$/, "")
+    if (!file || !path.isAbsolute(raw) || raw.startsWith("//") || raw.includes("\0")) {
+      errors.set(raw, { kind: 4, code: "INVALID_PATH", message: "Invalid artifact path" })
+      continue
+    }
+    if (artifacts.has(file) || errors.has(file)) continue
+    try {
+      const target = await resolveFile(ctx, claim, root, file, "read")
+      const stat = await lstat(target)
+      if (!stat.isFile() || (await lstat(file)).isSymbolicLink()) {
+        errors.set(file, { kind: 3, code: "NOT_A_FILE", message: "Path is not a file" })
+      } else record(file, stat)
+    } catch (error) {
+      claim.lifetime.signal.throwIfAborted()
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "not_found" || code === "ENOENT") errors.set(file, { kind: 1, code: "ENOENT", message: "Path not found" })
+      else if (code === "permission_denied" || code === "EACCES" || code === "EPERM") {
+        errors.set(file, { kind: 2, code: "EACCES", message: "Permission denied" })
+      } else if (code === "ENOTDIR" || code === "EISDIR") {
+        errors.set(file, { kind: 3, code, message: "Path is not a file" })
+      } else errors.set(file, { kind: 5, code: "UNKNOWN", message: "Cannot inspect artifact" })
+    }
+  }
+  return { artifacts: [...artifacts.values()], path_errors: Object.fromEntries(errors), root_kind: 1 } // LOCAL
+}
+
 async function listDirectory(
   ctx: HostContext,
   claim: Claim,
@@ -505,29 +568,24 @@ async function resolveFile(
       if (code === "ENOENT") throw new WorkerConnectError("not_found", `Path not found: ${requested}`)
       throw error
     }
-    // Resolve the closest existing ancestor. ENOENT on a dangling link
-    // must never turn it into a creatable, apparently internal path.
-    let ancestor = target
-    while (true) {
-      try {
-        const stat = await lstat(ancestor)
-        if (stat.isSymbolicLink() && !(await realpath(ancestor).catch(() => undefined))) {
-          throw new WorkerConnectError("permission_denied", "Cannot create through a dangling link")
-        }
-        resolved = path.join(await realpath(ancestor), path.relative(ancestor, target))
-        break
-      } catch (failure) {
-        if ((failure as NodeJS.ErrnoException).code !== "ENOENT" || ancestor === path.dirname(ancestor)) throw failure
-        ancestor = path.dirname(ancestor)
-      }
-    }
+    // ControlService writes like fs.writeFile. Only the leaf may be new.
+    // ENOENT on a dangling link must never turn it into a creatable file.
+    const leaf = await lstat(target).catch((failure: NodeJS.ErrnoException) => {
+      if (failure.code !== "ENOENT") throw failure
+      return undefined
+    })
+    if (leaf?.isSymbolicLink()) throw new WorkerConnectError("permission_denied", "Cannot create through a dangling link")
+    const parent = await realpath(path.dirname(target)).catch((failure: NodeJS.ErrnoException) => {
+      if (failure.code === "ENOENT") throw new WorkerConnectError("not_found", "Directory not found")
+      throw failure
+    })
+    resolved = path.join(parent, path.basename(target))
   }
   const inside = pathInside(resolved, claim.folders.length > 0 ? claim.folders : [rootReal])
   if (!inside) await assertAction(ctx, claim, "external_directory", [resolved])
   await assertAction(ctx, claim, action, [resolved])
   claim.lifetime.signal.throwIfAborted()
   if (create) {
-    await mkdir(path.dirname(resolved), { recursive: true })
     if (await realpath(path.dirname(resolved)) !== path.dirname(resolved)) {
       throw new WorkerConnectError("permission_denied", "Directory changed after approval")
     }

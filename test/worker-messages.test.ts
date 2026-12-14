@@ -5,6 +5,7 @@ import {
   decodeWorker,
   encodeWorker,
 } from "../src/protocol/worker-messages.js"
+import { claimRejectionPayload, connectErrorPayload, WorkerConnectError } from "../src/worker/errors.js"
 import { bridgeTarget } from "../src/worker/transport.js"
 
 describe("worker wire messages", () => {
@@ -70,4 +71,18 @@ test("decodes independent Cursor CLI bridge, claim, range and batch descriptors"
     machine_id: "a", record_agent_view: true, refuse_unread_changes: true,
   })
   expect(() => bridgeTarget("http://example.invalid")).toThrow(/HTTPS/)
+})
+
+test("Frame.error uses Cursor CLI numeric Connect codes and a distinct claim rejection envelope", () => {
+  // Independent qxe serializer and Ht numeric enum in connect-pool-worker.js.
+  for (const [name, code] of [["not_found", 5], ["permission_denied", 7], ["unimplemented", 12]] as const) {
+    const error = new WorkerConnectError(name, "message")
+    expect(JSON.parse(connectErrorPayload(error))).toEqual({ kind: "connect_error", code, message: "message" })
+    expect(error.code).toBe(name)
+  }
+  expect(connectErrorPayload(new Error("failure"))).toBe("Error: failure")
+  expect(JSON.parse(claimRejectionPayload("reason", "message", "marker"))).toEqual({
+    kind: "bridge_error", code: 9, message: "message",
+    detail: { kind: "claim_worker_rejection", reason: "reason" }, legacyMarker: "marker",
+  })
 })

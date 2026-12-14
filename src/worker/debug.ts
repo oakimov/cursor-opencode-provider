@@ -44,6 +44,7 @@ function preview(value: unknown): unknown {
 
 export function debugCode(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code
+  if (code === "rpc.unavailable") return code
   return typeof code === "string" && /^[a-z_0-9]{1,48}$/i.test(code) ? code : "internal"
 }
 

@@ -34,6 +34,8 @@ export function createBridgeHandler(api: WorkerHostApi, options: {
 } = {}): {
   handle: (request: BridgeRequest, signal: AbortSignal) => Promise<BridgeReply>
   claims: () => string[]
+  cancelController: (id: string) => Promise<void>
+  disconnect: () => Promise<void>
   close: () => Promise<void>
 } {
   const claims = new Map<string, AbortController>()
@@ -48,6 +50,21 @@ export function createBridgeHandler(api: WorkerHostApi, options: {
     await Promise.all([...claims.keys()].map((bcId) => releaseClaim(api, claims, bcId)))
     controllers.clear()
   })
+  // Controller bindings are scoped to one bridge connection. A shared
+  // session can have more than one live controller. A pool keeps its
+  // exclusive claim across a disconnect until an explicit release/reset.
+  const detach = async (id: string): Promise<void> => {
+    const bcId = controllers.get(id)
+    controllers.delete(id)
+    if (bcId && !options.exclusive && ![...controllers.values()].includes(bcId)) {
+      await releaseClaim(api, claims, bcId)
+    }
+  }
+  const cancelController = (id: string) => enqueue(() => detach(id))
+  const disconnect = () => enqueue(async () => {
+    controllers.clear()
+    if (!options.exclusive) await Promise.all([...claims.keys()].map((bcId) => releaseClaim(api, claims, bcId)))
+  })
   const handle = async (request: BridgeRequest, signal: AbortSignal): Promise<BridgeReply> => {
     const key = `${request.service}/${request.method}`
     // Cursor CLI binds a successful claim to the controller prefix of
@@ -56,17 +73,13 @@ export function createBridgeHandler(api: WorkerHostApi, options: {
     if (request.service === "agent.v1.LifecycleService") return enqueue(async () => {
       signal.throwIfAborted()
       const owner = controller ? controllers.get(controller) : undefined
-      if (request.method === "ReleaseWorker" && owner) {
-        const { bc_id } = decodeWorker("ReleaseWorkerRequest", request.data)
-        if ((bc_id && bc_id !== owner) || (request.bcId && request.bcId !== owner)) {
-          throw new WorkerConnectError("permission_denied", "Release does not match the controller claim")
-        }
-        request = { ...request, data: encodeWorker("ReleaseWorkerRequest", { bc_id: owner }) }
-      }
       const reply = await lifecycle(api, claims, request, options, signal)
       if (reply.kind === "unary" && request.method === "ClaimWorker") {
         const { bc_id } = decodeWorker<{ bc_id: string }>("ClaimWorkerRequest", request.data)
-        if (controller) controllers.set(controller, bc_id)
+        if (controller) {
+          if (owner && owner !== bc_id.trim()) await detach(controller)
+          controllers.set(controller, bc_id.trim())
+        }
       }
       for (const [owner, id] of controllers) if (!claims.has(id)) controllers.delete(owner)
       return reply
@@ -98,7 +111,7 @@ export function createBridgeHandler(api: WorkerHostApi, options: {
     if (request.service === "agent.v1.ControlService") return control(api, request, signal)
     throw new WorkerConnectError("unimplemented", `Worker method ${key} is not implemented`)
   }
-  return { handle, close, claims: () => [...claims.keys()] }
+  return { handle, close, cancelController, disconnect, claims: () => [...claims.keys()] }
 }
 
 function unary(typeName: string, message: Record<string, unknown>, stopAfter?: BridgeStop): BridgeReply {
@@ -130,7 +143,7 @@ async function lifecycle(
   }
   if (request.method === "ClaimWorker") {
     const body = decodeWorker<Record<string, unknown>>("ClaimWorkerRequest", request.data)
-    const bcId = String(body.bc_id ?? "")
+    const bcId = String(body.bc_id ?? "").trim()
     if (!bcId) return { kind: "reject-claim", reason: "bc_id is required" }
     const repoUrls = Array.isArray(body.repo_urls) ? body.repo_urls.filter((url): url is string => typeof url === "string") : []
     if (options.exclusive) {
@@ -163,15 +176,12 @@ async function lifecycle(
     }
   }
   if (request.method === "ReleaseWorker") {
-    const body = decodeWorker<Record<string, unknown>>("ReleaseWorkerRequest", request.data)
-    const bcId = String(body.bc_id || request.bcId || "")
-    if (bcId && !claims.has(bcId)) return unary("Empty", {})
-    if (bcId) {
-      await releaseClaim(api, claims, bcId)
-    } else {
-      for (const held of claims.keys()) await releaseClaim(api, claims, held)
-    }
-    return unary("Empty", {}, options.exclusive ? "release" : undefined)
+    // ReleaseWorker targets the worker, not a controller. Only a pool
+    // worker holds an exclusive bc_id. A stale targeted release is ignored.
+    const { bc_id } = decodeWorker<{ bc_id?: string }>("ReleaseWorkerRequest", request.data)
+    if (bc_id && (!options.exclusive || !claims.has(bc_id))) return unary("Empty", {})
+    for (const held of claims.keys()) await releaseClaim(api, claims, held)
+    return unary("Empty", {}, "release")
   }
   if (request.method === "ResetInstance") {
     const held = [...claims.keys()]
@@ -321,6 +331,11 @@ async function control(api: WorkerHostApi, request: BridgeRequest, signal: Abort
       return { kind: "stream", items: controlExec(api, request, signal) }
     case "ExportFile":
       return { kind: "stream", items: exportFile(api, request, signal) }
+    case "ListArtifacts": {
+      const body = decodeWorker<{ extra_paths?: string[] }>("ListArtifactsRequest", request.data)
+      const result = await api.control({ bcId, op: "listArtifacts", extraPaths: body.extra_paths ?? [] })
+      return unary("ListArtifactsResponse", result)
+    }
     case "ListDirectory": {
       const body = decodeWorker<Record<string, unknown>>("ListDirectoryRequest", request.data)
       const result = await api.control({ bcId, op: "listDirectory", path: body.path ?? "", includeHidden: body.include_hidden === true })

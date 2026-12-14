@@ -79,6 +79,36 @@ describe("worker frame dispatch", () => {
     }
   })
 
+  test("ListArtifacts returns a local root even when asked to skip store-backed walks", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "worker-artifacts-"))
+    const bridge = createBridgeHandler(createWorkerHostApi(host(root)))
+    const signal = AbortSignal.timeout(3000)
+    try {
+      await bridge.handle({
+        id: "c/1", service: "agent.v1.LifecycleService", method: "ClaimWorker",
+        bcId: "", data: Buffer.from("1a026263", "hex"),
+      }, signal)
+      // CLI descriptors: skip_root_walk_when_store_backed #2, root_kind #3 LOCAL=1.
+      const call = (data: Uint8Array) => bridge.handle({
+        id: "c/2", service: "agent.v1.ControlService", method: "ListArtifacts", bcId: "", data,
+      }, signal)
+      const empty = await call(Buffer.from("1001", "hex"))
+      if (empty.kind !== "unary") throw new Error("expected artifact list")
+      expect(Buffer.from(empty.data).toString("hex")).toBe("1801")
+      const file = path.join(root, "output.txt")
+      writeFileSync(file, "hello")
+      const reply = await call(encodeWorker("ListArtifactsRequest", { extra_paths: [file, file, "relative"] }))
+      if (reply.kind !== "unary") throw new Error("expected artifact list")
+      expect(decodeWorker("ListArtifactsResponse", reply.data)).toMatchObject({
+        root_kind: 1, artifacts: [{ absolute_path: file, size_bytes: "5", status: 1 }],
+        path_errors: { relative: { kind: 4, code: "INVALID_PATH" } },
+      })
+    } finally {
+      await bridge.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test("an unknown method is unimplemented and a missing login does not connect", async () => {
     const bridge = createBridgeHandler(createWorkerHostApi(host(os.tmpdir())))
     await expect(bridge.handle({
@@ -243,7 +273,7 @@ test("projects native shell status and written bytes, refusing incomplete writes
   } finally { await bridge.close() }
 })
 
-test("a cancelled claim rolls back and controller release cannot close a sibling", async () => {
+test("a cancelled claim rolls back and a worker release is distinct from controller cancellation", async () => {
   const api = createWorkerHostApi(host(os.tmpdir()))
   const opening = Promise.withResolvers<void>()
   const resume = Promise.withResolvers<void>()
@@ -273,9 +303,13 @@ test("a cancelled claim rolls back and controller release cannot close a sibling
     expect(bridge.claims()).toEqual([])
     await call("a", "ClaimWorker", "one")
     await call("b", "ClaimWorker", "two")
-    await expect(call("a", "ReleaseWorker", "two")).rejects.toMatchObject({ code: "permission_denied" })
-    await call("a", "ReleaseWorker")
+    const stale = await call("a", "ReleaseWorker", "two")
+    expect(stale).not.toHaveProperty("stopAfter")
+    expect(bridge.claims()).toEqual(["one", "two"])
+    await bridge.cancelController("a")
     expect(bridge.claims()).toEqual(["two"])
+    expect(await call("b", "ReleaseWorker")).toMatchObject({ kind: "unary", stopAfter: "release" })
+    expect(bridge.claims()).toEqual([])
   } finally {
     resume.resolve()
     await bridge.close()
@@ -332,4 +366,37 @@ test("batch diffs preserve target paths, report unfetched branches and enforce r
       { exec_client_control_message: { stream_close: { id: 7 } } },
     ])
   } finally { await bridge.close() }
+})
+
+test("bridge reloads acknowledge without callbacks and cancellation releases only the last shared controller", async () => {
+  for (const exclusive of [false, true]) {
+    const api = createWorkerHostApi(host(os.tmpdir()))
+    const bridge = createBridgeHandler(api, { exclusive })
+    const signal = AbortSignal.timeout(2000)
+    const claim = (owner: string) => bridge.handle({
+      id: `${owner}/1`, service: "agent.v1.LifecycleService", method: "ClaimWorker",
+      bcId: "", data: encodeWorker("ClaimWorkerRequest", { bc_id: "bc" }),
+    }, signal)
+    const reload = (owner: string, method: string) => bridge.handle({
+      id: `${owner}/2`, service: "agent.v1.ControlService", method, bcId: "", data: new Uint8Array(),
+    }, signal)
+    try {
+      await claim("a")
+      await claim("b")
+      await bridge.cancelController("a")
+      await expect(reload("a", "ReloadAgentSkills")).rejects.toMatchObject({ code: "failed_precondition" })
+      for (const method of ["ReloadAgentSkills", "ReloadPlugins"]) {
+        const reply = await reload("b", method)
+        expect(reply.kind).toBe("unary")
+        if (reply.kind === "unary") expect(reply.data.byteLength).toBe(0)
+      }
+      expect(bridge.claims()).toEqual(["bc"])
+      await bridge.cancelController("b")
+      expect(bridge.claims()).toEqual(exclusive ? ["bc"] : [])
+      await claim("c")
+      await bridge.disconnect()
+      await expect(reload("c", "ReloadPlugins")).rejects.toMatchObject({ code: "failed_precondition" })
+      expect(bridge.claims()).toEqual(exclusive ? ["bc"] : [])
+    } finally { await bridge.close() }
+  }
 })

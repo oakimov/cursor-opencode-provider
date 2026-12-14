@@ -19,6 +19,7 @@ Run this checklist for changes to CreatePlan, SwitchMode, file-tool substitution
 - [ ] Race two pool claims. Check one session opens and the other claim fails. Check controller-bound tool discovery, a permitted read, an outside-root refusal and two separately received shell chunks before release.
 - [ ] Cancel an active shell with a descendant. Verify both processes exit and the run can no longer be polled. Check release acknowledgment precedes goodbye and sibling workspaces retain independent status.
 - [ ] Verify ordinary startup creates no debug socket. Observe both Exec services, refuse a write, allow a streamed command, then release a claim with a pending decision. Check that approvals cannot be reused and that shutdown removes the socket.
+- [ ] Verify missing file probes and denied writes use numeric bridge codes 5 and 7. Check plugin sync on a dedicated extra root, empty reload replies, shared controller cancellation and a replacement request with the same ID.
 - [ ] Distinguish a local bridge fixture from a live Cursor claim.
 
 ## OpenCode 2.x model startup

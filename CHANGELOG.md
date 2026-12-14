@@ -4,7 +4,7 @@
 
 ### Added
 
-- Run Cursor Cloud Agent workers through a dedicated OpenCode 2.x server. Enable `CURSOR_WORKER_HOST=1` on the server and use `cursor-opencode-worker` to start, check or stop a worker. Supports My Machines, single-agent pools, extra workspace roots, streamed command output and local debugging with optional per-request interception.
+- Run Cursor Cloud Agent workers through a dedicated OpenCode 2.x server. Enable `CURSOR_WORKER_HOST=1` on the server and use `cursor-opencode-worker` to start, check or stop a worker. Supports named My Machines workers, single-agent pools, extra workspace roots for plugin sync, local artifact listing, streamed command output and local debugging with connection traces and optional per-request interception.
 
 ### Fixed
 

@@ -56,6 +56,7 @@ export async function openBridgeStream(input: {
   headers: Record<string, string>
   env?: ProxyEnv
   signal?: AbortSignal
+  onResponse?: (status: number) => void
 }): Promise<BridgeBytes> {
   const target = bridgeTarget(input.endpoint)
   const session = await connectSession(target.origin, input.env ?? process.env, input.signal)
@@ -160,6 +161,7 @@ export async function openBridgeStream(input: {
   }
   stream.once("response", (headers) => {
     const status = Number(headers[":status"])
+    input.onResponse?.(status)
     if (status === 200) return
     const code = status === 401 ? "unauthenticated" : status === 403 ? "permission_denied"
       : status === 404 || status === 501 ? "unimplemented" : "unavailable"

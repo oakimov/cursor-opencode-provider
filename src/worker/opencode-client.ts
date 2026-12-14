@@ -55,7 +55,10 @@ export function createHttpWorkerHost(input: {
       }
       return result
     } catch (error) {
-      input.debug.event("host-error", { ...fields, elapsedMs: Date.now() - start, code: debugCode(error) })
+      const code = debugCode(error)
+      if (method !== "ping" || code !== "rpc.unavailable") {
+        input.debug.event("host-error", { ...fields, elapsedMs: Date.now() - start, code })
+      }
       throw error
     }
   }
@@ -65,7 +68,11 @@ export function createHttpWorkerHost(input: {
     for (let attempt = 0; ; attempt++) {
       try { return await call("ping", {}) } catch (error) {
         if (!(error instanceof WorkerConnectError) || error.code !== "rpc.unavailable") throw error
-        if (attempt === 20) throw new WorkerConnectError("unavailable", "Start OpenCode with CURSOR_WORKER_HOST=1 and the Cursor plugin")
+        if (attempt === 20) {
+          input.debug?.event("host-error", { method: "ping", code: debugCode(error), attempts: attempt + 1 })
+          throw new WorkerConnectError("unavailable", "Start OpenCode with CURSOR_WORKER_HOST=1 and the Cursor plugin")
+        }
+        input.debug?.event("host-retry", { method: "ping", code: debugCode(error), retry: attempt + 1, delayMs: 100 })
         await wait(100)
       }
     }

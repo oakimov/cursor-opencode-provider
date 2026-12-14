@@ -703,17 +703,27 @@ commands as its OS user. Use an isolated machine or container for untrusted
 work. Workspace checks on file operations and working directories do **not**
 sandbox shell commands.
 
+The plugin and CLI ship in the same package. OpenCode loads the plugin.
+The CLI connects to Cursor and forwards work to the server. Use matching
+versions of both.
+
+- For unreleased changes, [load the local build](#from-a-local-clone) in
+  OpenCode and run `node dist/worker/cli.js` from that checkout in place of
+  `cursor-opencode-worker`. Pass the intended project path to `--dir`.
+- For a release that includes the worker, [configure the npm plugin](#from-npm)
+  in OpenCode. Install the CLI separately with `npm install --global cursor-opencode-provider`
+  or use the executable in a local install's `node_modules/.bin`.
+
 Set the same private `OPENCODE_SERVER_PASSWORD` in both terminals. Start the server
-in one terminal, then run one of the worker commands in the other. From a source
-checkout, run `bun run build` and substitute `node dist/worker/cli.js` for
-`cursor-opencode-worker`.
+in one terminal, then run one of the worker commands in the other. Use a Git
+workspace with an existing HEAD for Cloud's revision checks.
 
 ```bash
 CURSOR_WORKER_HOST=1 opencode serve --hostname 127.0.0.1 --port 4096
 ```
 
 ```bash
-cursor-opencode-worker start --dir "$PWD" --server http://127.0.0.1:4096
+cursor-opencode-worker start --dir "$PWD" --server http://127.0.0.1:4096 --name "My worker"
 # Alternatively, set CURSOR_API_KEY in this terminal for a pool worker.
 cursor-opencode-worker start --dir "$PWD" --server http://127.0.0.1:4096 --pool my-pool
 ```
@@ -724,8 +734,26 @@ cursor-opencode-worker stop --dir "$PWD"
 ```
 
 - **My Machines** uses the personal Cursor credential stored by OpenCode.
-  Multiple agents can claim the same workspace. Repeat `--worker-dir` for
-  additional roots available to worker file controls.
+  Set `--name "My worker"` at startup to choose its display name. The separate
+  `--agent` flag selects the OpenCode agent that handles claims.
+  Multiple agents can claim the same workspace. A controller cancellation ends
+  its own work. An untargeted `ReleaseWorker` stops the worker.
+- **Plugin sync** can send commands and file writes to the server user's
+  Cursor plugin directory. Use a dedicated server account. Create that
+  directory on the server and pass its path as an extra root to `start`,
+  for example `--worker-dir "$HOME/.cursor/plugins"` when both processes share
+  that home. Cloud can also sync `.cursor/skills-cursor` and `.cursor/agent-hooks`
+  and stage files in a private temporary directory. Repeat `--worker-dir` for
+  the dedicated directories you want to grant. Each grants read and write
+  access to worker file controls. Avoid granting an entire home or shared
+  temporary directory. Control writes expect the parent directory
+  to exist. Skill and plugin reload requests acknowledge completion without
+  installing or reloading OpenCode plugins.
+- **Local artifacts** are listed from `artifacts` under the server's
+  `CURSOR_EXEC_DAEMON_DATA_DIR` (default base `/opt/cursor`) when the artifact
+  directory falls within a granted root. Extra paths require read access.
+  Listing reports file metadata and per-path errors. The worker does not
+  upload artifacts or mount an agent store.
 - **Pool mode** accepts one agent. Set `CURSOR_API_KEY` to a service-account
   key or use `--auth-token-file` for a session token read on each reconnect.
   Personal and delegated credentials are refused. `--pool` without a name and
@@ -766,7 +794,14 @@ Follow `id` from `request` through `dispatch`, `result` and `finished`. The
 socket adds decoded commands, file operations, output chunks and errors in
 `detail`. The trace also shows host RPC timings, exit codes, connection attempts,
 heartbeats, retries, cancellation and shutdown. An attached client receives
-the current connection stage and any paused requests.
+the current connection stage and any paused requests. A cold OpenCode server
+can emit `host-retry` with `rpc.unavailable` until the plugin registers.
+Check for a successful `host-reply`, `bridge-http` status 200, `connected`,
+then `heartbeat` events in both directions. A claim arrives separately.
+Compare the request IDs when commands look repeated. A `cancel` event for
+`CancelController` retires the controller prefix. The next controller can
+request the same setup again. A missing file probe returns `not_found`
+(bridge code 5). A denied file operation returns `permission_denied` (7).
 
 In intercept mode, inspect each `paused` event and type `allow 1` or `deny 1`,
 substituting its numeric `ticket`. Each decision applies once. This covers both

@@ -5,6 +5,14 @@ import path from "node:path"
 import { liveWorkerStatus, startCursorWorker, stopCursorWorker } from "./index.js"
 import { resolvePoolMode } from "./pool.js"
 
+const USAGE = `Usage:
+  cursor-opencode-worker start --dir <workspace> --server <url> [--name <display-name>] [--debug | --debug-intercept]
+  cursor-opencode-worker status --dir <workspace> [--json]
+  cursor-opencode-worker stop --dir <workspace>
+
+  --name <display-name>  Worker name shown in Cursor's My Machines
+  --agent <agent>        OpenCode agent for claimed sessions`
+
 export type WorkerCommand =
   | { command: "start"; options: StartFlags }
   | { command: "stop"; workspace: string }
@@ -37,7 +45,7 @@ export function parseWorkerArgs(
 ): WorkerCommand {
   const [command, ...rest] = argv
   if (command !== "start" && command !== "stop" && command !== "status") {
-    throw new Error("Usage: cursor-opencode-worker <start|stop|status> --dir <workspace> --server <url> [--debug | --debug-intercept]")
+    throw new Error(USAGE)
   }
   const flags = readFlags(rest)
   if ((flags.has("debug") || flags.has("debug-intercept")) && command !== "start") {
@@ -131,7 +139,12 @@ function readFlags(argv: readonly string[]): Map<string, string> & { getAll: (na
 }
 
 async function main(): Promise<void> {
-  const parsed = parseWorkerArgs(process.argv.slice(2))
+  const argv = process.argv.slice(2)
+  if (argv[0] === "--help" || (argv[0] === "start" && argv[1] === "--help")) {
+    console.log(USAGE)
+    return
+  }
+  const parsed = parseWorkerArgs(argv)
   if (parsed.command === "status") {
     const status = liveWorkerStatus(parsed.workspace)
     if (!status) {

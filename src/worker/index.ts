@@ -180,6 +180,15 @@ async function runWorker(options: StartWorkerOptions, debug?: WorkerDebug): Prom
     await runBridgeClient({
       debug,
       registration,
+      onCancelController: async (id) => {
+        await bridge.cancelController(id)
+        publish()
+        watchIdle()
+      },
+      onDisconnect: async () => {
+        await bridge.disconnect()
+        watchIdle()
+      },
       handle: async (request, signal) => {
         const reply = await bridge.handle(request, signal)
         if (pooled) registration.claimedBcId = bridge.claims()[0]

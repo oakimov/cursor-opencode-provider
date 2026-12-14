@@ -87,6 +87,12 @@ describe("cursor.worker.host", () => {
       await api.claimOpen({ bcId: "bc", folders: [extra], repoUrls: ["https://example.com/repo.git"] })
       const text = await api.control({ bcId: "bc", op: "readTextFile", path: path.join(extra, "outside.txt") })
       expect(text.content).toBe("from-extra")
+      const binary = path.join(extra, "artifact")
+      const contentBase64 = Buffer.alloc(148250, 43).toString("base64")
+      await api.control({ bcId: "bc", op: "writeBinaryFile", path: binary, contentBase64 })
+      expect(await api.control({ bcId: "bc", op: "readBinaryFile", path: binary })).toEqual({ contentBase64 })
+      await api.control({ bcId: "bc", op: "writeTextFile", path: path.join(extra, "manifest"), content: "entry" })
+      expect(readFileSync(path.join(extra, "manifest"), "utf8")).toBe("entry")
       const opened = await api.shellOpen({
         bcId: "bc",
         command: process.execPath,
@@ -135,6 +141,11 @@ test("unattended rules follow OpenCode last-match order, and remote folders cann
     symlinkSync(target, path.join(root, "dangling"))
     await expect(api.control({ bcId: "bc", op: "writeTextFile", path: "dangling", content: "x" })).rejects.toMatchObject({ code: "permission_denied" })
     expect(existsSync(target)).toBe(false)
+    for (const op of ["writeTextFile", "writeBinaryFile"]) {
+      await expect(api.control({ bcId: "bc", op, path: "nested/dir/note", content: "x" })).rejects.toMatchObject({ code: "not_found" })
+    }
+    expect(existsSync(path.join(root, "nested"))).toBe(false)
+    mkdirSync(path.join(root, "nested/dir"), { recursive: true })
     await api.control({ bcId: "bc", op: "writeTextFile", path: "nested/dir/note", content: "x" })
     expect(readFileSync(path.join(root, "nested/dir/note"), "utf8")).toBe("x")
     await api.dispose()
@@ -200,6 +211,39 @@ test("cancellation reaps the command group and releases polling slots", async ()
     for (const pid of pids) try { process.kill(pid, "SIGKILL") } catch { /* exited */ }
     await api.dispose()
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("artifact discovery skips links and state, reporting failures per extra path", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "worker-artifacts-"))
+  const outside = mkdtempSync(path.join(os.tmpdir(), "worker-other-"))
+  const old = process.env.CURSOR_EXEC_DAEMON_DATA_DIR
+  process.env.CURSOR_EXEC_DAEMON_DATA_DIR = root
+  const api = createWorkerHostApi(host(root))
+  try {
+    await api.claimOpen({ bcId: "bc" })
+    const dir = path.join(root, "artifacts")
+    mkdirSync(path.join(dir, ".cursor"), { recursive: true })
+    writeFileSync(path.join(dir, ".cursor", "exec-daemon-artifacts.json"), "{}")
+    writeFileSync(path.join(dir, "note"), "ok")
+    writeFileSync(path.join(outside, "private"), "outside")
+    symlinkSync(outside, path.join(dir, "link"))
+    const missing = path.join(root, "missing")
+    const denied = path.join(dir, "link", "private")
+    const list = await api.control({ bcId: "bc", op: "listArtifacts", extraPaths: [missing, denied, dir] })
+    expect(list.artifacts).toHaveLength(1)
+    expect(list.artifacts).toMatchObject([{ absolute_path: path.join(dir, "note"), size_bytes: "2", status: 1 }])
+    expect(list.path_errors).toMatchObject({
+      [missing]: { kind: 1, code: "ENOENT" },
+      [denied]: { kind: 2, code: "EACCES" },
+      [dir]: { kind: 3, code: "NOT_A_FILE" },
+    })
+  } finally {
+    if (old === undefined) delete process.env.CURSOR_EXEC_DAEMON_DATA_DIR
+    else process.env.CURSOR_EXEC_DAEMON_DATA_DIR = old
+    await api.dispose()
+    rmSync(root, { recursive: true, force: true })
+    rmSync(outside, { recursive: true, force: true })
   }
 })
 

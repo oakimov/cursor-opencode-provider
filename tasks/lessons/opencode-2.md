@@ -11,6 +11,17 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   an explicit `undefined` exit code. The in-process API accepted both. Keep
   optional JSON fields absent until populated and check permission order on
   a real session (`test/worker-host.test.ts`, worker acceptance checklist).
+  Preserve `rpc.unavailable` in the debug trace. The generic code filter
+  collapsed it to `internal` and made a successful cold start look like a
+  series of host failures (`test/worker-debug.test.ts`). Check the bridge
+  error payload separately. Cursor CLI serializes numeric Connect codes in
+  `Frame.error` even though the HTTP trailer uses names. Compare request IDs
+  across controller cancellations before attributing repeated setup to
+  duplicate delivery (`test/worker-messages.test.ts`, `test/worker-bridge.test.ts`).
+  Check ancillary controls even when a chat completed. A successful shell
+  command can coexist with rejected skill and hook writes and failed
+  `ListArtifacts` requests. Exercise the local root and per-path failures
+  separately from uploads (`test/worker-host.test.ts`, `test/worker-dispatch.test.ts`).
 
 - **Background discovery is outside activation readiness.** The first
   authenticated standalone request could select its model before the cold

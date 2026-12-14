@@ -67,6 +67,8 @@ export type BridgeClientOptions = {
   connectTimeoutMs?: number
   signal?: AbortSignal
   onConnected?: (connected: boolean) => void
+  onCancelController?: (id: string) => Promise<void>
+  onDisconnect?: () => Promise<void>
   /** Called after Cursor rejects the bearer token, before the next attempt. */
   refreshToken?: () => Promise<string>
   /** Re-read a claim session token before each connection. */
@@ -163,6 +165,7 @@ async function runOnce(
     endpoint: options.registration.endpoint,
     headers,
     env: options.registration.env,
+    onResponse: (status) => { options.debug?.event("bridge-http", { status }) },
     signal: AbortSignal.any([stop, AbortSignal.timeout(connectTimeoutMs)]),
   })
   const silenceMs = options.silenceMs ?? silenceDefault()
@@ -185,12 +188,17 @@ async function runOnce(
   }, Math.min(10_000, silenceMs))
   const heartbeat = setInterval(() => {
     if (!connected) return
-    options.debug?.event("heartbeat", { inflight, silenceMs: Date.now() - lastInbound })
+    const silenceMs = Date.now() - lastInbound
     void send(stream, {
       id: "heartbeat",
       kind: FRAME_KIND_RESPONSE,
       worker_health: sample(),
-    }).catch(() => stream.close())
+    }).then(() => {
+      options.debug?.event("heartbeat", { direction: "out", inflight, silenceMs })
+    }).catch((error) => {
+      options.debug?.event("heartbeat-error", { code: debugCode(error) })
+      stream.close()
+    })
   }, heartbeatMs)
   const stopConnect = () => {
     for (const controller of active.values()) controller.abort()
@@ -229,12 +237,28 @@ async function runOnce(
       if (kind === FRAME_KIND_RESPONSE && method.startsWith("/bridge.internal/Cancel")) options.debug?.event("cancel", { id, method })
       if (kind === FRAME_KIND_RESPONSE && method === "/bridge.internal/CancelRequest") {
         active.get(id)?.abort()
+        active.delete(id)
         continue
       }
       if (kind === FRAME_KIND_RESPONSE && method === "/bridge.internal/CancelController") {
         for (const [requestId, controller] of active) {
-          if (requestId === id || requestId.startsWith(`${id}/`)) controller.abort()
+          if (requestId.startsWith(`${id}/`)) {
+            controller.abort()
+            active.delete(requestId)
+          }
         }
+        // Enqueue cleanup before dispatching a later claim on the same connection.
+        if (options.onCancelController) {
+          const cleanup = options.onCancelController(id).catch(error => {
+            options.debug?.event("controller-error", { code: debugCode(error) })
+            stream.close()
+          }).finally(() => tasks.delete(cleanup))
+          tasks.add(cleanup)
+        }
+        continue
+      }
+      if (kind === FRAME_KIND_RESPONSE && id === "heartbeat") {
+        options.debug?.event("heartbeat", { direction: "in", bytes: step.value.length })
         continue
       }
       if (kind !== FRAME_KIND_REQUEST || !id) {
@@ -261,7 +285,7 @@ async function runOnce(
         halt()
       }, options.debug).finally(() => {
         tasks.delete(task)
-        active.delete(id)
+        if (active.get(id) === controller) active.delete(id)
         inflight = Math.max(0, inflight - 1)
         setInflight(inflight)
       })
@@ -276,6 +300,7 @@ async function runOnce(
     for (const controller of active.values()) controller.abort()
     stream.close()
     await Promise.allSettled(tasks)
+    await options.onDisconnect?.()
     options.debug?.connection("disconnected")
     options.onConnected?.(false)
   }
