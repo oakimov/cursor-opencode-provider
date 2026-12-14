@@ -777,6 +777,18 @@ These are failure lessons shared by both hosts, not a replacement for
 
 ## Persistence and process lifetime
 
+- **A child process needs a console on Windows.** Under OpenCode 2.x's
+  background service, which has no console, every `git` of a turn's context and
+  the device-id `reg query` (through `cmd.exe`) opened a visible console window
+  (#271). Node and Bun create the child without one only when `windowsHide` is
+  set and no stdio handle is inherited; the `*Sync` calls also copy a child's
+  stderr into the host's unless stdio is given. `src/subprocess.ts` is the only
+  module that spawns, and `test/architecture.test.ts` (`only the subprocess
+  module starts child processes`) keeps it so; `test/subprocess.test.ts` pins
+  the options and the released Windows device-id derivation (`REG_SZ<guid>`).
+  Unit tests run on Linux only, so CI's `Windows child processes` job runs it
+  natively: a detached, console-less parent checks that its hidden children
+  get no console window while a plain control child does.
 - **A diagnostic cap must retain the incident.** Erasing the whole debug log
   at its cap, including on restart, lost the preceding failure (#160).
   Regression tests exercise retained line-aligned tails, startup/reload and
