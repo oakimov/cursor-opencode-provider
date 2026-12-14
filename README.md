@@ -133,7 +133,7 @@ Max mode follows Cursor's variant markers (including `*-1m` and other max tiers)
 
 #### Compaction
 
-On a Cursor model, OpenCode compaction uses Cursor's own `summarize_action`. Mid-turn compaction ends the held turn first. It summarizes in place when Cursor's checkpoint covers the host history, and imports the transcript first when the checkpoint lacks it. OpenCode 2.x answers the `compaction` hook with that summary. Compaction on another provider rebases the next Cursor turn from the compacted host history. See the [OpenCode 2.x guide](docs/opencode-2.md#compaction-with-another-provider).
+When Cursor is the compaction model, OpenCode uses Cursor's own `summarize_action`. Mid-turn compaction ends the held turn first. It summarizes in place when Cursor's checkpoint covers the host history, and imports the transcript first when the checkpoint lacks it. OpenCode 2.x answers the `compaction` hook with that summary. Compaction on another provider rebases the next Cursor turn from the compacted host history. OpenCode 2.x honors `agents.compaction.model` by default. To keep Cursor sessions on native compaction while other sessions use the configured model, set [`CURSOR_OPENCODE2_NATIVE_COMPACTION=1`](docs/opencode-2.md#compaction-with-another-provider) before starting OpenCode.
 
 A history import follows the provider's Run retry policy. Its reply is discarded.
 
@@ -190,6 +190,7 @@ Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCod
 | `CURSOR_AGENT_TRANSCRIPTS_FOLDER` | Existing directory advertised as past-chat transcripts; frozen per conversation |
 | `CURSOR_OPENCODE2_DEV_ENTRY` | Absolute built entry for local 2.x (`aisdk:file://…`); set before `opencode2 service start` |
 | `CURSOR_OPENCODE2_USE_LOCAL_DIST` | Local 2.x build publishes its `dist/index.js` unless `0`; `DEV_ENTRY` wins |
+| `CURSOR_OPENCODE2_NATIVE_COMPACTION` | `1` / `true` keeps Cursor sessions on Cursor when the 2.x compaction agent uses another provider |
 | `CURSOR_OPENCODE2_TODOS` | `1` / `true` registers in-memory 2.x `todowrite` / `todoread` |
 | `XDG_CACHE_HOME` / `XDG_DATA_HOME` | Native OpenCode cache / auth roots when no bridge or `cacheDir` |
 

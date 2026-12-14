@@ -17,6 +17,8 @@ import { billingLedger } from "../src/billing.js"
 import { CursorLocalCancellationError } from "../src/errors.js"
 import { createCursor, type CursorRetryOptions } from "../src/index.js"
 import plugin from "../src/plugin-opencode2.js"
+import { earlyRowToolCallId } from "../src/early-tool-rows.js"
+import { hookPrompt as compactionPrompt } from "../src/opencode2/compaction-hook.js"
 import { markCompactionSession } from "../src/compaction-marker.js"
 import type { AISDKHooks, PluginContext, SessionCompaction } from "../src/opencode2/types.js"
 import { CURSOR_WIRE_MODEL_ID_KEY } from "../src/models.js"
@@ -29,6 +31,7 @@ import {
   COMPACTION_CONTINUE_TEXT,
   COMPACTION_PENDING_CANCEL_REASON,
   compactionCallHistory,
+  extractTrailingToolResults,
   HELD_RUN_SAVE_DELAY_MS,
   HISTORY_IMPORT_ACK,
   resetTurnStateForTests,
@@ -564,6 +567,31 @@ describe("native compaction", () => {
     expect(error.responseHeaders?.["x-should-retry"]).toBe("false")
     expect(error.message).not.toMatch(/too long|too large|context/i)
     expect(runs).toHaveLength(1)
+  })
+
+  it.each([
+    { type: "error", value: "edit refused", status: "error", text: "" },
+    { type: "text", value: "edit completed", status: "completed", text: "Done." },
+  ])("imports a hosted edit result once without treating it as a pending exec ($status)", async ({ type, value, status, text }) => {
+    script = (run, message) => answer(run, message, "IMPORTED SUMMARY")
+    const row = { id: earlyRowToolCallId("session", "first"), name: "edit", providerExecuted: true }
+    const prompt = compactionPrompt([], [user("Apply the edit"), { role: "assistant", content: [
+      { ...row, type: "tool-call", input: {} },
+      { ...row, type: "tool-result", result: { type, value } },
+      { type: "text", text },
+    ] }])
+    expect(extractTrailingToolResults(prompt)).toEqual([])
+    const options = { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }
+    expect(textOf(await compaction(prompt, options))).toBe("IMPORTED SUMMARY")
+    expect(runs).toHaveLength(2)
+    const seed = seedText(runs[0]!.request.action.user_message_action)
+    expect(seed.split(value)).toHaveLength(2)
+    expect(seed).toContain(`"status":"${status}"`)
+    if (text) expect(seed).toContain(text)
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    await compaction(prompt, options)
+    expect(runs).toHaveLength(3)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
   })
 
   it("imports history Cursor does not hold as earlier turns, then summarizes that conversation", async () => {

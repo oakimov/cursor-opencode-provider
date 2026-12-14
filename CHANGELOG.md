@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- OpenCode 2.x can keep native compaction for Cursor sessions while other sessions use `agents.compaction.model`. Set `CURSOR_OPENCODE2_NATIVE_COMPACTION=1` before startup ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273), [@clouddra](https://github.com/clouddra)).
+
 ### Fixed
 
+- OpenAI Chat models can compact or continue an OpenCode 2.x session containing Cursor edit status rows. The request keeps the edit inputs and outcomes as history ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273)).
 - OpenCode 2.x no longer repeats a background shell completion when a session returns from compaction in another location or after a plugin reload. Pending host notes also survive a failed snapshot transfer within the same process ([#269](https://github.com/oakimov/cursor-opencode-provider/issues/269), [@nkoynov](https://github.com/nkoynov)).
 - Skip automatic copies of input images into cache assets when the host plan agent is active or the session denies edits. Images stay in the conversation, and explicit workspace saves use host permissions. ([#274](https://github.com/oakimov/cursor-opencode-provider/pull/274), [@clouddra](https://github.com/clouddra))
 

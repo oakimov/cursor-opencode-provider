@@ -255,6 +255,14 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
 
 ## Early steers, Stop and restart
 
+- **The compaction hook sees the summary model.** A global agent can change
+  it before the hook runs (#273). Observe the session selection first. Manual
+  compaction resolves it as `compaction` with the active agent, even without
+  a prior primary request. Test both resolution sequences and the saved model.
+  On the foreign path, OpenCode replays a hosted edit result inside the
+  assistant message. Preserve the pair as history for destinations that reject
+  that shape (`native compaction preference` and `hosted edit outcomes` in
+  `test/plugin-opencode2.test.ts`).
 - **Summary preparation is not a history rewrite.** OpenCode 2.1.4 prepares
   failed summaries and unused background precomputes through the compaction
   hook; applying a cached summary skips that hook. Observe the durable ended

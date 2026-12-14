@@ -6149,7 +6149,8 @@ function importedAnswer(
     const seed = seeds.get(at)
     return !!seed && history.includes(seed)
   }
-  const results = new Set(prompt.flatMap((message, at) => at > index && message.role === "tool" && kept(at)
+  const results = new Set(prompt.flatMap((message, at) =>
+    ((at === index && message.role === "assistant") || (at > index && message.role === "tool")) && kept(at)
     ? message.content.flatMap((part) => part.type === "tool-result" ? [part.toolCallId] : []) : []))
   const calls = step.content.flatMap((part) => part.type === "tool-call" ? [part.toolCallId] : [])
   const toolCallIds = calls.filter((id) => results.has(id))
@@ -10037,9 +10038,11 @@ export function extractPromptHistory(
         const seed = appendSeedHistory(out, "assistant", text)
         options?.seeds?.set(messageIndex, seed)
       }
-      continue
+      // Provider-executed results live inside the assistant turn. They
+      // belong in full history, never in the trailing host reply batch.
+      if (toolResults !== "all") continue
     }
-    if (m.role === "tool" && Array.isArray(m.content)) {
+    if ((m.role === "tool" || m.role === "assistant") && Array.isArray(m.content)) {
       if (
         toolResults === "omit" ||
         (toolResults === "trailing" && messageIndex < trailingToolStart)
@@ -10061,7 +10064,9 @@ export function extractPromptHistory(
       }
       if (results.length > 0) {
         const seed = appendSeedHistory(out, "user", results.join("\n\n"))
-        options?.seeds?.set(messageIndex, seed)
+        // With both text and hosted results, importedAnswer must still
+        // check whether the earlier assistant text survived trimming.
+        if (!options?.seeds?.has(messageIndex)) options?.seeds?.set(messageIndex, seed)
       }
     }
   }

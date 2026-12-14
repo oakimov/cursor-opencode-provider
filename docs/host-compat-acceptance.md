@@ -42,8 +42,20 @@ operator's store. Enable provider debug logs for each run.
 
 ## OpenCode 2.x foreign compaction
 
-Use stock OpenCode 2.1.4 with the rebuilt plugin and provider, isolated host
-state, and debug logs. Configure a compaction model from another provider.
+Use the latest stock OpenCode 2.x with the rebuilt plugin and provider, isolated
+host state and debug logs. Configure `agents.compaction.model` with an OpenAI
+Chat-compatible model from another provider.
+
+- With `CURSOR_OPENCODE2_NATIVE_COMPACTION` unset, compact a session with a
+  provider-executed Cursor edit row and a normal tool call. Inspect the Chat
+  request for the edit input and outcome once, plus the paired normal call and
+  result. Confirm the stored Cursor row is unchanged.
+- Restart with `CURSOR_OPENCODE2_NATIVE_COMPACTION=1`. Run `/compact` before
+  another prompt, then exercise automatic compaction and overflow. Check the
+  saved summary model and variant, one Cursor summary per compaction, warm
+  continuation and no foreign summary request. Background preparation must
+  decline without a summary Run. Switch away from Cursor and check that the
+  configured agent handles compaction. Unset the flag for the remaining checks.
 
 1. Build a Cursor conversation, compact it, and retain recent Cursor messages
    after the summary. Confirm the next Run uses a new conversation id, the same
