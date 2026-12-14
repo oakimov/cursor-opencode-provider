@@ -915,6 +915,12 @@ export function lastFrameArrival(): number {
   return lastArrival
 }
 
+export function recordFrameArrivalForTests(frame: object): number {
+  const arrival = ++lastArrival
+  frameArrivals.set(frame, arrival)
+  return arrival
+}
+
 export async function bidiRunStream(
   token: string,
   options: {

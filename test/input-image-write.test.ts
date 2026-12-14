@@ -38,7 +38,7 @@ import {
 } from "../src/protocol/sent-history-images.js"
 import { toolsToDescriptors } from "../src/protocol/tools.js"
 import { sessionManager, type Frame } from "../src/session.js"
-import { CursorRunInterruptedError } from "../src/transport/connect.js"
+import { CursorRunInterruptedError, recordFrameArrivalForTests } from "../src/transport/connect.js"
 import { sessionFixture } from "./session-fixture.js"
 
 const HOST_SESSION = "ses_input_image"
@@ -606,18 +606,33 @@ describe("Cursor's input-image writes, which Cursor never waits for", () => {
     ["plan host agent", { hostAgent: "plan" }, "edits outside the plan file are disabled in plan mode"],
     ["session edits denied", { hostAgent: "build", sessionEditsDenied: true }, "session permissions deny edits"],
   ] as const)(
-    "skip cursor_image_save under %s, keep later checkpoints, and confirm the image",
+    "skip cursor_image_save under %s, keep a checkpoint arriving while the skip note drains, and confirm the image",
     async (_label, mode, expectedReason) => {
       const early = Uint8Array.of(10, 2, 11, 1)
       const resume = Uint8Array.of(10, 2, 11, 2)
+      const earlyFrame = checkpoint(early)
+      const writeFrame = imageWrite(1, PNG_A)
+      const resumeFrame = checkpoint(resume)
+      recordFrameArrivalForTests(earlyFrame)
+      recordFrameArrivalForTests(writeFrame)
       const run = imageRun([
-        checkpoint(early),
-        imageWrite(1, PNG_A),
-        checkpoint(resume),
+        earlyFrame,
+        writeFrame,
+        resumeFrame,
         frame({ interaction_update: { text_delta: { text: "Planned" } } }),
         ended(),
       ], [PNG_A])
       Object.assign(run.session, mode)
+      const write = run.session.stream.write.bind(run.session.stream)
+      run.session.stream.write = data => {
+        const msg = decodeMessage<{ conversation_action?: { inject_context_action?: unknown } }>("AgentClientMessage", data)
+        if (msg.conversation_action?.inject_context_action) {
+          write(data)
+          return false
+        }
+        return write(data)
+      }
+      run.session.stream.waitForDrain = async () => { recordFrameArrivalForTests(resumeFrame) }
       const reply = collect()
       await pump(run.session, reply.controller, ids)
 

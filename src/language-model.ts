@@ -8494,6 +8494,8 @@ export async function pump(
               }
             }
             if (refusal) {
+              const beforeReply = lastFrameArrival()
+              let wroteToRun = false
               if (inputImage) {
                 // Cursor ignores a copy's WriteResult. Keep its failure notice
                 // before replying, so a failed reply cannot lose the note too.
@@ -8503,15 +8505,18 @@ export async function pump(
                     if (session.openCodeSessionId) {
                       appendUndeliveredHostNotes(session.openCodeSessionId, [{ notes: [note], order: nextHostNoteOrder++ }])
                     }
-                  } else if (!await injectHostNotes(session, [note])) return
+                  } else {
+                    if (!await injectHostNotes(session, [note])) return
+                    wroteToRun = true
+                  }
                 }
               }
               // Queued input copies need no reply once Cursor ended the Run.
               if (!(inputImage && session.stream.isClosed())) {
-                const beforeReply = lastFrameArrival()
                 if (!await rejectExec(parsed, refusal.reason, refusal.label)) return
-                if (inputImage) invalidateResumeCheckpoint(session, beforeReply, true)
+                wroteToRun = true
               }
+              if (inputImage && wroteToRun) invalidateResumeCheckpoint(session, beforeReply, true)
               disposeExecCall()
               if (closeIfParallelStepComplete()) return
               continue
