@@ -70,7 +70,7 @@ import { setOfflineClockForTests } from "../src/offline.js"
 import { noteHostHistoryRewrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
 import { hasLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
 import { recordEarlySteer, resetHostSteersForTests, serializeEarlySteers } from "../src/host-steer.js"
-import { sessionIdToUuid } from "../src/protocol/conversation-bind.js"
+import { MAX_ACTIVE_CONVERSATION_BINDINGS, peekConversationId, sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { seedText } from "./seed-text.js"
 import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
 
@@ -2291,14 +2291,6 @@ describe("compaction when the checkpoint is missing host history", () => {
   })
 
   it("forgets receipts one module copy kept once another copy's next turn opens its Run", async () => {
-    const stopListeners = (globalThis as unknown as Record<symbol, Set<unknown>>)[
-      Symbol.for("cursor-opencode-provider.host-interrupt-listeners")]!
-    const own = new Set(stopListeners)
-    const copy = await import(`../src/language-model.js?copy=${crypto.randomUUID()}`) as typeof import("../src/language-model.js")
-    // This copy shares the session list. Its stop listener would save later tests' Runs without their notes.
-    for (const listener of stopListeners) if (!own.has(listener)) stopListeners.delete(listener)
-    const otherCopy = copy.createCursorLanguageModel("composer-2.5", "cursor",
-      { name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root } as never)
     script = (run, message) => {
       if (!message.run_request) return
       if (runs.length === 2) return rejectRun(run, "permission_denied")
@@ -2318,7 +2310,9 @@ describe("compaction when the checkpoint is missing host history", () => {
     const turn = await read({ prompt: oversized, tools, providerOptions: { cursor: settings } })
       .then(() => undefined, (error: unknown) => error)
     expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
-    await expect(read({ prompt: [...steerHistory, user("Next")], tools }, SESSION, otherCopy as never)).rejects.toBeInstanceOf(Error)
+    await withEarlierCopy(async ({ language }) => {
+      await expect(read({ prompt: [...steerHistory, user("Next")], tools }, SESSION, language)).rejects.toBeInstanceOf(Error)
+    })
     expect(runs).toHaveLength(2)
     await restart()
     resetHostSteersForTests()
@@ -3645,6 +3639,51 @@ describe("native compaction import baseline", () => {
   })
 })
 
+// OpenCode 2.5.1 loads a fresh copy of the plugin's module graph on every
+// plugin reload (`packages/plugin/src/source.bun.ts` `prepareSource`); the
+// copy it replaced still holds the Run its last step left waiting on tools.
+async function withEarlierCopy(body: (copy: {
+  language: ReturnType<typeof model>
+  persistence: typeof import("../src/protocol/conversation-persistence.js")
+  sessions: typeof import("../src/session.js")
+}) => Promise<void>): Promise<void> {
+  const globals = globalThis as unknown as Record<symbol, unknown>
+  const handoffs = globals[Symbol.for("cursor-opencode-provider.run-handoff-listeners.v1")] as Map<string, unknown>
+  const stops = globals[Symbol.for("cursor-opencode-provider.host-interrupt-listeners")] as Set<unknown>
+  const ownHandoffs = new Set(handoffs.keys())
+  const ownStops = new Set(stops)
+  const graph = path.join(root, "earlier-copy")
+  fs.cpSync(path.resolve(import.meta.dir, "../src"), path.join(graph, "src"), { recursive: true })
+  fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), "dir")
+  const load = (file: string) => import(pathToFileURL(path.join(graph, "src", file)).href)
+  const earlier = await load("index.ts") as typeof import("../src/index.js")
+  const earlierConnect = await load("transport/connect.ts") as typeof import("../src/transport/connect.js")
+  const earlierModel = await load("language-model.ts") as typeof import("../src/language-model.js")
+  const earlierSessions = await load("session.ts") as typeof import("../src/session.js")
+  const earlierPersistence = await load("protocol/conversation-persistence.ts") as
+    typeof import("../src/protocol/conversation-persistence.js")
+  const earlierCompaction = await load("compaction-run.ts") as typeof import("../src/compaction-run.js")
+  const address = server.address() as net.AddressInfo
+  earlierConnect.routeHttp2ConnectionsForTests(() => net.connect(address.port, "127.0.0.1"))
+  try {
+    earlierCompaction.setMinSummaryCharsForTests(1)
+    const language = earlier.createCursor({
+      name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+    }).languageModel("composer-2.5")
+    await body({ language, persistence: earlierPersistence, sessions: earlierSessions })
+  } finally {
+    earlierSessions.sessionManager.dispose()
+    await earlierModel.settleRunSavesForTests()
+    earlierCompaction.setMinSummaryCharsForTests()
+    earlierConnect.routeHttp2ConnectionsForTests()
+    earlierConnect.closeCachedHttp2SessionsForTests()
+    earlierPersistence.resetConversationPersistenceForTests()
+    earlierModel.resetTurnStateForTests()
+    for (const id of [...handoffs.keys()]) if (!ownHandoffs.has(id)) handoffs.delete(id)
+    for (const listener of [...stops]) if (!ownStops.has(listener)) stops.delete(listener)
+  }
+}
+
 describe("native compaction across OpenCode Locations", () => {
   it("refuses to summarize a conversation whose Run a copy that cannot hand it over holds", async () => {
     script = (run, message) => answer(run, message)
@@ -3662,30 +3701,10 @@ describe("native compaction across OpenCode Locations", () => {
     }
   })
 
-  // OpenCode 2.5.1 loads a fresh copy of the plugin's module graph on every
-  // plugin reload (`packages/plugin/src/source.bun.ts` `prepareSource`); the
-  // copy it replaced still holds the Run its last step left waiting on tools.
   it("takes the session's held Run over from an earlier copy, and imports the host's history with its results", async () => {
-    const globals = globalThis as unknown as Record<symbol, unknown>
-    const handoffs = globals[Symbol.for("cursor-opencode-provider.run-handoff-listeners.v1")] as Map<string, unknown>
-    const stops = globals[Symbol.for("cursor-opencode-provider.host-interrupt-listeners")] as Set<unknown>
-    const ownHandoffs = new Set(handoffs.keys())
-    const ownStops = new Set(stops)
-    const graph = path.join(root, "earlier-copy")
-    fs.cpSync(path.resolve(import.meta.dir, "../src"), path.join(graph, "src"), { recursive: true })
-    fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), "dir")
-    const load = (file: string) => import(pathToFileURL(path.join(graph, "src", file)).href)
-    const earlier = await load("index.ts") as typeof import("../src/index.js")
-    const earlierConnect = await load("transport/connect.ts") as typeof import("../src/transport/connect.js")
-    const earlierModel = await load("language-model.ts") as typeof import("../src/language-model.js")
-    const earlierSessions = await load("session.ts") as typeof import("../src/session.js")
-    earlierConnect.cacheHttp2SessionForTests(ORIGIN, client)
-    try {
+    await withEarlierCopy(async ({ language: earlierLanguage, persistence: earlierPersistence, sessions: earlierSessions }) => {
       script = heldFirst()
-      const earlierLanguage = earlier.createCursor({
-        name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
-      }).languageModel("composer-2.5")
-      const first = await read({ prompt: [user("Run make")], tools }, SESSION, earlierLanguage as never)
+      const first = await read({ prompt: [user("Run make")], tools }, SESSION, earlierLanguage)
       const call = first.find((part) => part.type === "tool-call")
       const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
       expect(sessionManager.hasOpenRunElsewhere(SESSION)).toBe(true)
@@ -3709,8 +3728,6 @@ describe("native compaction across OpenCode Locations", () => {
       await refused()
       earlierRun.pumpActive = false
       // So it does when a step starts while the Run is being saved, and the Run is left as it was.
-      const earlierPersistence = await load("protocol/conversation-persistence.ts") as
-        typeof import("../src/protocol/conversation-persistence.js")
       earlierPersistence.setConversationPersistenceHookForTests((phase) => {
         if (phase === "before-write") earlierRun.pumpActive = true
       })
@@ -3732,13 +3749,126 @@ describe("native compaction across OpenCode Locations", () => {
       expect(runs[2]!.request.action.summarize_action).toEqual({})
       expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
       expect(runs).toHaveLength(3)
-    } finally {
-      earlierSessions.sessionManager.dispose()
-      await earlierModel.settleRunSavesForTests()
-      earlierModel.resetTurnStateForTests()
-      for (const id of [...handoffs.keys()]) if (!ownHandoffs.has(id)) handoffs.delete(id)
-      for (const listener of [...stops]) if (!ownStops.has(listener)) stops.delete(listener)
-    }
+    })
+  })
+
+  it.each([false, true])("restores a request-only note after a classic transcript import (already closed: %p)", async (closed) => {
+    await withEarlierCopy(async ({ language }) => {
+      script = answer
+      await read({ prompt: [user("Hello")], tools })
+      script = (run, message) => {
+        if (message.run_request) run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      }
+      await read({ prompt: [user("Hello"), assistant("Cursor answer"), user("Run make"), user("<system-update>CHECK BUILD</system-update>")], tools })
+      expect(sessionManager.findOpenByOpenCodeSessionId(SESSION)).toBeDefined()
+      if (closed) {
+        await notifyHostInterrupt(SESSION, "shutdown")
+        sessionManager.dispose()
+      }
+      script = answer
+      const transcript = user("<conversation>\n[User]: Hello\n[Assistant]: Cursor answer\n[User]: Run make\n[Tool result]: built\n</conversation>\n\nSummarize.")
+      const parts = await read({ prompt: [transcript], tools: [], providerOptions: { cursor: {
+        [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "other",
+      } } }, SESSION, language)
+      expect(textOf(parts)).toBe("CURSOR SUMMARY")
+      expect(seedText(runs[2]!.request.action.user_message_action)).toContain("built")
+      expect(sessionManager.findOpenByOpenCodeSessionId(SESSION)).toBeUndefined()
+      await read({ prompt: [user("Summarize."), assistant("CURSOR SUMMARY"), user("Next")], tools })
+      const next = runs[4]!.request
+      expect(next.conversation_id).toBe(runs[2]!.request.conversation_id)
+      expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(94)))
+      expect(next.action.user_message_action.user_message.text.match(/CHECK BUILD/g)).toHaveLength(1)
+    })
+  })
+
+  it.each([
+    { scenario: "returns first", expected: 1 },
+    { scenario: "returns after this copy", otherFirst: true, expected: 0 },
+    { scenario: "returns after a failed import", failed: true, expected: 1 },
+    { scenario: "returns after a failed import and binding eviction", failed: true, evict: true, expected: 1 },
+    { scenario: "closed before a failed import and binding eviction", closed: true, failed: true, evict: true, expected: 1 },
+    { scenario: "returns after the import reported a shell", shell: true, expected: 0 },
+    { scenario: "already saved and closed the Run before compaction", closed: true, expected: 1 },
+    { scenario: "returns after a failed hand-off save", fault: "write", expected: 1 },
+    { scenario: "returns after this copy recovered a failed save", fault: "write", otherFirst: true, expected: 0 },
+    { scenario: "returns after a failed hand-off read", fault: "read", expected: 1 },
+    { scenario: "returns after a failed summary save", fault: "summary", expected: 1 },
+    { scenario: "cannot read the saved summary", fault: "restore", expected: 1 },
+  ])("carries a Run's note once when the earlier copy $scenario", async ({ failed, evict, shell, closed, otherFirst, fault, expected }) => {
+    await withEarlierCopy(async ({ language, sessions, persistence }) => {
+      if (shell) trackNativeShellNotice({ sessionKey: SESSION, shellId: 9, command: "serve", hostShellId: "sh_bg9" })
+      const note = shell
+        ? '<background-result kind="shell" id="sh_bg9" state="completed" command="serve">\nBG SHELL DONE\n</background-result>'
+        : "<system-update>BG SHELL DONE</system-update>"
+      const notesIn = (run: Run) => JSON.stringify([run.request, ...run.received]).split("BG SHELL DONE").length - 1
+      script = answer
+      await read({ prompt: [user("Hello")], tools }, SESSION, language)
+      // The Run waits on a shell call before any checkpoint holds the note.
+      script = (run, message) => {
+        if (message.run_request) run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      }
+      const turn: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"), user("Run make"), user(note)]
+      const held = await read({ prompt: turn, tools }, SESSION, language)
+      expect(notesIn(runs[1]!)).toBe(1)
+      expect(sessions.sessionManager.findOpenByOpenCodeSessionId(SESSION)).toBeDefined()
+      if (closed) {
+        await notifyHostInterrupt(SESSION, "shutdown")
+        sessions.sessionManager.dispose()
+        expect(sessionManager.hasOpenRunElsewhere(SESSION)).toBe(false)
+      }
+      const call = held.find((part) => part.type === "tool-call")
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+      const history: LanguageModelV3Prompt = [
+        ...turn,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+      ]
+      // In the fault cases the host omitted the request-only note from its history.
+      const withoutNote = history.filter((message) => message !== turn[3])
+      let faults = 0
+      const fail = () => {
+        faults++
+        throw new Error("snapshot unavailable")
+      }
+      persistence.setConversationPersistenceHookForTests(phase => {
+        if (fault === "write" && phase === "before-write" && runs.length === 2) fail()
+        if (fault === "restore" && phase === "full-decode" && runs.length === 4) fail()
+      })
+      setConversationPersistenceHookForTests(phase => {
+        if (fault === "read" && phase === "full-decode" && runs.length === 2) fail()
+        if (fault === "summary" && phase === "before-write" && runs.length === 4) fail()
+      })
+      script = failed ? (run, message) => { if (message.run_request) rejectRun(run, "permission_denied") } : answer
+      try {
+        const compacting = compaction(fault ? withoutNote : history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+        if (failed) await expect(compacting).rejects.toThrow()
+        else expect(textOf(await compacting)).toBe("CURSOR SUMMARY")
+      } finally {
+        setConversationPersistenceHookForTests()
+      }
+      expect(sessions.sessionManager.findOpenByOpenCodeSessionId(SESSION)).toBeUndefined()
+      expect(runs[2]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+      expect(notesIn(runs[2]!)).toBe(fault ? 0 : 1)
+      script = answer
+      await settleRunSavesForTests()
+      if (evict) {
+        for (let i = 0; i < MAX_ACTIVE_CONVERSATION_BINDINGS; i++) peekConversationId(`ses_other_${i}`)
+      }
+      const summary = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+      const prompt = [...(failed ? withoutNote : [summary]), user("Next")]
+      if (otherFirst) {
+        await read({ prompt, tools })
+        expect(notesIn(runs.at(-1)!)).toBe(1)
+        await settleRunSavesForTests()
+        prompt.push(assistant("Cursor answer"), user("Then"))
+      }
+      expect(textOf(await read({ prompt, tools }, SESSION, language))).toBe("Cursor answer")
+      persistence.setConversationPersistenceHookForTests()
+      if (fault) expect(faults).toBeGreaterThan(0)
+      expect(notesIn(runs.at(-1)!)).toBe(expected)
+      await read({ prompt: [...prompt, assistant("Cursor answer"), user("More")], tools })
+      expect(notesIn(runs.at(-1)!)).toBe(0)
+    })
   })
 })
 
