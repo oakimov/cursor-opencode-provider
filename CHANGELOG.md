@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Skip `cursor_image_save` for echoed input-image copies when the host `plan` agent is active or session permissions deny `edit`. Images stay in conversation history, and `edit` mode is unchanged.
+
 ## [0.10.0] - 2026-12-13
 
 ### Added
