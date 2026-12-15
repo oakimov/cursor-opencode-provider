@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { normalizeClassicInterruptedResults } from "../src/classic-tool-results.js"
+import { preserveNativeToolResults } from "../src/opencode2/tool-results.js"
 import { decodeMessageSparse, encodeMessage } from "../src/protocol/messages.js"
 import {
   cursorEditReadAnswer,
@@ -19,7 +21,6 @@ import {
   UNBOUND_EXEC_ID,
   cursorEditAnnouncement,
   cursorEditOutcome,
-  cursorEditFailureToolCallId,
   earlyRowToolCallId,
   parseEarlyRowToolCallId,
   shouldOpenEarlyRow,
@@ -317,6 +318,22 @@ describe("cursorEditReadAnswer", () => {
   })
 })
 
+const preparing = (file: string) => `Preparing \`write\` for ${file}.`
+
+// Both hosts persist input starts. Even a result immediately following an
+// unflagged placeholder would leave a local call available for execution.
+function expectEditNotices(
+  parts: Array<{ type: string; delta?: string; toolName?: string; providerExecuted?: boolean }>,
+  texts: string[],
+  hostCalls: string[] = [],
+) {
+  expect(parts.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual(texts)
+  expect(parts.filter(part => part.type === "tool-call").map(part => [part.toolName, part.providerExecuted]))
+    .toEqual(hostCalls.map(name => [name, undefined]))
+  expect(parts.filter(part => part.type === "tool-result")).toEqual([])
+  if (!hostCalls.length) expect(parts.filter(part => part.type.startsWith("tool-input-"))).toEqual([])
+}
+
 describe("early edit rows", () => {
   it("opens only while the step can wait for the exec", () => {
     expect(shouldOpenEarlyRow({
@@ -412,7 +429,8 @@ describe("early edit rows", () => {
     expect(start?.toolName).toBe("write")
     expect(call?.toolCallId).toBe(start?.id)
     expect(call?.toolCallId.startsWith("cursor-early_")).toBe(true)
-    expect(parts.filter((part) => part.type === "tool-call" && !part.providerExecuted)).toHaveLength(1)
+    expectEditNotices(parts, [preparing(target)], ["write"])
+    expect(parts.findIndex(part => part.type === "tool-input-start")).toBeGreaterThan(parts.findIndex(part => part.type === "text-end"))
     expect(parts.findIndex((part) => part.type === "tool-input-start"))
       .toBeLessThan(parts.findIndex((part) => part.type === "tool-input-end"))
     const prompt = [
@@ -829,11 +847,8 @@ describe("early edit rows", () => {
     ], catalogs[0]!, workspace)
     await run(session, parts)
 
-    const start = parts.find((part) => part.type === "tool-input-start")
-    const read = parts.find((part) => part.type === "tool-call" && !part.providerExecuted)
-    expect(start).toMatchObject({ toolName: "write" })
-    expect(parts.find(part => part.type === "tool-result" && part.toolCallId === start?.id))
-      .toMatchObject({ result: earlyRowHandoff("read"), isError: false })
+    expectEditNotices(parts, [preparing(announced), earlyRowHandoff("read")], ["read"])
+    const read = parts.find(part => part.type === "tool-call")
     expect(read).toMatchObject({ toolName: "read" })
     expect(read.toolCallId.startsWith("cursor_")).toBe(true)
     sessionManager.resolve(session.sessionId, 3)
@@ -852,15 +867,9 @@ describe("early edit rows", () => {
     ])
     session.requestContext.env = { workspace_paths: [path.dirname(file)] }
     await run(session, parts)
-    const start = parts.find((part) => part.type === "tool-input-start")
-    const closed = parts.find((part) => part.type === "tool-call" && part.providerExecuted)
-    const shell = parts.find((part) => part.type === "tool-call" && part.toolName === "bash")
-    expect(start?.toolName).toBe("write")
-    expect(closed?.toolCallId).toBe(start?.id)
-    // Cursor still runs edit-1; its exec comes in a later step under its own id.
-    expect(parts.find(part => part.type === "tool-result" && part.toolCallId === start?.id))
-      .toMatchObject({ result: EARLY_ROW_DEFERRED, isError: false })
-    expect(parts.findIndex(part => part === closed)).toBeLessThan(parts.findIndex(part => part === shell))
+    expectEditNotices(parts, [preparing(file), EARLY_ROW_DEFERRED], ["bash"])
+    const shell = parts.find(part => part.type === "tool-call")
+    expect(parts.findIndex(part => part.delta === EARLY_ROW_DEFERRED)).toBeLessThan(parts.indexOf(shell))
     expect(shell?.toolCallId.startsWith("cursor_")).toBe(true)
     expect(parts.at(-1)?.type).toBe("finish")
     sessionManager.resolve(session.sessionId, 4)
@@ -875,18 +884,13 @@ describe("early edit rows", () => {
     ], [{ name: "write", description: "Write" }])
     session.requestContext.env = { workspace_paths: [path.dirname(file)] }
     await run(session, parts)
-    const startAt = parts.findIndex((part) => part.type === "tool-input-start")
-    const textAt = parts.findIndex((part) => part.type === "text-delta")
-    const textEndAt = parts.findIndex((part) => part.type === "text-end")
-    const closedAt = parts.findIndex((part) => part.type === "tool-call" && part.providerExecuted)
-    const finishAt = parts.findIndex((part) => part.type === "finish")
-    expect(startAt).toBeGreaterThanOrEqual(0)
-    expect(textAt).toBeGreaterThan(startAt)
-    expect(textEndAt).toBeGreaterThan(textAt)
-    expect(closedAt).toBeGreaterThan(textEndAt)
-    expect(finishAt).toBeGreaterThan(closedAt)
-    expect(parts.find((part) => part.type === "tool-result" && part.toolCallId === parts[startAt].id))
-      .toMatchObject({ result: EARLY_ROW_CLOSED, isError: true })
+    expectEditNotices(parts, [preparing(file), "still writing", EARLY_ROW_CLOSED])
+    expect(parts.map(part => part.type)).toEqual([
+      "text-start", "text-delta", "text-end",
+      "text-start", "text-delta", "text-end",
+      "text-start", "text-delta", "text-end", "finish",
+    ])
+    expect(new Set(parts.filter(part => part.type === "text-start").map(part => part.id)).size).toBe(3)
   })
 
   it("does not open a row a patch conversion would refuse, or on a tool-less turn", async () => {
@@ -900,7 +904,7 @@ describe("early edit rows", () => {
     ], [{ name: "patch", description: "Patch" }])
     refused.session.requestContext.env = { workspace_paths: [dir] }
     await run(refused.session, refused.parts)
-    expect(refused.parts.some((part) => part.type === "tool-input-start")).toBe(false)
+    expectEditNotices(refused.parts, ["no row"])
 
     const lifecycle = pumpSession([
       partial("edit-1", crlf),
@@ -910,7 +914,7 @@ describe("early edit rows", () => {
     lifecycle.session.requestContext.env = { workspace_paths: [dir] }
     lifecycle.session.allowTools = false
     await run(lifecycle.session, lifecycle.parts)
-    expect(lifecycle.parts.some((part) => part.type === "tool-input-start")).toBe(false)
+    expectEditNotices(lifecycle.parts, ["title"])
   })
 
   it.each(["unsupported", "not permitted", "too large"])("fails a binary write row refused as %s before another call ends the step", async refusal => {
@@ -941,8 +945,7 @@ describe("early edit rows", () => {
         : refusal === "not permitted"
           ? "This OpenCode agent cannot write binary file content on this turn. Do not retry this write with the same bytes."
           : "This OpenCode agent cannot write binary file content. Do not retry this write with the same bytes."
-      expect(parts.filter(part => part.type === "tool-result"))
-        .toEqual([expect.objectContaining({ result: `Cursor's edit of ${file} failed: ${detail}`, isError: true })])
+      expectEditNotices(parts, [preparing(file), `Cursor's edit of ${file} failed: ${detail}`], ["bash"])
       expect(fs.existsSync(file)).toBe(false)
       sessionManager.resolve(session.sessionId, 3)
     } finally {
@@ -966,10 +969,10 @@ describe("early edit rows", () => {
     ], [{ name: "write", description: "Write" }])
     session.requestContext.env = { workspace_paths: [workspace] }
     await run(session, parts)
-    expect(parts.filter(part => part.type === "tool-result")).toEqual([expect.objectContaining({
-      result: `Cursor's edit of ${file} failed: This OpenCode agent cannot write binary file content. Do not retry this write with the same bytes.`,
-      isError: true,
-    })])
+    expectEditNotices(parts, [
+      preparing(file),
+      `Cursor's edit of ${file} failed: This OpenCode agent cannot write binary file content. Do not retry this write with the same bytes.`,
+    ])
     expect(fs.existsSync(file)).toBe(false)
   })
 
@@ -992,8 +995,7 @@ describe("early edit rows", () => {
     ], [{ name: "write", description: "Write" }, { name: "bash", description: "Shell" }])
     session.requestContext.env = { workspace_paths: [workspace] }
     await run(session, parts)
-    expect(parts.find(part => part.type === "tool-result"))
-      .toMatchObject({ result: EARLY_ROW_CLOSED, isError: true })
+    expectEditNotices(parts, [preparing(file), EARLY_ROW_CLOSED], ["bash"])
     expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
     sessionManager.resolve(session.sessionId, 3)
   })
@@ -1011,13 +1013,9 @@ describe("early edit rows", () => {
     session.requestContext.env = { workspace_paths: [path.dirname(file)] }
     await run(session, parts)
 
-    const start = parts.find((part) => part.type === "tool-input-start")
-    expect(start?.toolName).toBe("write")
-    expect(parts.filter((part) => part.type === "tool-result")).toEqual([expect.objectContaining({
-      toolCallId: start.id,
-      result: `Cursor's edit of ${file} failed: The string to replace was not found in the file.`,
-      isError: true,
-    })])
+    expectEditNotices(parts, [
+      preparing(file), `Cursor's edit of ${file} failed: The string to replace was not found in the file.`,
+    ])
   })
 
 
@@ -1037,14 +1035,10 @@ describe("early edit rows", () => {
     session.requestContext.env = { workspace_paths: [dir] }
     await run(session, parts)
 
-    const [first, second] = parts.filter((part) => part.type === "tool-input-start")
-    expect(first.id).toBe(earlyRowToolCallId(session.sessionId, "edit-1"))
-    expect(second.id).toBe(earlyRowToolCallId(session.sessionId, "edit-2"))
-    expect(parts.find((part) => part.type === "tool-result" && part.toolCallId === first.id))
-      .toMatchObject({ result: `Cursor's edit of ${file} failed: no match`, isError: true })
-    const write = parts.find((part) => part.type === "tool-call" && !part.providerExecuted)
-    expect(write).toMatchObject({ toolCallId: second.id, toolName: "write" })
-    expect(parts.some((part) => part.type === "tool-result" && part.result === EARLY_ROW_CLOSED)).toBe(false)
+    expectEditNotices(parts, [preparing(file), `Cursor's edit of ${file} failed: no match`, preparing(file)], ["write"])
+    const id = earlyRowToolCallId(session.sessionId, "edit-2")
+    expect(parts.filter(part => part.type === "tool-input-start")).toEqual([{ type: "tool-input-start", id, toolName: "write" }])
+    expect(parts.find(part => part.type === "tool-call")).toMatchObject({ toolCallId: id, toolName: "write" })
     sessionManager.resolve(session.sessionId, 5)
   })
 
@@ -1060,10 +1054,7 @@ describe("early edit rows", () => {
     session.requestContext.env = { workspace_paths: [path.dirname(file)] }
     await run(session, parts)
 
-    expect(parts.find((part) => part.type === "tool-result")).toMatchObject({
-      result: `Cursor finished this edit of ${file} without changing the file.`,
-      isError: false,
-    })
+    expectEditNotices(parts, [preparing(file), `Cursor finished this edit of ${file} without changing the file.`])
   })
 
 
@@ -1078,7 +1069,7 @@ describe("early edit rows", () => {
     session.requestContext.env = { workspace_paths: [path.dirname(file)] }
     await run(session, parts)
 
-    expect(parts.find((part) => part.type === "tool-result")).toMatchObject({ result: EARLY_ROW_CLOSED, isError: true })
+    expectEditNotices(parts, [preparing(file), EARLY_ROW_CLOSED])
   })
 
 
@@ -1097,19 +1088,11 @@ describe("early edit rows", () => {
     await authorizeEditRead(session, parts, 17)
     await run(session, parts)
 
-    const start = parts.find((part) => part.type === "tool-input-start")
-    expect(start).toMatchObject({ toolName: "edit", id: cursorEditFailureToolCallId(session.sessionId, "edit-missing") })
-    expect(start.id).not.toBe(earlyRowToolCallId(session.sessionId, "edit-missing"))
-    expect(parts.find((part) => part.type === "tool-call")).toMatchObject({ toolCallId: start.id, providerExecuted: true, input: "{}" })
-    expect(parts.find((part) => part.type === "tool-result")).toMatchObject({
-      toolCallId: start.id,
-      result: `Cursor's edit of ${file} failed: String not found.`,
-      isError: true,
-    })
+    expectEditNotices(parts, [`Cursor's edit of ${file} failed: String not found.`])
   })
 
 
-  it("does not read file contents just to label an edit Cursor failed before host authorization", async () => {
+  it("does not read file contents to report a failure before host authorization", async () => {
     const workspace = tempDir()
     const file = path.join(tempDir(), "outside.txt")
     fs.writeFileSync(file, "private\r\n")
@@ -1122,14 +1105,14 @@ describe("early edit rows", () => {
     const reads = spyOn(fs, "readFileSync")
     try {
       await run(session, parts)
-      expect(parts.find(part => part.type === "tool-result")).toMatchObject({ isError: true })
+      expectEditNotices(parts, [`Cursor's edit of ${file} failed: failed before read`])
       expect(reads.mock.calls.filter(([target]) => target === file)).toHaveLength(0)
     } finally {
       reads.mockRestore()
     }
   })
 
-  it("names the patch tool on the failed row of a CRLF file the patch tool would refuse", async () => {
+  it("reports a CRLF edit failure without inventing a patch call", async () => {
     const workspace = tempDir()
     const file = path.join(workspace, "crlf.txt")
     fs.writeFileSync(file, "one\r\ntwo\r\n")
@@ -1143,9 +1126,7 @@ describe("early edit rows", () => {
     await authorizeEditRead(session, parts, 17)
     await run(session, parts)
 
-    expect(parts.find((part) => part.type === "tool-input-start")).toMatchObject({ toolName: "patch" })
-    expect(parts.find((part) => part.type === "tool-result"))
-      .toMatchObject({ result: `Cursor's edit of ${file} failed: String not found.`, isError: true })
+    expectEditNotices(parts, [`Cursor's edit of ${file} failed: String not found.`])
   })
 
 
@@ -1163,11 +1144,8 @@ describe("early edit rows", () => {
     await authorizeEditRead(session, parts, 17)
     await run(session, parts)
 
-    expect(parts.filter((part) => part.type === "tool-call" && !part.providerExecuted)).toEqual([])
-    expect(parts.filter((part) => part.type === "tool-result")).toEqual([expect.objectContaining({
-      result: `Cursor's edit of ${file} failed: The write was refused.`,
-      isError: true,
-    })])
+    expectEditNotices(parts, [`Cursor's edit of ${file} failed: The write was refused.`])
+    expect(fs.readFileSync(file, "utf8")).toBe("one\r\ntwo\r\n")
   })
 
 
@@ -1191,7 +1169,7 @@ describe("early edit rows", () => {
     }])).toBe(session)
     await run(session, parts)
 
-    expect(parts.filter((part) => part.type === "tool-input-start" || part.type === "tool-call")).toEqual([])
+    expectEditNotices(parts, [])
   })
 
   it("hands a binary edit write to the image save tool and adds no row when its save is refused", async () => {
@@ -1213,9 +1191,7 @@ describe("early edit rows", () => {
     setHostCacheDirOverride(tempDir())
     try {
       await run(session, parts)
-      const start = parts.find((part) => part.type === "tool-input-start")
-      expect(parts.find((part) => part.type === "tool-result" && part.toolCallId === start?.id))
-        .toMatchObject({ result: earlyRowHandoff("cursor_image_save"), isError: false })
+      expectEditNotices(parts, [preparing(file), earlyRowHandoff("cursor_image_save")], ["cursor_image_save"])
       const save = parts.find((part) => part.type === "tool-call" && !part.providerExecuted)
       expect(save).toMatchObject({ toolName: "cursor_image_save" })
       const args = JSON.parse(save.input)
@@ -1233,10 +1209,50 @@ describe("early edit rows", () => {
       }])).toBe(session)
       await run(session, parts)
 
-      expect(parts.filter((part) => part.type === "tool-input-start" || part.type === "tool-call")).toEqual([])
+      expectEditNotices(parts, [])
     } finally {
       if (imageId) discardPendingCursorImage(imageId)
       setHostCacheDirOverride(previousCache)
     }
+  })
+})
+
+// Both hosts can still read sessions created before #276. OpenCode 2.x
+// session/runner/to-llm-message.ts emits each hosted pair in assistant content.
+// In 1.x the messages hook sees the original tool part before message-v2.ts.
+describe("replaying saved edit notices on a provider switch", () => {
+  const id = earlyRowToolCallId(crypto.randomUUID(), "edit")
+  const call = { type: "tool-call", name: "patch", id, providerExecuted: true, input: {} }
+  const reply = { type: "tool-result", name: "patch", id, providerExecuted: true,
+    result: { type: "error", value: { error: { type: "tool.execution", message: "CRLF refused" }, content: [] } } }
+
+  it("OpenCode 2.x leaves incomplete, mismatched and non-placeholder pairs intact", () => {
+    for (const content of [
+      [call], [reply], [call, { ...reply, id: "other" }], [call, { ...reply, name: "other" }],
+      [call, { ...reply, providerExecuted: false }], [{ ...call, providerExecuted: false }, reply],
+      [call, { ...reply, result: undefined }],
+      [{ ...call, id: "cursor-early_other" }, { ...reply, id: "cursor-early_other" }],
+    ]) {
+      const history = [{ role: "assistant", content }]
+      expect(preserveNativeToolResults(history, undefined, "other")[0]).toBe(history[0])
+    }
+  })
+
+  it("OpenCode 1.x keeps saved errors and completions as text without reintroducing compacted data", () => {
+    const text = { type: "text", text: "CRLF refused" }
+    const tool = { type: "tool", tool: "apply_patch", callID: id, metadata: { providerExecuted: true },
+      state: { status: "error", error: text.text, input: {} } }
+    const completed = { ...tool, state: { status: "completed", output: "done", input: {} } }
+    const compacted = { ...completed, state: { ...completed.state, time: { compacted: 1 } } }
+    const real = { ...tool, metadata: {} }
+    const assistant = { info: { role: "assistant", providerID: "cursor" }, parts: [tool, completed, compacted, real] }
+    const user = (providerID: string) => ({ info: { role: "user", model: { providerID } }, parts: [] })
+    const history = [assistant, user("other")]
+    const before = structuredClone(history)
+    expect(normalizeClassicInterruptedResults(history)[0].parts).toEqual([
+      text, { type: "text", text: "done" }, { type: "text", text: "[Old tool result content cleared]" }, real,
+    ])
+    expect(normalizeClassicInterruptedResults([...history, user("cursor")])[0]).toEqual(assistant)
+    expect(history).toEqual(before)
   })
 })

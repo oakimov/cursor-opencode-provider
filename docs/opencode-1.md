@@ -219,14 +219,12 @@ preserve existing LF/CRLF conventions; intentional whole-file writes retain
 their requested contents. See [shared patch behavior](../README.md#apply_patch--patch-on-gpt-models)
 and [1.x incident lessons](../tasks/lessons/opencode-1.md).
 
-Edit rows use Cursor's own result when an edit finishes without a host write,
-including errors after the authorized read. A row still waiting for its exec
-may close as deferred when another tool ends the step; a terminal Run closes it
-as unfinished, and a refused exec as failed with the refusal reason, including
-when other calls are pending or Cursor later reports a different completion.
-A binary write staged for the image save tool hands its row to that tool.
-Failure labels use the permitted catalog without reading target files.
-See [shared early-row behavior](../README.md#known-limitations).
+[Edit progress](../README.md#edit-progress-and-model-switches) appears as text.
+If another call ends the step, the notice says the edit is deferred. A Run
+that ends before the edit finishes leaves an unfinished notice. Refusals
+keep their reason, including after an authorized read. A handoff names the
+actual tool, including `cursor_image_save` for a staged binary write.
+Only an executable request creates a tool row.
 
 OpenCode 1.x leaves a step's tool calls to the AI SDK, which runs them
 concurrently. In a step that changes a file, calls the model wrote after the

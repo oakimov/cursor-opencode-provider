@@ -87,7 +87,7 @@ describe("Run liveness", () => {
   })
 
   it("leaves a real silence deadline after reasoning and an unfinished row to the host", async () => {
-    const parts: Array<{ type: string; providerExecuted?: boolean }> = []
+    const parts: Array<{ type: string; delta?: string }> = []
     const session = livenessSession([
       { afterMs: 0, frame: serverFrame({ interaction_update: { thinking_delta: { text: "Preparing the edit" } } }) },
       { afterMs: 0, frame: serverFrame({ interaction_update: { partial_tool_call: { call_id: "unfinished",
@@ -101,7 +101,7 @@ describe("Run liveness", () => {
     const enqueue = output.enqueue.bind(output)
     output.enqueue = part => {
       enqueue(part)
-      if (part.type !== "tool-input-start") return
+      if (part.type !== "text-delta" || !part.delta.includes("unfinished.txt")) return
       sawRow = true
       const deadline = session.semanticDeadlineAt
       // Client traffic is not an inbound server frame and must not delay the cutoff.
@@ -114,7 +114,8 @@ describe("Run liveness", () => {
     }).catch((error: unknown) => error)
     expect(sawRow).toBe(true)
     expect(failure).toMatchObject({ hostRetryable: true, code: "CURSOR_SEMANTIC_IDLE_TIMEOUT" })
-    expect(parts.filter(part => part.type === "tool-call").every(part => part.providerExecuted)).toBe(true)
+    expect(parts.filter(part => part.type.startsWith("tool-"))).toEqual([])
+    expect(parts.at(-2)?.delta).toBe("Cursor did not finish this tool call.")
     expect(session.pending.size).toBe(0)
   })
 

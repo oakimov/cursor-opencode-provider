@@ -242,7 +242,6 @@ import {
   EarlyToolRows,
   cursorEditAnnouncement,
   cursorEditFailure,
-  cursorEditFailureToolCallId,
   cursorEditOutcome,
   earlyRowResult,
   earlyRowToolCallId,
@@ -7134,49 +7133,28 @@ export async function pump(
     for (const pending of session.pending.values()) if (isOwedCursorExec(pending)) owed++
     return owed
   }
-  const closeEarlyRow = (row: EarlyToolRow, close: EarlyRowClose) => {
+  // Both hosts persist tool-input-start. Until an exec binds, the prediction
+  // is only progress. A synthetic call would either run locally or be replayed
+  // as a server tool on the next provider. Keep notices in turn provenance,
+  // outside model output estimates and the progress-only continuation decision.
+  const emitEditNotice = (text: string) => {
     replaySafety.markBarrier("visible-tool-row")
-    // Text that streamed while the row was open ends before its tool-call.
     closeOpenSpans()
+    const id = nextSpanId(ids.textId)
+    safeEnqueue({ type: "text-start", id })
+    safeEnqueue({ type: "text-delta", id, delta: text }, false)
+    safeEnqueue({ type: "text-end", id })
+  }
+  const closeEarlyRow = (row: EarlyToolRow, close: EarlyRowClose) => {
     const { result, isError } = earlyRowResult(close)
     trace(`early row closed: toolCallId=${row.toolCallId} kind=${close.kind} isError=${isError}`)
-    // One failed row per call: Cursor's later completion of it adds no second one.
+    // One failure per call, even if Cursor later completes it with another error.
     if (isError) session.editToolCalls?.delete(row.cursorCallId)
-    safeEnqueue({ type: "tool-input-end", id: row.toolCallId } as V3Part)
-    safeEnqueue({
-      type: "tool-call",
-      toolCallId: row.toolCallId,
-      toolName: row.toolName,
-      input: "{}",
-      providerExecuted: true,
-    } as V3Part)
-    safeEnqueue({
-      type: "tool-result",
-      toolCallId: row.toolCallId,
-      toolName: row.toolName,
-      result,
-      isError,
-    } as V3Part)
+    emitEditNotice(result)
   }
   /** `deferred`: the step ends on another call while Cursor still runs these. */
   const settleOpenEarlyRows = (deferred = false) => {
     for (const row of earlyRows.drain()) closeEarlyRow(row, { kind: deferred ? "deferred" : "abandoned" })
-  }
-  /** Surface an edit Cursor failed without a host mutation or an open row. */
-  const showCursorEditFailure = (callId: string, filePath: string, text: string) => {
-    const tools = fileToolNames()
-    // A display-only failure is not authorization to inspect the target's contents.
-    const toolName = tools.has("edit") ? "edit" : hostPatchTool(tools) ?? (tools.has("write") ? "write" : undefined)
-    if (!toolName) return
-    const row: EarlyToolRow = {
-      cursorCallId: callId,
-      toolCallId: cursorEditFailureToolCallId(session.sessionId, callId),
-      toolName,
-      path: filePath,
-    }
-    replaySafety.markBarrier("visible-tool-row")
-    safeEnqueue({ type: "tool-input-start", id: row.toolCallId, toolName } as V3Part)
-    closeEarlyRow(row, { kind: "outcome", text, isError: true })
   }
   const planOutcomeNotice = () => session.planReviewDeclined ? "Plan execution was not approved."
     : session.planSaved ? "Plan saved." : undefined
@@ -7849,6 +7827,8 @@ export async function pump(
         finishToolStep()
         return
       }
+      // Include unfinished notices in the terminal snapshot before any follow-up Run.
+      settleOpenEarlyRows()
       trace(`turn_ended raw wire fields: ${debugWalkTurnEnded(payload)}`)
       endingTurns.add(session)
       keepUndeliveredHostNotes(session)
@@ -7983,7 +7963,7 @@ export async function pump(
         closeEarlyRow(earlyRow, outcome ? { kind: "outcome", ...outcome } : { kind: "abandoned" })
       } else if (unwrittenEdit && session.allowTools && !isPlanTurnEnding() && !session.hostInterrupted) {
         const outcome = cursorEditOutcome(completed.tool_call, unwrittenEdit.path)
-        if (outcome?.isError) showCursorEditFailure(callId, unwrittenEdit.path, outcome.text)
+        if (outcome?.isError) emitEditNotice(outcome.text)
       }
       const displayError = displayMcpToolError(completed.tool_call as Record<string, unknown> | undefined)
       if (displayError) {
@@ -8706,8 +8686,6 @@ export async function pump(
             if (parsed.toolName !== boundEarly.toolName || predicted !== boundEarly.toolName) {
               closeEarlyRow(boundEarly, { kind: "handoff", toolName: parsed.toolName })
             } else {
-              replaySafety.markBarrier("visible-tool-row")
-              safeEnqueue({ type: "tool-input-end", id: boundEarly.toolCallId } as V3Part)
               sessionManager.bindToolCall(boundEarly.toolCallId, session.sessionId, parsed.id)
               earlyToolCallId = boundEarly.toolCallId
             }
@@ -8763,6 +8741,10 @@ export async function pump(
           emittedHostTools++
           // Close open text/reasoning spans before tool-call (required by AI SDK V3).
           closeOpenSpans()
+          if (earlyToolCallId) {
+            safeEnqueue({ type: "tool-input-start", id: earlyToolCallId, toolName: tc.toolName })
+            safeEnqueue({ type: "tool-input-end", id: earlyToolCallId })
+          }
           safeEnqueue({
             type: "tool-call",
             toolCallId: tc.toolCallId,
@@ -9262,12 +9244,7 @@ export async function pump(
           path: announced.path,
         }
         earlyRows.openRow(row)
-        replaySafety.markBarrier("visible-tool-row")
-        safeEnqueue({
-          type: "tool-input-start",
-          id: row.toolCallId,
-          toolName: row.toolName,
-        } as V3Part)
+        emitEditNotice(`Preparing \`${row.toolName}\` for ${row.path}.`)
       }
     }
     // heartbeat / step / tool-input deltas stay display-only. An edit

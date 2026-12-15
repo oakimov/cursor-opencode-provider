@@ -92,11 +92,6 @@ export function earlyRowToolCallId(sessionId: string, cursorCallId: string): str
   return `${EARLY_ROW_PREFIX}${sessionId}_${digest}`
 }
 
-/** Distinct from the call's early row, which an earlier step may have closed. */
-export function cursorEditFailureToolCallId(sessionId: string, cursorCallId: string): string {
-  return earlyRowToolCallId(sessionId, `${cursorCallId}\nfailed`)
-}
-
 /** No exec has this id: the result is this provider's, but its exec is unknown. */
 export const UNBOUND_EXEC_ID = -1
 

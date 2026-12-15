@@ -296,7 +296,7 @@ describe("interrupted Cursor Run handling", () => {
         }
         return frame
       }
-      const parts: Array<{ type: string; providerExecuted?: boolean; result?: string }> = []
+      const parts: Array<{ type: string; delta?: string }> = []
       try {
         const failure = await pumpWithRecovery({
           initialSession: session,
@@ -306,12 +306,10 @@ describe("interrupted Cursor Run handling", () => {
         const outputOnly = ["eof", "read-idle", "semantic-idle"].includes(afterRow)
         expect(hostFacingError(failure)).toMatchObject({ isRetryable: outputOnly,
           responseHeaders: { "x-should-retry": String(outputOnly) } })
-        expect(parts.filter(part => part.type === "tool-input-start")).toHaveLength(1)
-        expect(parts.filter(part => part.type === "tool-input-end")).toHaveLength(1)
-        const calls = parts.filter(part => part.type === "tool-call")
-        expect(calls).toHaveLength(1)
-        expect(calls[0]!.providerExecuted).toBe(true)
-        expect(parts.find(part => part.type === "tool-result")?.result).toBe("Cursor did not finish this tool call.")
+        expect(parts.filter(part => part.type.startsWith("tool-"))).toEqual([])
+        expect(parts.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual([
+          "Preparing `write` for unfinished.txt.", "Cursor did not finish this tool call.",
+        ])
         expect(session.pending.size).toBe(0)
       } finally {
         sessionManager.close(session)

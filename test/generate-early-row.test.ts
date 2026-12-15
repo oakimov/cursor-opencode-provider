@@ -13,7 +13,8 @@ import { sessionManager } from "../src/session.js"
 import { resetTurnStateForTests } from "../src/language-model.js"
 import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
-import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
+import { parseTurnProvenance } from "../src/protocol/turn-provenance.js"
+import { forgetCachedConversation, getPersistedTurnProvenance, resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
 
 const ORIGIN = "https://agentn.generate-early-row-test.cursor.sh"
@@ -106,19 +107,21 @@ afterEach(() => {
 })
 
 describe("doGenerate with an announced edit that never runs", () => {
-  it.each([false, true])("preserves order without the closed row's tool call (narration %s)", async (narrated) => {
+  it.each([
+    [false, false], [true, false], [false, true], [true, true],
+  ] as const)("preserves order without a synthetic call (narration %s, existing %s)", async (narrated, existing) => {
     withNarration = narrated
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-generate-row-"))
     try {
       editPath = path.join(root, "notes.txt")
-      fs.writeFileSync(editPath, "one\n")
+      if (existing) fs.writeFileSync(editPath, "one\n")
       cacheHttp2SessionForTests(ORIGIN, client)
       const model = createCursor({
         name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
       }).languageModel("composer-2.5")
       const result = await model.doGenerate({
         prompt: [{ role: "user", content: [{ type: "text", text: "Check notes.txt" }] }],
-        tools: [{ type: "function", name: "edit", description: "Edit a file", inputSchema: { type: "object", properties: {} } }],
+        tools: [{ type: "function", name: existing ? "edit" : "write", description: "Change a file", inputSchema: { type: "object", properties: {} } }],
         headers: { "x-opencode-session-id": "ses_generate_row" },
       } as LanguageModelV3CallOptions)
 
@@ -126,8 +129,19 @@ describe("doGenerate with an announced edit that never runs", () => {
         ...(narrated ? [
           { type: "reasoning", text: "First" }, { type: "text", text: "Note" }, { type: "reasoning", text: "Last" },
         ] as const : []),
+        ...(existing ? [] : [{ type: "text" as const, text: `Preparing \`write\` for ${editPath}.` }]),
         { type: "text", text: "No change was needed." },
+        ...(existing ? [] : [{ type: "text" as const, text: "Cursor did not finish this tool call." }]),
       ])
+
+      // Restart sees the same assistant text, including an unfinished edit
+      // settled at turn_ended. A missing notice would look like a foreign turn.
+      await forgetCachedConversation(root, "ses_generate_row")
+      const saved = await getPersistedTurnProvenance(root, "ses_generate_row")
+      expect(parseTurnProvenance(saved!.turnProvenance)).toMatchObject({
+        toolCallIds: [],
+        text: result.content.flatMap(part => part.type === "text" ? [part.text] : []).join("").replace(/\s+/g, ""),
+      })
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
