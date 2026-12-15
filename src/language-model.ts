@@ -294,10 +294,13 @@ import {
   detectForeignHistory,
   endTurnResults,
   finishEmittedStep,
+  noteHistorySummarized,
   noteUnsavedResults,
   recordEmittedPart,
   recordSettledToolNotice,
+  recordSummaryStep,
   resumeEmittedStep,
+  stepRequest,
   getTurnProvenance,
   trackTurnProvenance,
   type ForeignHistoryReason,
@@ -1433,11 +1436,11 @@ async function runSummarizeAction(input: {
   conversationId: string
   checkpoint: Uint8Array
   /**
-   * OpenCode 1.x replays the summary as the latest assistant message: record
-   * it as this provider's step on this conversation id, before the snapshot
-   * save, so another copy or a restart does not take it for foreign history.
+   * OpenCode 1.x replays the summary, then the tail it kept: record the summary
+   * as this provider's step on this conversation id, before the snapshot save,
+   * so another copy or a restart does not take either for foreign history.
    */
-  recordStepFor?: string
+  recordStepFor?: { conversationId: string; inPlace: boolean }
   idleShellNotices?: readonly string[]
   expectedLostRequest?: ReturnType<typeof peekLostRequest>
   signal?: AbortSignal
@@ -1547,9 +1550,9 @@ async function runSummarizeAction(input: {
   if (latestCheckpoint) setCheckpoint(conversationId, latestCheckpoint)
   trace(`summarize: done conversationId=${conversationId} source=${result.source} chars=${result.summary.length}`)
   if (sessionKey && input.recordStepFor) {
-    beginEmittedStep(sessionKey, input.recordStepFor)
-    recordEmittedPart(sessionKey, input.recordStepFor, { type: "text-delta", delta: result.summary })
-    finishEmittedStep(sessionKey, input.recordStepFor)
+    recordSummaryStep(sessionKey, input.recordStepFor.conversationId, result.summary, input.recordStepFor.inPlace)
+  } else if (sessionKey) {
+    noteHistorySummarized(sessionKey, conversationId)
   }
   if (sessionKey) {
     // A summary update alone gives the host text but leaves Cursor's checkpoint unchanged.
@@ -1797,7 +1800,7 @@ async function summarizeForHostCompactionBody(
         target, credential, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         idleShellNotices,
         expectedLostRequest: lost,
-        ...(input.recordStep ? { recordStepFor: liveId } : {}),
+        ...(input.recordStep ? { recordStepFor: { conversationId: liveId, inPlace: true } } : {}),
       })
       return { summary, mode: "live", conversationId: liveId }
     }
@@ -1940,7 +1943,7 @@ async function summarizeForHostCompactionBody(
     phase = "summary-run"
     const summary = await runSummarizeAction({
       target, credential, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
-      ...(input.recordStep ? { recordStepFor: conversationId } : {}),
+      ...(input.recordStep ? { recordStepFor: { conversationId, inPlace: false } } : {}),
     })
     return { summary, mode: "import", conversationId }
   } catch (error) {
@@ -6164,7 +6167,8 @@ function importedAnswer(
   const toolCallIds = calls.filter((id) => results.has(id))
   const text = extractAssistantHistoryText(step)
   const seeded = text ? kept(index) : calls.length > 0 && toolCallIds.length === calls.length
-  return seeded ? { text, toolCallIds } : undefined
+  const request = stepRequest(prompt, index)
+  return seeded ? { text, toolCallIds, ...(request ? { request } : {}) } : undefined
 }
 
 function compactionSteerCopies(

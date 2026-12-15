@@ -38,6 +38,13 @@ Operator setup: [OpenCode 1.x](../../docs/opencode-1.md).
 - **Reasoning can return as text after a model switch.** A text-only provenance
   comparison mistook our own answer for a foreign provider. Match both emission
   projections (`src/protocol/turn-provenance.ts`).
+- **History after a compaction is not in order.** OpenCode 1.19.6
+  `filterCompacted` sends its compaction request, the summary, then the tail it
+  kept, so the latest answer is one from before the summary. Our own tail looked
+  foreign and every automatic compaction rebuilt the conversation; the test had
+  the tail before the summary. Keep the step an in-place summary covered and
+  match the tail to it. An import never saw the tail, so one after an imported
+  summary still rebuilds (`endsOnKeptTail`, `test/native-compaction.test.ts`).
 - **A hosted row is not portable after a model switch.** The AI SDK's OpenAI
   Chat converters drop a hosted result and keep its call, and the Responses one
   references the row's id. Other providers get Cursor's edit rows as text, put

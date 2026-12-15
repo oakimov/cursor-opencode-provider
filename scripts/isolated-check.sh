@@ -2,7 +2,7 @@
 # Run a contributor tree's install, build, typecheck, and unit tests where
 # the command cannot see reviewer files. This is not the review.
 #
-#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell]
+#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch]
 #
 # The pull request is fetched and copied with git archive of that commit id,
 # not the moving FETCH_HEAD name. There is no linked worktree and no parent
@@ -36,10 +36,11 @@
 # /src, so the boundary also mounts this checkout's src and node_modules
 # beside the scripts. It does not execute the subject's TypeScript.
 #
-# This checkout's scripts/live-shell.py needs no flag. It runs with that same
-# trust decision whenever the diff touches a CHECK_SHELL_PATHS file, so the
-# trust variables alone pass the key to it. Without them the run reports that
-# the scenario is still needed. --live-shell runs it for any other diff.
+# This checkout's scripts/live-shell.py and scripts/live-switch.py need no
+# flag. Each runs with that same trust decision whenever the diff touches a
+# CHECK_SHELL_PATHS or CHECK_SWITCH_PATHS file, so the trust variables alone
+# pass the key to it. Without them the run reports that the scenario is still
+# needed. --live-shell and --live-switch run them for any other diff.
 #
 # Exit 0 when install, build, typecheck, unit tests, and any contract failure
 # the pull request introduces all pass. A contract diagnostic that already
@@ -105,6 +106,24 @@ CHECK_SHELL_PATHS=(
   src/session.ts
 )
 
+# What each model receives after the other one answered or compacted: edit rows
+# as text, the identity of the latest answer, summaries and host rewrites, and
+# every source file that imports one of those modules.
+CHECK_SWITCH_PATHS=(
+  src/classic-tool-results.ts
+  src/compaction-run.ts
+  src/early-tool-rows.ts
+  src/host-history-rewrite.ts
+  src/language-model.ts
+  src/opencode2/compaction-hook.ts
+  src/opencode2/tool-results.ts
+  src/plugin-opencode2.ts
+  src/plugin.ts
+  src/protocol/conversation-state.ts
+  src/protocol/host-tail-note.ts
+  src/protocol/turn-provenance.ts
+)
+
 check_is_contract() {
   local needle="$1" spec
   for spec in "${CHECK_CONTRACTS[@]}"; do
@@ -144,7 +163,7 @@ check_cleanup() {
 }
 
 usage() {
-  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell]" >&2
+  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch]" >&2
   exit 2
 }
 
@@ -415,6 +434,21 @@ check_run_live_shell() {
     -- python3 -B /opt/harness/scripts/live-shell.py
 }
 
+# The other model is a scripted server inside the boundary. It needs no key.
+check_run_live_switch() {
+  local worktree="$1"
+  TMPDIR=/tmp check_supervise --src "$worktree" \
+    --tool bun --tool node --tool git --tool python3 --tool ps --tool opencode --tool opencode1 \
+    --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
+    --env CURSOR_API_KEY \
+    --set OPENCODE_CONFIG_ROOT=/src \
+    --set OPENCODE_REVIEW_SHELL_TMP=/tmp \
+    --set "OPENCODE_LIVE_MODEL=${OPENCODE_LIVE_MODEL:-}" \
+    --set "OPENCODE_LIVE_FREE_MODELS=${OPENCODE_LIVE_FREE_MODELS:-}" \
+    --set "LIVE_SWITCH_SCENARIOS=${LIVE_SWITCH_SCENARIOS:-}" \
+    -- python3 -B /opt/harness/scripts/live-switch.py
+}
+
 # 0 when the diff touches compaction, 1 when it does not, 2 when the base
 # cannot be read. Prints one LIVE_COMPACTION_DIFF line per touched path.
 check_compaction_touching() {
@@ -456,26 +490,73 @@ EOF
   return 0
 }
 
-# 0 when the diff touches background shells, 1 when it does not, 2 when it
-# cannot be read. Prints one LIVE_SHELL_DIFF line per touched path. The
-# contract comparison already recorded the merge base.
-check_shell_touching() {
-  local head="$1" paths path
+# 0 when the diff touches one of these paths, 1 when it does not, 2 when it
+# cannot be read. Prints one LABEL_DIFF line per touched path. The contract
+# comparison already recorded the merge base.
+#
+#   check_live_touching LABEL HEAD PATH...
+check_live_touching() {
+  local label="$1" head="$2" paths path
+  shift 2
   if [[ ! "$check_base_commit" =~ ^[0-9a-f]{40}$ ]] ||
-    ! paths="$(git -C "$ROOT" diff --no-ext-diff --no-renames --name-only "$check_base_commit" "$head" -- \
-      "${CHECK_SHELL_PATHS[@]}")"; then
-    echo "LIVE_SHELL_DIFF=unavailable"
+    ! paths="$(git -C "$ROOT" diff --no-ext-diff --no-renames --name-only "$check_base_commit" "$head" -- "$@")"; then
+    echo "${label}_DIFF=unavailable"
     return 2
   fi
   if [[ -z "$paths" ]]; then
-    echo "LIVE_SHELL_DIFF=none"
+    echo "${label}_DIFF=none"
     return 1
   fi
   while IFS= read -r path; do
-    echo "LIVE_SHELL_DIFF=$path"
+    echo "${label}_DIFF=$path"
   done <<EOF
 $paths
 EOF
+}
+
+# Run one live scenario when its flag was given or the diff touches its paths,
+# after passing checks and the trust decision. Returns the scenario's exit code.
+#
+#   check_live_scenario LABEL NAME SUBJECT REQUESTED CHECKS PATH...
+#
+# NAME is the suffix of the flag and of the runner: --live-NAME, check_run_live_NAME.
+check_live_scenario() {
+  local label="$1" name="$2" subject="$3" requested="$4" checks="$5" touched=0 action
+  shift 5
+  if [[ "$requested" -eq 0 && "$checks" -eq 0 ]]; then
+    check_live_touching "$label" "$check_fetched" "$@" || touched=$?
+    if [[ "$touched" -eq 0 ]]; then requested=1; fi
+  fi
+  action="$(check_live_action "$requested" "$checks")"
+  case "$action" in
+    skip)
+      echo "${label}=skipped"
+      if [[ "$touched" -eq 2 ]]; then
+        echo "The diff could not be verified, so the live ${name} test did not run and did not receive CURSOR_API_KEY."
+        return 2
+      fi
+      echo "The diff does not touch ${subject}. Pass --live-${name} to run the live ${name} test anyway."
+      ;;
+    skip-failed)
+      echo "${label}=skipped"
+      echo "Checks failed, so the live ${name} test did not run and did not receive CURSOR_API_KEY."
+      ;;
+    skip-untrusted)
+      echo "${label}=skipped"
+      echo "This revision needs the live ${name} test. Passing checks is not a decision to trust it. Set CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA to the reviewed commit. CURSOR_API_KEY was not passed."
+      ;;
+    run)
+      echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
+      # The caller reads the exit code, so set -e does not apply here.
+      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head" || exit 2
+      check_refuse_moved_commit "$check_fetched" || exit 2
+      "check_run_live_${name}" "$worktree"
+      ;;
+    *)
+      echo "${label}=failed unknown action" >&2
+      exit 2
+      ;;
+  esac
 }
 
 check_note_blocking() {
@@ -813,13 +894,14 @@ check_live_pricing() {
 
 check_main() {
   cd "$ROOT"
-  local live=0 live_narration=0 live_compaction=0 live_shell=0 target="" arg
+  local live=0 live_narration=0 live_compaction=0 live_shell=0 live_switch=0 target="" arg
   for arg in "$@"; do
     case "$arg" in
       --live) live=1 ;;
       --live-narration) live_narration=1 ;;
       --live-compaction) live_compaction=1 ;;
       --live-shell) live_shell=1 ;;
+      --live-switch) live_switch=1 ;;
       --help|-h) usage ;;
       -*) usage ;;
       *)
@@ -998,50 +1080,12 @@ check_main() {
     live_code="$compaction_code"
   fi
 
-  local shell_code=0 shell_action shell_touched=0
-  if [[ "$live_shell" -eq 0 && "$checks" -eq 0 ]]; then
-    set +e
-    check_shell_touching "$fetched"
-    shell_touched=$?
-    set -e
-    if [[ "$shell_touched" -eq 0 ]]; then live_shell=1; fi
-  fi
-  shell_action="$(check_live_action "$live_shell" "$checks")"
-  case "$shell_action" in
-    skip)
-      echo "LIVE_SHELL=skipped"
-      if [[ "$shell_touched" -eq 2 ]]; then
-        echo "The diff could not be verified, so the live shell test did not run and did not receive CURSOR_API_KEY."
-        shell_code=2
-      else
-        echo "The diff does not touch background shells. Pass --live-shell to run the live shell test anyway."
-      fi
-      ;;
-    skip-failed)
-      echo "LIVE_SHELL=skipped"
-      echo "Checks failed, so the live shell test did not run and did not receive CURSOR_API_KEY."
-      ;;
-    skip-untrusted)
-      echo "LIVE_SHELL=skipped"
-      echo "This revision needs the live shell test. Passing checks is not a decision to trust it. Set CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA to the reviewed commit. CURSOR_API_KEY was not passed."
-      ;;
-    run)
-      echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
-      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
-      check_refuse_moved_commit "$fetched"
-      set +e
-      check_run_live_shell "$worktree"
-      shell_code=$?
-      set -e
-      ;;
-    *)
-      echo "LIVE_SHELL=failed unknown action" >&2
-      exit 2
-      ;;
-  esac
-  if [[ "$shell_code" -gt "$live_code" ]]; then
-    live_code="$shell_code"
-  fi
+  local scenario_code=0
+  check_live_scenario LIVE_SHELL shell "background shells" "$live_shell" "$checks" "${CHECK_SHELL_PATHS[@]}" || scenario_code=$?
+  if [[ "$scenario_code" -gt "$live_code" ]]; then live_code="$scenario_code"; fi
+  scenario_code=0
+  check_live_scenario LIVE_SWITCH switch "model switching" "$live_switch" "$checks" "${CHECK_SWITCH_PATHS[@]}" || scenario_code=$?
+  if [[ "$scenario_code" -gt "$live_code" ]]; then live_code="$scenario_code"; fi
 
   echo "CHECK_SUMMARY pr=${pr} checks=${checks} new_contracts=${check_new} preexisting_contracts=${check_preexisting} blocking=${check_blocking:-none} live_exit=${live_code}"
   if [[ "$checks" -ne 0 || "$live_code" -ne 0 ]]; then

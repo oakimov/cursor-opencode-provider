@@ -284,7 +284,9 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   failed summaries and unused background precomputes through the compaction
   hook; applying a cached summary skips that hook. Observe the durable ended
   event instead. Deleting the old snapshot alone lets a held Run's shutdown
-  save resurrect it. Persist the rebase requirement, serialize it with state
+  save resurrect it. The server can stop right after that event: stay
+  subscribed and await the receipt before disposal ends, or the next start
+  resumes the old conversation. Persist the rebase requirement, serialize it with state
   saves across module graphs, and consume it only when replacing the binding
   (`test/plugin-opencode2.test.ts`, committed foreign compaction outcomes;
   `test/host-history-rewrite.test.ts`, `test/run-error-host.test.ts`).

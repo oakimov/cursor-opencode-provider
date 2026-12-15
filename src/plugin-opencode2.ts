@@ -55,7 +55,7 @@ import { clearSessionTodos } from "./todo-store.js"
 import { markCompactionSession } from "./compaction-marker.js"
 import { compactionFailure, type CompactionFailure } from "./compaction-run.js"
 import { compactionModelSettings, hookPrompt, isBackgroundCompaction, modelRequestSettings, summarizeThroughModel } from "./opencode2/compaction-hook.js"
-import { awaitHostHistoryRewrite, noteHostHistoryRewrite } from "./host-history-rewrite.js"
+import { awaitHostHistoryRewrite, noteHostHistoryRewrite, settleHostHistoryRewrites } from "./host-history-rewrite.js"
 import { getSessionDirectory, markSessionDirectory } from "./session-directory.js"
 import { rememberHostSkillFiles } from "./context/skills.js"
 import { errorMessage, trace } from "./debug.js"
@@ -895,9 +895,10 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     return async () => {
       disposed = true
       clearInterval(retry)
+      // Still subscribed: a compaction that has just ended may not have reached the observer yet.
+      await saveForShutdown()
       unsubscribe?.()
       releasePermissionCalls()
-      await saveOpenTurnsForShutdown()
       disposeHostAgentModeSwitch?.()
       disposeNativePlansDir()
       trace(`opencode2 plugin: cleanup directory=${workspaceRoot}`)
@@ -922,15 +923,16 @@ function modelReadinessTimeout(): CursorTransportError {
   )
 }
 
-/** Save every open turn for the next server start, without holding shutdown up for long. */
-async function saveOpenTurnsForShutdown(): Promise<void> {
+/** Save every open turn and committed compaction for the next server start, without holding shutdown up for long. */
+async function saveForShutdown(): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined
   const timedOut = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, SHUTDOWN_SAVE_TIMEOUT_MS)
     timer.unref?.()
   })
   try {
-    await Promise.race([notifyHostInterrupt(undefined, "shutdown"), timedOut])
+    const receipts = new Promise<void>((resolve) => setImmediate(resolve)).then(settleHostHistoryRewrites)
+    await Promise.race([Promise.all([notifyHostInterrupt(undefined, "shutdown"), receipts]), timedOut])
   } finally {
     clearTimeout(timer)
   }

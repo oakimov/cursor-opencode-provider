@@ -22,8 +22,19 @@ const MAX_TEXT_CHARS = 4 * 1024
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
 
-/** The latest user request in a step's prompt: how many the prompt held, and a digest of its text. */
-type StepRequest = { users: number; digest: string }
+/** OpenCode 2 opens a compacted history with its summary as a user message. */
+const HOST_SUMMARY_OPEN = "<conversation-checkpoint>\n"
+
+/** The latest user request in a step's prompt. */
+export type StepRequest = {
+  /** How many requests the prompt held. */
+  users: number
+  digest: string
+  /** How many of them had this text. */
+  repeats: number
+  /** A summary has replaced earlier history since, so a later prompt's counts say nothing. */
+  summarized?: true
+}
 
 type EmittedStep = {
   /** Tool call ids emitted in the step. */
@@ -43,10 +54,12 @@ type EmittedStep = {
   imported?: true
   /** What the step answered, to tell it from another model's answer in the same words. */
   request?: StepRequest
+  /** The step an in-place summary covered: OpenCode 1.x replays the tail it kept after the summary. */
+  summarized?: EmittedStep
 }
 
 /** The latest assistant step a history import seeded. */
-export type ImportedStep = { text: string; toolCallIds: readonly string[] }
+export type ImportedStep = { text: string; toolCallIds: readonly string[]; request?: StepRequest }
 
 /** The latest non-empty step, as fields of the record itself. */
 export type TurnProvenance = EmittedStep & {
@@ -83,17 +96,22 @@ function normalizeText(text: string): string {
 }
 
 /** A user message the host did not write itself: its notes can land between a request and the answer. */
-function isRequest(message: Prompt[number]): boolean {
-  return message.role === "user" && !hostTailNote(message)
+function requestText(message: Prompt[number]): string | undefined {
+  if (message.role !== "user" || hostTailNote(message)) return undefined
+  const text = message.content.map((part) => part.type === "text" ? part.text : "").join("\n")
+  return text.startsWith(HOST_SUMMARY_OPEN) ? undefined : normalizeText(text)
 }
 
 /** The latest user request before `end`. */
-function stepRequest(prompt: Prompt, end = prompt.length): StepRequest | undefined {
-  const users = prompt.slice(0, end).filter(isRequest)
-  const latest = users.at(-1)
-  if (latest?.role !== "user") return undefined
-  const text = latest.content.map((part) => part.type === "text" ? part.text : "").join("\n")
-  return { users: users.length, digest: createHash("sha256").update(normalizeText(text)).digest("hex").slice(0, 16) }
+export function stepRequest(prompt: Prompt, end = prompt.length): StepRequest | undefined {
+  const requests = prompt.slice(0, end).map(requestText).filter((text) => text !== undefined)
+  const latest = requests.at(-1)
+  if (latest === undefined) return undefined
+  return {
+    users: requests.length,
+    digest: createHash("sha256").update(latest).digest("hex").slice(0, 16),
+    repeats: requests.filter((text) => text === latest).length,
+  }
 }
 
 function touch(sessionKey: string, entry: Entry): Entry {
@@ -134,6 +152,7 @@ function copyStep(step: EmittedStep): EmittedStep {
     ...(step.settledToolNotice ? { settledToolNotice: step.settledToolNotice } : {}),
     ...(step.imported ? { imported: true } : {}),
     ...(step.request ? { request: step.request } : {}),
+    ...(step.summarized ? { summarized: step.summarized } : {}),
   }
 }
 
@@ -148,6 +167,7 @@ function contentEntry(sessionKey: string, conversationId: string): Entry {
     entry.textWithReasoning = ""
     delete entry.settledToolNotice
     delete entry.imported
+    delete entry.summarized
     entry.request = entry.begunRequest
   }
   return entry
@@ -192,6 +212,28 @@ export function finishEmittedStep(sessionKey: string, conversationId: string): v
   entry.previous = undefined
 }
 
+/**
+ * Record a compaction summary as this provider's step. `inPlace`: the
+ * conversation it summarized held the whole history, so one that ends on the
+ * tail the host kept is still this conversation's. An import saw only the part
+ * before that tail.
+ */
+export function recordSummaryStep(sessionKey: string, conversationId: string, summary: string, inPlace: boolean): void {
+  const entry = entryFor(sessionKey, conversationId)
+  // A second compaction with no step between them keeps the same tail.
+  const covered = entry.summarized ?? copyStep(entry)
+  beginEmittedStep(sessionKey, conversationId)
+  recordEmittedPart(sessionKey, conversationId, { type: "text-delta", delta: summary })
+  finishEmittedStep(sessionKey, conversationId)
+  if (inPlace && hasContent(covered)) entryFor(sessionKey, conversationId).summarized = covered
+}
+
+/** An in-place or imported summary replaces the history before the recorded step in the host's next prompt. */
+export function noteHistorySummarized(sessionKey: string, conversationId: string): void {
+  const entry = entryFor(sessionKey, conversationId)
+  if (entry.request) entry.request = { ...entry.request, summarized: true }
+}
+
 /** The finished step goes on in the same host step (a progress-only continuation Run). */
 export function resumeEmittedStep(sessionKey: string, conversationId: string): void {
   const entry = provenanceBySession.get(sessionKey)
@@ -210,7 +252,8 @@ export function trackTurnProvenance(sessionKey: string, conversationId: string, 
     entry.textWithReasoning = entry.text
     entry.toolCallIds = imported.toolCallIds.slice(0, MAX_TOOL_CALL_IDS)
     entry.imported = true
-    delete entry.request
+    entry.request = imported.request
+    delete entry.summarized
   }
 }
 
@@ -274,7 +317,7 @@ export function serializeTurnProvenance(value: TurnProvenance): string {
   return JSON.stringify(value)
 }
 
-function parseStep(value: Partial<EmittedStep>): EmittedStep {
+function parseStep(value: Partial<EmittedStep>, summary = true): EmittedStep {
   return {
     toolCallIds: Array.isArray(value.toolCallIds)
       ? value.toolCallIds.filter((id): id is string => typeof id === "string").slice(0, MAX_TOOL_CALL_IDS)
@@ -288,7 +331,14 @@ function parseStep(value: Partial<EmittedStep>): EmittedStep {
       : {}),
     ...(value.imported === true ? { imported: true } : {}),
     ...(typeof value.request?.users === "number" && typeof value.request.digest === "string"
-      ? { request: { users: value.request.users, digest: value.request.digest } }
+      && typeof value.request.repeats === "number"
+      ? { request: {
+        users: value.request.users, digest: value.request.digest, repeats: value.request.repeats,
+        ...(value.request.summarized === true ? { summarized: true } : {}),
+      } }
+      : {}),
+    ...(summary && value.summarized && typeof value.summarized === "object"
+      ? { summarized: parseStep(value.summarized, false) }
       : {}),
   }
 }
@@ -331,25 +381,14 @@ export function detectForeignHistory(input: {
 
   const at = input.prompt.map((message) => message.role).lastIndexOf("assistant")
   const lastAssistant = input.prompt[at]
-  if (!lastAssistant || !Array.isArray(lastAssistant.content)) return undefined
-
-  const toolCallIds: string[] = []
-  let text = ""
-  let textWithReasoning = ""
-  for (const part of lastAssistant.content as unknown as Array<Record<string, unknown>>) {
-    if (part.type === "tool-call" && typeof part.toolCallId === "string") toolCallIds.push(part.toolCallId)
-    if ((part.type === "text" || part.type === "reasoning") && typeof part.text === "string") {
-      const normalized = normalizeText(part.text)
-      textWithReasoning += normalized
-      if (part.type === "text") text += normalized
-    }
-  }
+  if (lastAssistant?.role !== "assistant" || !Array.isArray(lastAssistant.content)) return undefined
+  const host = messageWords(lastAssistant)
   // A turn carrying only typed reasoning gives no evidence either way.
-  if (toolCallIds.length === 0 && !text) return undefined
-  const host = { toolCallIds, text: text.slice(0, MAX_TEXT_CHARS), textWithReasoning: textWithReasoning.slice(0, MAX_TEXT_CHARS) }
-  const matchesStep = (step: EmittedStep) =>
-    (toolCallIds.length === 0 && step.settledToolNotice === textWithReasoning) || host.toolCallIds.some((id) => step.toolCallIds.includes(id))
+  if (host.toolCallIds.length === 0 && !host.text) return undefined
+  const matchesStep = (step: EmittedStep): boolean =>
+    (host.toolCallIds.length === 0 && step.settledToolNotice === host.textWithReasoning) || host.toolCallIds.some((id) => step.toolCallIds.includes(id))
     || (sameWords(step, host) && !answeredElsewhere(step, input.prompt, at))
+    || (!!step.summarized && endsOnKeptTail(step, step.summarized, host, input.prompt, at))
   // Compare against the latest step only: a foreign "Done." must not match an
   // older Cursor turn that happened to contain the same words.
   if (matchesStep(entry)) return undefined
@@ -370,19 +409,63 @@ export function detectForeignHistory(input: {
 /**
  * Short answers repeat ("Done."), so the same words can be another model's. Its
  * turn shows in a tool call this provider did not emit, or in a later request
- * than the step answered. Both the count and the text of the request must
- * differ: hosts edit a message's reminders, and put summaries before it. An
- * imported step is the host's own, whichever model wrote it.
+ * than the step answered: the same text once more, or a different text. Hosts
+ * also edit a message's reminders, so a different text counts only with more
+ * requests than before, or once a summary has made the counts incomparable. An
+ * imported step is the host's own, whichever model's tools it used.
  */
 function answeredElsewhere(step: EmittedStep, prompt: Prompt, at: number): boolean {
-  if (step.imported) return false
-  for (let i = at; i >= 0 && !isRequest(prompt[i]!); i--) {
-    const message = prompt[i]!
-    if (message.role === "assistant" && message.content.some((part) => part.type === "tool-call"
-      && !part.toolCallId.startsWith("cursor_") && !parseEarlyRowToolCallId(part.toolCallId))) return true
+  if (!step.imported) {
+    for (let i = at; i >= 0 && requestText(prompt[i]!) === undefined; i--) {
+      const message = prompt[i]!
+      if (message.role === "assistant" && message.content.some((part) => part.type === "tool-call"
+        && !part.toolCallId.startsWith("cursor_") && !parseEarlyRowToolCallId(part.toolCallId))) return true
+    }
   }
-  const request = step.request && stepRequest(prompt, at)
-  return !!request && request.users > step.request!.users && request.digest !== step.request!.digest
+  const answered = step.request
+  // No request left before the answer: the host's summary took it.
+  const request = answered && stepRequest(prompt, at)
+  if (!answered || !request) return false
+  if (request.digest === answered.digest) return request.repeats > answered.repeats
+  return answered.summarized === true || request.users > answered.users
+}
+
+/**
+ * After a summary OpenCode 1.x replays the tail it kept, so history ends on the
+ * step the summary covered. The summary takes earlier requests away, so their
+ * count says nothing: the answer belongs to the tail when the summary directly
+ * precedes it, or when it still follows the request it answered.
+ */
+function endsOnKeptTail(
+  summary: EmittedStep, covered: EmittedStep, host: EmittedStep, prompt: Prompt, at: number,
+): boolean {
+  if (host.toolCallIds.length > 0) return host.toolCallIds.some((id) => covered.toolCallIds.includes(id))
+  if (!sameWords(covered, host)) return false
+  for (let i = at - 1; i >= 0; i--) {
+    const message = prompt[i]!
+    if (requestText(message) !== undefined) {
+      const request = stepRequest(prompt, i + 1)
+      return !!request && !!covered.request && request.digest === covered.request.digest
+        && request.repeats <= covered.request.repeats
+    }
+    if (message.role === "assistant" && sameWords(summary, messageWords(message))) return true
+  }
+  return false
+}
+
+/** The visible content of one assistant message, as a step records it. */
+function messageWords(message: Extract<Prompt[number], { role: "assistant" }>): EmittedStep {
+  const toolCallIds: string[] = []
+  let text = ""
+  let textWithReasoning = ""
+  for (const part of message.content) {
+    if (part.type === "tool-call") toolCallIds.push(part.toolCallId)
+    if (part.type !== "text" && part.type !== "reasoning") continue
+    const normalized = normalizeText(part.text)
+    textWithReasoning += normalized
+    if (part.type === "text") text += normalized
+  }
+  return { toolCallIds, text: text.slice(0, MAX_TEXT_CHARS), textWithReasoning: textWithReasoning.slice(0, MAX_TEXT_CHARS) }
 }
 
 function sameWords(step: EmittedStep, host: EmittedStep): boolean {

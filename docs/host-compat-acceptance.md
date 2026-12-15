@@ -54,7 +54,17 @@ Chat-compatible model from another provider.
   rows, then switch to a Responses model. No message may come between a call
   and its output. Repeat on OpenCode 1.x.
 - End a Cursor turn and the other model's turn with the same word, then return
-  to Cursor. It must know the other model's edits.
+  to Cursor. It must know the other model's edits. Repeat with the same request
+  for both, after a restart, and after a Cursor compaction.
+- On OpenCode 1.x, compact with Cursor so that the host keeps recent turns. The
+  next turns must stay on Cursor's conversation.
+- Compact with the other model and stop OpenCode at once. After a restart
+  Cursor must rebuild from the host's history.
+
+`python3 -B scripts/live-switch.py` runs these checks and the parallel-file one
+on both majors against a scripted other model
+([scenarios](review-harness.md#model-switch-scenarios)).
+
 - Restart with `CURSOR_OPENCODE2_NATIVE_COMPACTION=1`. Run `/compact` before
   another prompt, then exercise automatic compaction and overflow. Check the
   saved summary model and variant, one Cursor summary per compaction, warm

@@ -2404,6 +2404,25 @@ describe("opencode2 setup", () => {
       expect((await getPersistedConversation(root, id))?.postCompactionRebase).toBe(true)
     })
 
+    test("shutdown waits for the receipt of a compaction that has just ended", async () => {
+      const host = await start()
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      setConversationPersistenceHookForTests(phase => phase === "before-write" ? gate : undefined)
+      void host.bus.publish({ id: `evt_${id}`, type: "session.compaction.ended", data: {
+        sessionID: id, reason: "manual", model: { providerID: "openai", id: "summary" }, text: "compacted",
+      } })
+      let stopped = false
+      const cleanup = Promise.resolve(setupCleanups.pop()!()).then(() => { stopped = true })
+      await Bun.sleep(50)
+      expect(stopped).toBe(false)
+      release()
+      await cleanup
+      setConversationPersistenceHookForTests()
+      resetConversationPersistenceForTests()
+      expect((await getPersistedConversation(root, id))?.postCompactionRebase).toBe(true)
+    })
+
     test("shutdown must not resurrect a checkpoint invalidated by host compaction", async () => {
       const host = await start()
       const frames = { next: async () => ({ done: true as const, value: undefined }) }

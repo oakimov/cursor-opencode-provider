@@ -327,8 +327,8 @@ describe("native compaction", () => {
     // Cursor asks for the request context; the Run carries none of its own.
     expect(summarize.action.user_message_action?.request_context).toBeUndefined()
 
-    // OpenCode 1.x after a compaction: tail, compaction request, summary, next message.
-    await read({ prompt: [user("Hello"), assistant("Cursor answer"), user("Summarize."), assistant("CURSOR SUMMARY"), user("Next")], tools })
+    // OpenCode 1.x after a compaction that kept no tail: its request, the summary, the next message.
+    await read({ prompt: [user("What did we do so far?"), assistant("CURSOR SUMMARY"), user("Next")], tools })
     const next = runs[2]!.request
     expect(next.conversation_id).toBe(runs[0]!.request.conversation_id)
     expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(92)))
@@ -2822,6 +2822,33 @@ describe("native compaction guards", () => {
     expect(seedText(imported.action.user_message_action)).toContain("OTHER MODEL WORK")
     expect(runs[2]!.request.action.summarize_action).toEqual({})
     expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
+  })
+
+  // OpenCode 1.19.6 `filterCompacted` replays the tail it kept after the summary.
+  it.each([
+    ["a whole turn", [user("Hello"), assistant("Cursor answer")]],
+    ["the end of a turn", [assistant("Cursor answer")]],
+  ])("goes on from its own summary when OpenCode 1.x kept %s after it", async (_kept, tail) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("<conversation>\n[User]: Earlier\n</conversation>\n\nSummarize.")],
+      { [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "cursor" })
+    const compacted = [user("What did we do so far?"), assistant("CURSOR SUMMARY"), ...tail]
+    await read({ prompt: [...compacted, user("Next")], tools })
+    expect(runs[2]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
+    expect(Array.from(runs[2]!.request.conversation_state)).toEqual(Array.from(checkpoint(92)))
+  })
+
+  it("rebuilds when OpenCode 1.x kept a tail an imported summary never saw", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("<conversation>\n[User]: Hello\n[Assistant]: Cursor answer\n</conversation>\n\nSummarize.")],
+      { [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "other" })
+    await read({ prompt: [user("What did we do so far?"), assistant("CURSOR SUMMARY"),
+      user("Other model, go"), assistant("OTHER MODEL WORK"), user("Next")], tools })
+    const next = runs[3]!.request
+    expect(next.conversation_id).not.toBe(runs[2]!.request.conversation_id)
+    expect(seedText(next.action.user_message_action)).toContain("OTHER MODEL WORK")
   })
 
   it("a host Stop cancels the summary Run and keeps the conversation's checkpoint", async () => {

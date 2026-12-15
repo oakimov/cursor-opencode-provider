@@ -814,8 +814,12 @@ These are failure lessons shared by both hosts, not a replacement for
   "done", so the latest answer passed for Cursor's and the old checkpoint
   resumed without the other model's edit. A text match also needs the turn's
   tool calls to be ours and the request it answered to be the recorded one.
-  A host note is stored as a user message but is no request
-  (`answeredElsewhere`, `test/turn-provenance.test.ts`).
+  A host note is stored as a user message but is no request, nor is the 2.x
+  summary message. Requests can repeat too ("ok" twice), so count how often the
+  text occurs; a compaction takes requests away, so counts from before it say
+  nothing (`answeredElsewhere`, `test/turn-provenance.test.ts`). Unit fixtures
+  agreed with each wrong rule: only live switches with repeated words and a
+  compaction between them showed it (`scripts/live-switch.py`).
 - **A restart snapshot is more than a checkpoint.** Bindings, reachable blobs,
   context, provenance, deferred notes and steer receipts must agree. Preserve
   all blobs if reachability is uncertain (`test/conversation-persistence.test.ts`).

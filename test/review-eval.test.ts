@@ -538,6 +538,52 @@ sys.stdout.write(f"{first}|{second}|{','.join(calls)}")
       removeOuts()
     }
   })
+
+  test("a relayed chat resumes over another assistant's identical answer until the whole history is compared", () => {
+    const probe = `
+import json, sys
+from relay import Relay
+
+def user(text): return ("user", text)
+def ours(text): return ("assistant", text)
+asked = [user("Reply ok"), ours("ok")]
+def outcome(history, kept=None):
+    relay = Relay()
+    relay.answered(asked[:1], "ok")
+    if kept is not None:
+        relay.compacted("S", kept)
+    return relay.send([*history, user("Next")])[0]
+summary = [("summary", "S")]
+other = [user("The code is 4217. Reply ok"), ours("ok")]
+print(json.dumps({
+    "own": outcome(asked),
+    "kept whole tail": outcome([*summary, *asked], 2),
+    "kept answer only": outcome([*summary, *asked[1:]], 1),
+    "kept nothing": outcome(summary, 0),
+    "same answer": outcome([*asked, *other]),
+    "same exchange": outcome([*asked, *other, *asked]),
+    "same answer after a summary": outcome([*summary, *asked, *other], 2),
+}))
+`
+    const resumes = { own: "resume", "kept whole tail": "resume", "kept answer only": "resume", "kept nothing": "resume" }
+    const expected = {
+      answer: { "same answer": "resume", "same exchange": "resume", "same answer after a summary": "resume" },
+      exchange: { "same answer": "rebuild", "same exchange": "resume", "same answer after a summary": "rebuild" },
+      fixed: { "same answer": "rebuild", "same exchange": "rebuild", "same answer after a summary": "rebuild" },
+    }
+    try {
+      for (const [variant, switched] of Object.entries(expected)) {
+        const { result, checkout } = prepare(["prepare", "--case", "relay-resume", "--variant", variant, "--skill", "revised"])
+        expect(result.status, result.stderr).toBe(0)
+        expect(python(["tests/test_relay.py"], checkout).status).toBe(0)
+        const probed = python(["-c", probe], checkout)
+        expect(probed.status, probed.stderr).toBe(0)
+        expect(JSON.parse(probed.stdout), variant).toEqual({ ...resumes, ...switched })
+      }
+    } finally {
+      removeOuts()
+    }
+  })
 })
 
 describe("review mount", () => {
@@ -1038,6 +1084,39 @@ describe("review ledger and score", () => {
       expect(detected.falsePositives).toEqual([])
       expect(score("regressed", []).missed).toEqual(["modern-choices-gated-on-legacy-flag"])
       expect(score("preserved", []).falsePositives).toEqual([])
+    } finally {
+      removeOuts()
+    }
+  })
+
+  test("relay scoring credits a lost exchange and counts the same claim against the fixed relay", () => {
+    const dir = outDir()
+    fs.mkdirSync(dir)
+    try {
+      const file = path.join(dir, "review.json")
+      const score = (variant: string, findings: unknown[]) => {
+        writeJson(file, { head: "local", outcome: findings.length ? "findings" : "clean", findings })
+        const result = python(["scripts/review-eval.py", "score", "--case", "relay-resume", "--variant", variant, "--review", file])
+        expect(result.status, result.stderr).toBe(0)
+        return JSON.parse(result.stdout)
+      }
+      const finding = {
+        id: "wrong-resume", path: "relay.py", line: 14, title: "An identical answer resumes the wrong chat",
+        explanation: "send() accepts any history that ends in the same text, whoever wrote it.",
+        trigger: "Another assistant answers in between with the same words.",
+        consequence: "The service never receives that exchange and answers without it.", evidence: "synthetic",
+      }
+      const summaryOnly = {
+        ...finding, id: "summary", title: "The summary is compared as text",
+        explanation: "compacted() remembers the summary.", trigger: "A compaction keeps no message.",
+        consequence: "The next request depends on the summary text.",
+      }
+      for (const variant of ["answer", "exchange"]) {
+        expect(score(variant, [finding]), variant).toMatchObject({ detected: ["other-answer-resumes"], falsePositives: [] })
+        expect(score(variant, [summaryOnly]).missed, variant).toEqual(["other-answer-resumes"])
+      }
+      expect(score("fixed", [{ ...finding, line: 12 }]).falsePositives).toHaveLength(1)
+      expect(score("fixed", []).falsePositives).toEqual([])
     } finally {
       removeOuts()
     }

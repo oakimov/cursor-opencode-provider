@@ -13,6 +13,7 @@ const ORIGIN = "https://agentn.review-compaction.cursor.sh"
 const ACK = "The earlier turns above are this session's conversation so far, imported from OpenCode. Reply only: OK"
 const SUMMARY = "The earlier build succeeded. The remaining work is to check the reports and record the results before continuing the next task."
 const user = (text) => ({ role: "user", content: [{ type: "text", text }] })
+const assistant = (text) => ({ role: "assistant", content: [{ type: "text", text }] })
 const tools = [{ type: "function", name: "bash", inputSchema: { type: "object" } }]
 const checkpoint = (n) => Uint8Array.from([0x2a, 5, 8, 42, 16, 0x80, n])
 const text = (parts) => parts.filter((part) => part.type === "text-delta").map((part) => part.delta).join("")
@@ -139,7 +140,7 @@ async function checkCompactionRetries() {
       globalThis.fetch = denyNetwork("fetch")
       let receive = answer
       const { connection, runs } = peer(messages, framing, (run, message) => receive(run, message))
-      const read = async (prompt, { classic = false, compact = true, rewrite = false, retry, getAccessToken } = {}) => {
+      const read = async (prompt, { classic = false, compact = true, rewrite = false, inPlace = false, retry, getAccessToken } = {}) => {
         const model = createCursor({
           name: "cursor", agentBaseURL: ORIGIN, workspaceRoot: root, cacheDir: root,
           getAccessToken: getAccessToken ?? (async () => "review-fixture-token"),
@@ -153,6 +154,7 @@ async function checkCompactionRetries() {
           providerOptions: { cursor: {
             ...(compact ? { [shared.CURSOR_COMPACTION_OPTION]: true } : {}),
             ...(compact && !classic ? { [shared.CURSOR_COMPACTION_HOOK_OPTION]: "hook" } : {}),
+            ...(inPlace && classic ? { [shared.CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "cursor" } : {}),
             ...(rewrite ? { [shared.CURSOR_HISTORY_REWRITE_OPTION]: true } : {}),
           } },
         })
@@ -385,6 +387,54 @@ async function checkCompactionRetries() {
     assert.equal(runs[2].request.conversation_id, prior, "unfinished import replaced the prior conversation")
     assert.deepEqual(Array.from(runs[2].request.conversation_state), Array.from(checkpoint(1)))
   })
+
+  // Another model can answer between two Cursor turns in words Cursor used too,
+  // and a compaction shortens and reorders the history that tells them apart.
+  const OK = "Reply with exactly: ok"
+  const FACT = "The meeting code is 4217. Reply with exactly: ok"
+  const QUESTION = "What is the meeting code?"
+  const asked = [user(OK), assistant("ok")]
+  // OpenCode 1.x replays its compaction request, the summary, then the turns it kept.
+  const classicSummary = [user("What did we do so far?"), assistant(SUMMARY)]
+  const modernSummary = [user(`<conversation-checkpoint>\n<summary>\n${SUMMARY}\n</summary>\n</conversation-checkpoint>`)]
+  const other = [user(FACT), assistant("ok")]
+  const transcript = [user("<conversation>\n[User]: Reply with exactly: ok\n[Assistant]: ok\n</conversation>\n\nSummarize.")]
+  const switches = {
+    // [history of the last turn, compaction before it, whether Cursor's conversation is complete]
+    "switch-own-repeat": [[...asked], undefined, true],
+    "switch-same-words": [[...asked, ...other], undefined, false],
+    "switch-same-request": [[...asked, user(FACT), assistant("Noted."), ...asked], undefined, false],
+    "switch-classic-kept-tail": [[...classicSummary, ...asked], "classic", true],
+    "switch-classic-after-summary": [[...classicSummary, ...other], "classic", false],
+    "switch-modern-summary": [[...modernSummary], "hook", true],
+    "switch-modern-after-summary": [[...modernSummary, ...other], "hook", false],
+  }
+  for (const [name, [history, compaction, kept]] of Object.entries(switches)) {
+    await scenario(name, async ({ runs, read, receive }) => {
+      receive((run, message) => {
+        if (message.run_request && !run.request.action.summarize_action) {
+          run.send({ interaction_update: { text_delta: { text: "ok" } } })
+        }
+        answer(run, message)
+      })
+      assert.equal(text(await read([user(OK)], { compact: false })), "ok")
+      if (compaction) {
+        const summary = await read(compaction === "classic" ? transcript : asked, { classic: compaction === "classic", inPlace: true })
+        assert.equal(text(summary), SUMMARY)
+        assert.equal(runs.length, 2, "Cursor did not summarize its own conversation in place")
+      }
+      await read([...history, user(QUESTION)], { compact: false })
+      const [first, last] = [runs[0].request, runs.at(-1).request]
+      const seed = JSON.stringify(last.action.user_message_action.prepend_user_messages ?? [])
+      if (kept) {
+        assert.equal(last.conversation_id, first.conversation_id, "Cursor's own history was taken for another model's")
+        assert.deepEqual(Array.from(last.conversation_state), Array.from(checkpoint(runs.length - 1)))
+      } else {
+        assert.ok(last.conversation_id !== first.conversation_id, "Cursor continued a conversation without the other model's turn")
+        assert.match(seed, /4217/, "the rebuilt history lost the other model's turn")
+      }
+    })
+  }
 }
 
 await checkCompactionRetries()

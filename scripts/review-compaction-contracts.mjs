@@ -132,17 +132,18 @@ await check("provisional-field", async () => {
   }
 })
 
-await check("classic-entrypoint", async () => {
-  const plugin = await load("src/plugin.ts")
-  const hooks = await plugin.CursorPlugin({
-    directory: subject,
-    client: {
-      session: {
-        promptAsync: async () => {},
-        get: async () => { throw new Error("session unread") },
-      },
+const classicHooks = async () => (await load("src/plugin.ts")).CursorPlugin({
+  directory: subject,
+  client: {
+    session: {
+      promptAsync: async () => {},
+      get: async () => { throw new Error("session unread") },
     },
-  })
+  },
+})
+
+await check("classic-entrypoint", async () => {
+  const hooks = await classicHooks()
   const compact = { options: {} }
   await hooks["chat.params"]({
     sessionID: "contract-compact",
@@ -163,7 +164,7 @@ await check("classic-entrypoint", async () => {
   }
 })
 
-await check("opencode2-entrypoint", async () => {
+async function withOpencode2Hooks(run) {
   const plugin = await load("src/plugin-opencode2.ts")
   const hooks = new Map()
   const dispose = async () => {}
@@ -215,29 +216,90 @@ await check("opencode2-entrypoint", async () => {
   }
   const cleanup = await plugin.default.setup(ctx)
   try {
-    if (typeof hooks.get("session.compaction") !== "function") {
-      throw new Error("session.compaction was not registered")
-    }
-    const languageHook = hooks.get("language")
-    if (typeof languageHook !== "function") throw new Error("aisdk language hook was not registered")
-    const event = {
-      sessionID: "contract-session",
-      agent: "compaction",
-      model: { providerID: shared.CURSOR_PROVIDER_ID, id: "composer-2.5", modelID: "composer-2.5" },
-      system: [],
-      messages: [{ role: "user", content: [{ type: "text", text: "Hello from the contract" }] }],
-      options: {},
-    }
-    await hooks.get("session.compaction")(event)
-    // A background prefix lacks the measured assistant message. The positive
-    // foreground case runs through the fake Run peer in review-compaction-retry.mjs.
-    if (event.options[shared.CURSOR_COMPACTION_HOOK_OPTION] !== "declined" || event.result) {
-      throw new Error("compaction hook did not decline the background prefix")
-    }
+    await run(hooks)
   } finally {
     if (typeof cleanup === "function") await cleanup()
   }
+}
+
+await check("opencode2-entrypoint", () => withOpencode2Hooks(async (hooks) => {
+  if (typeof hooks.get("session.compaction") !== "function") {
+    throw new Error("session.compaction was not registered")
+  }
+  const languageHook = hooks.get("language")
+  if (typeof languageHook !== "function") throw new Error("aisdk language hook was not registered")
+  const event = {
+    sessionID: "contract-session",
+    agent: "compaction",
+    model: { providerID: shared.CURSOR_PROVIDER_ID, id: "composer-2.5", modelID: "composer-2.5" },
+    system: [],
+    messages: [{ role: "user", content: [{ type: "text", text: "Hello from the contract" }] }],
+    options: {},
+  }
+  await hooks.get("session.compaction")(event)
+  // A background prefix lacks the measured assistant message. The positive
+  // foreground case runs through the fake Run peer in review-compaction-retry.mjs.
+  if (event.options[shared.CURSOR_COMPACTION_HOOK_OPTION] !== "declined" || event.result) {
+    throw new Error("compaction hook did not decline the background prefix")
+  }
+}))
+
+// Another model cannot answer for an edit Cursor ran: its row has to arrive as
+// text with the outcome, and never between a call and that call's output.
+const ROW = "cursor-early_session_0123456789ab"
+const REFUSED = "old text not found"
+function expectHistoryText(parts, callIndex) {
+  if (parts.some((part) => (part.callID ?? part.id) === ROW && part.type !== "text")) {
+    throw new Error("the edit row is still a tool call")
+  }
+  const rows = parts.flatMap((part, index) => part.type === "text" && part.text.includes(REFUSED) ? [index] : [])
+  if (rows.length !== 1) throw new Error(`the edit outcome is in ${rows.length} text parts, expected 1`)
+  if (callIndex < 0) throw new Error("the host call disappeared")
+  if (rows[0] > callIndex) throw new Error("the edit row separates a host call from its output")
+}
+
+await check("classic-edit-rows", async () => {
+  const hooks = await classicHooks()
+  const tool = (callID, state, metadata) => ({ type: "tool", tool: "edit", callID, state: { input: {}, ...state }, metadata })
+  const request = (providerID) => [
+    { info: { role: "assistant", providerID: shared.CURSOR_PROVIDER_ID }, parts: [
+      { type: "step-start" },
+      tool("host-call", { status: "completed", output: "written" }, {}),
+      tool(ROW, { status: "error", error: REFUSED }, { providerExecuted: true }),
+    ] },
+    { info: { role: "user", model: { providerID, modelID: "model" } }, parts: [] },
+  ]
+  const transform = hooks["experimental.chat.messages.transform"]
+  if (typeof transform !== "function") throw new Error("the message transform was not registered")
+  const messages = request("other")
+  await transform({}, { messages })
+  expectHistoryText(messages[0].parts, messages[0].parts.findIndex((part) => part.callID === "host-call"))
+  const own = request(shared.CURSOR_PROVIDER_ID)
+  await transform({}, { messages: own })
+  if (!own[0].parts.some((part) => part.callID === ROW)) throw new Error("Cursor lost its own edit row")
 })
+
+await check("opencode2-edit-rows", () => withOpencode2Hooks(async (hooks) => {
+  const row = { id: ROW, name: "edit", providerExecuted: true }
+  const refused = { type: "error", value: { error: { type: "tool.execution", message: REFUSED }, content: [] } }
+  const send = async (providerID) => {
+    const event = { sessionID: "contract-session", agent: "build", model: { providerID, id: "model" }, system: [], messages: [
+      { role: "assistant", content: [
+        { type: "tool-call", id: "host-call", name: "edit", input: {} },
+        { ...row, type: "tool-call", input: {} },
+        { ...row, type: "tool-result", result: refused },
+      ] },
+      { role: "tool", content: [{ type: "tool-result", id: "host-call", name: "edit", result: { type: "text", value: "written" } }] },
+    ] }
+    const hook = hooks.get("session.context")
+    if (typeof hook !== "function") throw new Error("session.context was not registered")
+    await hook(event)
+    return event.messages[0].content
+  }
+  const parts = await send("other")
+  expectHistoryText(parts, parts.findIndex((part) => part.id === "host-call"))
+  if (!(await send(shared.CURSOR_PROVIDER_ID)).some((part) => part.id === ROW)) throw new Error("Cursor lost its own edit row")
+}))
 
 console.log(`REVIEW_CONTRACT_COMPLETE=COMPACTION_CONTRACTS:${failed ? "failed" : "passed"}`)
 process.exitCode = failed ? 1 : 0
