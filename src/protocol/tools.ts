@@ -1001,18 +1001,18 @@ type WholeFileEditReplacement = {
   newString: string
 }
 
-/** Return the number of non-overlapping occurrences, stopping after ambiguity. */
+/** Overlapping anchors are ambiguous too: the host may replace the earlier one. */
 function replacementOccurrenceCount(source: string, needle: string): number {
   if (!needle) return 0
   const first = source.indexOf(needle)
   if (first === -1) return 0
-  return source.indexOf(needle, first + needle.length) === -1 ? 1 : 2
+  return source.indexOf(needle, first + 1) === -1 ? 1 : 2
 }
 
 function previousLineStart(source: string, start: number): number {
   if (start <= 0) return 0
   const before = source[start - 1] === "\n" ? start - 2 : start - 1
-  return source.lastIndexOf("\n", before) + 1
+  return before < 0 ? 0 : source.lastIndexOf("\n", before) + 1
 }
 
 function followingLineEnd(source: string, end: number): number {
@@ -1026,7 +1026,11 @@ function followingLineEnd(source: string, end: number): number {
  * edit. Cursor's legacy edit executor computes a complete new file internally;
  * OpenCode's `edit` tool instead wants old/new substrings.
  */
-function planWholeFileEdit(source: string, target: string): WholeFileEditReplacement | undefined {
+function planWholeFileEdit(
+  source: string,
+  target: string,
+  matchSource = source,
+): WholeFileEditReplacement | undefined {
   if (!source || source === target) return undefined
 
   let prefix = 0
@@ -1041,7 +1045,6 @@ function planWholeFileEdit(source: string, target: string): WholeFileEditReplace
   ) suffix++
 
   const sourceChangeEnd = source.length - suffix
-  const targetChangeEnd = target.length - suffix
   let start = prefix === 0 ? 0 : source.lastIndexOf("\n", prefix - 1) + 1
   let end = sourceChangeEnd >= source.length
     ? source.length
@@ -1054,24 +1057,37 @@ function planWholeFileEdit(source: string, target: string): WholeFileEditReplace
     else end = followingLineEnd(source, end)
   }
 
-  const replacement = (): WholeFileEditReplacement => ({
-    oldString: source.slice(start, end),
-    newString:
-      source.slice(start, prefix)
-      + target.slice(prefix, targetChangeEnd)
-      + source.slice(sourceChangeEnd, end),
-  })
-
-  let result = replacement()
-  while (replacementOccurrenceCount(source, result.oldString) !== 1) {
-    const priorStart = start
-    const priorEnd = end
-    if (start > 0) start = previousLineStart(source, start)
-    if (end < source.length) end = followingLineEnd(source, end)
-    if (start === priorStart && end === priorEnd) return undefined
-    result = replacement()
+  const unique = (left: number, right: number) => {
+    const anchor = source.slice(left, right)
+    // OpenCode 2.x matches text edits in an LF view, even in mixed files.
+    const needle = matchSource === source ? anchor : anchor.replaceAll("\r\n", "\n")
+    return replacementOccurrenceCount(matchSource, needle) === 1
   }
-  return result
+
+  // Probe exponentially more context on repetitive files, then narrow the
+  // last interval to the first unique line range. Build newString only once.
+  let step = 1
+  let narrowing = false
+  while (!unique(start, end)) {
+    let left = start
+    let right = end
+    for (let i = 0; i < step && (left > 0 || right < source.length); i++) {
+      if (left > 0) left = previousLineStart(source, left)
+      if (right < source.length) right = followingLineEnd(source, right)
+    }
+    if (left === start && right === end) return undefined
+    if (step > 1 && unique(left, right)) {
+      narrowing = true
+    } else {
+      start = left
+      end = right
+    }
+    step = narrowing ? Math.max(1, step / 2) : step * 2
+  }
+  return {
+    oldString: source.slice(start, end),
+    newString: target.slice(start, target.length - (source.length - end)),
+  }
 }
 
 /**
@@ -1143,13 +1159,46 @@ export function remapCorrelatedEditWriteForCatalog(
     return false
   }
 
-  const replacement = planWholeFileEdit(source, content)
-  if (!replacement) return false
-  parsed.toolName = "edit"
   const filePathKey: HostFilePathKey =
     typeof parsed.args.path === "string" && typeof parsed.args.filePath !== "string"
       ? "path"
       : "filePath"
+  const native = advertised.has("edit")
+  // Both native edit tools remove the UTF-8 BOM before matching and restore
+  // it on write. Including it in oldString can trigger a fuzzy match instead.
+  const hasBom = native && source.startsWith("\uFEFF")
+  if (hasBom) source = source.slice(1)
+  const text = hasBom && content.startsWith("\uFEFF") ? content.slice(1) : content
+  const classic = native ? filePathKey === "filePath" : hostPatchTool(advertised) === "apply_patch"
+  const crlf = (native || classic) && source.includes("\r\n")
+  const mixed = crlf && /(?<!\r)\n/.test(source)
+  // Compare in the source convention only for uniformly CRLF text edits.
+  // Keep explicit ending-only changes literal.
+  const target = native && crlf && !mixed && !/\r(?!\n)/.test(source) && !text.includes("\r")
+    ? text.replaceAll("\n", "\r\n")
+    : text
+  const matchSource = mixed && !classic && source.replaceAll("\r", "") !== text.replaceAll("\r", "")
+    ? source.replaceAll("\r\n", "\n")
+    : source
+  const replacement = planWholeFileEdit(source, target === source ? text : target, matchSource)
+  if (!replacement) return false
+  parsed.toolName = "edit"
+  // Classic edit and apply_patch convert LF in oldString to CRLF in a mixed file.
+  // Leave the LF and any unchanged suffix outside the match when possible.
+  if (mixed && classic && /(?<!\r)\n/.test(replacement.oldString)) {
+    const { oldString, newString } = replacement
+    const firstLF = oldString.search(/(?<!\r)\n/)
+    const suffix = oldString.slice(firstLF)
+    const trimmed = oldString.slice(0, firstLF)
+    if (!newString.endsWith(suffix) || replacementOccurrenceCount(source, trimmed) !== 1) {
+      if (!native) parsed.toolName = "apply_patch"
+      parsed.localError = "Cannot match this edit exactly with mixed line endings. Use a smaller targeted edit."
+      parsed.args = {}
+      return true
+    }
+    replacement.oldString = trimmed
+    replacement.newString = newString.slice(0, -suffix.length)
+  }
   parsed.args = {
     [filePathKey]: filePath,
     oldString: replacement.oldString,
