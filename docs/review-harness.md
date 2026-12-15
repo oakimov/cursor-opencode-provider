@@ -311,6 +311,8 @@ host's history rewrites.
 | `other-compactor` | The other model writes the summary and OpenCode stops at once. After the restart Cursor rebuilds from the host's history. |
 | `cursor-compactor` | Cursor summarizes in place. Its conversation stays warm through the tail OpenCode 1.x replays, the 2.x summary message and a restart. Another model's later turn is still noticed. |
 | `imported-history` | Cursor compacts a history the other model wrote, and the next turns continue from that import. |
+| `automatic`, `automatic-other` | A low context limit makes OpenCode compact by itself, once. Cursor's own summary keeps the conversation; the other model's replaces it. Cursor then knows the first fact and stays warm. |
+| `overflow`, `overflow-other` | The other model's history is over the measured limit of `cursor/gpt-5.4-mini`, so the provider refuses it and OpenCode compacts inside the turn. The turn is answered with the newest fact, and the next one stays warm. |
 
 Cursor is live. The other model is a server inside the script with an OpenAI
 Chat and a Responses endpoint. It refuses a request whose tool calls and outputs
@@ -325,7 +327,8 @@ python3 -B scripts/live-switch.py
 `LIVE_SWITCH_SCENARIOS="rows same-words"` selects scenarios,
 `OPENCODE_LIVE_MODEL` another Cursor model, and `OPENCODE_CONFIG_ROOT` another
 built tree, such as the merge base. A failed scenario does not stop the others.
-All scenarios take about 8 minutes.
+All scenarios take about 10 minutes. The overflow ones always use
+`cursor/gpt-5.4-mini`.
 
 `OPENCODE_LIVE_FREE_MODELS="<model> …"` also sends the `rows` history to real
 models of the `opencode` provider. Each prints a `FREE` line. A spent quota or no

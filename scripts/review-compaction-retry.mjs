@@ -92,11 +92,12 @@ function peer({ decodeMessage, encodeMessage }, { decodeFramePayload, encodeFram
 }
 
 async function checkCompactionRetries() {
-  const [{ createCursor }, language, transport, messages, framing, sessions, shared, interrupts, paths, persistence] =
+  const [{ createCursor }, language, transport, messages, framing, sessions, shared, interrupts, paths, persistence, plugin] =
     await Promise.all([
       load("index"), load("language-model"), load("transport/connect"),
       load("protocol/messages"), load("protocol/framing"), load("session"),
       load("shared"), load("host-interrupt"), load("context/paths"), load("protocol/conversation-persistence"),
+      load("plugin"),
     ])
 
   const acknowledge = (run, bytes = checkpoint(run.index + 1), counters = {}) => {
@@ -435,6 +436,26 @@ async function checkCompactionRetries() {
       }
     })
   }
+
+  // The kept tail ends on Cursor's own answer, so only the host's events tell
+  // the 1.x plugin that another model wrote the summary before it.
+  await scenario("switch-classic-other-summary", async ({ runs, read, receive, sessionKey }) => {
+    receive((run, message) => {
+      if (message.run_request) run.send({ interaction_update: { text_delta: { text: "ok" } } })
+      answer(run, message)
+    })
+    const hooks = await plugin.CursorPlugin({ directory: subject })
+    await read([user(OK)], { compact: false })
+    const info = { id: "msg_summary", sessionID: sessionKey, role: "assistant", summary: true, finish: "stop", providerID: "fixture" }
+    await hooks.event({ event: { id: "evt_summary", type: "message.updated", properties: { info } } })
+    await hooks.event({ event: { id: "evt_compacted", type: "session.compacted", properties: { sessionID: sessionKey } } })
+    const history = [user("What did we do so far?"), assistant("The meeting code is 4217."), ...asked]
+    await read([...history, user(QUESTION)], { compact: false })
+    assert.ok(runs[1].request.conversation_id !== runs[0].request.conversation_id, "Cursor kept the conversation another model's summary replaced")
+    assert.match(JSON.stringify(runs[1].request.action.user_message_action.prepend_user_messages ?? []), /4217/, "the rebuilt history lost the summary")
+    await read([...history, user(QUESTION), assistant("ok"), user(OK)], { compact: false })
+    assert.equal(runs[2].request.conversation_id, runs[1].request.conversation_id, "one compaction replaced the conversation twice")
+  })
 }
 
 await checkCompactionRetries()

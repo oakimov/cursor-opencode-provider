@@ -42,6 +42,7 @@ import {
 } from "./shell-timeout.js"
 import { applyHostPromptEvent, applyHostToolEvent, sessionActivity } from "./activity.js"
 import { dispatchHostEventBridge } from "./host-event-bridge.js"
+import { noteHostHistoryRewrite, settleHostHistoryRewrites } from "./host-history-rewrite.js"
 import { createPromptHostAgentModeSwitch, setHostAgentModeSwitch } from "./host-agent-mode.js"
 import { isHostPlanFileResolved, resolveHostPlanFile } from "./host-plan-file.js"
 import { loadSessionForPermissions, permissionsFromSession, sessionRulesDenyEdits } from "./protocol/session-edits.js"
@@ -263,6 +264,30 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
     }
   }
 
+  /** Who wrote each session's finished compaction summary, until `session.compacted` commits it. */
+  const summaryProviders = new Map<string, string>()
+  const recordSummaryProvider = (info: unknown): void => {
+    const message = info as Record<string, unknown>
+    if (message.role !== "assistant" || message.summary !== true || typeof message.sessionID !== "string") return
+    if (message.finish && !message.error && typeof message.providerID === "string") {
+      summaryProviders.set(message.sessionID, message.providerID)
+    } else summaryProviders.delete(message.sessionID)
+  }
+  /**
+   * Another model's summary replaced the history Cursor's conversation holds.
+   * The tail OpenCode 1.x keeps can still end on Cursor's own answer, so the
+   * next prompt cannot show it. The host publishes both events before the
+   * prompt that follows the summary.
+   */
+  const recordCompaction = (sessionID: string, eventID: unknown): void => {
+    const provider = summaryProviders.get(sessionID)
+    summaryProviders.delete(sessionID)
+    if (!provider || provider === CURSOR_PROVIDER_ID || typeof eventID !== "string") return
+    void noteHostHistoryRewrite(opencodeGlobalCacheDir(), sessionID, eventID).catch((error) => {
+      trace(`host compaction: persistence failed: ${errorMessage(error)}`)
+    })
+  }
+
   let lastPersistAttempt: string | undefined
 
   async function persistAuth(body: Auth): Promise<void> {
@@ -446,6 +471,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
 
     async dispose() {
       disposeShellCompletions?.()
+      await settleHostHistoryRewrites()
     },
 
     async event({ event }) {
@@ -462,9 +488,14 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
           break
         case "session.deleted":
           forgetShellCompletions(event.properties.info.id)
+          summaryProviders.delete(event.properties.info.id)
           sessionActivity.removeSession(event.properties.info.id)
           break
+        case "session.compacted":
+          recordCompaction(event.properties.sessionID, (event as { id?: unknown }).id)
+          break
         case "message.updated":
+          recordSummaryProvider(event.properties.info)
           sessionActivity.recordActivity(event.properties.info.sessionID)
           break
         case "message.part.updated":

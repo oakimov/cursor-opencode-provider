@@ -45,6 +45,13 @@ Operator setup: [OpenCode 1.x](../../docs/opencode-1.md).
   the tail before the summary. Keep the step an in-place summary covered and
   match the tail to it. An import never saw the tail, so one after an imported
   summary still rebuilds (`endsOnKeptTail`, `test/native-compaction.test.ts`).
+- **The kept tail hides who wrote the summary.** With another summary model, the
+  tail can still end on Cursor's own answer, so the prompt looks like Cursor's
+  and the old checkpoint resumed. The summary then freed nothing and OpenCode
+  compacted again on the next turns. Take the writer from the host: the finished
+  summary's `message.updated` names its provider and `session.compacted` commits
+  it, both published before the next prompt (1.19.6 `compaction.ts`,
+  `recordCompaction`).
 - **A hosted row is not portable after a model switch.** The AI SDK's OpenAI
   Chat converters drop a hosted result and keep its call, and the Responses one
   references the row's id. Other providers get Cursor's edit rows as text, put

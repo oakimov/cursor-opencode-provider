@@ -71,6 +71,7 @@ import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { setOfflineClockForTests } from "../src/offline.js"
 import { noteHostHistoryRewrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
+import { CursorPlugin } from "../src/plugin.js"
 import { hasLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
 import { recordEarlySteer, resetHostSteersForTests, serializeEarlySteers } from "../src/host-steer.js"
 import { MAX_ACTIVE_CONVERSATION_BINDINGS, peekConversationId, sessionIdToUuid } from "../src/protocol/conversation-bind.js"
@@ -2837,6 +2838,42 @@ describe("native compaction guards", () => {
     await read({ prompt: [...compacted, user("Next")], tools })
     expect(runs[2]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
     expect(Array.from(runs[2]!.request.conversation_state)).toEqual(Array.from(checkpoint(92)))
+  })
+
+  // OpenCode 1.19.6 publishes the finished summary, then `session.compacted`, before the next prompt.
+  it.each([
+    ["another model's summary", "fixture", {}, true],
+    ["Cursor's own summary", "cursor", {}, false],
+    ["another model's failed summary", "fixture", { error: { name: "APIError" } }, false],
+  ])("replaces its conversation once only for %s when OpenCode 1.x kept Cursor's last answer", async (_by, providerID, failure, replaced) => {
+    script = (run, message) => answer(run, message)
+    const hooks = await CursorPlugin({ directory: root } as never)
+    await read({ prompt: [user("Hello")], tools })
+    const info = { id: "msg_summary", sessionID: SESSION, role: "assistant", summary: true, providerID }
+    await hooks.event?.({ event: { id: "evt_started", type: "message.updated", properties: { info } } } as never)
+    await hooks.event?.({ event: { id: "evt_finished", type: "message.updated", properties: { info: { ...info, finish: "stop", ...failure } } } } as never)
+    await hooks.event?.({ event: { id: "evt_compacted", type: "session.compacted", properties: { sessionID: SESSION } } } as never)
+    await hooks.dispose?.()
+    const compacted = [user("What did we do so far?"), assistant("THE SUMMARY"), user("Hello"), assistant("Cursor answer"), user("Next")]
+    await read({ prompt: compacted, tools })
+    const next = runs[1]!.request
+    expect(next.conversation_id !== runs[0]!.request.conversation_id).toBe(replaced)
+    expect(seedText(next.action.user_message_action).includes("THE SUMMARY")).toBe(replaced)
+    await read({ prompt: [...compacted, assistant("Cursor answer"), user("Again")], tools })
+    expect(runs[2]!.request.conversation_id).toBe(next.conversation_id)
+  })
+
+  it("rebuilds after a restart that followed another model's OpenCode 1.x summary", async () => {
+    script = (run, message) => answer(run, message)
+    const hooks = await CursorPlugin({ directory: root } as never)
+    await read({ prompt: [user("Hello")], tools })
+    await settleRunSavesForTests()
+    const info = { id: "msg_summary", sessionID: SESSION, role: "assistant", summary: true, finish: "stop", providerID: "fixture" }
+    void hooks.event?.({ event: { id: "evt_finished", type: "message.updated", properties: { info } } } as never)
+    void hooks.event?.({ event: { id: "evt_compacted", type: "session.compacted", properties: { sessionID: SESSION } } } as never)
+    // The host disposes the plugin without waiting for its event hook.
+    await hooks.dispose?.()
+    expect((await getPersistedConversation(root, SESSION))?.postCompactionRebase).toBe(true)
   })
 
   it("rebuilds when OpenCode 1.x kept a tail an imported summary never saw", async () => {

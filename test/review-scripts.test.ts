@@ -931,6 +931,8 @@ for key in ("filePath", "path"):
 assert reply({"messages": [{"role": "user", "content": edit}, call, output], "tools": tools}) == ("done", None)
 summary, _ = reply({"input": [{"role": "user", "content": "The meeting code is 4217."}, {"role": "user", "content": "<template>"}]})
 assert "4217" in summary
+summary, _ = reply({"input": [{"role": "user", "content": "The meeting code is 2750. The door number is 6402."}, {"role": "user", "content": "<template>"}]})
+assert "meeting code is 2750" in summary and "door number is 6402" in summary
 
 peer = harness["Peer"]()
 try:
@@ -993,6 +995,11 @@ def recalled(answers):
     fake = SimpleNamespace(model="cursor/m", trace_size=lambda: 0, runs=lambda session, start: [harness["REBUILT"]],
                            say=lambda session, model, text: asked.append(text) or answers[len(asked) - 1])
     return harness["recall"](fake, "ses_a", "Which code?", "4217"), len(asked)
+
+# The model list is empty until the plugins have loaded.
+listed = iter([[], [{"providerID": "cursor", "id": "m", "limit": {"context": 200_000}}]])
+assert harness["Server"].context_window(
+    SimpleNamespace(model="cursor/m", request=lambda method, path: {"data": next(listed)})) == 200_000
 
 assert recalled(["It is 4217."]) == ([harness["REBUILT"]], 1)
 assert recalled(["ok", "4217"]) == ([harness["REBUILT"]], 2)

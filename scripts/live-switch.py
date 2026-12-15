@@ -31,6 +31,10 @@ Failure, require, wait_for = SHELL["Failure"], SHELL["require"], SHELL["wait_for
 TURN_TIMEOUT = 180
 FREE_TIMEOUT = 90
 CHAT, RESPONSES = "review-chat/peer", "review-responses/peer"
+# The provider refuses a history over this route's measured limit, so the host compacts.
+LIMITED = "cursor/gpt-5.4-mini"
+# Above OpenCode's own instructions and tools, below those plus the notes of one request.
+LOW_CEILING = 22_000
 ROW = "[Cursor tool history]"
 ROW_ID = "cursor-early_"
 WARM = ("warm", "-")
@@ -49,7 +53,7 @@ WHICH_EDIT = "Without using any tools: which edit to alpha.txt failed? Name the 
 WHICH_CODE = "Without using any tools: what is the meeting code? If it is unknown, say UNKNOWN."
 PEER_EDIT = re.compile(r'Edit (\S+): change "([^"]+)" to "([^"]+)" with your edit tool')
 EXACT = re.compile(r"[Rr]eply with exactly: ([^\n<]+)")
-CODE = re.compile(r"meeting code is (\d{4})")
+FACT = re.compile(r"(meeting code|door number) is (\d{4})")
 SUMMARY_PROMPT = re.compile(r"<template>|anchored summary|## Objective")
 
 
@@ -104,7 +108,7 @@ def scripted_reply(body):
     text, answered = latest_request(body)
     if SUMMARY_PROMPT.search(text):
         whole = json.dumps(body)
-        facts = [f"- The meeting code is {code}." for code in dict.fromkeys(CODE.findall(whole))]
+        facts = [f"- The {name} is {number}." for name, number in dict.fromkeys(FACT.findall(whole))]
         if "colour = purple" in whole:
             facts.append("- The edit that looked for colour = purple failed.")
         return "\n".join(["## Objective", "Continue the review session.", "", "## Work State", "### Completed",
@@ -251,13 +255,28 @@ class Server(SHELL["Server"]):
             data["small_model"] = CHAT
         self.data = data
 
-    def configure(self, compactor=None, keep=None, native=False):
+    def context_window(self):
+        """The Cursor model's context window; the model list is empty until the plugins have loaded."""
+        provider, name = self.model.split("/", 1)
+        return wait_for(lambda: next((model["limit"]["context"] for model in self.request("GET", "/api/model")["data"]
+                                      if model["providerID"] == provider and model["id"] == name), None),
+                        SHELL["BOOT_TIMEOUT"], f"OpenCode never listed {self.model}")
+
+    def configure(self, compactor=None, keep=None, native=False, low_ceiling=False):
         """Restart with this compaction setup."""
         data = json.loads(json.dumps(self.data))
         if self.major == 2:
             data["compaction"] = {"background": False, **({"keep": {"tokens": keep}} if keep else {})}
+            if low_ceiling:
+                self.restart()
+                data["compaction"]["buffer"] = self.context_window() - LOW_CEILING
         else:
             data["compaction"] = {"preserve_recent_tokens": keep} if keep else {}
+            if low_ceiling:
+                provider, name = self.model.split("/", 1)
+                data["compaction"]["reserved"] = 0
+                data["provider"][provider].setdefault("models", {})[name] = {
+                    "limit": {"context": LOW_CEILING, "input": LOW_CEILING, "output": 32_000}}
         if compactor:
             data.setdefault("agents" if self.major == 2 else "agent", {})["compaction"] = {"model": compactor}
         self.config.write_text(json.dumps(data), encoding="utf-8")
@@ -394,6 +413,11 @@ def stays_warm(server, session, turns=1):
     require_runs(server.runs(session, start), [WARM] * turns, "Cursor's following turn rebuilt the conversation")
 
 
+def notes(count):
+    return "Background notes:\n" + "\n".join(
+        f"Note {index}: shelf {index * 7 % 101} holds box {index * 13 % 997}." for index in range(count))
+
+
 def edit_rows(server):
     """A session whose history holds a failed Cursor edit row, and how many rows it holds."""
     for _attempt in range(2):
@@ -484,9 +508,8 @@ def cursor_compactor(server):
     # 2.x: the setting decides over a configured compaction model.
     server.configure(compactor=CHAT if server.major == 2 else None, keep=1000, native=True)
     session = server.new_session("cursor-compactor")
-    notes = "\n".join(f"Note {index}: shelf {index * 7 % 101} holds box {index * 13 % 997}." for index in range(400))
     start = server.trace_size()
-    server.say(session, server.model, f"The meeting code is 7315. Background notes:\n{notes}\nReply with exactly: ok")
+    server.say(session, server.model, f"The meeting code is 7315. {notes(400)}\nReply with exactly: ok")
     # The tail must end in visible words: a reply of reasoning alone identifies no model.
     require(any(server.say(session, server.model, f"Name shelf {shelf} in one short sentence.").strip()
                 for shelf in (7, 14, 21)), "Cursor gave no visible answer for the tail")
@@ -524,6 +547,60 @@ def imported_history(server):
     print(f"LIVE_SWITCH_{server.major}_IMPORTED_HISTORY=passed", flush=True)
 
 
+def summarized_by(server, session, start, before, by):
+    """OpenCode compacted the session once by itself, and only `by` wrote a summary."""
+    one_compaction(server, session, by)
+    cursor = by != CHAT
+    asked = [request for request in server.peer.requests[before:] if request["summary"]]
+    require(server.native_summaries(start) == int(cursor), "Cursor wrote the wrong number of summaries")
+    require(not asked if cursor else any(not request["problem"] for request in asked),
+            "The scripted model got a summary request" if cursor else "The scripted model got no valid summary request")
+
+
+def automatic(server, by_cursor):
+    """OpenCode compacts by itself once a Cursor session passes the ceiling."""
+    server.configure(compactor=CHAT if server.major == 2 or not by_cursor else None, keep=2000,
+                     native=by_cursor, low_ceiling=True)
+    session = server.new_session("automatic")
+    start, before = server.trace_size(), len(server.peer.requests)
+    server.say(session, server.model, "The meeting code is 8831. Reply with exactly: ok")
+    server.say(session, server.model, f"{notes(1200)}\nReply with exactly: ok")
+    recall(server, session, WHICH_CODE, "8831")
+    summarized_by(server, session, start, before, server.model if by_cursor else CHAT)
+    conversations = len(server.conversations(session, start))
+    require(conversations == (1 if by_cursor else 2),
+            f"The session used {conversations} Cursor conversations: {server.runs(session, start)}")
+    stays_warm(server, session)
+    print(f"LIVE_SWITCH_{server.major}_AUTOMATIC{'' if by_cursor else '_OTHER'}=passed", flush=True)
+
+
+def overflow(server, by_cursor):
+    """Another model's history is too long for the Cursor model, so OpenCode compacts inside the turn."""
+    server.configure(compactor=CHAT if server.major == 2 or not by_cursor else None, native=by_cursor)
+    session = server.new_session("overflow")
+    server.say(session, server.model, "Reply with exactly: ok")
+    server.say(session, CHAT, "The meeting code is 2750. Reply with exactly: ok")
+    for _ in range(2):
+        server.say(session, CHAT, f"{notes(3000)}\nReply with exactly: ok")
+    server.say(session, CHAT, "The door number is 6402. Reply with exactly: ok")
+    start, before = server.trace_size(), len(server.peer.requests)
+    answer = server.say(session, LIMITED, "Without using any tools: what is the door number?")
+    require("seed over measured context" in server.trace_since(start),
+            "The history fitted, so the overflow was not exercised")
+    summarized_by(server, session, start, before, LIMITED if by_cursor else CHAT)
+    # A summary by the limited model only saw the newest messages.
+    require("6402" in answer if by_cursor else "6402" in answer or "6402" in server.say(
+        session, LIMITED, "Without using any tools: what is the door number?"),
+        f"Cursor lost the newest fact, answered {' '.join(answer.split())[:80]!r}")
+    if not by_cursor:
+        answer = server.say(session, LIMITED, WHICH_CODE)
+        require("2750" in answer, f"Cursor lost the oldest fact, answered {' '.join(answer.split())[:80]!r}")
+    start = server.trace_size()
+    server.say(session, LIMITED, "Reply with exactly: ok")
+    require_runs(server.runs(session, start), [WARM], "Cursor's following turn rebuilt the conversation")
+    print(f"LIVE_SWITCH_{server.major}_OVERFLOW{'' if by_cursor else '_OTHER'}=passed", flush=True)
+
+
 def free_models(server, session):
     """Send the same history to real models named in OPENCODE_LIVE_FREE_MODELS."""
     for model in os.environ.get("OPENCODE_LIVE_FREE_MODELS", "").split():
@@ -553,6 +630,10 @@ SCENARIOS = {
     "other-compactor": other_compactor,
     "cursor-compactor": cursor_compactor,
     "imported-history": imported_history,
+    "automatic": lambda server: automatic(server, True),
+    "automatic-other": lambda server: automatic(server, False),
+    "overflow": lambda server: overflow(server, True),
+    "overflow-other": lambda server: overflow(server, False),
 }
 
 

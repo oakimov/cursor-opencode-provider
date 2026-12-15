@@ -60,6 +60,9 @@ Chat-compatible model from another provider.
   next turns must stay on Cursor's conversation.
 - Compact with the other model and stop OpenCode at once. After a restart
   Cursor must rebuild from the host's history.
+- Let OpenCode compact a Cursor session by itself, with a Cursor and with the
+  other summary model. It must compact once, also when the turns it kept end on
+  Cursor's own answer. Repeat with a history too long for the Cursor model.
 
 `python3 -B scripts/live-switch.py` runs these checks and the parallel-file one
 on both majors against a scripted other model
