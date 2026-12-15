@@ -5,6 +5,7 @@
 ### Fixed
 
 - Keep native edits targeted when Cursor returns LF text for a CRLF file, and disambiguate overlapping repeated lines. Reported and fixed by the [author of #280](https://github.com/oakimov/cursor-opencode-provider/issues/280).
+- Windows no longer flashes a console window at the start of each Cursor turn, or when the device id is read, under OpenCode's background service. The provider's `git`, `reg` and `ioreg` calls now run hidden and without a shell, and the `ps` PID-age check no longer runs on Windows ([#271](https://github.com/oakimov/cursor-opencode-provider/issues/271), [@lazyalex616](https://github.com/lazyalex616)).
 - OpenCode 2.x no longer repeats a background shell completion when a session returns from compaction in another location or after a plugin reload. Pending host notes also survive a failed snapshot transfer within the same process ([#269](https://github.com/oakimov/cursor-opencode-provider/issues/269), [@nkoynov](https://github.com/nkoynov)).
 - Skip automatic copies of input images into cache assets when the host plan agent is active or the session denies edits. Images stay in the conversation, and explicit workspace saves use host permissions. ([#274](https://github.com/oakimov/cursor-opencode-provider/pull/274), [@clouddra](https://github.com/clouddra))
 

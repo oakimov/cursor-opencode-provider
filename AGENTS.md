@@ -108,6 +108,7 @@ The executable publish surface is `dist/`; rebuild before testing a local
 | Context, native paths, frozen epochs | `src/context/`, `src/context/epoch.ts` |
 | Wire schemas, tools, persistence | `src/protocol/` |
 | Auth, renewal, discovery, catalog | `src/auth.ts`, `src/auth-renewal.ts`, `src/agent-url.ts`, `src/models.ts`, `src/model-config.ts` |
+| Child processes (`git`, device id, `ps`): hidden, shell-free, own stdio | `src/subprocess.ts` |
 | Pricing, billing, shared plain data | `src/pricing.ts`, `src/pricing-data.ts`, `src/billing.ts`, `src/process-shared.ts` |
 | HTTP/2, proxy, ordered writes | `src/transport/`, `src/stream-write.ts` |
 | Planning, image staging/save | `src/host-agent-mode.ts`, `src/host-plan-file.ts`, `src/image-staging.ts`, `src/image-save.ts` |
