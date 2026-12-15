@@ -23,7 +23,7 @@ OpenCode installs npm plugins with Bun at startup (cached under `~/.cache/openco
 }
 ```
 
-Pin a version if you want: `"cursor-opencode-provider@0.8.2"`.
+Pin a version if you want: `"cursor-opencode-provider@0.10.0"`.
 
 You can also install it yourself first:
 
@@ -66,17 +66,19 @@ For OpenCode builds that use the Effect/Promise **v2** plugin API (`plugins` fie
 
 ```json
 {
-  "plugins": ["cursor-opencode-provider/plugin/v2"]
+  "plugins": ["file:///absolute/path/to/cursor-opencode-provider/dist/plugin-v2.js"]
 }
 ```
 
-Local clone equivalent: `"file:///absolute/path/to/cursor-opencode-provider/dist/plugin-v2.js"`.
+Point it at a local clone, or at `node_modules/cursor-opencode-provider` where you ran
+`npm install cursor-opencode-provider`. A package subpath such as `cursor-opencode-provider/plugin/v2`
+does not work here: npm reads it as a local directory, and OpenCode 1.x skips the failed plugin without an error.
 
 That entry registers the provider via `ctx.aisdk.sdk` / `ctx.aisdk.language`. Keep the classic `plugin` entry for auth **and** plugin tools (notably `cursor_image_save` / `custom_websearch`): the 1.18 `/v2/promise` API has no `tool` domain, so a v2-only load silently disables Cursor image generation.
 
 Do **not** load `cursor-opencode-provider/plugin/opencode2` under OpenCode 1.x. That entrypoint is OpenCode 2.x only.
 
-OpenCode 1.18 prefers `package.json` `exports["./server"]` when resolving a package-dir plugin. That subpath is the OpenCode 2.x module, but it dual-exports `server: CursorPlugin`, so classic 1.x hooks still run. Keep using `"plugin": ["cursor-opencode-provider"]` or `/plugin` — do not point 1.x config at `/plugin/opencode2` for its `setup()` API.
+OpenCode 1.18 prefers `package.json` `exports["./server"]` when resolving a package-dir plugin. That subpath is the OpenCode 2.x module, but it dual-exports `server: CursorPlugin`, so classic 1.x hooks still run. Keep using `"plugin": ["cursor-opencode-provider"]` — do not point 1.x config at `/plugin/opencode2` for its `setup()` API.
 
 ## Authenticate
 

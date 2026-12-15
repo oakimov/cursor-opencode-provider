@@ -102,7 +102,7 @@ import type {
  * loads `./server` then `setup()`. OpenCode 1.18 also prefers `exports["./server"]`
  * and then calls `server()` so classic 1.x hooks still run.
  *
- * Load with:  { "plugin": ["cursor-opencode-provider/plugin/opencode2"] }
+ * Load with:  { "plugins": ["cursor-opencode-provider@latest"] }  (no subpath)
  * or a local package directory under `$OPENCODE_CONFIG_DIR/plugins/` that
  * re-exports `dist/plugin-opencode2.js` (OpenCode 2.0 requires a directory,
  * not a .js path).
