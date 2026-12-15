@@ -173,6 +173,17 @@ describe("provider / compatibility-layer architecture", () => {
     expect(names.filter(name => !FOREIGN_VOCABULARY.test(name))).toEqual([])
   })
 
+  test("only the subprocess module starts child processes", () => {
+    // Every other spawn would decide `windowsHide`, shell and stdio itself; on
+    // Windows a console-less host then flashes a console window (#271).
+    const owners = new Set(["src/subprocess.ts", "dist/subprocess.js", "dist/subprocess.d.ts"])
+    const found = violations(
+      [...SOURCE_FILES, ...DIST_FILES.filter(file => !file.endsWith(".json"))].filter(file => !owners.has(relative(file).split(path.sep).join("/"))),
+      /\bchild_process\b|\bBun\.spawn/,
+    )
+    expect(found).toEqual([])
+  })
+
   test("OpenCode 2.x native shell adapter never uses HTTP ShellApi or the classic supervisor", () => {
     expect(importViolations(
       [path.join(ROOT, "src/shell-native.ts")],
