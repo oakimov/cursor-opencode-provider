@@ -155,8 +155,10 @@ history when a conversation is rebuilt.
 
 The current tool catalog determines whether a file change uses native `edit`
 or a patch. For a correlated native edit, an LF reply for a CRLF file no longer
-puts unchanged lines in history just because the line endings differ. Direct
-writes and explicit line-ending changes keep their original handling.
+puts unchanged lines in history just because the line endings differ. Native
+edits match text without the file’s leading UTF-8 byte order mark. The provider
+checks for overlapping matches and refuses unsafe mixed-ending edits on 1.x.
+Direct writes and explicit line-ending changes keep their original handling.
 See [OpenCode 1.x](docs/opencode-1.md) and [OpenCode 2.x](docs/opencode-2.md).
 
 ## Programmatic usage

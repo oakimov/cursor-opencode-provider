@@ -129,6 +129,13 @@ describe("planSubstringEdit", () => {
     expect((plan as { reason: string }).reason).toContain("2 times")
   })
 
+  it("counts overlapping matches unless replaceAll explicitly requests non-overlapping replacements", () => {
+    expect(planSubstringEdit("aaa\n", "aa", "b")).toMatchObject({ ok: false })
+    expect(planSubstringEdit("aaa\n", "aa", "b", true)).toEqual({
+      ok: true, chunks: [{ oldLines: ["aaa"], newLines: ["ba"] }],
+    })
+  })
+
   it("emits one chunk per occurrence for replaceAll", () => {
     const plan = planSubstringEdit("dup\nmid\ndup\n", "dup", "x", true)
     expect(plan).toEqual({
@@ -220,6 +227,68 @@ describe("remapEditToolsForCatalog", () => {
 })
 
 describe("correlated legacy edit writes", () => {
+  it("checks overlapping anchors in the LF view used by native path edits", () => {
+    const source = "a\r\na\na\r\n"
+    fs.writeFileSync(path.join(workspace, "mixed.txt"), source)
+    const parsed = parseExecServerMessage({
+      id: 1, write_args: { path: "mixed.txt", file_text: "a\r\nb\r\n" },
+    }, OPENCODE_2_TOOL_DIALECT)!
+    expect(remapCorrelatedEditWriteForCatalog(parsed, ["edit"], "mixed.txt", workspace)).toBe(true)
+    const lf = (text: string) => text.replaceAll("\r\n", "\n")
+    const old = lf(parsed.args.oldString as string)
+    expect(lf(source).indexOf(old)).toBe(lf(source).lastIndexOf(old))
+    expect(lf(source).replace(old, () => lf(parsed.args.newString as string))).toBe("a\nb\n")
+  })
+
+  it("refuses a mixed anchor that classic edit would rewrite before matching", () => {
+    const source = "a\r\na\na\r\n"
+    fs.writeFileSync(path.join(workspace, "mixed.txt"), source)
+    const parsed = parseExecServerMessage({
+      id: 2, write_args: { path: "mixed.txt", file_text: "a\r\nb\r\n" },
+    }, OPENCODE_1_TOOL_DIALECT)!
+    remapCorrelatedEditWriteForCatalog(parsed, ["edit", "write"], "mixed.txt", workspace)
+    expect(parsed.localError).toContain("mixed line endings")
+    expect(parsed.resultField).toBe("write_result")
+    expect(fs.readFileSync(path.join(workspace, "mixed.txt"), "utf8")).toBe(source)
+  })
+
+  it("leaves a mixed file untouched when the classic anchor cannot exclude a bare LF", () => {
+    const source = "one\r\ntwo\nthree\r\n"
+    fs.writeFileSync(path.join(workspace, "mixed.txt"), source)
+    const parsed = parseExecServerMessage({
+      id: 2, write_args: { path: "mixed.txt", file_text: "one\nTWO\nthree\n" },
+    }, OPENCODE_1_TOOL_DIALECT)!
+    remapCorrelatedEditWriteForCatalog(parsed, ["edit"], "mixed.txt", workspace)
+    expect(parsed.localError).toContain("mixed line endings")
+    expect(parsed.args).toEqual({})
+  })
+
+  it("edits a unique classic line without consuming its bare LF in a mixed file", () => {
+    fs.writeFileSync(path.join(workspace, "mixed.txt"), "a\r\nbefore\n")
+    const parsed = parseExecServerMessage({
+      id: 3, write_args: { path: "mixed.txt", file_text: "a\r\nafter\n" },
+    }, OPENCODE_1_TOOL_DIALECT)!
+    expect(remapCorrelatedEditWriteForCatalog(parsed, ["edit"], "mixed.txt", workspace)).toBe(true)
+    expect(parsed.args).toEqual({ filePath: "mixed.txt", oldString: "before", newString: "after" })
+  })
+
+  it("anchors an append to a file containing one blank line in an edit-only turn", () => {
+    fs.writeFileSync(path.join(workspace, "blank.txt"), "\n")
+    const parsed = parseExecServerMessage({ id: 4, write_args: { path: "blank.txt", file_text: "\nnext\n" } })!
+    expect(remapCorrelatedEditWriteForCatalog(parsed, ["edit"], "blank.txt", workspace)).toBe(true)
+    expect(parsed.args).toMatchObject({ oldString: "\n", newString: "\nnext\n" })
+  })
+
+  it("keeps enough context for a long run of overlapping lines", () => {
+    const prefix = "x\r\n".repeat(32_768)
+    fs.writeFileSync(path.join(workspace, "long.txt"), prefix + "x\r\n")
+    const parsed = parseExecServerMessage({
+      id: 5, write_args: { path: "long.txt", file_text: "x\n".repeat(32_768) + "y\n" },
+    })!
+    expect(remapCorrelatedEditWriteForCatalog(parsed, ["edit"], "long.txt", workspace)).toBe(true)
+    expect(parsed.args).toMatchObject({ oldString: prefix + "x\r\n", newString: prefix + "y\r\n" })
+  })
+
   it("does not replace the first two repeated lines when the last two changed", () => {
     const source = "a\r\na\r\na\r\n"
     fs.writeFileSync(path.join(workspace, "repeat.txt"), source)
@@ -229,6 +298,15 @@ describe("correlated legacy edit writes", () => {
   })
 
   for (const dialect of [OPENCODE_1_TOOL_DIALECT, OPENCODE_2_TOOL_DIALECT]) {
+    it.each(["", "\uFEFF"])(`excludes the source BOM from the first line (${dialect.filePathKey}, reply prefix %j)`, prefix => {
+      fs.writeFileSync(path.join(workspace, "bom.txt"), "\uFEFFa\r\nb\r\n")
+      const parsed = parseExecServerMessage({
+        id: 6, write_args: { path: "bom.txt", file_text: prefix + "A\nb\n" },
+      }, dialect)!
+      expect(remapCorrelatedEditWriteForCatalog(parsed, ["edit"], "bom.txt", workspace)).toBe(true)
+      expect(parsed.args).toEqual({ [dialect.filePathKey]: "bom.txt", oldString: "a\r\n", newString: "A\r\n" })
+    })
+
     it(`keeps a unique CRLF anchor for an LF-only append (${dialect.filePathKey})`, () => {
       const source = "first\r\nsame\r\nlast\r\nsame\r\n"
       fs.writeFileSync(path.join(workspace, "large.txt"), source)
@@ -251,7 +329,9 @@ describe("correlated legacy edit writes", () => {
     ["one\r\ntwo\r\n", "one\nTWO\r\n"],
   ])("leaves explicit endings and mixed files on the original edit path: %j", (source, target) => {
     fs.writeFileSync(path.join(workspace, "mixed.txt"), source)
-    const parsed = parseExecServerMessage({ id: 12, write_args: { path: "mixed.txt", file_text: target } })!
+    const parsed = parseExecServerMessage({
+      id: 12, write_args: { path: "mixed.txt", file_text: target },
+    }, OPENCODE_2_TOOL_DIALECT)!
     expect(remapCorrelatedEditWriteForCatalog(parsed, ["edit"], "mixed.txt", workspace)).toBe(true)
     expect(source.replace(parsed.args.oldString as string, () => parsed.args.newString as string)).toBe(target)
   })
@@ -292,6 +372,19 @@ describe("correlated legacy edit writes", () => {
       oldString: "tail\n",
       newString: "tail\nadded\n",
     })
+  })
+
+  it("never redirects a mixed LF anchor to an earlier CRLF pair through apply_patch", () => {
+    const source = "a\r\na\r\na\na\r\n"
+    fs.writeFileSync(path.join(workspace, "mixed.txt"), source)
+    const parsed = parseExecServerMessage({
+      id: 8, write_args: { path: "mixed.txt", file_text: "a\r\na\r\nB\r\n" },
+    })!
+    remapCorrelatedEditWriteForCatalog(parsed, ["apply_patch"], "mixed.txt", workspace)
+    remapEditToolsForCatalog(parsed, ["apply_patch"], workspace)
+    expect(parsed.localError).toContain("mixed line endings")
+    expect(parsed.args).toEqual({})
+    expect(parsed.resultField).toBe("write_result")
   })
 
   it("feeds the targeted edit through an apply_patch-only catalog", () => {

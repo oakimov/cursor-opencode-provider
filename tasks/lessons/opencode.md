@@ -620,6 +620,10 @@ These are failure lessons shared by both hosts, not a replacement for
   Preserve correlation and edit intent, including edit-only turns and missing
   targets; all existing-file reads need exact host authorization first
   (`test/parallel-pump.test.ts`, `test/apply-patch.test.ts`).
+  Check uniqueness in the text the host matches. A BOM disappears before
+  native matching, and overlapping lines can become identical after newline
+  conversion. Classic fuzzy matching even added a blank line on a miss.
+  Exercise both matchers and a refusal after the read (`test/early-tool-rows.test.ts`).
 - **Test bytes after the actual patch parser.** Stripping an empty payload line
   lost blank lines; endings differed by major and by direct/native route.
   Explicit replacement writes must stay distinct from targeted edits

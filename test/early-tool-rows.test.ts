@@ -555,6 +555,27 @@ describe("early edit rows", () => {
     expect(calls[0]).toMatchObject({ toolCallId: starts[0].id, toolName })
   }
 
+  it("never falls back to write after a mixed-ending classic edit is refused", async () => {
+    const root = tempDir()
+    const file = path.join(root, "mixed.txt")
+    const source = "a\r\na\na\r\n"
+    fs.writeFileSync(file, source)
+    const { session, parts } = catalogSession(
+      [...editHandshake("edit-mixed", file, 17, "a\r\nb\r\n"), turnEnded()],
+      { label: "OpenCode 1.x native", advertised: ["read", "edit", "write"], dialect: OPENCODE_1_TOOL_DIALECT, fileTool: "native" },
+      root,
+    )
+    await run(session, parts)
+    await authorizeEditRead(session, parts, 17)
+    const replies: unknown[] = []
+    session.stream.write = bytes => { replies.push(decodeMessageSparse("AgentClientMessage", bytes)) }
+    await run(session, parts)
+    expectBoundRow(parts, null, true)
+    expect(JSON.stringify(replies)).toContain("write_result")
+    expect(JSON.stringify(replies)).toContain("mixed line endings")
+    expect(fs.readFileSync(file, "utf8")).toBe(source)
+  })
+
   it("keeps the native CRLF edit small after the authorized read", async () => {
     const root = tempDir()
     const file = path.join(root, "large.txt")
