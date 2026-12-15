@@ -26,6 +26,25 @@ jobs:
         # Windows names the interpreter python; Linux and macOS images ship python3.
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B test/test_harness_test.py
 
+  # The unit tests run on Linux only. These run natively on Windows: hidden,
+  # shell-free child processes (no console window under a console-less host)
+  # and the released Windows device-id derivation from the real registry.
+  windows:
+    name: Windows child processes
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Test
+        run: bun test ./test/subprocess.test.ts ./test/device-id.test.ts
+
   # Required check. On a pull request it tests the merge with main (the
   # checkout default), so a PR that no longer works on current main fails here.
   test:

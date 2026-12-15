@@ -135,7 +135,7 @@ isolated host state, and provider debug logs. Use Cursor's own summary path
 
 Install and leftover-dump cleanup: [OpenCode 2.x setup](./opencode-2.md) ([safe transition](./opencode-2.md#safe-transition)).
 
-1. Load only `cursor-opencode-provider/plugin/opencode2` in stock 2.x (prefer a dedicated `OPENCODE_CONFIG_DIR`; use a `$OPENCODE_CONFIG_DIR/plugins/<name>/` package directory, not a bare `.js` path).
+1. Load only the 2.x plugin in stock 2.x: `cursor-opencode-provider` (no subpath) from npm, or a local build (prefer a dedicated `OPENCODE_CONFIG_DIR`; for a local build use a `$OPENCODE_CONFIG_DIR/plugins/<name>/` package directory, not a bare `.js` path).
 2. Confirm Cursor auth + models: `/connect` → Cursor, then Cursor models in the picker (in-memory `ctx.provider` inventory). There must be no leftover `providers.cursor` in `opencode.json`. Filter picker by provider Cursor if needed (`time.released` is `0`).
 3. Enter plan mode (Tab to Plan, or ask the model to switch). If the model uses SwitchMode from the build agent, that Run should end and a Plan-agent turn should start (`host-agent-mode: switched`); CreatePlan belongs in that Plan turn.
 4. Verify the plan is written to the Plan directory, the plan appears in the transcript before the advertised `question` approval prompt, and the session is the Plan agent.
@@ -237,6 +237,12 @@ Use `docs/cache-log-runbook.md` for exact fields and handoff evidence.
 3. Cover blank lines, substring changes, existing-file replacement, LF and CRLF.
    1.x targeted edits retain the existing newline convention; 2.x patch requests
    that would lose CRLF must return a typed refusal and leave the file unchanged.
+   With native `edit`, change one line in a large CRLF file through an LF-only
+   correlated write. Check that the host receives just the unique replacement
+   and the resulting file retains CRLF. Check an explicit EOL-only edit separately.
+   Repeat with a UTF-8 BOM and change the first line. Check repeated lines with
+   mixed endings for wrong-line edits, including a refusal when a 1.x match
+   would require a bare LF. Confirm that refusal never falls back to `write`.
 4. Switch to a model/turn that permits native edit/write, then back. Verify
    translation follows the current permitted catalog, including edit-only and
    restricted turns; a frozen advertisement must not authorize a forbidden tool.

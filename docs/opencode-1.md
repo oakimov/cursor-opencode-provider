@@ -23,7 +23,7 @@ OpenCode installs npm plugins with Bun at startup (cached under `~/.cache/openco
 }
 ```
 
-Pin a version if you want: `"cursor-opencode-provider@0.8.2"`.
+Pin a version if you want: `"cursor-opencode-provider@0.10.0"`.
 
 You can also install it yourself first:
 
@@ -66,17 +66,19 @@ For OpenCode builds that use the Effect/Promise **v2** plugin API (`plugins` fie
 
 ```json
 {
-  "plugins": ["cursor-opencode-provider/plugin/v2"]
+  "plugins": ["file:///absolute/path/to/cursor-opencode-provider/dist/plugin-v2.js"]
 }
 ```
 
-Local clone equivalent: `"file:///absolute/path/to/cursor-opencode-provider/dist/plugin-v2.js"`.
+Point it at a local clone, or at `node_modules/cursor-opencode-provider` where you ran
+`npm install cursor-opencode-provider`. A package subpath such as `cursor-opencode-provider/plugin/v2`
+does not work here: npm reads it as a local directory, and OpenCode 1.x skips the failed plugin without an error.
 
 That entry registers the provider via `ctx.aisdk.sdk` / `ctx.aisdk.language`. Keep the classic `plugin` entry for auth **and** plugin tools (notably `cursor_image_save` / `custom_websearch`): the 1.18 `/v2/promise` API has no `tool` domain, so a v2-only load silently disables Cursor image generation.
 
 Do **not** load `cursor-opencode-provider/plugin/opencode2` under OpenCode 1.x. That entrypoint is OpenCode 2.x only.
 
-OpenCode 1.18 prefers `package.json` `exports["./server"]` when resolving a package-dir plugin. That subpath is the OpenCode 2.x module, but it dual-exports `server: CursorPlugin`, so classic 1.x hooks still run. Keep using `"plugin": ["cursor-opencode-provider"]` or `/plugin` — do not point 1.x config at `/plugin/opencode2` for its `setup()` API.
+OpenCode 1.18 prefers `package.json` `exports["./server"]` when resolving a package-dir plugin. That subpath is the OpenCode 2.x module, but it dual-exports `server: CursorPlugin`, so classic 1.x hooks still run. Keep using `"plugin": ["cursor-opencode-provider"]` — do not point 1.x config at `/plugin/opencode2` for its `setup()` API.
 
 ## Authenticate
 
@@ -215,7 +217,11 @@ Choose an image-capable child model for image inspection. See
 Eligible GPT models receive `apply_patch` instead of `edit` / `write`. The
 provider advertises that host tool and converts Cursor-native file execs using
 the current permitted catalog, including after a model switch. Targeted edits
-preserve existing LF/CRLF conventions; intentional whole-file writes retain
+preserve existing LF/CRLF conventions. An LF reply for a CRLF file no longer
+expands a small native edit to the entire file. In a file with mixed endings,
+`edit` and `apply_patch` can convert LF to CRLF before matching. If a correlated
+edit needs a bare LF to identify the right text, the provider refuses it.
+Use a smaller, unique replacement. Intentional whole-file writes retain
 their requested contents. See [shared patch behavior](../README.md#apply_patch--patch-on-gpt-models)
 and [1.x incident lessons](../tasks/lessons/opencode-1.md).
 

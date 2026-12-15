@@ -97,7 +97,7 @@ function left(lane: UsageLane): number {
 }
 
 function laneLabel(lane: UsageLane, snapshot: CursorUsageSnapshot): string {
-  return lane.id === "total" && snapshot.period === "weekly" ? "Weekly" : lane.label
+  return lane.id === "total" && lane.label === "Total" && snapshot.period === "weekly" ? "Weekly" : lane.label
 }
 
 function laneTone(leftPercent: number): UsageTone {
@@ -139,13 +139,17 @@ function card(snapshot: CursorUsageSnapshot, lane: UsageLane, now: number): Usag
   }
 }
 
-/** Short lane names for one line: Cursor's own models, and third-party (API) models as `3P`. */
-const SHORT_LABEL: Record<UsageLane["id"], string> = { total: "Total", cursor: "Cursor", thirdParty: "3P" }
+/**
+ * Short lane names for one line: Cursor's own models, and third-party (API)
+ * models as `3P`; the total keeps its card's name (`Total`, `Weekly`, or
+ * `Team` for a team's pooled allowance).
+ */
+const SHORT_LABEL: Record<Exclude<UsageLane["id"], "total">, string> = { cursor: "Cursor", thirdParty: "3P" }
 
 function laneSummary(snapshot: CursorUsageSnapshot): string | undefined {
   if (snapshot.lanes.length === 0) return undefined
   return snapshot.lanes
-    .map((lane) => `${lane.id === "total" && snapshot.period === "weekly" ? "Weekly" : SHORT_LABEL[lane.id]} ${left(lane)}%`)
+    .map((lane) => `${lane.id === "total" ? laneLabel(lane, snapshot) : SHORT_LABEL[lane.id]} ${left(lane)}%`)
     .join(" · ")
 }
 

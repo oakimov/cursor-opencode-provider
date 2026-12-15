@@ -17,9 +17,22 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   replays. The readiness change also made optional connection metadata fatal:
   preserve catalog publication when that lookup fails, while keeping required
   Run authentication independent (`test/plugin-opencode2.test.ts`, cold model readiness).
+- **Follow optional usage reads through the cache.** A malformed website URL
+  put a successful usage RPC into failure backoff, and a refused summary
+  left its body open after the deadline cleared. Exercise the next refresh
+  and check stream cancellation (`test/opencode2-usage.test.ts`,
+  `test/usage-limits.test.ts`). Base64url subject names also collided on
+  case-insensitive volumes, and raw UTF-8 replaced lone surrogates. Preserve
+  the exact subject when deriving the filename, check distinct accounts after
+  restart and leave ambiguous old records unread (`test/usage-cache.test.ts`).
 - **Published types outrank early API docs.** Hook arity, domains and the
   `aisdk:` discriminator differed. Check actual usages through the compiled
   host contract (`test/opencode2-conformance.types.ts`).
+- **A plugin spec is not a module specifier.** Docs told users to configure
+  `cursor-opencode-provider/plugin/opencode2`, which npm reads as a local
+  directory, so no install loaded (#282). Local wrappers never exercise the
+  npm path: test the documented entry against the published package.
+  `test/plugin-install-spec.test.ts` guards the entries and `./server`.
 - **Test a pre-populated SDK.** The generic loader ran first and bypassed our
   per-request credential resolver; empty-SDK fixtures missed it
   (`test/plugin-opencode2.test.ts`). The host also reuses cached language

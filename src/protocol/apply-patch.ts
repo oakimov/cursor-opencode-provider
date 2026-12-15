@@ -174,14 +174,16 @@ export function planSubstringEdit(
   if (oldString === "") return { ok: false, reason: "the text to replace is empty" }
 
   const offsets: number[] = []
-  for (let at = source.indexOf(oldString); at !== -1; at = source.indexOf(oldString, at + oldString.length)) {
+  const stride = replaceAll ? oldString.length : 1
+  for (let at = source.indexOf(oldString); at !== -1; at = source.indexOf(oldString, at + stride)) {
     offsets.push(at)
+    if (!replaceAll && offsets.length === 2) break
   }
   if (offsets.length === 0) return { ok: false, reason: "the text to replace was not found in the file" }
   if (offsets.length > 1 && !replaceAll) {
     return {
       ok: false,
-      reason: `the text to replace appears ${offsets.length} times; it must be unique`,
+      reason: `the text to replace appears at least 2 times; it must be unique`,
     }
   }
 
@@ -193,10 +195,9 @@ export function planSubstringEdit(
     return { ok: false, reason: "the patch tool cannot preserve content without a final newline" }
   }
 
-  const targets = replaceAll ? offsets : offsets.slice(0, 1)
   const chunks: UpdateChunk[] = []
   let previousEnd = -1
-  for (const offset of targets) {
+  for (const offset of offsets) {
     const start = lineStart(source, offset)
     const end = lineEnd(source, offset + oldString.length)
     // Overlapping expansions would emit the same original lines twice, and the

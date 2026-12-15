@@ -108,6 +108,7 @@ The executable publish surface is `dist/`; rebuild before testing a local
 | Context, native paths, frozen epochs | `src/context/`, `src/context/epoch.ts` |
 | Wire schemas, tools, persistence | `src/protocol/` |
 | Auth, renewal, discovery, catalog | `src/auth.ts`, `src/auth-renewal.ts`, `src/agent-url.ts`, `src/models.ts`, `src/model-config.ts` |
+| Child processes (`git`, device id, `ps`): hidden, shell-free, own stdio | `src/subprocess.ts` |
 | Pricing, billing, shared plain data | `src/pricing.ts`, `src/pricing-data.ts`, `src/billing.ts`, `src/process-shared.ts` |
 | HTTP/2, proxy, ordered writes | `src/transport/`, `src/stream-write.ts` |
 | Planning, image staging/save | `src/host-agent-mode.ts`, `src/host-plan-file.ts`, `src/image-staging.ts`, `src/image-save.ts` |
@@ -123,7 +124,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - **1.x:** classic `/plugin` owns auth/tools. `/plugin/v2` uses
   `@opencode-ai/plugin/v2/promise`, `ctx.aisdk.sdk` and `ctx.aisdk.language`;
   load it alongside classic because it has no tool domain.
-- **2.x:** load only `/plugin/opencode2`. Export plain `{ id, setup }`, use
+- **2.x:** load only `src/plugin-opencode2.ts`. Config names the npm package without
+  a subpath and the host resolves `./server`; `/plugin/opencode2` is for direct
+  imports, and the host cannot install it as a spec. Export plain `{ id, setup }`, use
   local structural types, and import neither host plugin SDK. Inventory is
   in-memory through `ctx.provider.transform`, not written to config. Compile
   usages against `test/opencode2-host-contract.ts` and
@@ -429,7 +432,13 @@ for cache, token and billing claims.
 Plan usage limits (2.x) come from Cursor IDE's `DashboardService`
 (`GetCurrentPeriodUsage`, `GetPlanInfo`) on `apiBaseURL`; recent spend from its
 `GetFilteredUsageEvents`, paged over a fixed window and kept only when the
-pages add up to Cursor's count. One account-keyed snapshot (hash of the token's
+pages add up to Cursor's count. A usage answer without `planUsage` (Cursor
+CLI's Enterprise branch) is completed by the dashboard's `GET
+/api/usage-summary` on the website URL, as CodexBar reads it: the same token as
+Cursor's web session cookie, no redirects, `teamId` from `GetMe` (Cursor CLI's
+`/usage` team) when it names one; lanes from `individualUsage.plan`,
+else `overall`, else `teamUsage.pooled`; any failure keeps the RPC snapshot.
+An empty RPC billing cycle is no cycle. One account-keyed snapshot (hash of the token's
 `sub`, no token on disk) is shared by every session, Location and process: atomic newer-only writes, one leased fetcher,
 shared failure backoff, watched files re-read periodically. Refresh only while a
 client watches. The `./tui` entry imports only host-provided `@opentui/solid`

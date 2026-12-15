@@ -2,9 +2,10 @@ import { describe, expect, it } from "bun:test"
 import { CursorAuthError } from "../src/errors.js"
 import { resetClientVersionCache } from "../src/protocol/client-version.js"
 import { unaryDashboard } from "../src/transport/connect.js"
-import { fetchCursorUsage } from "../src/usage-fetch.js"
+import { cursorSessionCookie, fetchCursorUsage } from "../src/usage-fetch.js"
 import { dailyShare, formatCountdown, formatResetIn, usageStatusLine, usageView } from "../src/usage-format.js"
 import {
+  applyUsageSummary,
   normalizeCursorUsage,
   parseCursorUsageSnapshot,
   spendWindowStart,
@@ -66,6 +67,29 @@ const proPlan = {
     price: "$20/mo",
     includedUsagePeriod: "INCLUDED_USAGE_PERIOD_MONTHLY",
   },
+}
+
+/** `GetCurrentPeriodUsage` and `GetPlanInfo` for an Enterprise team member, as #272 reports them. */
+const enterpriseUsage = { billingCycleStart: String(NOW), billingCycleEnd: String(NOW), displayThreshold: 100 }
+const enterprisePlan = {
+  planInfo: { planName: "Enterprise", price: "Custom", billingCycleEnd: String(END) },
+  cloudAgentPlanRestriction: "CLOUD_AGENT_PLAN_RESTRICTION_NONE",
+}
+/** The dashboard's `GET /api/usage-summary` for that member (#272), amounts in cents. */
+const enterpriseSummary = {
+  billingCycleStart: new Date(START).toISOString(),
+  billingCycleEnd: new Date(END).toISOString(),
+  membershipType: "enterprise",
+  limitType: "team",
+  isUnlimited: false,
+  individualUsage: { overall: { enabled: true, used: 4500, limit: 15000, remaining: 10500 } },
+  teamUsage: { onDemand: { enabled: true, used: 0, limit: null, remaining: null } },
+}
+
+/** An unsigned JWT with these claims: the provider only reads them. */
+function jwt(claims: Record<string, unknown>): string {
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url")
+  return `${part({ alg: "none" })}.${part(claims)}.sig`
 }
 
 function snapshot(overrides: Partial<CursorUsageSnapshot> = {}): CursorUsageSnapshot {
@@ -179,6 +203,18 @@ describe("normalizeCursorUsage", () => {
     expect(result.lanes.map((lane) => lane.usedPercent)).toEqual([100, 0])
   })
 
+  it("drops an empty billing cycle and resets at the plan's cycle end", () => {
+    const result = normalizeCursorUsage(enterpriseUsage, enterprisePlan, NOW)
+    expect(result).toEqual({
+      version: USAGE_SNAPSHOT_VERSION,
+      fetchedAt: NOW,
+      period: "monthly",
+      resetsAt: END,
+      lanes: [],
+      plan: { name: "Enterprise", price: "Custom" },
+    })
+  })
+
   it("uses the pooled team budget only without a personal cap, and omits an unused uncapped one", () => {
     const pooled = normalizeCursorUsage(
       { planUsage: {}, spendLimitUsage: { pooledLimit: 50000, pooledUsed: 1234, individualUsed: 0 } },
@@ -190,6 +226,126 @@ describe("normalizeCursorUsage", () => {
     expect(none.extra).toBeUndefined()
     const uncapped = normalizeCursorUsage({ planUsage: {}, spendLimitUsage: { individualUsed: 100 } }, undefined, NOW)
     expect(uncapped.extra).toEqual({ usedUsd: 1, pooled: false })
+  })
+})
+
+describe("applyUsageSummary", () => {
+  const enterprise = () => normalizeCursorUsage(enterpriseUsage, enterprisePlan, NOW)
+
+  it("shows an Enterprise member's own allowance and the summary's cycle (#272)", () => {
+    expect(applyUsageSummary(enterprise(), enterpriseSummary)).toEqual({
+      version: USAGE_SNAPSHOT_VERSION,
+      fetchedAt: NOW,
+      period: "monthly",
+      windowStart: START,
+      resetsAt: END,
+      lanes: [{ id: "total", label: "Total", usedPercent: 30, spentUsd: 45, limitUsd: 150 }],
+      extra: { usedUsd: 0, pooled: true },
+      plan: { name: "Enterprise", price: "Custom" },
+    })
+  })
+
+  it("reads a plan block like Cursor IDE reads plan usage, before the member's allowance", () => {
+    const result = applyUsageSummary(enterprise(), {
+      ...enterpriseSummary,
+      individualUsage: {
+        plan: { enabled: true, used: 1000, limit: 2000, autoPercentUsed: 0.36, apiPercentUsed: 80, totalPercentUsed: 50 },
+        overall: { enabled: true, used: 1, limit: 2 },
+      },
+    })
+    expect(result.lanes).toEqual([
+      { id: "total", label: "Total", usedPercent: 50, spentUsd: 10, limitUsd: 20 },
+      { id: "cursor", label: "Cursor", usedPercent: 0.36 },
+      { id: "thirdParty", label: "Third Party", usedPercent: 80 },
+    ])
+    const spentOnly = applyUsageSummary(enterprise(), { individualUsage: { plan: { used: 500, limit: 2000 } } })
+    expect(spentOnly.lanes).toEqual([{ id: "total", label: "Total", usedPercent: 25, spentUsd: 5, limitUsd: 20 }])
+  })
+
+  it("falls back to the team's pooled allowance, and reports none without a cap", () => {
+    const pooled = applyUsageSummary(enterprise(), {
+      individualUsage: { plan: { enabled: true, used: 0, limit: 0 }, overall: { enabled: true, used: 100, limit: null } },
+      teamUsage: { pooled: { enabled: true, used: 60000, limit: 100000, remaining: 40000 } },
+    })
+    expect(pooled.lanes).toEqual([{ id: "total", label: "Team", usedPercent: 60, spentUsd: 600, limitUsd: 1000 }])
+    const disabled = applyUsageSummary(enterprise(), {
+      individualUsage: { overall: { enabled: false, used: 1, limit: 2 } },
+      teamUsage: { pooled: { used: 1 } },
+    })
+    expect(disabled.lanes).toEqual([])
+    expect(disabled.extra).toBeUndefined()
+  })
+
+  it("takes a personal on-demand cap over the team's budget, and an unused uncapped one as none", () => {
+    const personal = applyUsageSummary(enterprise(), {
+      individualUsage: { onDemand: { enabled: true, used: 250, limit: 1000 } },
+      teamUsage: { onDemand: { enabled: true, used: 9999, limit: null } },
+    })
+    expect(personal.extra).toEqual({ usedUsd: 2.5, limitUsd: 10, pooled: false })
+    const team = applyUsageSummary(enterprise(), { teamUsage: { onDemand: { enabled: true, used: 1234, limit: 50000 } } })
+    expect(team.extra).toEqual({ usedUsd: 12.34, limitUsd: 500, pooled: true })
+    const unused = applyUsageSummary(enterprise(), {
+      individualUsage: { onDemand: { enabled: true, used: 0, limit: null } },
+      teamUsage: { onDemand: { enabled: false, used: 5, limit: 10 } },
+    })
+    expect(unused.extra).toBeUndefined()
+  })
+
+  it("ignores malformed dashboard amounts and dates instead of inventing a budget or reset", () => {
+    const base = enterprise()
+    expect(applyUsageSummary(base, {
+      billingCycleStart: "1", billingCycleEnd: "2",
+      individualUsage: { overall: { enabled: "false", used: 1, limit: 2 } },
+      teamUsage: { onDemand: { used: "unknown", limit: 500 } },
+    })).toEqual(base)
+    expect(applyUsageSummary(base, {
+      individualUsage: { onDemand: { used: -1, limit: 500 } },
+      teamUsage: { pooled: { used: -1, limit: 200 } },
+    })).toEqual(base)
+    expect(applyUsageSummary(base, {
+      individualUsage: { onDemand: { used: 5, limit: null } },
+      teamUsage: { onDemand: { used: 50, limit: 100 } },
+    }).extra).toEqual({ usedUsd: 0.5, limitUsd: 1, pooled: true })
+    // As with spendLimitUsage, an explicit zero is distinct from an absent personal limit.
+    expect(applyUsageSummary(base, {
+      individualUsage: { onDemand: { used: 5, limit: 0 } },
+      teamUsage: { onDemand: { used: 50, limit: 100 } },
+    }).extra).toEqual({ usedUsd: 0.05, pooled: false })
+  })
+
+  it("rejects impossible dates and invalid plan percentages without dropping a usable member allowance", () => {
+    for (const billingCycleStart of ["2026-02-30T00:00:00Z", "2026-14-01T00:00:00Z"]) {
+      const updated = applyUsageSummary(enterprise(), {
+        billingCycleStart, billingCycleEnd: new Date(END + DAY).toISOString(),
+        individualUsage: { plan: { totalPercentUsed: "0xff" }, overall: { used: "0", limit: "100" } },
+      })
+      expect(updated.lanes[0]).toMatchObject({ label: "Total", usedPercent: 0 })
+      expect(updated.resetsAt).toBe(END)
+      expect(updated.windowStart).toBeUndefined()
+    }
+  })
+
+  it("keeps the Team label on a weekly pooled allowance", () => {
+    const weekly = normalizeCursorUsage({}, { planInfo: { includedUsagePeriod: 2, includedUsageResetsAt: END } }, NOW)
+    const state = { snapshot: applyUsageSummary(weekly, { teamUsage: { pooled: { used: 1, limit: 4 } } }) }
+    expect(usageView(state, NOW).cards[0]?.title).toBe("Team 75% left")
+    expect(usageView(state, NOW).summary).toBe("Team 75%")
+    expect(usageStatusLine(state)?.text).toBe("Team 75% left")
+  })
+
+  it("keeps what the RPC reported, and the RPC cycle on a weekly plan or without a valid summary cycle", () => {
+    const reported = normalizeCursorUsage(legacyUsage, proPlan, NOW)
+    expect(applyUsageSummary(reported, { ...enterpriseSummary, billingCycleStart: "soon", individualUsage: {} })).toEqual(reported)
+    const weeklyReset = NOW + 2 * DAY
+    const weekly = normalizeCursorUsage(
+      { planUsage: {} },
+      { planInfo: { planName: "Ultra", includedUsagePeriod: "INCLUDED_USAGE_PERIOD_WEEKLY", includedUsageResetsAt: String(weeklyReset) } },
+      NOW,
+    )
+    const merged = applyUsageSummary(weekly, enterpriseSummary)
+    expect([merged.windowStart, merged.resetsAt]).toEqual([weeklyReset - 7 * DAY, weeklyReset])
+    const reversed = applyUsageSummary(enterprise(), { ...enterpriseSummary, billingCycleEnd: new Date(START).toISOString() })
+    expect([reversed.windowStart, reversed.resetsAt]).toEqual([undefined, END])
   })
 })
 
@@ -303,6 +459,13 @@ describe("usage text", () => {
       .toBe("Usage unavailable: down · retry in 1h 30m")
     const empty = usageView({ snapshot: snapshot({ lanes: [] }) }, NOW)
     expect(empty).toEqual({ cards: [], metrics: [], lines: [{ text: "No plan usage reported", tone: "muted" }] })
+  })
+
+  it("names a team's pooled allowance on its card, in the summary and in the footer", () => {
+    const team = { snapshot: snapshot({ lanes: [{ id: "total", label: "Team", usedPercent: 60 }] }) }
+    expect(usageView(team, NOW).cards[0]!.title).toBe("Team 40% left")
+    expect(usageView(team, NOW).summary).toBe("Team 40%")
+    expect(usageStatusLine(team)).toEqual({ text: "Team 40% left", tone: "muted" })
   })
 
   it("puts the Cursor and third-party lanes in the footer, without Total", () => {
@@ -568,6 +731,171 @@ describe("DashboardService fetch", () => {
     })
     expect(failure).toBeInstanceOf(CursorAuthError)
     expect(requested.sort()).toEqual(["GetCurrentPeriodUsage", "GetFilteredUsageEvents", "GetPlanInfo"])
+  })
+
+  describe("usage summary", () => {
+    const member = jwt({ sub: "auth0|user_01ABC", exp: 2_000_000_000 })
+
+    /** `GetMe` as Cursor answers it: the team beside fields that identify the user. */
+    const me = { authId: "auth0|user_01ABC", userId: 7, email: "private-field", teamId: 4242, isEnterpriseUser: true }
+
+    function enterpriseDashboard(
+      summary: (url: string, init: RequestInit) => Response,
+      calls: { url: string; init: RequestInit }[] = [],
+      getMe: () => Response = () => Response.json(me),
+    ) {
+      return (url: string, init: RequestInit) => {
+        calls.push({ url, init })
+        if (url.endsWith("/GetMe")) return getMe()
+        if (url.endsWith("/GetPlanInfo")) return Response.json(enterprisePlan)
+        if (url.endsWith("/GetFilteredUsageEvents")) return events([])
+        if (url.endsWith("/GetCurrentPeriodUsage")) return Response.json(enterpriseUsage)
+        return summary(url, init)
+      }
+    }
+
+    it("builds Cursor's web session cookie from the token's user, like CodexBar", () => {
+      expect(cursorSessionCookie(member)).toBe(`WorkosCursorSessionToken=user_01ABC%3A%3A${member}`)
+      expect(cursorSessionCookie(jwt({ sub: "user_02" }))).toBe(`WorkosCursorSessionToken=user_02%3A%3A${jwt({ sub: "user_02" })}`)
+      expect(cursorSessionCookie(jwt({ exp: 1 }))).toBeUndefined()
+      expect(cursorSessionCookie(jwt({ sub: "auth0|" }))).toBeUndefined()
+      expect(cursorSessionCookie(jwt({ sub: "auth0|a;b" }))).toBeUndefined()
+      expect(cursorSessionCookie(`${member}\r\nx: y`)).toBeUndefined()
+      expect(cursorSessionCookie("crsr_raw")).toBeUndefined()
+    })
+
+    it("reads the dashboard's summary of the account's team for usage without plan usage (#272)", async () => {
+      const calls: { url: string; init: RequestInit }[] = []
+      const result = await withFetch(
+        enterpriseDashboard(() => Response.json(enterpriseSummary), calls),
+        () => fetchCursorUsage(member, { apiBaseURL: BASE, now: () => NOW }),
+      )
+      const getMe = calls.find((call) => call.url.endsWith("/GetMe"))!
+      expect(getMe.url).toBe(`${BASE}/aiserver.v1.DashboardService/GetMe`)
+      expect(getMe.init.body).toBe("{}")
+      expect(new Headers(getMe.init.headers).get("authorization")).toBe(`Bearer ${member}`)
+      const summary = calls.find((call) => call.url.includes("/api/"))!
+      expect(summary.url).toBe("https://cursor.com/api/usage-summary?teamId=4242")
+      expect(summary.init.method).toBeUndefined()
+      expect(summary.init.redirect).toBe("error")
+      const headers = new Headers(summary.init.headers)
+      expect(headers.get("cookie")).toBe(`WorkosCursorSessionToken=user_01ABC%3A%3A${member}`)
+      expect(headers.get("accept")).toBe("application/json")
+      expect(headers.get("authorization")).toBeNull()
+      expect(calls).toHaveLength(5)
+      expect(JSON.stringify(result)).not.toContain(me.email)
+      expect(result).toMatchObject({
+        windowStart: START,
+        resetsAt: END,
+        lanes: [{ id: "total", label: "Total", usedPercent: 30, spentUsd: 45, limitUsd: 150 }],
+        extra: { usedUsd: 0, pooled: true },
+        plan: { name: "Enterprise" },
+      })
+    })
+
+    it("asks the configured website, and only when the RPC reports no plan usage", async () => {
+      const calls: { url: string; init: RequestInit }[] = []
+      await withFetch(
+        enterpriseDashboard(() => Response.json(enterpriseSummary), calls),
+        () => fetchCursorUsage(member, { apiBaseURL: BASE, websiteBaseURL: "http://127.0.0.1:4100/dashboard", now: () => NOW }),
+      )
+      expect(calls.map((call) => call.url)).toContain("http://127.0.0.1:4100/api/usage-summary?teamId=4242")
+      const free: string[] = []
+      const answer = dashboard(() => events([]))
+      await withFetch((url, init) => {
+        free.push(url)
+        return url.endsWith("/GetCurrentPeriodUsage") ? Response.json({ ...legacyUsage, planUsage: {} }) : answer(url, init)
+      }, () => fetchCursorUsage(member, { apiBaseURL: BASE, now: () => NOW }))
+      expect(free.some((url) => url.includes("/api/") || url.endsWith("/GetMe"))).toBe(false)
+    })
+
+    it("asks for the website's default team when GetMe names none or fails", async () => {
+      for (const getMe of [
+        () => Response.json({ ...me, teamId: undefined }),
+        () => Response.json({ ...me, teamId: 0 }),
+        () => Response.json({ teamId: true }),
+        () => Response.json({ teamId: [42] }),
+        () => Response.json({ teamId: "0x2a" }),
+        () => Response.json({ teamId: "1e2" }),
+        () => Response.json({ ...me, teamId: "4242x" }),
+        () => new Response("down", { status: 503 }),
+        () => new Response("no", { status: 401 }),
+      ]) {
+        const calls: { url: string; init: RequestInit }[] = []
+        const result = await withFetch(
+          enterpriseDashboard(() => Response.json(enterpriseSummary), calls, getMe),
+          () => fetchCursorUsage(member, { apiBaseURL: BASE, now: () => NOW }),
+        )
+        expect(calls.filter((call) => call.url.includes("/api/")).map((call) => call.url)).toEqual(["https://cursor.com/api/usage-summary"])
+        expect(result.lanes).toEqual([{ id: "total", label: "Total", usedPercent: 30, spentUsd: 45, limitUsd: 150 }])
+      }
+      // The proto field name, with the int32 as a string, still names the team.
+      const named: { url: string; init: RequestInit }[] = []
+      await withFetch(
+        enterpriseDashboard(() => Response.json(enterpriseSummary), named, () => Response.json({ team_id: "17" })),
+        () => fetchCursorUsage(member, { apiBaseURL: BASE, now: () => NOW }),
+      )
+      expect(named.find((call) => call.url.includes("/api/"))!.url).toBe("https://cursor.com/api/usage-summary?teamId=17")
+    })
+
+    it("keeps RPC usage and spend without contacting an unusable website", async () => {
+      const withCredentials = new URL("https://example.test")
+      withCredentials.username = "test"
+      for (const websiteBaseURL of [
+        "", "invalid", "file:///dashboard", "blob:https://example.test/id", "http://example.test", withCredentials.href,
+      ]) {
+        const calls: { url: string; init: RequestInit }[] = []
+        const result = await withFetch(
+          enterpriseDashboard(() => Response.json(enterpriseSummary), calls),
+          () => fetchCursorUsage(member, { apiBaseURL: BASE, websiteBaseURL, now: () => NOW }),
+        )
+        expect(result).toMatchObject(normalizeCursorUsage(enterpriseUsage, enterprisePlan, NOW))
+        expect(result.spend?.requests).toBe(0)
+        expect(calls).toHaveLength(3)
+      }
+    })
+
+    it("cancels unfinished refusal bodies before returning RPC usage, even if cancellation rejects", async () => {
+      for (const rejects of [false, true]) {
+        let cancelled = 0
+        const body = new ReadableStream<Uint8Array>({
+          async cancel() {
+            await Promise.resolve()
+            cancelled++
+            if (rejects) throw new Error("already disconnected")
+          },
+        })
+        const result = await withFetch(
+          enterpriseDashboard(() => new Response(body, { status: 403 })),
+          () => fetchCursorUsage(member, { apiBaseURL: BASE, now: () => NOW }),
+        )
+        expect(cancelled).toBe(1)
+        expect(result).toMatchObject(normalizeCursorUsage(enterpriseUsage, enterprisePlan, NOW))
+      }
+    })
+
+    it("keeps the service's usage when the summary is refused, malformed or slow, or the token names no user", async () => {
+      const service = normalizeCursorUsage(enterpriseUsage, enterprisePlan, NOW)
+      for (const answer of [
+        () => new Response("no", { status: 401 }),
+        () => new Response("<html>", { status: 200 }),
+        () => Response.json([1]),
+        () => { throw new TypeError("redirect") },
+      ]) {
+        const result = await withFetch(enterpriseDashboard(answer), () => fetchCursorUsage(member, { apiBaseURL: BASE, now: () => NOW }))
+        expect(result).toEqual({ ...service, spend: result.spend! })
+      }
+      const slow = await withFetch(
+        enterpriseDashboard((_url, init) => new Promise<Response>((_, reject) => {
+          init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true })
+        }) as unknown as Response),
+        () => fetchCursorUsage(member, { apiBaseURL: BASE, timeoutMs: 20, now: () => NOW }),
+      )
+      expect(slow.lanes).toEqual([])
+      const calls: { url: string; init: RequestInit }[] = []
+      await withFetch(enterpriseDashboard(() => Response.json(enterpriseSummary), calls), () => fetchCursorUsage("token-a", { apiBaseURL: BASE, now: () => NOW }))
+      expect(calls.some((call) => call.url.includes("/api/") || call.url.endsWith("/GetMe"))).toBe(false)
+    })
   })
 
   it("cancels a unary call when its caller aborts", async () => {

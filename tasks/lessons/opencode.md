@@ -620,6 +620,10 @@ These are failure lessons shared by both hosts, not a replacement for
   Preserve correlation and edit intent, including edit-only turns and missing
   targets; all existing-file reads need exact host authorization first
   (`test/parallel-pump.test.ts`, `test/apply-patch.test.ts`).
+  Check uniqueness in the text the host matches. A BOM disappears before
+  native matching, and overlapping lines can become identical after newline
+  conversion. Classic fuzzy matching even added a blank line on a miss.
+  Exercise both matchers and a refusal after the read (`test/early-tool-rows.test.ts`).
 - **Test bytes after the actual patch parser.** Stripping an empty payload line
   lost blank lines; endings differed by major and by direct/native route.
   Explicit replacement writes must stay distinct from targeted edits
@@ -777,6 +781,18 @@ These are failure lessons shared by both hosts, not a replacement for
 
 ## Persistence and process lifetime
 
+- **A child process needs a console on Windows.** Under OpenCode 2.x's
+  background service, which has no console, every `git` of a turn's context and
+  the device-id `reg query` (through `cmd.exe`) opened a visible console window
+  (#271). Node and Bun create the child without one only when `windowsHide` is
+  set and no stdio handle is inherited; the `*Sync` calls also copy a child's
+  stderr into the host's unless stdio is given. `src/subprocess.ts` is the only
+  module that spawns, and `test/architecture.test.ts` (`only the subprocess
+  module starts child processes`) keeps it so; `test/subprocess.test.ts` pins
+  the options and the released Windows device-id derivation (`REG_SZ<guid>`).
+  Unit tests run on Linux only, so CI's `Windows child processes` job runs it
+  natively: a detached, console-less parent checks that its hidden children
+  get no console window while a plain control child does.
 - **A diagnostic cap must retain the incident.** Erasing the whole debug log
   at its cap, including on restart, lost the preceding failure (#160).
   Regression tests exercise retained line-aligned tails, startup/reload and

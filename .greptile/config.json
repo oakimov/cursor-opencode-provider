@@ -17,7 +17,7 @@
       "id": "entrypoints",
       "severity": "high",
       "scope": ["src/index.ts", "src/plugin.ts", "src/plugin-v2.ts", "src/plugin-opencode2.ts", "package.json"],
-      "rule": "CursorPluginV2 must not be exported from the package root. The 1.18 plugin loads only through ./plugin/v2. OpenCode 2.0 loads only through ./plugin/opencode2."
+      "rule": "CursorPluginV2 must not be exported from the package root. The 1.18 plugin loads only through ./plugin/v2. OpenCode 2.x loads only src/plugin-opencode2.ts, through ./server for an npm install (package name without a subpath) or ./plugin/opencode2 for direct imports."
     },
     {
       "id": "provider-boundary",
