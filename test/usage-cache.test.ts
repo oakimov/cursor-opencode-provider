@@ -62,15 +62,15 @@ describe("usage account key", () => {
     const renewed = jwt({ sub: "auth0|user-a", exp: 1 })
     expect(usageAccountKey(tokenA)).toEqual(usageAccountKey(renewed))
     expect(usageAccountKey(tokenA).key).not.toBe(usageAccountKey(tokenB).key)
-    expect(usageAccountKey(tokenA)).toEqual({ key: "a-YXV0aDB8dXNlci1h", persistent: true })
-    expect(usageAccountKey(tokenA).key).toMatch(/^a-[\w-]+$/)
+    expect(usageAccountKey(tokenA)).toEqual({ key: "h-d62c736ab7b2c546ce8bfb8857a01ef703f0c59152cce6a8de3fd83b2b71e7b2", persistent: true })
+    expect(usageAccountKey(tokenA).key).toMatch(/^h-[a-f0-9]{64}$/)
     expect(usageAccountKey("opaque-token")).toMatchObject({ persistent: false })
     // The longest temporary file name, `.<key>.json.<pid>.<uuid>.tmp`, stays within 255 bytes.
     const longest = usageAccountKey(jwt({ sub: "x".repeat(142), exp: 1 }))
     expect(longest).toMatchObject({ persistent: true })
     expect(Buffer.byteLength(`.${longest.key}.json.4194304.${"0".repeat(36)}.tmp`)).toBeLessThanOrEqual(255)
     expect(usageAccountKey(jwt({ sub: "x".repeat(143), exp: 1 }))).toMatchObject({ persistent: false })
-    // Bounded by the encoded name, not the subject's characters: these 96 take 192 UTF-8 bytes.
+    // Bounded by UTF-8 bytes, not the subject's characters: these 96 take 192 UTF-8 bytes.
     expect(usageAccountKey(jwt({ sub: "é".repeat(96), exp: 1 }))).toMatchObject({ persistent: false })
   })
 })
@@ -119,6 +119,32 @@ describe("readUsage", () => {
       fetch: async () => { throw new Error("must not fetch") },
     })
     expect(fresh.snapshot?.lanes[0]?.usedPercent).toBe(11)
+  })
+
+  it.each([
+    ["case-insensitive filenames", "auth0|user_Ga", "auth0|user_aa"],
+    ["a lone surrogate and the replacement character", "auth0|\ud800", "auth0|\ufffd"],
+  ])("separates accounts after restart with %s", async (_, first, other) => {
+    const cacheRoot = await root()
+    const a = jwt({ sub: first })
+    const b = jwt({ sub: other })
+    const options = { cacheRoot, maxAgeMs: 30_000, now: () => T0 }
+    await readUsage(a, { ...options, fetch: async () => snapshot(T0, 10) })
+    resetUsageCacheForTests()
+    const second = await readUsage(b, { ...options, fetch: async () => snapshot(T0, 80) })
+    expect(second.snapshot?.lanes[0]?.usedPercent).toBe(80)
+    expect(recordFile(cacheRoot, a).toLowerCase()).not.toBe(recordFile(cacheRoot, b).toLowerCase())
+  })
+
+  it("ignores an ambiguous legacy filename even when its record looks fresh", async () => {
+    const cacheRoot = await root()
+    const directory = path.join(cacheRoot, USAGE_CACHE_DIR)
+    await mkdir(directory)
+    const legacy = path.join(directory, "a-YXV0aDB8dXNlci1h.json")
+    await writeFile(legacy, JSON.stringify({ version: 1, updatedAt: T0, snapshot: snapshot(T0, 10) }))
+    const result = await readUsage(tokenA, { cacheRoot, maxAgeMs: 30_000, now: () => T0, fetch: async () => snapshot(T0, 80) })
+    expect(result.snapshot?.lanes[0]?.usedPercent).toBe(80)
+    expect(await readdir(directory)).toHaveLength(2)
   })
 
   it("keeps a token without a subject in memory only", async () => {

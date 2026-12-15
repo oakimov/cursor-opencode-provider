@@ -10,7 +10,7 @@
 
 import { CursorAuthError, isRejectedCredentialError } from "../errors.js"
 import { errorMessage, trace } from "../debug.js"
-import { cursorApiBaseURL } from "../plugin-core.js"
+import { cursorApiBaseURL, cursorWebsiteURL } from "../plugin-core.js"
 import { CURSOR_PROVIDER_ID } from "../shared.js"
 import {
   readUsage,
@@ -28,6 +28,11 @@ import type { PluginContext, RpcRegistration } from "./types.js"
 import { cursorUsageRpc } from "./usage-rpc.js"
 
 const CONSUMER_WINDOW_MS = 10 * 60_000
+
+/** Read per fetch, like the login's: the environment names the hosts. */
+function endpoints() {
+  return { apiBaseURL: cursorApiBaseURL(), websiteBaseURL: cursorWebsiteURL() }
+}
 
 export interface CursorUsageService {
   /** A session's execution ended; refreshes usage for a Cursor session while a client watches. */
@@ -104,14 +109,14 @@ export async function registerCursorUsage(
         ...(options.cacheRoot ? { cacheRoot: options.cacheRoot } : {}),
         fetch: async (current) => {
           try {
-            return await fetchCursorUsage(current, { apiBaseURL: cursorApiBaseURL(), now })
+            return await fetchCursorUsage(current, { ...endpoints(), now })
           } catch (error) {
             // A rejected token is renewed once, like a Run's (`callCredential`).
             if (!isRejectedCredentialError(error)) throw error
             const renewed = await requireCursorAccessToken(ctx.integration, { forceRefresh: true })
             // The active login may now be another account, whose usage is not this one's.
             if (usageAccountKey(renewed).key !== usageAccountKey(current).key) throw new UsageAccountChangedError()
-            return fetchCursorUsage(renewed, { apiBaseURL: cursorApiBaseURL(), now })
+            return fetchCursorUsage(renewed, { ...endpoints(), now })
           }
         },
       })

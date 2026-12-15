@@ -430,7 +430,13 @@ for cache, token and billing claims.
 Plan usage limits (2.x) come from Cursor IDE's `DashboardService`
 (`GetCurrentPeriodUsage`, `GetPlanInfo`) on `apiBaseURL`; recent spend from its
 `GetFilteredUsageEvents`, paged over a fixed window and kept only when the
-pages add up to Cursor's count. One account-keyed snapshot (hash of the token's
+pages add up to Cursor's count. A usage answer without `planUsage` (Cursor
+CLI's Enterprise branch) is completed by the dashboard's `GET
+/api/usage-summary` on the website URL, as CodexBar reads it: the same token as
+Cursor's web session cookie, no redirects, `teamId` from `GetMe` (Cursor CLI's
+`/usage` team) when it names one; lanes from `individualUsage.plan`,
+else `overall`, else `teamUsage.pooled`; any failure keeps the RPC snapshot.
+An empty RPC billing cycle is no cycle. One account-keyed snapshot (hash of the token's
 `sub`, no token on disk) is shared by every session, Location and process: atomic newer-only writes, one leased fetcher,
 shared failure backoff, watched files re-read periodically. Refresh only while a
 client watches. The `./tui` entry imports only host-provided `@opentui/solid`

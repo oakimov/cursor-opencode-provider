@@ -1,4 +1,4 @@
-import { CURSOR_API_HOST, CURSOR_PROVIDER_ID } from "./shared.js"
+import { CURSOR_API_HOST, CURSOR_PROVIDER_ID, CURSOR_WEBSITE_HOST } from "./shared.js"
 import { createCursorLanguageModel } from "./language-model.js"
 import type { CreateCursorOptions } from "./index.js"
 
@@ -44,6 +44,11 @@ export function isCursorPackage(pkg: string, providerID: string): boolean {
 /** API base for auth, model discovery, and GetServerConfig. */
 export function cursorApiBaseURL(): string {
   return process.env.CURSOR_API_BASE_URL ?? `https://${CURSOR_API_HOST}`
+}
+
+/** Cursor's website: browser login and the dashboard's usage summary. */
+export function cursorWebsiteURL(): string {
+  return process.env.CURSOR_WEBSITE_URL ?? `https://${CURSOR_WEBSITE_HOST}`
 }
 
 export function cursorGetServerConfigTelemetryEnabled(): boolean {

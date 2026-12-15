@@ -183,7 +183,7 @@ Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCod
 
 | Variable | Description |
 |----------|-------------|
-| `CURSOR_WEBSITE_URL` | OAuth login base (default `https://cursor.com`) |
+| `CURSOR_WEBSITE_URL` | OAuth login base (default `https://cursor.com`). For accounts without plan usage, OpenCode 2.x also sends the session cookie to this origin for the [usage summary](docs/opencode-2.md#usage-limits). Use a trusted HTTPS origin. HTTP works only on loopback. |
 | `CURSOR_API_BASE_URL` | Auth / models / `GetServerConfig` (default `https://api2.cursor.sh`) |
 | `CURSOR_GET_SERVER_CONFIG_TELEMETRY` | `1` / `true` to opt GetServerConfig into telemetry |
 | `HTTPS_PROXY` / `https_proxy` | HTTP CONNECT proxy for HTTPS (`http://` only for the Run tunnel) |
