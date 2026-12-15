@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test"
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { resetClientVersionCache } from "../src/protocol/client-version.js"
@@ -140,6 +140,50 @@ describe("cursor.usage RPC", () => {
     expect(calls).toHaveLength(6)
     await service.dispose()
     expect(h.disposed).toBe(1)
+  })
+
+  it("stores fresh RPC data through a broken website setting and retries the summary on schedule", async () => {
+    const h = harness()
+    const cacheRoot = await root()
+    let now = 1_900_000_000_000
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot, now: () => now }))!
+    const get = (input = {}) => h.handlers().get(input, { signal: new AbortController().signal }) as Promise<UsageState>
+    const previous = process.env.CURSOR_WEBSITE_URL
+    const site = "https://dashboard.example.test"
+    const calls: string[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      calls.push(url)
+      if (url.endsWith("/GetMe")) return Response.json({ teamId: 7 })
+      if (url.endsWith("/GetPlanInfo")) return Response.json({ planInfo: { planName: "Enterprise" } })
+      if (url === site + "/api/usage-summary?teamId=7") {
+        return Response.json({ individualUsage: { overall: { used: 2, limit: 10 } } })
+      }
+      return Response.json({})
+    }) as typeof fetch
+    try {
+      process.env.CURSOR_WEBSITE_URL = site
+      const first = await get()
+      now += 31_000
+      process.env.CURSOR_WEBSITE_URL = ""
+      const refreshed = await get({ refresh: true })
+      const file = path.join(cacheRoot, USAGE_CACHE_DIR, usageAccountKey(h.token!).key + ".json")
+      const saved = JSON.parse(await readFile(file, "utf8"))
+      process.env.CURSOR_WEBSITE_URL = site
+      now += 300_000
+      const next = await get()
+      expect(first.snapshot?.lanes[0]?.usedPercent).toBe(20)
+      expect(refreshed).toEqual({ snapshot: expect.objectContaining({ fetchedAt: now - 300_000, lanes: [] }) })
+      expect(saved.snapshot).toEqual(refreshed.snapshot)
+      expect(saved).not.toHaveProperty("retryAt")
+      expect(next.snapshot?.lanes).toEqual(first.snapshot!.lanes)
+      expect(next.snapshot?.fetchedAt).toBe(now)
+      expect(calls).toHaveLength(13)
+    } finally {
+      if (previous === undefined) delete process.env.CURSOR_WEBSITE_URL
+      else process.env.CURSOR_WEBSITE_URL = previous
+      await service.dispose()
+    }
   })
 
   it("asks for a connection when there is no Cursor login", async () => {

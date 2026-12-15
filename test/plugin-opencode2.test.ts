@@ -677,6 +677,36 @@ describe("opencode2 integration", () => {
     expect(typeof (oauth as any).refresh).toBe("function")
   })
 
+  test("the oauth login opens CURSOR_WEBSITE_URL and stores the polled session", async () => {
+    const { draft, methods } = fakeIntegrationDraft()
+    applyCursorIntegration(draft)
+    const oauth = methods.find((m) => m.method.type === "oauth") as any
+    const jwt = sessionJwt(0)
+    const previous = { website: process.env.CURSOR_WEBSITE_URL, api: process.env.CURSOR_API_BASE_URL }
+    process.env.CURSOR_WEBSITE_URL = "http://127.0.0.1:4100"
+    process.env.CURSOR_API_BASE_URL = "http://127.0.0.1:4101"
+    const polled: string[] = []
+    try {
+      const credential = await withFetch((url) => {
+        polled.push(url)
+        return Response.json({ accessToken: jwt, refreshToken: "refresh-1" })
+      }, async () => {
+        const result = await oauth.authorize()
+        expect(result.url.startsWith("http://127.0.0.1:4100/loginDeepControl?")).toBe(true)
+        // The poll's first request waits about a second; it must happen while fetch is stubbed.
+        return result.callback
+      })
+      expect(polled).toHaveLength(1)
+      expect(polled[0]!.startsWith("http://127.0.0.1:4101/auth/poll?")).toBe(true)
+      expect(credential).toMatchObject({ type: "oauth", methodID: "oauth", access: jwt, refresh: "refresh-1" })
+    } finally {
+      for (const [name, value] of [["CURSOR_WEBSITE_URL", previous.website], ["CURSOR_API_BASE_URL", previous.api]] as const) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    }
+  })
+
   test("env method advertises CURSOR_API_KEY", () => {
     const { draft, methods } = fakeIntegrationDraft()
     applyCursorIntegration(draft)
