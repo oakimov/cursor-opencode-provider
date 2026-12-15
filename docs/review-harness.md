@@ -310,8 +310,10 @@ host's history rewrites.
 | `same-words`, `same-words-restart` | The other model answers in Cursor's exact words: after an edit, after a new fact, and after the same request. Cursor rebuilds each time and knows what happened. The second name also restarts OpenCode before returning. |
 | `other-compactor` | The other model writes the summary and OpenCode stops at once. After the restart Cursor rebuilds from the host's history. |
 | `cursor-compactor` | Cursor summarizes in place. Its conversation stays warm through the tail OpenCode 1.x replays, the 2.x summary message and a restart. Another model's later turn is still noticed. |
+| `same-request-after-summary` | Cursor summarizes in place. The other model then gives a new fact and repeats the request and words of Cursor's last turn. Cursor rebuilds and knows the fact. |
 | `imported-history` | Cursor compacts a history the other model wrote, and the next turns continue from that import. |
-| `automatic`, `automatic-other` | A low context limit makes OpenCode compact by itself, once. Cursor's own summary keeps the conversation; the other model's replaces it. Cursor then knows the first fact and stays warm. |
+| `automatic`, `automatic-other` | A low context limit makes OpenCode compact by itself, once. Cursor's own summary keeps the conversation; the other model's replaces it. Cursor then knows the first fact and stays warm. OpenCode 2.x compacts before it sends the question, so after its own summary Cursor has to answer it at once. |
+| `automatic-long-request` | The same with a question too long for the recent turns OpenCode 1.x keeps. There the question goes to a Cursor model with a lower limit, which makes 1.x compact before sending it too. |
 | `overflow`, `overflow-other` | The other model's history is over the measured limit of `cursor/gpt-5.4-mini`, so the provider refuses it and OpenCode compacts inside the turn. The turn is answered with the newest fact, and the next one stays warm. |
 
 Cursor is live. The other model is a server inside the script with an OpenAI
@@ -327,7 +329,7 @@ python3 -B scripts/live-switch.py
 `LIVE_SWITCH_SCENARIOS="rows same-words"` selects scenarios,
 `OPENCODE_LIVE_MODEL` another Cursor model, and `OPENCODE_CONFIG_ROOT` another
 built tree, such as the merge base. A failed scenario does not stop the others.
-All scenarios take about 10 minutes. The overflow ones always use
+All scenarios take about 11 minutes. The overflow ones always use
 `cursor/gpt-5.4-mini`.
 
 `OPENCODE_LIVE_FREE_MODELS="<model> …"` also sends the `rows` history to real
@@ -339,7 +341,8 @@ edit does.
 `CHECK_SWITCH_PATHS` and runs the scenarios under the same rules as the shell
 one. `--live-switch` runs them for any other diff. Every review also runs the
 offline versions, which need no key: the `switch-*` conditions of
-`COMPACTION_RETRY_CONTRACTS` and the edit row checks of `COMPACTION_CONTRACTS`.
+`COMPACTION_RETRY_CONTRACTS`, its `pending-*` conditions for a request the host
+compacted before sending, and the edit row checks of `COMPACTION_CONTRACTS`.
 
 #### Incorporating a live test into a review
 

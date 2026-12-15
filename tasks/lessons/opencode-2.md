@@ -280,6 +280,14 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `test/plugin-opencode2.test.ts`). For Cursor itself, stamp the result status
   on that assistant part too: the host lowers its error to plain text
   (`test/opencode2-tool-results.test.ts`).
+- **The message that triggers a compaction is sent by nobody.** The host accepts
+  it, compacts, and shows it only in `<recent-context>` of the summary copy the
+  next Run leaves out, so Cursor was told to continue the old task. 1.19.6 loses
+  one too long for its kept tail the same way, when a switch to a model with a
+  lower limit makes it compact first. A live scenario that asked again
+  after a wrong answer hid it. Record the request on the summary's checkpoint
+  and let the next Run send it (`unsentRequest`, `LostRequest.unsent`,
+  `test/native-compaction.test.ts`).
 - **Summary preparation is not a history rewrite.** OpenCode 2.1.4 prepares
   failed summaries and unused background precomputes through the compaction
   hook; applying a cached summary skips that hook. Observe the durable ended

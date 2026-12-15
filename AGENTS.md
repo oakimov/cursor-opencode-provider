@@ -343,7 +343,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   The reopen is the reachability check; never probe a fixed host. One outage
   shares its 3 h window and growing backoff; a Run that opens ends it.
 - Carry an uncheckpointed request only on its unchanged checkpoint; persist it
-  on failure. Retry equality uses the previous attempt's own live text. New
+  on failure. A message the host compacts before sending waits the same way, on
+  the summary's checkpoint (`unsentRequest`), and the next Run sends it. Retry equality uses the previous attempt's own live text. New
   checkpoints, host Stop and history rebuild drop it; unseeded history must not
   duplicate it. Session caps close only idle Runs, never pumping or held-pending
   Runs.

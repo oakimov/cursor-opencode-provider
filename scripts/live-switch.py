@@ -275,8 +275,11 @@ class Server(SHELL["Server"]):
             if low_ceiling:
                 provider, name = self.model.split("/", 1)
                 data["compaction"]["reserved"] = 0
-                data["provider"][provider].setdefault("models", {})[name] = {
-                    "limit": {"context": LOW_CEILING, "input": LOW_CEILING, "output": 32_000}}
+                # Naming one model keeps the plugin from listing the others.
+                data["provider"][provider].setdefault("models", {}).update({
+                    LIMITED.split("/", 1)[1]: {"limit": {"context": 272_000, "output": 32_000}},
+                    name: {"limit": {"context": LOW_CEILING, "input": LOW_CEILING, "output": 32_000}},
+                })
         if compactor:
             data.setdefault("agents" if self.major == 2 else "agent", {})["compaction"] = {"model": compactor}
         self.config.write_text(json.dumps(data), encoding="utf-8")
@@ -321,10 +324,13 @@ class Server(SHELL["Server"]):
         require(answers, "The turn produced no answer")
         return answers[-1]
 
-    def say(self, session, model, text):
+    def answered(self, session, model, text):
         answer = self.ask(session, model, text)
         require(not answer["error"], f"A {model.split('/')[0]} turn ended in an error")
-        return answer["text"]
+        return answer
+
+    def say(self, session, model, text):
+        return self.answered(session, model, text)["text"]
 
     def compact_session(self, session):
         provider, model = self.model.split("/", 1)
@@ -363,6 +369,7 @@ def entry(major, message):
             "kind": kind, "model": f"{ref.get('providerID')}/{ref.get('id')}",
             "error": message.get("error"), "done": message.get("status") == "completed", "tail": False,
             "text": message.get("summary") or message.get("text") or "\n".join(texts),
+            "reasoning": "\n".join(part.get("text") or "" for part in content if part.get("type") == "reasoning"),
             "rows": [part["state"]["status"] for part in content if part.get("type") == "tool" and part.get("executed")
                      and str(part.get("id", "")).startswith(ROW_ID)],
         }
@@ -374,6 +381,7 @@ def entry(major, message):
         "error": info.get("error"), "done": bool(info.get("finish")) and not info.get("error"),
         "tail": any(part.get("type") == "compaction" and part.get("tail_start_id") for part in parts),
         "text": "\n".join(part.get("text") or "" for part in parts if part.get("type") == "text"),
+        "reasoning": "\n".join(part.get("text") or "" for part in parts if part.get("type") == "reasoning"),
         "rows": [part["state"]["status"] for part in parts if part.get("type") == "tool"
                  and (part.get("metadata") or {}).get("providerExecuted")
                  and str(part.get("callID", "")).startswith(ROW_ID)],
@@ -391,17 +399,20 @@ def one_compaction(server, session, by):
     require(found[0]["model"] == by, f"The summary came from {found[0]['model']}, not {by}")
 
 
-def recall(server, session, question, fact):
-    """Cursor names `fact`. Returns the Runs of its first answer."""
+def recall(server, session, question, fact, again=True):
+    """Cursor knows `fact`. Returns the Runs of its first answer. Without `again`, that answer has to name it."""
     start = server.trace_size()
-    answer = server.say(session, server.model, question)
+    answers = [server.answered(session, server.model, question)]
     runs = server.runs(session, start)
-    if fact not in answer.lower():
-        # The reply can be reasoning only, or repeat the history's last words. Ask
-        # once more: a fact the history lost stays unknown.
-        answer = server.say(session, server.model, question)
-    require(fact in answer.lower(), f"Cursor lost {fact!r} from the history: "
-            f"{'/'.join(run[0] for run in runs)} Run, answered {' '.join(answer.split())[:80]!r}")
+    said = lambda answer, part: fact in answer[part].lower()
+    if again and not said(answers[0], "text"):
+        # Ask once more: a fact the history lost stays unknown.
+        answers.append(server.answered(session, server.model, question))
+    # Cursor can name the fact in its reasoning, then repeat the history's last
+    # words or send no text. The question never holds the fact, so the history did.
+    known = said(answers[-1], "text") or again and any(said(answer, "reasoning") for answer in answers)
+    require(known, f"Cursor lost {fact!r} from the history: "
+            f"{'/'.join(run[0] for run in runs)} Run, answered {' '.join(answers[-1]['text'].split())[:80]!r}")
     return runs
 
 
@@ -531,6 +542,25 @@ def cursor_compactor(server):
     print(f"LIVE_SWITCH_{server.major}_CURSOR_COMPACTOR=passed", flush=True)
 
 
+def same_request_after_summary(server):
+    """Another model repeats the request and words of Cursor's last turn after Cursor's own summary."""
+    server.configure(compactor=CHAT if server.major == 2 else None, keep=1000, native=True)
+    session = server.new_session("same-request-after-summary")
+    start = server.trace_size()
+    server.say(session, server.model, f"The meeting code is 1064. {notes(400)}\nReply with exactly: ok")
+    # The second reply repeats the first, as the kept turn and the other model's then do.
+    require(any([server.say(session, server.model, "Reply with exactly: ok").strip() for _ in range(2)]),
+            "Cursor gave no visible answer for the tail")
+    server.compact_session(session)
+    one_compaction(server, session, server.model)
+    require(server.native_summaries(start) == 1, "Cursor did not write exactly one summary")
+    server.say(session, CHAT, "The meeting code changed. The meeting code is 3391. Reply with exactly: noted")
+    server.say(session, CHAT, "Reply with exactly: ok")
+    require_runs(recall(server, session, WHICH_CODE, "3391"), [REBUILT],
+                 "Cursor took the other model's turn for its own after its summary")
+    print(f"LIVE_SWITCH_{server.major}_SAME_REQUEST_AFTER_SUMMARY=passed", flush=True)
+
+
 def imported_history(server):
     """Cursor compacts a history another model wrote, and the turn goes on from it."""
     server.configure()
@@ -557,21 +587,28 @@ def summarized_by(server, session, start, before, by):
             "The scripted model got a summary request" if cursor else "The scripted model got no valid summary request")
 
 
-def automatic(server, by_cursor):
-    """OpenCode compacts by itself once a Cursor session passes the ceiling."""
+def automatic(server, by_cursor, long=False):
+    """OpenCode compacts by itself once a Cursor session passes the ceiling. `long`: before it sends a long question."""
     server.configure(compactor=CHAT if server.major == 2 or not by_cursor else None, keep=2000,
                      native=by_cursor, low_ceiling=True)
     session = server.new_session("automatic")
     start, before = server.trace_size(), len(server.peer.requests)
-    server.say(session, server.model, "The meeting code is 8831. Reply with exactly: ok")
-    server.say(session, server.model, f"{notes(1200)}\nReply with exactly: ok")
-    recall(server, session, WHICH_CODE, "8831")
+    # OpenCode 1.x compacts right after the answer that passes its model's ceiling.
+    # The question waits when only the model it goes to has that ceiling.
+    first = LIMITED if long and server.major == 1 else server.model
+    waits = by_cursor and (long or server.major == 2)
+    server.say(session, first, "The meeting code is 8831. Reply with exactly: ok")
+    server.say(session, first, f"{notes(1200)}\nReply with exactly: ok")
+    # A question too long for the tail OpenCode 1.x keeps is in no later prompt.
+    recall(server, session, f"{notes(400)}\n{WHICH_CODE}" if long else WHICH_CODE, "8831", again=not waits)
     summarized_by(server, session, start, before, server.model if by_cursor else CHAT)
+    require(not waits or "sends the request that was waiting" in server.trace_since(start),
+            "OpenCode sent the question before it compacted, so a waiting request was not exercised")
     conversations = len(server.conversations(session, start))
     require(conversations == (1 if by_cursor else 2),
             f"The session used {conversations} Cursor conversations: {server.runs(session, start)}")
     stays_warm(server, session)
-    print(f"LIVE_SWITCH_{server.major}_AUTOMATIC{'' if by_cursor else '_OTHER'}=passed", flush=True)
+    print(f"LIVE_SWITCH_{server.major}_AUTOMATIC{'_LONG_REQUEST' if long else '' if by_cursor else '_OTHER'}=passed", flush=True)
 
 
 def overflow(server, by_cursor):
@@ -629,8 +666,10 @@ SCENARIOS = {
     "same-words-restart": lambda server: same_words(server, True),
     "other-compactor": other_compactor,
     "cursor-compactor": cursor_compactor,
+    "same-request-after-summary": same_request_after_summary,
     "imported-history": imported_history,
     "automatic": lambda server: automatic(server, True),
+    "automatic-long-request": lambda server: automatic(server, True, long=True),
     "automatic-other": lambda server: automatic(server, False),
     "overflow": lambda server: overflow(server, True),
     "overflow-other": lambda server: overflow(server, False),

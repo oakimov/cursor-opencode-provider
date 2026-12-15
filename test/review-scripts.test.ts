@@ -981,6 +981,9 @@ assert entry(2, {"type": "compaction", "status": "completed", "summary": "S"})["
 assert entry(1, {"info": {"role": "assistant", "summary": True, "finish": "stop"}, "parts": []})["kind"] == "compaction"
 assert entry(1, {"info": {"role": "user"}, "parts": [{"type": "compaction", "tail_start_id": "msg"}]})["tail"]
 
+assert entry(2, {"type": "assistant", "content": [{"type": "reasoning", "text": "It is 4217."}]})["reasoning"] == "It is 4217."
+assert entry(1, {"info": {"role": "assistant"}, "parts": [{"type": "reasoning", "text": "It is 4217."}]})["reasoning"] == "It is 4217."
+
 trace = """cache diagnosis: sessionKey=ses_a conversationId=one build=x continuity=cold coldReason=new
 cache diagnosis: sessionKey=ses_b conversationId=two build=x continuity=warm coldReason=-
 cache diagnosis: sessionKey=ses_a conversationId=three build=x continuity=warm coldReason=-
@@ -990,20 +993,27 @@ assert harness["Server"].runs(server, "ses_a", 0) == [("cold", "new"), harness["
 assert harness["Server"].conversations(server, "ses_a", 0) == ["one", "three"]
 harness["require_runs"]([harness["WARM"]], [harness["WARM"]], "kept")
 
-def recalled(answers):
+def recalled(answers, **options):
+    """Each answer is the text and the reasoning of one reply."""
     asked = []
+    replies = [{"text": text, "reasoning": reasoning} for text, reasoning in answers]
     fake = SimpleNamespace(model="cursor/m", trace_size=lambda: 0, runs=lambda session, start: [harness["REBUILT"]],
-                           say=lambda session, model, text: asked.append(text) or answers[len(asked) - 1])
-    return harness["recall"](fake, "ses_a", "Which code?", "4217"), len(asked)
+                           answered=lambda session, model, text: asked.append(text) or replies[len(asked) - 1])
+    return harness["recall"](fake, "ses_a", "Which code?", "4217", **options), len(asked)
 
 # The model list is empty until the plugins have loaded.
 listed = iter([[], [{"providerID": "cursor", "id": "m", "limit": {"context": 200_000}}]])
 assert harness["Server"].context_window(
     SimpleNamespace(model="cursor/m", request=lambda method, path: {"data": next(listed)})) == 200_000
 
-assert recalled(["It is 4217."]) == ([harness["REBUILT"]], 1)
-assert recalled(["ok", "4217"]) == ([harness["REBUILT"]], 2)
-for lost in (lambda: recalled(["ok", "UNKNOWN"]), lambda: harness["require_runs"]([], [harness["WARM"]], "kept")):
+assert recalled([("It is 4217.", "")]) == ([harness["REBUILT"]], 1)
+assert recalled([("ok", ""), ("4217", "")]) == ([harness["REBUILT"]], 2)
+# Cursor can know the code and still send "ok", or no text.
+assert recalled([("ok", "The code is 4217."), ("", "")]) == ([harness["REBUILT"]], 2)
+for lost in (lambda: recalled([("ok", "No code here."), ("UNKNOWN", "")]),
+             # A request that waited for this answer has to be answered at once.
+             lambda: recalled([("ok", "The code is 4217.")], again=False),
+             lambda: harness["require_runs"]([], [harness["WARM"]], "kept")):
     try:
         lost()
     except harness["Failure"]:

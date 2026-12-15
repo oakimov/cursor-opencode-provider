@@ -32,7 +32,7 @@ export type StepRequest = {
   digest: string
   /** How many of them had this text. */
   repeats: number
-  /** A summary has replaced earlier history since, so a later prompt's counts say nothing. */
+  /** A summary has replaced this request and its answer since. */
   summarized?: true
 }
 
@@ -100,6 +100,10 @@ function requestText(message: Prompt[number]): string | undefined {
   if (message.role !== "user" || hostTailNote(message)) return undefined
   const text = message.content.map((part) => part.type === "text" ? part.text : "").join("\n")
   return text.startsWith(HOST_SUMMARY_OPEN) ? undefined : normalizeText(text)
+}
+
+export function isHostSummary(message: Prompt[number]): boolean {
+  return message.role === "user" && message.content.some((part) => part.type === "text" && part.text.startsWith(HOST_SUMMARY_OPEN))
 }
 
 /** The latest user request before `end`. */
@@ -184,6 +188,17 @@ export function beginEmittedStep(sessionKey: string, conversationId: string, pro
   entry.begunRequest = prompt && stepRequest(prompt)
 }
 
+/**
+ * Whether the host step that began last asked for the user message at `end - 1`.
+ * `textOnly`: `prompt` is not the host's whole history, so only the words count.
+ */
+export function beganWithRequest(sessionKey: string, prompt: Prompt, end: number, textOnly = false): boolean {
+  const begun = provenanceBySession.get(sessionKey)?.begunRequest
+  const request = begun && stepRequest(prompt, end)
+  return !!request && request.digest === begun.digest
+    && (textOnly || (request.users === begun.users && request.repeats === begun.repeats))
+}
+
 /** Record one stream part this provider handed to the host. */
 export function recordEmittedPart(
   sessionKey: string,
@@ -228,10 +243,10 @@ export function recordSummaryStep(sessionKey: string, conversationId: string, su
   if (inPlace && hasContent(covered)) entryFor(sessionKey, conversationId).summarized = covered
 }
 
-/** An in-place or imported summary replaces the history before the recorded step in the host's next prompt. */
+/** OpenCode 2 keeps no messages beside Cursor's summary, so it replaces the recorded step too. */
 export function noteHistorySummarized(sessionKey: string, conversationId: string): void {
   const entry = entryFor(sessionKey, conversationId)
-  if (entry.request) entry.request = { ...entry.request, summarized: true }
+  entry.request = { users: 0, digest: "", repeats: 0, ...entry.request, summarized: true }
 }
 
 /** The finished step goes on in the same host step (a progress-only continuation Run). */
@@ -368,12 +383,13 @@ export function parseTurnProvenance(raw: string): TurnProvenance | undefined {
  * Decide whether the host history moved past this Cursor conversation.
  * Returns undefined when there is no evidence either way (no record for this
  * conversation, or no assistant turn yet), so unknown state never forces a
- * rebase.
+ * rebase. `latestAnswer` is who the host says wrote the prompt's last answer.
  */
 export function detectForeignHistory(input: {
   sessionKey: string | undefined
   conversationId: string
   prompt: Prompt
+  latestAnswer?: unknown
 }): ForeignHistoryReason | undefined {
   if (!input.sessionKey) return undefined
   const entry = provenanceBySession.get(input.sessionKey)
@@ -388,7 +404,11 @@ export function detectForeignHistory(input: {
   const matchesStep = (step: EmittedStep): boolean =>
     (host.toolCallIds.length === 0 && step.settledToolNotice === host.textWithReasoning) || host.toolCallIds.some((id) => step.toolCallIds.includes(id))
     || (sameWords(step, host) && !answeredElsewhere(step, input.prompt, at))
-    || (!!step.summarized && endsOnKeptTail(step, step.summarized, host, input.prompt, at))
+    // The tail OpenCode 1.x kept ends on the step the summary covered. Another
+    // model can repeat both its request and its words, so the host must name the writer.
+    || (!!step.summarized && (host.toolCallIds.length > 0
+      ? host.toolCallIds.some((id) => step.summarized!.toolCallIds.includes(id))
+      : input.latestAnswer === "cursor" && sameWords(step.summarized, host)))
   // Compare against the latest step only: a foreign "Done." must not match an
   // older Cursor turn that happened to contain the same words.
   if (matchesStep(entry)) return undefined
@@ -411,8 +431,8 @@ export function detectForeignHistory(input: {
  * turn shows in a tool call this provider did not emit, or in a later request
  * than the step answered: the same text once more, or a different text. Hosts
  * also edit a message's reminders, so a different text counts only with more
- * requests than before, or once a summary has made the counts incomparable. An
- * imported step is the host's own, whichever model's tools it used.
+ * requests than before. Any answer after the summary that replaced the step is
+ * a later one. An imported step is the host's own, whichever model's tools it used.
  */
 function answeredElsewhere(step: EmittedStep, prompt: Prompt, at: number): boolean {
   if (!step.imported) {
@@ -423,34 +443,12 @@ function answeredElsewhere(step: EmittedStep, prompt: Prompt, at: number): boole
     }
   }
   const answered = step.request
+  if (answered?.summarized && prompt.slice(0, at).some(isHostSummary)) return true
   // No request left before the answer: the host's summary took it.
   const request = answered && stepRequest(prompt, at)
   if (!answered || !request) return false
   if (request.digest === answered.digest) return request.repeats > answered.repeats
-  return answered.summarized === true || request.users > answered.users
-}
-
-/**
- * After a summary OpenCode 1.x replays the tail it kept, so history ends on the
- * step the summary covered. The summary takes earlier requests away, so their
- * count says nothing: the answer belongs to the tail when the summary directly
- * precedes it, or when it still follows the request it answered.
- */
-function endsOnKeptTail(
-  summary: EmittedStep, covered: EmittedStep, host: EmittedStep, prompt: Prompt, at: number,
-): boolean {
-  if (host.toolCallIds.length > 0) return host.toolCallIds.some((id) => covered.toolCallIds.includes(id))
-  if (!sameWords(covered, host)) return false
-  for (let i = at - 1; i >= 0; i--) {
-    const message = prompt[i]!
-    if (requestText(message) !== undefined) {
-      const request = stepRequest(prompt, i + 1)
-      return !!request && !!covered.request && request.digest === covered.request.digest
-        && request.repeats <= covered.request.repeats
-    }
-    if (message.role === "assistant" && sameWords(summary, messageWords(message))) return true
-  }
-  return false
+  return request.users > answered.users
 }
 
 /** The visible content of one assistant message, as a step records it. */

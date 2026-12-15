@@ -44,7 +44,14 @@ Operator setup: [OpenCode 1.x](../../docs/opencode-1.md).
   foreign and every automatic compaction rebuilt the conversation; the test had
   the tail before the summary. Keep the step an in-place summary covered and
   match the tail to it. An import never saw the tail, so one after an imported
-  summary still rebuilds (`endsOnKeptTail`, `test/native-compaction.test.ts`).
+  summary still rebuilds (`test/native-compaction.test.ts`).
+- **A prompt cannot show who wrote an answer.** Counting repeated requests took
+  another model's turn for the kept tail when it repeated Cursor's request and
+  words. `chat.params` follows `experimental.chat.messages.transform`, whose
+  messages name their provider: take the writer from there
+  (`CURSOR_LATEST_ANSWER_OPTION`). 2.x needs no such fact after a summary: it
+  sends the turns it keeps as text inside `<conversation-checkpoint>`, so every
+  later assistant message is newer (2.5.1 `recent-text.ts`).
 - **The kept tail hides who wrote the summary.** With another summary model, the
   tail can still end on Cursor's own answer, so the prompt looks like Cursor's
   and the old checkpoint resumed. The summary then freed nothing and OpenCode

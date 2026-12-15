@@ -71,8 +71,8 @@ function assistantToolCall(toolCallId: string, text = ""): Prompt[number] {
   }
 }
 
-function detect(prompt: Prompt) {
-  return detectForeignHistory({ sessionKey: SESSION, conversationId: CONVERSATION, prompt })
+function detect(prompt: Prompt, latestAnswer?: "cursor" | "other") {
+  return detectForeignHistory({ sessionKey: SESSION, conversationId: CONVERSATION, prompt, latestAnswer })
 }
 
 describe("detectForeignHistory", () => {
@@ -408,12 +408,17 @@ describe("a foreign answer with the same words as Cursor's last one", () => {
       restoreTurnProvenance(SESSION, saved)
     }
     const summary = user("<conversation-checkpoint>\n<summary>\nSUMMARY\n</summary>\n</conversation-checkpoint>")
-    expect(detect([summary, user("three"), assistantText("ok"), user("next")])).toBeUndefined()
-    // The kept tail can begin with the answer.
-    expect(detect([summary, assistantText("ok"), user("next")])).toBeUndefined()
+    // 2.5.1 sends the turns it keeps as text inside the summary message, so no
+    // assistant message after it is from before it, not even one this step matches.
+    expect(detect([summary, user("next")])).toBeUndefined()
+    expect(detect([summary, user("three"), assistantText("ok"), user("next")])).toBe("foreign-assistant")
     // Fewer requests than before the summary, yet a later one.
-    expect(detect([summary, assistantText("ok"), user("The code is 42."), assistantText("ok"), user("next")])).toBe("foreign-assistant")
-    expect(detect([summary, user("three"), assistantText("ok"), user("three"), assistantText("ok"), user("next")])).toBe("foreign-assistant")
+    expect(detect([summary, user("The code is 42."), assistantText("ok"), user("next")])).toBe("foreign-assistant")
+    expect(detect([summary, user("The code is 42."), assistantText("Noted."), user("three"), assistantText("ok"), user("next")]))
+      .toBe("foreign-assistant")
+    // The host did not take the summary, so its history still ends on the step.
+    expect(detect([user("one"), assistantText("a"), user("two"), assistantText("b"), user("three"), assistantText("ok"), user("next")]))
+      .toBeUndefined()
   })
 
   it("checks a stopped step and the step before it the same way", () => {
@@ -479,13 +484,15 @@ describe("a foreign answer with the same words as Cursor's last one", () => {
       recordSummaryStep(SESSION, CONVERSATION, "SUMMARY", true)
       if (restarted) restart()
       expect(detect([...summary, user("next")])).toBeUndefined()
-      expect(detect([...summary, assistantText("ok"), user("next")])).toBeUndefined()
-      expect(detect([...summary, user("two"), assistantText("ok"), user("next")])).toBeUndefined()
-      // Another model's answer in the same words comes after a request of its own.
-      expect(detect([...summary, user("three"), assistantText("ok"), user("next")])).toBe("foreign-assistant")
-      expect(detect([...summary, assistantText("ok"), user("three"), assistantText("ok"), user("next")])).toBe("foreign-assistant")
-      expect(detect([...summary, user("two"), assistantText("ok"), user("two"), assistantText("ok"), user("next")])).toBe("foreign-assistant")
-      expect(detect([...summary, assistantText("not ours"), user("next")])).toBe("foreign-assistant")
+      const tails = [[assistantText("ok")], [user("two"), assistantText("ok")], [user("two"), assistantText("ok"), user("two"), assistantText("ok")]]
+      for (const tail of tails) {
+        const prompt = [...summary, ...tail, user("next")]
+        expect(detect(prompt, "cursor")).toBeUndefined()
+        // Another model can repeat the request and the words, so only the host can tell.
+        expect(detect(prompt, "other")).toBe("foreign-assistant")
+        expect(detect(prompt)).toBe("foreign-assistant")
+      }
+      expect(detect([...summary, assistantText("not ours"), user("next")], "cursor")).toBe("foreign-assistant")
     })
 
     it("recognizes a kept tool step by its call id", () => {
@@ -501,20 +508,20 @@ describe("a foreign answer with the same words as Cursor's last one", () => {
       answered([user("one")], "ok")
       recordSummaryStep(SESSION, CONVERSATION, "SUMMARY", true)
       recordSummaryStep(SESSION, CONVERSATION, "SUMMARY", true)
-      expect(detect([...summary, assistantText("ok"), user("next")])).toBeUndefined()
+      expect(detect([...summary, assistantText("ok"), user("next")], "cursor")).toBeUndefined()
       beginEmittedStep(SESSION, CONVERSATION, [...summary, assistantText("ok"), user("next")])
       recordEmittedPart(SESSION, CONVERSATION, { type: "text-delta", delta: "working" })
       // A stopped step the host dropped leaves the tail as the end of its history.
-      expect(detect([...summary, assistantText("ok"), user("again")])).toBeUndefined()
+      expect(detect([...summary, assistantText("ok"), user("again")], "cursor")).toBeUndefined()
       finishEmittedStep(SESSION, CONVERSATION)
-      expect(detect([...summary, assistantText("ok"), user("again")])).toBe("foreign-assistant")
+      expect(detect([...summary, assistantText("ok"), user("again")], "cursor")).toBe("foreign-assistant")
     })
 
     it("does not claim a tail for a summary of imported history", () => {
       trackTurnProvenance(SESSION, CONVERSATION, { text: "ok", toolCallIds: [] })
       recordSummaryStep(SESSION, CONVERSATION, "SUMMARY", false)
       expect(detect([...summary, user("next")])).toBeUndefined()
-      expect(detect([...summary, assistantText("ok"), user("next")])).toBe("foreign-assistant")
+      expect(detect([...summary, assistantText("ok"), user("next")], "cursor")).toBe("foreign-assistant")
     })
   })
 

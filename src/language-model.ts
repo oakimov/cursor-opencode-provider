@@ -290,10 +290,12 @@ import {
   restoreConversationBinding,
 } from "./protocol/conversation-bind.js"
 import {
+  beganWithRequest,
   beginEmittedStep,
   detectForeignHistory,
   endTurnResults,
   finishEmittedStep,
+  isHostSummary,
   noteHistorySummarized,
   noteUnsavedResults,
   recordEmittedPart,
@@ -393,9 +395,11 @@ import {
   CURSOR_COMPACTION_FAILURE_OPTION,
   CURSOR_COMPACTION_HOOK_OPTION,
   CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
+  CURSOR_COMPACTION_PENDING_OPTION,
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_HISTORY_REWRITE_OPTION,
+  CURSOR_LATEST_ANSWER_OPTION,
   CURSOR_HOST_AGENT_OPTION,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
   CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION,
@@ -1443,6 +1447,8 @@ async function runSummarizeAction(input: {
   recordStepFor?: { conversationId: string; inPlace: boolean }
   idleShellNotices?: readonly string[]
   expectedLostRequest?: ReturnType<typeof peekLostRequest>
+  /** The request the next Run has to send: the summary replaces the host's copy of it (`unsentRequest`). */
+  unsentRequest?: string
   signal?: AbortSignal
   requestedAt: number
 }): Promise<string> {
@@ -1575,6 +1581,10 @@ async function runSummarizeAction(input: {
       )
       if (notes.length) appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
     }
+    if (input.unsentRequest) {
+      rememberLostRequest({ sessionKey, conversationId, checkpoint: getCheckpoint(conversationId), text: input.unsentRequest, unsent: true })
+      trace(`summarize: the next Run sends the request that was waiting sessionKey=${sessionKey}`)
+    }
     // Summarized images are no longer in Cursor's context; the host's tail resends its own.
     forgetHeldHistoryImages(sessionKey)
     const identity = promptIdentityBySession.get(sessionKey)
@@ -1667,6 +1677,8 @@ async function summarizeForHostCompactionBody(
   let lostRequestMessages: readonly number[] | undefined
   let priorSteers: readonly EarlySteer[] = []
   let historyReplaced = false
+  let waiting: string | undefined
+  let unsent: string | undefined
   let previous: {
     conversationId: string
     checkpoint: Uint8Array | undefined
@@ -1772,8 +1784,11 @@ async function summarizeForHostCompactionBody(
     const owesResults = !drainedHeldTurn && step?.conversationId === liveId && step.toolCallIds.length > 0 && !step.imported
     // Even a Run that reached turn_ended can leave the request uncheckpointed.
     // Use the same checkpoint identity as the ordinary turn's carry.
-    const lostRequest = !historyReplaced
+    const carried = !historyReplaced
       && lost?.conversationId === liveId && lost.checkpointKey === checkpointKey(checkpoint)
+    // One that a compaction left for the next Run goes on waiting for it.
+    waiting = carried && lost.unsent ? lost.text : undefined
+    const lostRequest = carried && !lost.unsent
     if (lostRequest) {
       lostRequestMessages = compactionRequestMessages(input.history, lost.text, input.recordStep)
       if (!lostRequestMessages) {
@@ -1788,6 +1803,10 @@ async function summarizeForHostCompactionBody(
     const latestAnswer = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
+    unsent = unsentRequest(sessionKey, callOptions, input.history, {
+      classic: input.recordStep, lost: lostRequest, midTask: !!held && !historyReplaced,
+      omitted: !input.recordStep ? waiting ?? omittedLostText : hostSaysForeign ? undefined : waiting,
+    })
     // The next turn rebuilds from host history over a steer Cursor never answered
     // (`needsHostHistory`); a summary made in place would be dropped.
     const unansweredSteer = needsHostHistory(sessionKey, undefined)
@@ -1800,6 +1819,7 @@ async function summarizeForHostCompactionBody(
         target, credential, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         idleShellNotices,
         expectedLostRequest: lost,
+        unsentRequest: unsent,
         ...(input.recordStep ? { recordStepFor: { conversationId: liveId, inPlace: true } } : {}),
       })
       return { summary, mode: "live", conversationId: liveId }
@@ -1929,6 +1949,8 @@ async function summarizeForHostCompactionBody(
       acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
       postCompactionRebaseBySession.delete(sessionKey)
       dropLostRequest(sessionKey)
+      // The summary below can still fail, and the host's history no longer shows this one.
+      if (waiting && unsent) rememberLostRequest({ sessionKey, conversationId, checkpoint, text: unsent, unsent: true })
       // Suppress only an observed host copy that the replacement actually seeded.
       forgetEarlySteerRecords(sessionKey, priorSteers.filter((steer) => !imported?.answeredSteers?.has(steer)))
       steerAnsweringRuns.delete(sessionKey)
@@ -1943,6 +1965,8 @@ async function summarizeForHostCompactionBody(
     phase = "summary-run"
     const summary = await runSummarizeAction({
       target, credential, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
+      unsentRequest: unsent,
+      expectedLostRequest: sessionKey ? peekLostRequest(sessionKey) : undefined,
       ...(input.recordStep ? { recordStepFor: { conversationId, inPlace: false } } : {}),
     })
     return { summary, mode: "import", conversationId }
@@ -2001,6 +2025,58 @@ function compactionRequestMessages(
     if (classic) return undefined
   }
   return undefined
+}
+
+/**
+ * The user's messages no answer follows yet and Cursor was not sent, or failed
+ * before it checkpointed them (`lost`). A host can accept a message and compact
+ * before sending it. Afterwards OpenCode 2 shows it only inside its summary
+ * copy, which the next Run leaves out, and OpenCode 1.x only when the tail it
+ * keeps has room for it. A message that reached OpenCode 2 between the steps of
+ * a task (`midTask`: its Run was still open) does not replace that task.
+ */
+function unsentRequest(
+  sessionKey: string,
+  callOptions: LanguageModelV3CallOptions,
+  history: LanguageModelV3CallOptions["prompt"],
+  opts: { classic: boolean; lost: boolean; midTask: boolean; omitted: string | undefined },
+): string | undefined {
+  let texts: string[] = []
+  if (opts.classic) {
+    const pending = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
+      ?.[CURSOR_COMPACTION_PENDING_OPTION]
+    if (!Array.isArray(pending)) return undefined
+    for (const entry of pending as ReadonlyArray<{ text?: unknown; attempted?: unknown } | null>) {
+      const text = entry?.text
+      if (typeof text !== "string" || !text || isCompactionHostNoteText(text)) continue
+      const request: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text }] }]
+      if (!opts.lost && entry?.attempted === true && beganWithRequest(sessionKey, request, 1, true)) texts = []
+      else texts.push(text)
+    }
+    if (opts.omitted) texts.unshift(opts.omitted)
+    return texts.join("\n\n") || undefined
+  }
+  const tail = liveUserTurn(history)
+  if (!tail) return undefined
+  const steers: EarlySteer[] = []
+  for (let index = tail.start; index < history.length; index++) {
+    const message = history[index]!
+    if (message.role !== "user" || hostTailNote(message) || isHostSummary(message)) continue
+    if (!opts.lost && beganWithRequest(sessionKey, history, index + 1)) {
+      // Cursor's checkpoint holds this one and those before it.
+      texts = []
+      continue
+    }
+    const text = extractUserText(message)
+    const [steer] = matchEarlySteers(sessionKey, [text], (record) => !steers.includes(record))
+    if (steer) steers.push(steer)
+    if (steer?.answered) continue
+    if (text && text !== ".") texts.push(text)
+  }
+  // OpenCode 2 shows a request it already summarized only inside its summary copy.
+  if (opts.omitted && history.slice(tail.start).some(isHostSummary)) texts.unshift(opts.omitted)
+  else if (texts.length && opts.midTask) texts.unshift(COMPACTION_CONTINUE_TEXT)
+  return texts.join("\n\n") || undefined
 }
 
 /** Host-note shapes after classic `[User]:` unwrap (compaction transcript only). */
@@ -2168,7 +2244,9 @@ async function doStreamImpl(
     }
   }
   const hostPrompt = callOptions.prompt
-  const withoutAnswered = await leaveOutAnsweredEarlySteers(hostPrompt, opencodeSessionKey(callOptions))
+  const withoutAnswered = await leaveOutAnsweredEarlySteers(
+    hostPrompt, opencodeSessionKey(callOptions), callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION],
+  )
   if (withoutAnswered === "all") return { stream: finishedHostStepStream() }
   if (withoutAnswered) callOptions = { ...callOptions, prompt: withoutAnswered }
   const prompt = callOptions.prompt
@@ -3334,6 +3412,7 @@ async function startSession(
           sessionKey,
           conversationId: peekConversationId(sessionKey),
           prompt,
+          latestAnswer: providerOptions?.[CURSOR_LATEST_ANSWER_OPTION],
         })
       : undefined
   // Compaction must not reuse the prior conversation; its first normal turn
@@ -6240,12 +6319,13 @@ function rememberSteerAnsweringRun(sessionKey: string, session: SnapshotSource):
 async function leaveOutAnsweredEarlySteers(
   prompt: LanguageModelV3CallOptions["prompt"],
   sessionKey: string | undefined,
+  latestAnswer: unknown,
 ): Promise<"all" | LanguageModelV3CallOptions["prompt"] | undefined> {
   if (!sessionKey || sessionManager.findOpenByOpenCodeSessionId(sessionKey)?.pending.size) return undefined
   const tail = trailingUserTexts(prompt)
   if (!tail || !["assistant", "tool"].includes(prompt[tail.start - 1]?.role)) return undefined
   if (prompt[tail.start - 1]?.role === "assistant" && detectForeignHistory({
-    sessionKey, conversationId: peekConversationId(sessionKey), prompt,
+    sessionKey, conversationId: peekConversationId(sessionKey), prompt, latestAnswer,
   })) return undefined
   const hostTurn = steerHostTurn(prompt, tail.start)
   const notes = tail.notes.map(hostTailNote)
@@ -6294,7 +6374,8 @@ async function endQuietShellWake(callOptions: LanguageModelV3CallOptions): Promi
   if (notes.length === 0 || media.length > 0 || prompt[end - 1]?.role !== "assistant"
     || notes.some((note) => !quietShellNotice(sessionKey, note))) return false
   const conversationId = peekConversationId(sessionKey)
-  if (detectForeignHistory({ sessionKey, conversationId, prompt })) return false
+  const latestAnswer = callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION]
+  if (detectForeignHistory({ sessionKey, conversationId, prompt, latestAnswer })) return false
   if (notes.every((note) => quietShellNotice(sessionKey, note) === "drop")) return true
   // A superseded conversation applies nothing: the host's copy then reaches the next message's turn.
   await saveSettledToolReplay(sessionKey, conversationId, callOptions.abortSignal, () => {

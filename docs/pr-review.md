@@ -574,7 +574,8 @@ credential-free compaction probes. `COMPACTION_RETRY_CONTRACTS` injects failures
 through the subject's built provider in Node and checks the retried request,
 native Stop, reported usage and the checkpoint consumed by the next turn. Its
 `switch-*` conditions check that another model's turn rebuilds the history, also
-in Cursor's own words or after a summary, and that Cursor's own turns do not. Use
+in Cursor's own words or after a summary, and that Cursor's own turns do not.
+`pending-*` check that a request the host took before a compaction is sent after it. Use
 each head outcome in the verdict, including a failed condition already present
 on base when the diff reaches it.
 

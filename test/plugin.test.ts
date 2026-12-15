@@ -128,6 +128,31 @@ describe("package root exports", () => {
     }
   })
 
+  it("tells the provider who wrote the last answer of the prompt that follows", async () => {
+    const hooks = await CursorPlugin({} as any)
+    const message = (role: string, providerID: string, parts: unknown[], extra = {}) =>
+      ({ info: { sessionID: "ses_1", role, providerID, ...extra }, parts })
+    const text = [{ type: "text", text: "ok" }]
+    const own = message("assistant", "cursor", text)
+    const other = message("assistant", "fixture", text)
+    const next = { info: { sessionID: "ses_1", role: "user" }, parts: text }
+    const writer = async (messages: unknown[] | undefined, agent = "build", sessionID = "ses_1") => {
+      if (messages) await hooks["experimental.chat.messages.transform"]!({}, { messages } as any)
+      const params = { options: { opencodeLatestAnswer: "earlier" } as Record<string, unknown> }
+      await hooks["chat.params"]!({ sessionID, model: { providerID: "cursor" }, agent } as any, params as any)
+      return params.options.opencodeLatestAnswer
+    }
+    expect(await writer([other, next, own, next])).toBe("cursor")
+    expect(await writer([own, next, other, next])).toBe("other")
+    expect(await writer(undefined, "compaction")).toBeUndefined()
+    expect(await writer(undefined, "build", "ses_2")).toBeUndefined()
+    // The host leaves these out of the prompt, so the answer before them is the last one.
+    expect(await writer([own, next, message("assistant", "fixture", text, { error: { name: "APIError" } }), next])).toBe("cursor")
+    expect(await writer([own, next, message("assistant", "fixture", [{ type: "step-start" }]), next])).toBe("cursor")
+    expect(await writer([own, next, message("assistant", "fixture", text, { error: { name: "MessageAbortedError" } }), next])).toBe("other")
+    expect(await writer([next])).toBeUndefined()
+  })
+
   it("leaves a switch a compaction hands over for the end of the turn the host continues", async () => {
     resetHostAgentModeSwitchForTests()
     const calls: unknown[] = []
@@ -1834,6 +1859,29 @@ describe("chat.params on a compaction turn", () => {
       .toMatchObject({ opencodeCompactionLatestAnswer: "cursor" })
     expect((await compactionParams(async () => [user, assistant("cursor"), failed, current])))
       .toMatchObject({ opencodeCompactionLatestAnswer: "cursor" })
+  })
+
+  it("passes the user messages no answer follows, and whether a model was already asked", async () => {
+    const asked = (id: string, parts: unknown[]) => ({ info: { id, role: "user" }, parts })
+    const text = (value: string, extra = {}) => ({ type: "text", text: value, ...extra })
+    const reply = (parentID: string, extra: Record<string, unknown>, parts: unknown[] = []) =>
+      ({ info: { role: "assistant", providerID: "cursor", parentID, ...extra }, parts })
+    const marker = asked("msg_compact", [{ type: "compaction", auto: true }])
+    const running = reply("msg_compact", { summary: true, mode: "compaction" })
+    const answered = [asked("msg_1", [text("Hello")]), reply("msg_1", { finish: "stop" }, [text("Hi")])]
+    const pending = async (...messages: unknown[]) =>
+      (await compactionParams(async () => ({ data: [...messages, marker, running] as never }))).opencodeCompactionPending
+
+    expect(await pending(...answered)).toBeUndefined()
+    expect(await pending(...answered, asked("msg_2", [text("Read this"), text("hidden", { ignored: true }), text("FILE TEXT", { synthetic: true })])))
+      .toEqual([{ text: "Read this\nFILE TEXT", attempted: false }])
+    expect(await pending(...answered, asked("msg_2", [text("Stopped")]), reply("msg_2", { error: { name: "MessageAbortedError" } }), asked("msg_3", [text("Next")])))
+      .toEqual([{ text: "Stopped", attempted: true }, { text: "Next", attempted: false }])
+    // A finished summary covers what came before it; a failed one does not.
+    expect(await pending(asked("msg_2", [text("Covered")]), reply("msg_c", { summary: true, finish: "stop" }, [text("S")]), asked("msg_3", [text("Continue")])))
+      .toEqual([{ text: "Continue", attempted: false }])
+    expect(await pending(asked("msg_2", [text("Open")]), reply("msg_c", { summary: true, finish: "error", error: { name: "APIError" } })))
+      .toEqual([{ text: "Open", attempted: false }])
   })
 
   it("passes the latest Cursor step's tool results, as OpenCode 1.x gives them to the model", async () => {

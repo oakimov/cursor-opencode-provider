@@ -244,7 +244,8 @@ test("compaction contracts flag independent import failures even when ordinary r
       "import-stop-during-backoff", "import-discarded-finish", "import-failed-refusal",
       "switch-own-repeat", "switch-same-words", "switch-same-request", "switch-classic-kept-tail",
       "switch-classic-after-summary", "switch-modern-summary", "switch-modern-after-summary",
-      "switch-classic-other-summary",
+      "switch-classic-other-summary", "switch-classic-same-request", "switch-modern-same-request",
+      "pending-modern", "pending-classic",
     ]) {
       expect(baseline.stdout).toContain(`COMPACTION_RETRY_CONTRACT=${scenario}:passed`)
     }
