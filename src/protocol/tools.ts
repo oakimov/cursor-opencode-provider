@@ -1001,12 +1001,12 @@ type WholeFileEditReplacement = {
   newString: string
 }
 
-/** Return the number of non-overlapping occurrences, stopping after ambiguity. */
+/** Overlapping anchors are ambiguous too: the host may replace the earlier one. */
 function replacementOccurrenceCount(source: string, needle: string): number {
   if (!needle) return 0
   const first = source.indexOf(needle)
   if (first === -1) return 0
-  return source.indexOf(needle, first + needle.length) === -1 ? 1 : 2
+  return source.indexOf(needle, first + 1) === -1 ? 1 : 2
 }
 
 function previousLineStart(source: string, start: number): number {
@@ -1143,7 +1143,14 @@ export function remapCorrelatedEditWriteForCatalog(
     return false
   }
 
-  const replacement = planWholeFileEdit(source, content)
+  // Native edit preserves CRLF on a text change. Compare in that same form
+  // before finding the common prefix/suffix, or every newline looks edited.
+  // Keep mixed files, patch-only catalogs and explicit EOL-only edits literal.
+  const target = advertised.has("edit") && !content.includes("\r")
+    && source.includes("\r\n") && !/\r(?!\n)|(?<!\r)\n/.test(source)
+    ? content.replaceAll("\n", "\r\n")
+    : content
+  const replacement = planWholeFileEdit(source, target === source ? content : target)
   if (!replacement) return false
   parsed.toolName = "edit"
   const filePathKey: HostFilePathKey =

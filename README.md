@@ -151,6 +151,14 @@ styles and incomplete blocks stay in reasoning. Tool-free titles and summaries
 never promote thinking. As with other text, a visible note can enter assistant
 history when a conversation is rebuilt.
 
+### apply_patch / patch on GPT models
+
+The current tool catalog determines whether a file change uses native `edit`
+or a patch. For a correlated native edit, an LF reply for a CRLF file no longer
+puts unchanged lines in history just because the line endings differ. Direct
+writes and explicit line-ending changes keep their original handling.
+See [OpenCode 1.x](docs/opencode-1.md) and [OpenCode 2.x](docs/opencode-2.md).
+
 ## Programmatic usage
 
 ```ts

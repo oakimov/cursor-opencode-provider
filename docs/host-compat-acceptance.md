@@ -225,6 +225,9 @@ Use `docs/cache-log-runbook.md` for exact fields and handoff evidence.
 3. Cover blank lines, substring changes, existing-file replacement, LF and CRLF.
    1.x targeted edits retain the existing newline convention; 2.x patch requests
    that would lose CRLF must return a typed refusal and leave the file unchanged.
+   With native `edit`, change one line in a large CRLF file through an LF-only
+   correlated write. Check that the host receives just the unique replacement
+   and the resulting file retains CRLF. Check an explicit EOL-only edit separately.
 4. Switch to a model/turn that permits native edit/write, then back. Verify
    translation follows the current permitted catalog, including edit-only and
    restricted turns; a frozen advertisement must not authorize a forbidden tool.

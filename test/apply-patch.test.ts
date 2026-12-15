@@ -220,6 +220,42 @@ describe("remapEditToolsForCatalog", () => {
 })
 
 describe("correlated legacy edit writes", () => {
+  it("does not replace the first two repeated lines when the last two changed", () => {
+    const source = "a\r\na\r\na\r\n"
+    fs.writeFileSync(path.join(workspace, "repeat.txt"), source)
+    const parsed = parseExecServerMessage({ id: 10, write_args: { path: "repeat.txt", file_text: "a\nc\n" } })!
+    expect(remapCorrelatedEditWriteForCatalog(parsed, ["edit"], "repeat.txt", workspace)).toBe(true)
+    expect(source.replace(parsed.args.oldString as string, () => parsed.args.newString as string)).toBe("a\r\nc\r\n")
+  })
+
+  for (const dialect of [OPENCODE_1_TOOL_DIALECT, OPENCODE_2_TOOL_DIALECT]) {
+    it(`keeps a unique CRLF anchor for an LF-only append (${dialect.filePathKey})`, () => {
+      const source = "first\r\nsame\r\nlast\r\nsame\r\n"
+      fs.writeFileSync(path.join(workspace, "large.txt"), source)
+      const parsed = parseExecServerMessage({
+        id: 11, write_args: { path: "large.txt", file_text: "first\nsame\nlast\nsame\nadded" },
+      }, dialect)!
+      expect(remapCorrelatedEditWriteForCatalog(parsed, ["edit", "write"], "large.txt", workspace)).toBe(true)
+      expect(parsed.args).toEqual({
+        [dialect.filePathKey]: "large.txt",
+        oldString: "last\r\nsame\r\n",
+        newString: "last\r\nsame\r\nadded",
+      })
+      expect(parsed.resultField).toBe("write_result")
+    })
+  }
+
+  it.each([
+    ["one\r\ntwo\r\n", "one\ntwo\n"],
+    ["one\r\ntwo\nthree\r\n", "one\nTWO\nthree\n"],
+    ["one\r\ntwo\r\n", "one\nTWO\r\n"],
+  ])("leaves explicit endings and mixed files on the original edit path: %j", (source, target) => {
+    fs.writeFileSync(path.join(workspace, "mixed.txt"), source)
+    const parsed = parseExecServerMessage({ id: 12, write_args: { path: "mixed.txt", file_text: target } })!
+    expect(remapCorrelatedEditWriteForCatalog(parsed, ["edit"], "mixed.txt", workspace)).toBe(true)
+    expect(source.replace(parsed.args.oldString as string, () => parsed.args.newString as string)).toBe(target)
+  })
+
   it("converts Cursor's whole-file write into one targeted OpenCode edit", () => {
     fs.writeFileSync(path.join(workspace, "edit.txt"), "line one\nline two\nline three\nline four\n")
     const parsed = parseExecServerMessage({

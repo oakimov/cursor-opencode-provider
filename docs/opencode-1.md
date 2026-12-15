@@ -215,7 +215,8 @@ Choose an image-capable child model for image inspection. See
 Eligible GPT models receive `apply_patch` instead of `edit` / `write`. The
 provider advertises that host tool and converts Cursor-native file execs using
 the current permitted catalog, including after a model switch. Targeted edits
-preserve existing LF/CRLF conventions; intentional whole-file writes retain
+preserve existing LF/CRLF conventions. An LF reply for a CRLF file no longer
+expands a small native edit to the entire file. Intentional whole-file writes retain
 their requested contents. See [shared patch behavior](../README.md#apply_patch--patch-on-gpt-models)
 and [1.x incident lessons](../tasks/lessons/opencode-1.md).
 

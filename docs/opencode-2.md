@@ -470,7 +470,8 @@ OpenCode 2.x selects `patch` (input `{ patchText }`) for eligible GPT models and
 removes `edit` / `write`. The provider accepts direct dynamic patch calls and
 converts Cursor-native file execs from the current permitted catalog. It refuses
 patch operations that would lose CRLF bytes before changing a file. Native
-`edit` / `write` remain unchanged when permitted; see [shared patch behavior](../README.md#apply_patch--patch-on-gpt-models).
+`edit` keeps the changed region and any lines needed to identify it even when
+Cursor returns LF text for a CRLF file. Direct writes keep their requested bytes.
 
 OpenCode 2.x starts every tool call of a step as soon as it arrives. In a step
 that changes a file, calls the model wrote after the change reach OpenCode in a
