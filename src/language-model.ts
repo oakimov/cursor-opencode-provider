@@ -1804,7 +1804,7 @@ async function summarizeForHostCompactionBody(
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
     unsent = unsentRequest(sessionKey, callOptions, input.history, {
-      classic: input.recordStep, lost: lostRequest, midTask: !!held && !historyReplaced,
+      classic: input.recordStep, checkpointed: !!checkpoint?.length && !lostRequest, midTask: !!held && !historyReplaced,
       omitted: !input.recordStep ? waiting ?? omittedLostText : hostSaysForeign ? undefined : waiting,
     })
     // The next turn rebuilds from host history over a steer Cursor never answered
@@ -2029,8 +2029,9 @@ function compactionRequestMessages(
 
 /**
  * The user's messages no answer follows yet and Cursor was not sent, or failed
- * before it checkpointed them (`lost`). A host can accept a message and compact
- * before sending it. Afterwards OpenCode 2 shows it only inside its summary
+ * before it checkpointed them (`checkpointed`: it holds the request its last
+ * turn began with). A host can accept a message and compact before sending it.
+ * Afterwards OpenCode 2 shows it only inside its summary
  * copy, which the next Run leaves out, and OpenCode 1.x only when the tail it
  * keeps has room for it. A message that reached OpenCode 2 between the steps of
  * a task (`midTask`: its Run was still open) does not replace that task.
@@ -2039,7 +2040,7 @@ function unsentRequest(
   sessionKey: string,
   callOptions: LanguageModelV3CallOptions,
   history: LanguageModelV3CallOptions["prompt"],
-  opts: { classic: boolean; lost: boolean; midTask: boolean; omitted: string | undefined },
+  opts: { classic: boolean; checkpointed: boolean; midTask: boolean; omitted: string | undefined },
 ): string | undefined {
   let texts: string[] = []
   if (opts.classic) {
@@ -2050,7 +2051,7 @@ function unsentRequest(
       const text = entry?.text
       if (typeof text !== "string" || !text || isCompactionHostNoteText(text)) continue
       const request: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text }] }]
-      if (!opts.lost && entry?.attempted === true && beganWithRequest(sessionKey, request, 1, true)) texts = []
+      if (opts.checkpointed && entry?.attempted === true && beganWithRequest(sessionKey, request, 1, true)) texts = []
       else texts.push(text)
     }
     if (opts.omitted) texts.unshift(opts.omitted)
@@ -2062,7 +2063,7 @@ function unsentRequest(
   for (let index = tail.start; index < history.length; index++) {
     const message = history[index]!
     if (message.role !== "user" || hostTailNote(message) || isHostSummary(message)) continue
-    if (!opts.lost && beganWithRequest(sessionKey, history, index + 1)) {
+    if (opts.checkpointed && beganWithRequest(sessionKey, history, index + 1)) {
       // Cursor's checkpoint holds this one and those before it.
       texts = []
       continue

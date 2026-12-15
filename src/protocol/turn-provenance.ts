@@ -78,6 +78,8 @@ export type TurnProvenance = EmittedStep & {
    * holds them yet. When that turn's Run is gone, only host history has them.
    */
   unsavedResults?: true
+  /** The request of the host step that began last, also when that step emitted nothing. */
+  begunRequest?: StepRequest
 }
 
 export type ForeignHistoryReason = "foreign-assistant"
@@ -85,8 +87,6 @@ export type ForeignHistoryReason = "foreign-assistant"
 type Entry = TurnProvenance & {
   /** A new host step began; its first content replaces the recorded step. */
   stepPending: boolean
-  /** The request of the host step that began last. */
-  begunRequest?: StepRequest
 }
 
 const provenanceBySession = new Map<string, Entry>()
@@ -305,6 +305,7 @@ export function getTurnProvenance(sessionKey: string): TurnProvenance | undefine
     ...(entry.unfinished && entry.previous ? { previous: copyStep(entry.previous) } : {}),
     ...(entry.checkpointIncomplete ? { checkpointIncomplete: true } : {}),
     ...(entry.unsavedResults ? { unsavedResults: true } : {}),
+    ...(entry.begunRequest ? { begunRequest: entry.begunRequest } : {}),
   }
 }
 
@@ -316,6 +317,7 @@ export function restoreTurnProvenance(sessionKey: string, value: TurnProvenance)
     ...(value.unfinished && value.previous ? { previous: copyStep(value.previous) } : {}),
     ...(value.checkpointIncomplete ? { checkpointIncomplete: true } : {}),
     ...(value.unsavedResults ? { unsavedResults: true } : {}),
+    ...(value.begunRequest ? { begunRequest: value.begunRequest } : {}),
     stepPending: false,
   })
 }
@@ -332,7 +334,16 @@ export function serializeTurnProvenance(value: TurnProvenance): string {
   return JSON.stringify(value)
 }
 
+function parseRequest(value: Partial<StepRequest> | undefined): StepRequest | undefined {
+  if (typeof value?.users !== "number" || typeof value.digest !== "string" || typeof value.repeats !== "number") return undefined
+  return {
+    users: value.users, digest: value.digest, repeats: value.repeats,
+    ...(value.summarized === true ? { summarized: true } : {}),
+  }
+}
+
 function parseStep(value: Partial<EmittedStep>, summary = true): EmittedStep {
+  const request = parseRequest(value.request)
   return {
     toolCallIds: Array.isArray(value.toolCallIds)
       ? value.toolCallIds.filter((id): id is string => typeof id === "string").slice(0, MAX_TOOL_CALL_IDS)
@@ -345,13 +356,7 @@ function parseStep(value: Partial<EmittedStep>, summary = true): EmittedStep {
       ? { settledToolNotice: value.settledToolNotice.slice(0, MAX_TEXT_CHARS) }
       : {}),
     ...(value.imported === true ? { imported: true } : {}),
-    ...(typeof value.request?.users === "number" && typeof value.request.digest === "string"
-      && typeof value.request.repeats === "number"
-      ? { request: {
-        users: value.request.users, digest: value.request.digest, repeats: value.request.repeats,
-        ...(value.request.summarized === true ? { summarized: true } : {}),
-      } }
-      : {}),
+    ...(request ? { request } : {}),
     ...(summary && value.summarized && typeof value.summarized === "object"
       ? { summarized: parseStep(value.summarized, false) }
       : {}),
@@ -366,6 +371,7 @@ export function parseTurnProvenance(raw: string): TurnProvenance | undefined {
     const previous = unfinished && value.previous && typeof value.previous === "object"
       ? parseStep(value.previous)
       : undefined
+    const begunRequest = parseRequest(value.begunRequest)
     return {
       conversationId: value.conversationId,
       ...parseStep(value),
@@ -373,6 +379,7 @@ export function parseTurnProvenance(raw: string): TurnProvenance | undefined {
       ...(previous ? { previous } : {}),
       ...(value.checkpointIncomplete === true ? { checkpointIncomplete: true } : {}),
       ...(value.unsavedResults === true ? { unsavedResults: true } : {}),
+      ...(begunRequest ? { begunRequest } : {}),
     }
   } catch {
     return undefined

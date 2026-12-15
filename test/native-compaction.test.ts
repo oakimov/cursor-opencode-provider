@@ -1362,7 +1362,9 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(sentText(before)).not.toContain(COMPACTION_CONTINUE_TEXT)
     })
 
-    it("is not one Cursor already took before the host stopped the turn", async () => {
+    it.each([
+      ["OpenCode 2", false, false], ["OpenCode 2", false, true], ["OpenCode 1.x", true, false], ["OpenCode 1.x", true, true],
+    ])("is not one Cursor already took before the host stopped the turn (%s, classic: %p, restart: %p)", async (_host, classic, restarted) => {
       script = (run, message) => {
         if (runs.indexOf(run) === 1 && message.run_request) {
           run.send({ conversation_checkpoint_update: checkpoint(55) })
@@ -1373,11 +1375,42 @@ describe("compaction when the checkpoint is missing host history", () => {
       }
       await read({ prompt: [user("Hello")], tools })
       await read({ prompt: [...turn, user("Delete it")], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
-      await compaction([...turn, user("Delete it")], HOOK)
+      if (restarted) {
+        await restart()
+        resetTurnProvenanceForTests()
+      }
+      if (classic) {
+        await compaction([user("<conversation>\n[User]: Hello\n[Assistant]: Cursor answer\n\n[User]: Delete it\n</conversation>\n\nSummarize.")], {
+          [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "cursor",
+          [CURSOR_COMPACTION_PENDING_OPTION]: [{ text: "Delete it", attempted: true }],
+        })
+      } else {
+        await compaction([...turn, user("Delete it")], HOOK)
+      }
+      expect(runs[2]!.request.action.summarize_action).toEqual({})
       const before = runs.length
-      await read({ prompt: [summaryCopy(), user("Next")], tools })
-      expect(sentText(before)).toContain("Next")
+      const compacted = classic ? [user("What did we do so far?"), assistant("CURSOR SUMMARY")] : [summaryCopy()]
+      await read({ prompt: [...compacted, user("Next")], tools, ...(classic ? { providerOptions: await classicTurn("cursor") } : {}) })
+      expect(sentText(before)).toStartWith("Next")
       expect(sentText(before)).not.toContain("Delete it")
+    })
+
+    it.each([false, true])("is one whose Run failed before its conversation had a checkpoint (restart: %p)", async (restarted) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 0 && message.run_request) return rejectRun(run, "resource_exhausted")
+        answer(run, message)
+      }
+      const history = [user("Hello"), assistant("OTHER MODEL WORK"), user("What is the code?")]
+      await read({ prompt: history, tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+      if (restarted) {
+        await restart()
+        resetTurnProvenanceForTests()
+      }
+      await compaction(history, HOOK)
+      const before = runs.length
+      await read({ prompt: [summaryCopy()], tools })
+      expect(times(sentText(before), "What is the code?")).toBe(1)
+      expect(sentText(before)).not.toContain(COMPACTION_CONTINUE_TEXT)
     })
 
     it("joins a task it arrived in the middle of", async () => {

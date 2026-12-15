@@ -549,8 +549,13 @@ def same_request_after_summary(server):
     start = server.trace_size()
     server.say(session, server.model, f"The meeting code is 1064. {notes(400)}\nReply with exactly: ok")
     # The second reply repeats the first, as the kept turn and the other model's then do.
-    require(any([server.say(session, server.model, "Reply with exactly: ok").strip() for _ in range(2)]),
-            "Cursor gave no visible answer for the tail")
+    # Cursor sometimes sends only reasoning, which identifies no model: ask again then.
+    visible = False
+    for asked in range(5):
+        visible = bool(server.say(session, server.model, "Reply with exactly: ok").strip()) or visible
+        if visible and asked:
+            break
+    require(visible, "Cursor gave no visible answer for the tail")
     server.compact_session(session)
     one_compaction(server, session, server.model)
     require(server.native_summaries(start) == 1, "Cursor did not write exactly one summary")

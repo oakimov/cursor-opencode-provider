@@ -287,7 +287,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   lower limit makes it compact first. A live scenario that asked again
   after a wrong answer hid it. Record the request on the summary's checkpoint
   and let the next Run send it (`unsentRequest`, `LostRequest.unsent`,
-  `test/native-compaction.test.ts`).
+  `test/native-compaction.test.ts`). The host also keeps a stopped request
+  without an answer; sending that one again repeats work the user stopped. Save
+  which request the last turn began with, so a restart can tell the two apart,
+  and trust it only when a checkpoint exists.
 - **Summary preparation is not a history rewrite.** OpenCode 2.1.4 prepares
   failed summaries and unused background precomputes through the compaction
   hook; applying a cached summary skips that hook. Observe the durable ended

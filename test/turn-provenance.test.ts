@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { APICallError, type LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import {
+  beganWithRequest,
   beginEmittedStep,
   detectForeignHistory,
   finishEmittedStep,
@@ -55,6 +56,10 @@ function promptEndingWith(assistant: Prompt[number]): Prompt {
     assistant,
     { role: "user", content: [{ type: "text", text: "next" }] },
   ]
+}
+
+function userText(text: string): Prompt[number] {
+  return { role: "user", content: [{ type: "text", text }] }
 }
 
 function assistantText(text: string): Prompt[number] {
@@ -224,11 +229,18 @@ describe("detectForeignHistory", () => {
   })
 
   it("round-trips through its persisted JSON form", () => {
-    trackTurnProvenance(SESSION, CONVERSATION)
+    beginEmittedStep(SESSION, CONVERSATION, [userText("First")])
     recordEmittedPart(SESSION, CONVERSATION, { type: "reasoning-delta", delta: "Thinking" })
     recordEmittedPart(SESSION, CONVERSATION, { type: "text-delta", delta: "Answer" })
     recordEmittedPart(SESSION, CONVERSATION, { type: "tool-call", toolCallId: "call_ours" })
+    // A step that emits nothing keeps the record of the one before it, and its own request.
+    const prompt = [userText("First"), assistantText("Answer"), userText("Second")]
+    beginEmittedStep(SESSION, CONVERSATION, prompt)
     const value = getTurnProvenance(SESSION)!
+    expect(value.begunRequest).not.toEqual(value.request)
+    restoreTurnProvenance(SESSION, parseTurnProvenance(serializeTurnProvenance(value))!)
+    expect(beganWithRequest(SESSION, prompt, 3)).toBe(true)
+    expect(beganWithRequest(SESSION, prompt, 1)).toBe(false)
     expect(value.textWithReasoning).toBe("ThinkingAnswer")
     expect(parseTurnProvenance(serializeTurnProvenance(value))).toEqual(value)
     expect(parseTurnProvenance("{not json")).toBeUndefined()
