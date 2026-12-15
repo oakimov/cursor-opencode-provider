@@ -48,7 +48,7 @@ Chat-compatible model from another provider.
 
 - With `CURSOR_OPENCODE2_NATIVE_COMPACTION` unset, compact a session with a
   provider-executed Cursor edit row and a normal tool call. Inspect the Chat
-  request for the edit input and outcome once, plus the paired normal call and
+  request for the edit outcome once, plus the paired normal call and
   result. Confirm the stored Cursor row is unchanged.
 - Restart with `CURSOR_OPENCODE2_NATIVE_COMPACTION=1`. Run `/compact` before
   another prompt, then exercise automatic compaction and overflow. Check the

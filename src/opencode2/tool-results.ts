@@ -1,4 +1,4 @@
-import { parseEarlyRowToolCallId } from "../early-tool-rows.js"
+import { earlyRowHistoryText, parseEarlyRowToolCallId } from "../early-tool-rows.js"
 import { CURSOR_PROVIDER_ID } from "../shared.js"
 
 /**
@@ -60,10 +60,11 @@ function replayCursorRows(message: Record<string, unknown>, content: readonly un
     const reply = record(content[i + 1])
     if (reply?.type !== "tool-result" || reply.providerExecuted !== true ||
         reply.id !== call.id || reply.name !== call.name || !record(reply.result)) continue
-    const row = { id: call.id, name: call.name, input: call.input, result: reply.result }
     replay ??= []
     for (let j = start; j < i; j++) replay.push(content[j])
-    replay.push({ type: "text", text: `\n[Cursor tool history] ${JSON.stringify(row)}\n` })
+    replay.push({ type: "text", text: earlyRowHistoryText({
+      id: call.id, name: call.name, input: call.input, result: reply.result,
+    }) })
     start = i + 2
     i++
   }
@@ -81,7 +82,12 @@ export function preserveNativeToolResults(
     if (providerID && providerID !== CURSOR_PROVIDER_ID && msg?.role === "assistant" && Array.isArray(msg.content)) {
       return replayCursorRows(msg, msg.content)
     }
-    if (msg?.role !== "tool" || !Array.isArray(msg.content)) return message
+    if (!msg || !Array.isArray(msg.content)) return message
+    // The host lowers a hosted error inside an assistant message to text too.
+    // Other assistant messages keep their identity.
+    const hosted = msg.role === "assistant" && providerID === CURSOR_PROVIDER_ID
+      && msg.content.some(part => record(part)?.type === "tool-result")
+    if (msg.role !== "tool" && !hosted) return message
     return { ...msg, content: msg.content.map(item => {
       const part = record(item)
       const result = record(part?.result)

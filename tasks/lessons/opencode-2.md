@@ -272,10 +272,14 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   it before the hook runs (#273). Observe the session selection first. Manual
   compaction resolves it as `compaction` with the active agent, even without
   a prior primary request. Test both resolution sequences and the saved model.
+  Do not clear the selection on an execution's end event: it is delivered
+  asynchronously and can land after the next turn resolved its model.
   On the foreign path, OpenCode replays a hosted edit result inside the
   assistant message. Preserve the pair as history for destinations that reject
   that shape (`native compaction preference` and `hosted edit outcomes` in
-  `test/plugin-opencode2.test.ts`).
+  `test/plugin-opencode2.test.ts`). For Cursor itself, stamp the result status
+  on that assistant part too: the host lowers its error to plain text
+  (`test/opencode2-tool-results.test.ts`).
 - **Summary preparation is not a history rewrite.** OpenCode 2.1.4 prepares
   failed summaries and unused background precomputes through the compaction
   hook; applying a cached summary skips that hook. Observe the durable ended

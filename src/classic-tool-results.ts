@@ -1,3 +1,5 @@
+import { earlyRowHistoryText, parseEarlyRowToolCallId } from "./early-tool-rows.js"
+import { CURSOR_PROVIDER_ID } from "./shared.js"
 import { restoreOpenCodeTimeout, withHostShellExitNotice } from "./shell-timeout.js"
 
 /**
@@ -45,5 +47,38 @@ export function normalizeClassicInterruptedResults(messages: readonly unknown[])
       return { ...part, state: { ...base, status: "error", error: progress ? `${message}\n\n${progress}` : message,
         metadata: { ...metadata, interrupted: false } } }
     }) }
+  })
+}
+
+/**
+ * Cursor edit status rows as history for another provider's request. OpenCode 1
+ * replays a hosted call and its result inside the assistant message
+ * (session/message-v2.ts). The AI SDK's OpenAI Chat converters drop that result
+ * and keep the call, and its Responses converter references the row's id as
+ * OpenAI's own item. The hook input names no model; the request uses the last
+ * user message's (session/prompt.ts). Stored messages are not mutated.
+ */
+export function replayClassicCursorRows(messages: readonly unknown[]): any[] {
+  const user = messages.map(message => record(record(message)?.info)).filter(info => info?.role === "user").at(-1)
+  const providerID = record(user?.model)?.providerID
+  if (typeof providerID !== "string" || providerID === CURSOR_PROVIDER_ID) return [...messages]
+  return messages.map(message => {
+    const msg = record(message)
+    if (record(msg?.info)?.role !== "assistant" || !Array.isArray(msg?.parts)) return message
+    let replayed = false
+    const parts = msg.parts.map(item => {
+      const part = record(item)
+      const state = record(part?.state)
+      if (part?.type !== "tool" || !state || record(part.metadata)?.providerExecuted !== true
+        || typeof part.callID !== "string" || !parseEarlyRowToolCallId(part.callID)) return item
+      replayed = true
+      const result = state.status === "completed" ? { type: "text", value: state.output }
+        : { type: "error", value: state.status === "error" ? state.error : "[Tool execution was interrupted]" }
+      return {
+        id: part.id, sessionID: part.sessionID, messageID: part.messageID, type: "text",
+        text: earlyRowHistoryText({ id: part.callID, name: part.tool, input: state.input, result }),
+      }
+    })
+    return replayed ? { ...msg, parts } : message
   })
 }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { extractTrailingToolResults, extractPromptHistory, hasApprovedUncorrelatedPlanStageResult } from "../src/language-model.js"
+import { earlyRowToolCallId } from "../src/early-tool-rows.js"
 import { nativeToolFailure, nativeToolRefusal, preserveNativeToolResults, toolResultFailure, TOOL_RESULT_STATUS_KEY } from "../src/opencode2/tool-results.js"
 import { buildExecClientMessages, buildTypedExecResult } from "../src/protocol/tools.js"
 import { CURSOR_PLAN_STAGE_TOOL } from "../src/protocol/create-plan.js"
@@ -34,6 +35,22 @@ describe("native OpenCode result status", () => {
     expect(result.media).toBeUndefined()
     expect(toolResultFailure(stamped[0].content[0].providerMetadata, "cursor_other_1")).toBeUndefined()
     expect(JSON.stringify(extractPromptHistory(lower(stamped), { toolResults: "all", preserveTrailingUser: true }))).toContain("Permission denied: edit")
+  })
+
+  test("keeps a hosted edit's failure when Cursor history is rebuilt", () => {
+    const row = (key: string) => ({ id: earlyRowToolCallId("session", key), name: "edit", providerExecuted: true })
+    const failed = { error: { type: "tool.execution", message: "Cursor's edit of a.ts failed: not found." }, content: [] }
+    const input = [{ role: "assistant", content: [
+      { ...row("failed"), type: "tool-result", result: { type: "error", value: failed } },
+      { ...row("done"), type: "tool-result", result: { type: "text", value: "Cursor finished this edit." } },
+    ] }, { role: "assistant", content: [{ type: "text", text: "Next." }] }]
+    const saved = structuredClone(input)
+    const stamped = preserveNativeToolResults(input, new Map(), "cursor")
+    const history = JSON.stringify(extractPromptHistory(lower(stamped.slice(0, 1)), { toolResults: "all", preserveTrailingUser: true }))
+    expect(history).toContain(`\\"callId\\":\\"${row("failed").id}\\",\\"status\\":\\"error\\"}:\\nCursor's edit of a.ts failed: not found.`)
+    expect(history).toContain(`\\"callId\\":\\"${row("done").id}\\",\\"status\\":\\"completed\\"}:\\nCursor finished this edit.`)
+    expect(stamped[1]).toBe(input[1])
+    expect(input).toEqual(saved)
   })
 
   test.each(["text", "json", "content"])("does not interpret successful %s output as an error envelope", type => {

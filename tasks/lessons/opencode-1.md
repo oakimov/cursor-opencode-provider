@@ -38,6 +38,12 @@ Operator setup: [OpenCode 1.x](../../docs/opencode-1.md).
 - **Reasoning can return as text after a model switch.** A text-only provenance
   comparison mistook our own answer for a foreign provider. Match both emission
   projections (`src/protocol/turn-provenance.ts`).
+- **A hosted row is not portable after a model switch.** The AI SDK's OpenAI
+  Chat converters drop a hosted result and keep its call, and the Responses one
+  references the row's id. Other providers get Cursor's edit rows as text. The
+  transform hook names no model; read the last user message's
+  (`replayClassicCursorRows`, `test/plugin.test.ts`). 1.x compaction already
+  serializes history as text.
 - **Plan entry can exist without `plan_enter`.** The primary-agent continuation
   and native `plan_exit` review still work. Resolve `Session.plan`, not a config
   directory, and never inject primary turns into helpers

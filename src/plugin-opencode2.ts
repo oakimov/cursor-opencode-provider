@@ -306,6 +306,8 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     // selected agent for /compact. Only then can selectModel resolve the
     // global compaction agent. Track the active resolution per Location and
     // session, so agent defaults, switches and aliases need no history guess.
+    // That resolution always precedes the summary's. An execution's end event
+    // can arrive after the next turn has resolved, so it must not clear this.
     const nativeCompaction = /^(1|true)$/i.test(process.env.CURSOR_OPENCODE2_NATIVE_COMPACTION ?? "")
     const cursorPrimaries = new Map<string, SessionModelResolve>()
     const hostModels = ctx.model
@@ -863,12 +865,11 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     const onHostEvent = (event: unknown) => {
       toolLifecycle(event)
       const type = (event as { type?: unknown } | null)?.type
-      if (typeof type === "string" && (EXECUTION_ENDED.has(type) || type === "session.deleted")) {
-        const sessionID = eventPayload(event)?.sessionID
-        if (typeof sessionID !== "string") return
-        cursorPrimaries.delete(sessionID)
-        if (type !== "session.deleted") usage?.executionEnded(sessionID)
-      }
+      if (typeof type !== "string") return
+      const sessionID = eventPayload(event)?.sessionID
+      if (typeof sessionID !== "string") return
+      if (type === "session.deleted") cursorPrimaries.delete(sessionID)
+      else if (EXECUTION_ENDED.has(type)) usage?.executionEnded(sessionID)
     }
 
     // Own the observer before iteration: an iterator can throw synchronously

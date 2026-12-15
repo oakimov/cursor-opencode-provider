@@ -5,6 +5,7 @@ import { createManagedTerminal } from "../src/terminal-runner.js"
 import os from "node:os"
 import path from "node:path"
 import { CursorPlugin } from "../src/plugin.js"
+import { earlyRowToolCallId } from "../src/early-tool-rows.js"
 import { modelInfoToConfig, thinkingSuffixBaseNames } from "../src/model-config.js"
 import { isExpiringSoon } from "../src/auth.js"
 import { resetAuthRenewalState } from "../src/auth-renewal.js"
@@ -791,6 +792,41 @@ describe("CursorPlugin shell result hooks", () => {
     expect(output.messages).toBe(messages)
     expect(messages[0]!.parts[0]!.state.status).toBe("error")
     expect(original.parts[0]!.state.status).toBe("completed")
+  })
+
+  it("gives another provider Cursor's edit rows as text and leaves Cursor's own request alone", async () => {
+    const plugin = await CursorPlugin({ directory: process.cwd() } as never)
+    const row = (key: string, state: Record<string, unknown>, metadata: unknown = { providerExecuted: true }) => ({
+      id: `prt_${key}`, sessionID: "ses_1", messageID: "msg_1", type: "tool", tool: "edit",
+      callID: earlyRowToolCallId("session", key), state: { input: {}, ...state }, metadata,
+    })
+    const bound = row("bound", { status: "completed", output: "applied" }, {})
+    const hosted = { ...row("hosted", { status: "completed", output: "searched" }), callID: "srvtoolu_1" }
+    const text = { type: "text", text: "between" }
+    const user = (providerID: string) => ({ info: { role: "user", model: { providerID, modelID: "m" } }, parts: [] })
+    const stored = { info: { role: "assistant", providerID: "cursor" }, parts: [
+      row("failed", { status: "error", error: "Cursor's edit of a.ts failed" }), text,
+      row("done", { status: "completed", output: "Cursor finished" }),
+      row("cut", { status: "running" }), bound, hosted,
+    ] }
+    const saved = structuredClone(stored)
+    const send = async (providerID: string) => {
+      const messages = [user("cursor"), stored, user(providerID)]
+      await plugin["experimental.chat.messages.transform"]?.({} as never, { messages } as never)
+      return (messages[1] as typeof stored).parts as Array<Record<string, unknown>>
+    }
+    const parts = await send("other")
+    const history = (key: string, result: unknown) => ({
+      id: `prt_${key}`, sessionID: "ses_1", messageID: "msg_1", type: "text",
+      text: `\n[Cursor tool history] ${JSON.stringify({ id: earlyRowToolCallId("session", key), name: "edit", input: {}, result })}\n`,
+    })
+    expect(parts).toEqual([
+      history("failed", { type: "error", value: "Cursor's edit of a.ts failed" }), text,
+      history("done", { type: "text", value: "Cursor finished" }),
+      history("cut", { type: "error", value: "[Tool execution was interrupted]" }), bound, hosted,
+    ])
+    expect(await send("cursor")).toEqual(saved.parts)
+    expect(stored).toEqual(saved)
   })
 
   it("releases an unstarted reservation on persisted error state without an after hook or continuation", async () => {

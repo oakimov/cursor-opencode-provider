@@ -3356,14 +3356,24 @@ describe("opencode2 setup", () => {
       expect(await resolve("a", foreign)).toBe(foreign)
     })
 
-    test("forgets the selection when an execution ends or the session is deleted", async () => {
+    test("keeps the next turn's selection when the previous turn's end event arrives late", async () => {
       const bus = fakeEventBus()
       const resolve = await setup("1", bus)
-      for (const type of ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.deleted"]) {
+      for (const type of ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"]) {
         await resolve("a", primary, "primary", "build")
         await bus.publish({ type, data: { sessionID: "a" } })
-        expect(await resolve("a", foreign)).toBe(foreign)
+        expect(await resolve("a", foreign)).toEqual(primary)
       }
+    })
+
+    test("forgets the selection of a deleted session", async () => {
+      const bus = fakeEventBus()
+      const resolve = await setup("1", bus)
+      await resolve("a", primary, "primary", "build")
+      await resolve("b", primary, "primary", "build")
+      await bus.publish({ type: "session.deleted", data: { sessionID: "a" } })
+      expect(await resolve("a", foreign)).toBe(foreign)
+      expect(await resolve("b", foreign)).toEqual(primary)
     })
 
     test.each(["1", "TRUE"])("uses the current primary only for that session's foreign compaction (%s)", async value => {
@@ -3424,7 +3434,10 @@ describe("opencode2 setup", () => {
       if (!part || !("text" in part)) throw new Error("Missing edit history")
       expect(part.text).toContain(JSON.stringify({ id: earlyRowToolCallId("session", key), name: "edit", input: {}, result }))
     }
-    expect((await send("cursor"))[0]).toEqual(saved[0])
+    // Cursor keeps the native pairs, with the status the host's lowering drops.
+    const own = (await send("cursor"))[0]!.content as Array<Record<string, any>>
+    expect(own.map(({ providerMetadata: _, ...part }) => part)).toEqual(saved[0]!.content)
+    expect(own.flatMap(part => part.providerMetadata?.cursor.opencodeToolResult.status ?? [])).toEqual(["error", "completed"])
     expect(messages).toEqual(saved)
   })
 

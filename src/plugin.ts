@@ -22,7 +22,7 @@ import {
 } from "./auth-renewal.js"
 import { CursorAuthError } from "./errors.js"
 import { errorMessage, trace } from "./debug.js"
-import { normalizeClassicInterruptedResults } from "./classic-tool-results.js"
+import { normalizeClassicInterruptedResults, replayClassicCursorRows } from "./classic-tool-results.js"
 import { readCache, discoverModels, isCacheFresh } from "./models.js"
 import { modelsToConfig } from "./model-config.js"
 import { loadClassicTools } from "./classic-tools.js"
@@ -487,7 +487,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
     async "experimental.chat.messages.transform"(_hookInput, output) {
       // The classic host retains the original array and discards hook output.
       // Replace entries with request-only clones, preserving array identity.
-      const normalized = normalizeClassicInterruptedResults(output.messages)
+      const normalized = replayClassicCursorRows(normalizeClassicInterruptedResults(output.messages))
       for (let index = 0; index < output.messages.length; index++) output.messages[index] = normalized[index]
     },
 
