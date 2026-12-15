@@ -124,7 +124,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - **1.x:** classic `/plugin` owns auth/tools. `/plugin/v2` uses
   `@opencode-ai/plugin/v2/promise`, `ctx.aisdk.sdk` and `ctx.aisdk.language`;
   load it alongside classic because it has no tool domain.
-- **2.x:** load only `/plugin/opencode2`. Export plain `{ id, setup }`, use
+- **2.x:** load only `src/plugin-opencode2.ts`. Config names the npm package without
+  a subpath and the host resolves `./server`; `/plugin/opencode2` is for direct
+  imports, and the host cannot install it as a spec. Export plain `{ id, setup }`, use
   local structural types, and import neither host plugin SDK. Inventory is
   in-memory through `ctx.provider.transform`, not written to config. Compile
   usages against `test/opencode2-host-contract.ts` and

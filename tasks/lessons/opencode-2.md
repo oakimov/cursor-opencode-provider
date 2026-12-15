@@ -28,6 +28,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
 - **Published types outrank early API docs.** Hook arity, domains and the
   `aisdk:` discriminator differed. Check actual usages through the compiled
   host contract (`test/opencode2-conformance.types.ts`).
+- **A plugin spec is not a module specifier.** Docs told users to configure
+  `cursor-opencode-provider/plugin/opencode2`, which npm reads as a local
+  directory, so no install loaded (#282). Local wrappers never exercise the
+  npm path: test the documented entry against the published package.
+  `test/plugin-install-spec.test.ts` guards the entries and `./server`.
 - **Test a pre-populated SDK.** The generic loader ran first and bypassed our
   per-request credential resolver; empty-SDK fixtures missed it
   (`test/plugin-opencode2.test.ts`). The host also reuses cached language

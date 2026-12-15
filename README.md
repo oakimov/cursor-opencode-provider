@@ -15,7 +15,7 @@ One package. Other hosts adapt through [OCP](https://github.com/oakimov/opencode
 | Coding agent | How this package runs |
 |---|---|
 | **OpenCode 1.x** | Native plugin — [setup](docs/opencode-1.md) |
-| **OpenCode 2.x** | `cursor-opencode-provider/plugin/opencode2` — [setup](docs/opencode-2.md) |
+| **OpenCode 2.x** | Native plugin — [setup](docs/opencode-2.md) |
 | **Kilo / MiMo Code** | Unchanged via OCP's OpenCode-clone layer |
 | **pi / oh-my-pi** | Unchanged via `@opencode-compat/pi-bridge` |
 | **DeepSeek Harness** | Unchanged via `@opencode-compat/dsh-bridge` |
@@ -47,7 +47,7 @@ Host guides: [OpenCode clones](https://github.com/oakimov/opencode-plugin-compat
 | Host | Guide |
 |------|--------|
 | **OpenCode 1.x** | [docs/opencode-1.md](docs/opencode-1.md) — classic `plugin`, optional 1.18 `plugin/v2` |
-| **OpenCode 2.x** | [docs/opencode-2.md](docs/opencode-2.md) — `plugin/opencode2` only |
+| **OpenCode 2.x** | [docs/opencode-2.md](docs/opencode-2.md) — package name in `plugins`, no subpath |
 | **Other agents** | [Coding-agent compatibility](#coding-agent-compatibility) |
 
 Do not load the 1.x and 2.x entrypoints in the same host.
@@ -65,13 +65,13 @@ OpenCode 2.x (prefer a dedicated `OPENCODE_CONFIG_DIR`):
 
 ```json
 {
-  "plugins": ["cursor-opencode-provider/plugin/opencode2"]
+  "plugins": ["cursor-opencode-provider@latest"]
 }
 ```
 
 ```bash
 npm install cursor-opencode-provider   # or: bun add cursor-opencode-provider
-# pin if desired: cursor-opencode-provider@0.9.0
+# pin if desired: cursor-opencode-provider@0.10.0
 ```
 
 From source: `git clone … && bun install && bun run build`. Local clones, `plugin/v2`, and leftover `providers.cursor` cleanup are in the host guides.
@@ -242,7 +242,7 @@ Module ownership and invariants live in [AGENTS.md](AGENTS.md). Cache / token / 
 | `.` | `createCursor`, classic plugin |
 | `./plugin` | Classic OpenCode 1.x plugin |
 | `./plugin/v2` | OpenCode 1.18 v2 (load beside classic) |
-| `./plugin/opencode2` / `./server` | OpenCode 2.x plugin (`server` also re-exports classic for the 1.18 loader) |
+| `./plugin/opencode2` / `./server` | OpenCode 2.x plugin. An npm install loads `./server`, which also re-exports classic for the 1.18 loader |
 | `./tui` | OpenCode 2.x TUI plugin: Cursor usage in the sidebar and prompt footer |
 | `./rpc` | `cursorUsageRpc` definition for `client.rpc(...)` callers |
 | `./gui-experimental` | OpenCode 2.x desktop app plugin (experimental host API): Cursor usage as a composer pill |
