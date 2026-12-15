@@ -50,6 +50,11 @@ Chat-compatible model from another provider.
   provider-executed Cursor edit row and a normal tool call. Inspect the Chat
   request for the edit outcome once, plus the paired normal call and
   result. Confirm the stored Cursor row is unchanged.
+- Have Cursor create three files in one parallel step, which stores deferred
+  rows, then switch to a Responses model. No message may come between a call
+  and its output. Repeat on OpenCode 1.x.
+- End a Cursor turn and the other model's turn with the same word, then return
+  to Cursor. It must know the other model's edits.
 - Restart with `CURSOR_OPENCODE2_NATIVE_COMPACTION=1`. Run `/compact` before
   another prompt, then exercise automatic compaction and overflow. Check the
   saved summary model and variant, one Cursor summary per compaction, warm

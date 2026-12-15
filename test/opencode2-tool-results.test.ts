@@ -53,6 +53,22 @@ describe("native OpenCode result status", () => {
     expect(input).toEqual(saved)
   })
 
+  test("keeps a host call next to its result when a later edit row becomes text", () => {
+    const pair = (key: string) => {
+      const row = { id: earlyRowToolCallId("session", key), name: "write", providerExecuted: true }
+      return [{ ...row, type: "tool-call", input: {} }, { ...row, type: "tool-result", result: { type: "text", value: key } }]
+    }
+    const before = { type: "text", text: "Creating files." }
+    const call = { type: "tool-call", id: earlyRowToolCallId("session", "one"), name: "write", input: {} }
+    const second = { ...call, id: "cursor_session_4" }
+    const input = [{ role: "assistant", content: [before, ...pair("zero"), call, ...pair("two"), second, ...pair("three")] }]
+    const saved = structuredClone(input)
+    const [message] = preserveNativeToolResults(input, new Map(), "other")
+    expect(message.content.map((part: any) => part.type === "text" ? /"value":"(\w+)"/.exec(part.text)?.[1] ?? part.text : part.id))
+      .toEqual(["Creating files.", "zero", "two", "three", call.id, second.id])
+    expect(input).toEqual(saved)
+  })
+
   test.each(["text", "json", "content"])("does not interpret successful %s output as an error envelope", type => {
     const value = type === "text" ? JSON.stringify(errorValue) : type === "content" ? [{ type: "text", text: JSON.stringify(errorValue) }] : errorValue
     const messages = preserveNativeToolResults(native(type, value))

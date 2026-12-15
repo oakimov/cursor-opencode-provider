@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
+import { parseEarlyRowToolCallId } from "../early-tool-rows.js"
+import { hostTailNote } from "./host-tail-note.js"
 
 // A sticky Cursor conversation only knows what Cursor itself produced. When the
 // host answers a turn with another model (another provider or a local model)
@@ -17,6 +20,11 @@ export const MAX_PROVENANCE_SESSIONS = 256
 const MAX_TOOL_CALL_IDS = 64
 const MAX_TEXT_CHARS = 4 * 1024
 
+type Prompt = LanguageModelV3CallOptions["prompt"]
+
+/** The latest user request in a step's prompt: how many the prompt held, and a digest of its text. */
+type StepRequest = { users: number; digest: string }
+
 type EmittedStep = {
   /** Tool call ids emitted in the step. */
   toolCallIds: string[]
@@ -33,6 +41,8 @@ type EmittedStep = {
   settledToolNotice?: string
   /** A history import seeded this step with its tool results: no Run waits for them. */
   imported?: true
+  /** What the step answered, to tell it from another model's answer in the same words. */
+  request?: StepRequest
 }
 
 /** The latest assistant step a history import seeded. */
@@ -62,12 +72,28 @@ export type ForeignHistoryReason = "foreign-assistant"
 type Entry = TurnProvenance & {
   /** A new host step began; its first content replaces the recorded step. */
   stepPending: boolean
+  /** The request of the host step that began last. */
+  begunRequest?: StepRequest
 }
 
 const provenanceBySession = new Map<string, Entry>()
 
 function normalizeText(text: string): string {
   return text.replace(/\s+/g, "")
+}
+
+/** A user message the host did not write itself: its notes can land between a request and the answer. */
+function isRequest(message: Prompt[number]): boolean {
+  return message.role === "user" && !hostTailNote(message)
+}
+
+/** The latest user request before `end`. */
+function stepRequest(prompt: Prompt, end = prompt.length): StepRequest | undefined {
+  const users = prompt.slice(0, end).filter(isRequest)
+  const latest = users.at(-1)
+  if (latest?.role !== "user") return undefined
+  const text = latest.content.map((part) => part.type === "text" ? part.text : "").join("\n")
+  return { users: users.length, digest: createHash("sha256").update(normalizeText(text)).digest("hex").slice(0, 16) }
 }
 
 function touch(sessionKey: string, entry: Entry): Entry {
@@ -84,7 +110,12 @@ function touch(sessionKey: string, entry: Entry): Entry {
 function entryFor(sessionKey: string, conversationId: string): Entry {
   const existing = provenanceBySession.get(sessionKey)
   if (existing && existing.conversationId === conversationId) return touch(sessionKey, existing)
-  return touch(sessionKey, { conversationId, toolCallIds: [], text: "", textWithReasoning: "", stepPending: false })
+  // A Run rebuilt in a new conversation goes on with the same host step.
+  const begunRequest = existing?.begunRequest
+  return touch(sessionKey, {
+    conversationId, toolCallIds: [], text: "", textWithReasoning: "", stepPending: false,
+    ...(begunRequest ? { begunRequest, request: begunRequest } : {}),
+  })
 }
 
 function appendCapped(value: string, delta: string): string {
@@ -102,6 +133,7 @@ function copyStep(step: EmittedStep): EmittedStep {
     textWithReasoning: step.textWithReasoning,
     ...(step.settledToolNotice ? { settledToolNotice: step.settledToolNotice } : {}),
     ...(step.imported ? { imported: true } : {}),
+    ...(step.request ? { request: step.request } : {}),
   }
 }
 
@@ -116,6 +148,7 @@ function contentEntry(sessionKey: string, conversationId: string): Entry {
     entry.textWithReasoning = ""
     delete entry.settledToolNotice
     delete entry.imported
+    entry.request = entry.begunRequest
   }
   return entry
 }
@@ -123,10 +156,12 @@ function contentEntry(sessionKey: string, conversationId: string): Entry {
 /**
  * Mark the start of one host step (one doStream). The previous step stays
  * recorded until this one emits content, because hosts drop empty assistant
- * turns from history.
+ * turns from history. `prompt` is the host's, before this provider leaves anything out.
  */
-export function beginEmittedStep(sessionKey: string, conversationId: string): void {
-  entryFor(sessionKey, conversationId).stepPending = true
+export function beginEmittedStep(sessionKey: string, conversationId: string, prompt?: Prompt): void {
+  const entry = entryFor(sessionKey, conversationId)
+  entry.stepPending = true
+  entry.begunRequest = prompt && stepRequest(prompt)
 }
 
 /** Record one stream part this provider handed to the host. */
@@ -175,6 +210,7 @@ export function trackTurnProvenance(sessionKey: string, conversationId: string, 
     entry.textWithReasoning = entry.text
     entry.toolCallIds = imported.toolCallIds.slice(0, MAX_TOOL_CALL_IDS)
     entry.imported = true
+    delete entry.request
   }
 }
 
@@ -251,6 +287,9 @@ function parseStep(value: Partial<EmittedStep>): EmittedStep {
       ? { settledToolNotice: value.settledToolNotice.slice(0, MAX_TEXT_CHARS) }
       : {}),
     ...(value.imported === true ? { imported: true } : {}),
+    ...(typeof value.request?.users === "number" && typeof value.request.digest === "string"
+      ? { request: { users: value.request.users, digest: value.request.digest } }
+      : {}),
   }
 }
 
@@ -284,19 +323,14 @@ export function parseTurnProvenance(raw: string): TurnProvenance | undefined {
 export function detectForeignHistory(input: {
   sessionKey: string | undefined
   conversationId: string
-  prompt: LanguageModelV3CallOptions["prompt"]
+  prompt: Prompt
 }): ForeignHistoryReason | undefined {
   if (!input.sessionKey) return undefined
   const entry = provenanceBySession.get(input.sessionKey)
   if (!entry || entry.conversationId !== input.conversationId) return undefined
 
-  let lastAssistant: (typeof input.prompt)[number] | undefined
-  for (let i = input.prompt.length - 1; i >= 0; i--) {
-    if (input.prompt[i]!.role === "assistant") {
-      lastAssistant = input.prompt[i]
-      break
-    }
-  }
+  const at = input.prompt.map((message) => message.role).lastIndexOf("assistant")
+  const lastAssistant = input.prompt[at]
   if (!lastAssistant || !Array.isArray(lastAssistant.content)) return undefined
 
   const toolCallIds: string[] = []
@@ -314,7 +348,8 @@ export function detectForeignHistory(input: {
   if (toolCallIds.length === 0 && !text) return undefined
   const host = { toolCallIds, text: text.slice(0, MAX_TEXT_CHARS), textWithReasoning: textWithReasoning.slice(0, MAX_TEXT_CHARS) }
   const matchesStep = (step: EmittedStep) =>
-    (toolCallIds.length === 0 && step.settledToolNotice === textWithReasoning) || sameStep(step, host)
+    (toolCallIds.length === 0 && step.settledToolNotice === textWithReasoning) || host.toolCallIds.some((id) => step.toolCallIds.includes(id))
+    || (sameWords(step, host) && !answeredElsewhere(step, input.prompt, at))
   // Compare against the latest step only: a foreign "Done." must not match an
   // older Cursor turn that happened to contain the same words.
   if (matchesStep(entry)) return undefined
@@ -324,7 +359,7 @@ export function detectForeignHistory(input: {
     // which can miss the last parts this provider emitted.
     if (entry.previous && matchesStep(entry.previous)) return undefined
     // A tool call this provider did not emit makes the turn someone else's.
-    if (host.toolCallIds.length === 0) {
+    if (host.toolCallIds.length === 0 && !answeredElsewhere(entry, input.prompt, at)) {
       if (host.text && entry.text.startsWith(host.text)) return undefined
       if (host.textWithReasoning && entry.textWithReasoning.startsWith(host.textWithReasoning)) return undefined
     }
@@ -332,8 +367,25 @@ export function detectForeignHistory(input: {
   return "foreign-assistant"
 }
 
-function sameStep(step: EmittedStep, host: EmittedStep): boolean {
-  if (host.toolCallIds.some((id) => step.toolCallIds.includes(id))) return true
+/**
+ * Short answers repeat ("Done."), so the same words can be another model's. Its
+ * turn shows in a tool call this provider did not emit, or in a later request
+ * than the step answered. Both the count and the text of the request must
+ * differ: hosts edit a message's reminders, and put summaries before it. An
+ * imported step is the host's own, whichever model wrote it.
+ */
+function answeredElsewhere(step: EmittedStep, prompt: Prompt, at: number): boolean {
+  if (step.imported) return false
+  for (let i = at; i >= 0 && !isRequest(prompt[i]!); i--) {
+    const message = prompt[i]!
+    if (message.role === "assistant" && message.content.some((part) => part.type === "tool-call"
+      && !part.toolCallId.startsWith("cursor_") && !parseEarlyRowToolCallId(part.toolCallId))) return true
+  }
+  const request = step.request && stepRequest(prompt, at)
+  return !!request && request.users > step.request!.users && request.digest !== step.request!.digest
+}
+
+function sameWords(step: EmittedStep, host: EmittedStep): boolean {
   // Same model: the host keeps our reasoning typed, so its text parts match our
   // text. After a model switch OpenCode 1.x replays that reasoning as text
   // parts in place, so the turn matches our reasoning and text in emission order.

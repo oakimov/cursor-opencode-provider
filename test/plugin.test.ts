@@ -829,6 +829,31 @@ describe("CursorPlugin shell result hooks", () => {
     expect(stored).toEqual(saved)
   })
 
+  it("keeps a host call next to its result when a later edit row of the step becomes text", async () => {
+    const plugin = await CursorPlugin({ directory: process.cwd() } as never)
+    const tool = (key: string, hosted: boolean) => ({
+      id: `prt_${key}`, sessionID: "ses_1", messageID: "msg_1", type: "tool", tool: "write",
+      callID: earlyRowToolCallId("session", key), state: { status: "completed", input: {}, output: key },
+      metadata: hosted ? { providerExecuted: true } : {},
+    })
+    const start = { type: "step-start" }
+    const before = { type: "text", text: "Creating files." }
+    const messages = [
+      { info: { role: "assistant" }, parts: [
+        start, before, tool("one", false), tool("two", true), tool("three", true),
+        start, tool("four", false), tool("five", true),
+      ] },
+      { info: { role: "user", model: { providerID: "other", modelID: "m" } }, parts: [] },
+    ]
+    await plugin["experimental.chat.messages.transform"]?.({} as never, { messages } as never)
+    const order = (messages[0]!.parts as Array<Record<string, unknown>>).map(part =>
+      part.type === "text" && part !== before ? `text ${part.id}` : part.type === "tool" ? `call ${part.id}` : part.type)
+    expect(order).toEqual([
+      "step-start", "text", "text prt_two", "text prt_three", "call prt_one",
+      "step-start", "text prt_five", "call prt_four",
+    ])
+  })
+
   it("releases an unstarted reservation on persisted error state without an after hook or continuation", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "cursor-classic-rejected-"))
     try {

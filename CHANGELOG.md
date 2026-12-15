@@ -9,6 +9,7 @@
 ### Fixed
 
 - OpenAI Chat models can compact or continue an OpenCode 2.x session containing Cursor edit status rows, and continue an OpenCode 1.x one. The request keeps each row's outcome as history ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273)).
+- Switching from another model back to Cursor no longer hides that model's work when its last reply had the same words as Cursor's last one, such as "done". Cursor now gets the rebuilt history in that case too.
 - A failed Cursor edit status row stays a failure when OpenCode 2.x history is rebuilt for Cursor.
 - OpenCode 2.x usage view shows the allowance of Enterprise and team members for whom Cursor's usage service reports no plan usage, read from the Cursor dashboard's usage summary for the account's team: the member's own allowance as Total, otherwise the team's pooled allowance as Team, with on-demand usage and the dashboard's billing cycle. An empty billing cycle no longer sets a wrong reset ([#272](https://github.com/oakimov/cursor-opencode-provider/issues/272), [@lazyalex616](https://github.com/lazyalex616)).
 - OpenCode 2.x keeps usage separate across accounts on case-insensitive filesystems and retains service data when the dashboard URL is invalid.

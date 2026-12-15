@@ -40,7 +40,10 @@ Operator setup: [OpenCode 1.x](../../docs/opencode-1.md).
   projections (`src/protocol/turn-provenance.ts`).
 - **A hosted row is not portable after a model switch.** The AI SDK's OpenAI
   Chat converters drop a hosted result and keep its call, and the Responses one
-  references the row's id. Other providers get Cursor's edit rows as text. The
+  references the row's id. Other providers get Cursor's edit rows as text, put
+  before the step's first host call: left in place, a deferred row's text split
+  a Responses call from its output, which a strict backend refused with a 400
+  while another accepted it. The same holds on 2.x (`replayCursorRows`). The
   transform hook names no model; read the last user message's
   (`replayClassicCursorRows`, `test/plugin.test.ts`). 1.x compaction already
   serializes history as text.

@@ -46,29 +46,36 @@ export function nativeToolRefusal(error: unknown): ToolRefusal | undefined {
  * OpenCode replays a hosted tool as an adjacent call/result inside the
  * assistant message (session/runner/to-llm-message.ts, assistant). A closed
  * Cursor edit row is history, never a request for the next provider to edit.
- * Keep its input and typed outcome together at the original position, even
- * for protocols that cannot carry a hosted result. Leave local calls and
- * other providers' hosted tools in their native form.
+ * Keep its input and typed outcome together, even for protocols that cannot
+ * carry a hosted result. Local calls get their results in the next message, so
+ * a row after one moves before the first: Responses sends message parts as
+ * separate items, and some backends refuse an item between a call and its
+ * output. Leave local calls and other providers' hosted tools in native form.
  */
 function replayCursorRows(message: Record<string, unknown>, content: readonly unknown[]): unknown {
-  let replay: unknown[] | undefined
-  let start = 0
-  for (let i = 0; i + 1 < content.length; i++) {
+  const replay: unknown[] = []
+  let replayed = false
+  let firstCall: number | undefined
+  for (let i = 0; i < content.length; i++) {
     const call = record(content[i])
-    if (call?.type !== "tool-call" || call.providerExecuted !== true ||
-        typeof call.id !== "string" || !parseEarlyRowToolCallId(call.id)) continue
-    const reply = record(content[i + 1])
-    if (reply?.type !== "tool-result" || reply.providerExecuted !== true ||
-        reply.id !== call.id || reply.name !== call.name || !record(reply.result)) continue
-    replay ??= []
-    for (let j = start; j < i; j++) replay.push(content[j])
-    replay.push({ type: "text", text: earlyRowHistoryText({
-      id: call.id, name: call.name, input: call.input, result: reply.result,
-    }) })
-    start = i + 2
-    i++
+    const hosted = call?.type === "tool-call" && call.providerExecuted === true
+    const reply = hosted ? record(content[i + 1]) : undefined
+    if (hosted && typeof call.id === "string" && parseEarlyRowToolCallId(call.id) &&
+        reply?.type === "tool-result" && reply.providerExecuted === true &&
+        reply.id === call.id && reply.name === call.name && record(reply.result)) {
+      const row = { type: "text", text: earlyRowHistoryText({
+        id: call.id, name: call.name, input: call.input, result: reply.result,
+      }) }
+      if (firstCall === undefined) replay.push(row)
+      else replay.splice(firstCall++, 0, row)
+      replayed = true
+      i++
+      continue
+    }
+    if (call?.type === "tool-call" && !hosted) firstCall ??= replay.length
+    replay.push(content[i])
   }
-  return replay ? { ...message, content: replay.concat(content.slice(start)) } : message
+  return replayed ? { ...message, content: replay } : message
 }
 
 /** Metadata travels with each part, including history and independently loaded SDK copies. */
