@@ -144,12 +144,13 @@ even with reasoning hidden. This works across models. Cursor can mark a note
 only at the end of a thinking block, so on tool-enabled turns thinking appears
 one block at a time. An explicit `narration: false` keeps the block in reasoning.
 
-When the marker is absent, the provider infers a note only from a pair of
-completed, nonempty default-style blocks just before a tool, question, answer
-or turn end. The second can still be a reasoning summary. Other unmarked
-styles and incomplete blocks stay in reasoning. Tool-free titles and summaries
-never promote thinking. As with other text, a visible note can enter assistant
-history when a conversation is rebuilt.
+When ordinary assistant text follows a thinking block, only an explicit
+`narration: true` makes the block visible. Without a marker, the provider
+infers a note only from the second of two completed, nonempty default-style
+blocks immediately before a tool, question or turn end. That guess can still
+mistake a reasoning summary for a note. Other unmarked styles and incomplete
+blocks stay in reasoning. Tool-free titles and summaries never promote thinking.
+As with other text, a visible note can enter assistant history on a rebuild.
 
 ### apply_patch / patch on GPT models
 

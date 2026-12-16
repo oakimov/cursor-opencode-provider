@@ -109,6 +109,7 @@ Image copies and generation use the classic plugin's permission-gated
 
 The classic plugin shows [progress notes](../README.md#progress-notes) as
 assistant text before the tool or question, even with thinking hidden.
+An unmarked thinking block immediately before ordinary text stays in reasoning.
 
 ## Usage and cost
 

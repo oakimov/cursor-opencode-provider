@@ -289,6 +289,7 @@ opencode2 api provider.list
 
 [Progress notes](../README.md#progress-notes) appear as assistant text in the
 timeline. Hiding reasoning leaves these notes visible.
+An unmarked thinking block immediately before ordinary text stays in reasoning.
 
 ## Usage and cost
 
