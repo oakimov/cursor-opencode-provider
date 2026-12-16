@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- OpenCode 2.x: loading Cursor no longer puts MCP tools on every provider's direct list. Servers that omit `codemode` follow OpenCode's default. Set `codemode: false` on a server if you need individual tools instead of `execute` ([#284](https://github.com/oakimov/cursor-opencode-provider/issues/284)).
+
 ### Fixed
 
 - OpenCode 2.x usage view shows the allowance of Enterprise and team members for whom Cursor's usage service reports no plan usage, read from the Cursor dashboard's usage summary for the account's team: the member's own allowance as Total, otherwise the team's pooled allowance as Team, with on-demand usage and the dashboard's billing cycle. An empty billing cycle no longer sets a wrong reset ([#272](https://github.com/oakimov/cursor-opencode-provider/issues/272), [@lazyalex616](https://github.com/lazyalex616)).

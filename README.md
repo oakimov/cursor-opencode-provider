@@ -32,6 +32,7 @@ Host guides: [OpenCode clones](https://github.com/oakimov/opencode-plugin-compat
 - Live model discovery with local cache; OpenCode 2.x refreshes an expired catalog on host activity without reloading the Location
 - Streaming Runs with HTTP/2 health checks, held-tool continuations, and checkpoint-based recovery
 - Tools from the advertised OpenCode catalog (Task → `task` / `subagent`; OCP translates other host vocabularies)
+- [OpenCode 2.x MCP tools](docs/opencode-2.md#mcp-tools) follow the host's Code Mode settings. Set `codemode: false` on a server to expose its tools individually.
 - Native Cursor compaction (`summarize_action`) for Cursor models; image input only where live probes recorded a positive result
 - Reasoning deltas, plan/todo display bridges, and priced Fast / long-context catalog entries
 - OpenCode 2.x: Cursor plan usage (lanes, pace, reset, 7-day spend, extra usage) in the TUI sidebar and prompt footer, as a desktop app composer pill, and as the `cursor.usage` RPC ([guide](docs/opencode-2.md#usage-limits))

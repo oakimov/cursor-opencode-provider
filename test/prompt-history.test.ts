@@ -295,11 +295,16 @@ describe("buildOpenCodeInteractionGuidance", () => {
     expect(executeOnly).not.toContain("call OpenCode `shell`")
     expect(executeOnly).not.toContain("call OpenCode `bash`")
     expect(executeOnly).toContain("host Code Mode catalog")
+    expect(executeOnly).toContain("GetDynamicTools")
+    expect(executeOnly).toContain('"namespace":"opencode","toolName":"execute"')
+    expect(executeOnly).toContain('"arguments":{"code":')
+    expect(executeOnly).toContain("return search(")
 
     const withoutExecute = buildOpenCodeInteractionGuidance([
       { name: "shell" },
     ], false, "/workspace/project")
     expect(withoutExecute).not.toContain("host Code Mode catalog")
+    expect(withoutExecute).not.toContain('"toolName":"execute"')
   })
 
   it("prefers edit and write over shell file mutation", () => {
