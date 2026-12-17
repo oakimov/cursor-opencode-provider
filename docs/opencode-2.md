@@ -183,11 +183,9 @@ EOF
 cat > "$OPENCODE_CONFIG_DIR/plugins/cursor/tui.js" <<EOF
 export { default } from "/absolute/path/to/cursor-opencode-provider/dist/tui/index.js"
 EOF
-ln -sf /absolute/path/to/cursor-opencode-provider/dist/gui-experimental.cjs \
-  "$OPENCODE_CONFIG_DIR/plugins/cursor/gui-experimental.cjs"
 ```
 
-`index.js` is the server half (provider, tools, the usage RPC); `tui.js` is the TUI half and `gui-experimental.cjs` the desktop app half that draw [usage limits](#usage-limits). A directory without `exports` in its `package.json` loads them by these file names. If you give it `exports`, map all three: `".": "./index.js"`, `"./tui": "./tui.js"` and `"./gui-experimental": "./gui-experimental.cjs"`. The desktop app evaluates that file's own text and lets it require only the modules the app provides, so link the built bundle rather than re-exporting it. Without a display half the provider works, but that client shows no Cursor usage.
+`index.js` provides the server plugin, tools and usage RPC. `tui.js` displays [usage limits](#usage-limits) in the terminal. If the wrapper's `package.json` defines `exports`, map `".": "./index.js"` and `"./tui": "./tui.js"`. OpenCode 2.6 ignores the legacy desktop bundle, so the wrapper needs no `.cjs` link.
 
 ## Authenticate
 
@@ -254,7 +252,7 @@ export OPENCODE_CONFIG_DIR=~/.config/opencode2
 ```
 
 Example config for the plugin directory created above (with its own
-`package.json`, `index.js`, `tui.js` and `gui-experimental.cjs`):
+`package.json`, `index.js` and `tui.js`):
 
 ```json
 {
@@ -317,7 +315,7 @@ The package's `./tui` entry shows usage in the TUI:
 
 Numbers use the runtime locale, as OpenCode's own counts do. `/cursor-usage` (also in the command palette as *Hide/Show Cursor usage*) turns the display off and on; it is on by default, and the choice is shared live by every running TUI. *Refresh Cursor usage* refetches unless the data is under 30 s old. While the display is off, the TUI makes no calls.
 
-**OpenCode Desktop** loads the `./gui-experimental` entry instead (OpenCode's GUI plugin API is experimental). A session on a Cursor model gets a composer pill with the footer's line, colored when a lane runs low; clicking it opens a popover with the sidebar's content: cards, cost grid and extra usage. *Refresh Cursor usage* is in the command palette. The desktop app's own switch in **Settings › Extensions › Plugins** turns the display off; it is on by default. The desktop app reads plugins from `opencode.json(c)` only, so list the plugin there.
+**OpenCode Desktop 2.6:** The Cursor usage pill is unavailable. [OpenCode 2.6](https://github.com/anomalyco/opencode/releases/tag/v2.6.0) moved GUI plugins from Electron to Psychoscript. The [GUI plugin loader](https://opencode.ai/docs/build/plugins/gui/) ignores the package's legacy `./gui-experimental` bundle (`gui-experimental.cjs`) and logs a warning. The provider, TUI and `cursor.usage` RPC have separate entry points. Use the TUI sidebar or the RPC below to check usage.
 
 **One fetch for every session.** Sessions, Locations and OpenCode processes share one snapshot per Cursor account under `<host cache>/cursor-usage/` (keyed by the SHA-256 hash of the account subject). The first read after upgrading fetches fresh data because older filenames can collide on case-insensitive filesystems. One process fetches at a time under a lease; every other process picks up the new file. As in Cursor IDE, data is fresh for 30 s, refreshed after 5 min while a TUI or desktop window watches, and retried 30 min after a failure. A turn on a Cursor model refreshes it while one watches; nothing refreshes while none does.
 
@@ -331,7 +329,7 @@ const state = await usage.get({})            // { snapshot, error?, retryAt? }
 usage.events.on("changed", (event) => event.data)
 ```
 
-The npm package exports `./tui` and `./gui-experimental`. A local wrapper directory needs its own `tui.js` and a linked `gui-experimental.cjs` next to `index.js`, mapped in `exports` when its `package.json` has them; see [Config isolation](#config-isolation).
+For a local build, see [Config isolation](#config-isolation) for the server and TUI wrapper files.
 
 ## Workspace directory
 
@@ -705,7 +703,7 @@ Then `/connect` → **Cursor** if credentials are missing. Filter the picker by 
 | No Cursor models in the picker | `/connect` → **Cursor** (or shared `auth.json`). Dedicated `OPENCODE_CONFIG_DIR`. npm: the `plugins` entry is the package name without a subpath. Local build: it is a **directory** re-exporting `dist/plugin-opencode2.js`, not a bare `.js`. Filter by provider **Cursor** (`time.released` is `0`). Remove leftover `providers.cursor` (see [Safe transition](#safe-transition)). |
 | Local daemon publishes the npm package | `opencode2 api provider.list` shows `"package": "aisdk:cursor-opencode-provider"` for `cursor`. Rebuild (`bun run build`) so `dist/index.js` exists, load the plugin from that build rather than a copy under `node_modules`, unset `CURSOR_OPENCODE2_USE_LOCAL_DIST`, and restart the daemon. To name the entry yourself, set `CURSOR_OPENCODE2_DEV_ENTRY` before start; see [From a local clone](#from-a-local-clone). |
 | No *Cursor Usage* sidebar section or footer | **No `/cursor-usage` command in the palette:** the TUI half did not load. A local wrapper needs `tui.js`, or a `"./tui"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); restart OpenCode after adding it. **The command is there:** check that it reads *Hide Cursor usage*; *Show Cursor usage* means the display is off. The footer shows only in a session on a Cursor model, and so does the section until a first snapshot exists. **Still nothing:** the TUI waits for the server plugin's `cursor.usage` RPC, retrying up to every 30 s, so the server half (`index.js`) must load too. With `CURSOR_PROVIDER_DEBUG=1`, a host that refuses the RPC logs `opencode2 usage: rpc registration failed`. `Usage unavailable: …` in the section is the fetch's error; every process retries it 30 min later. |
-| No Cursor usage pill in OpenCode Desktop | The pill shows only on a session whose composer uses a Cursor model, once the server answered. Check that the plugin is listed in `opencode.json(c)` (the desktop app ignores `cli.json`) and that **Settings › Extensions › Plugins** lists it as loaded and switched on. A local wrapper needs the linked `gui-experimental.cjs`, or a `"./gui-experimental"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); rebuilding the clone (`bun run build`) reloads it. |
+| No Cursor usage pill in OpenCode Desktop 2.6 | Rebuilding or linking the Electron bundle cannot restore the pill. Check [usage limits](#usage-limits) in the TUI or via `cursor.usage`. |
 | Usage cards but no cost grid | The grid needs every usage event of the last 7 days. A page that fails, a count that changes while paging, or a malformed event drops the grid until the next refresh; the cards stay. |
 | The model cannot find an MCP tool and searches files for it instead | The server set `"codemode": true`, so its tools stay inside `execute`. Remove that field to put them on the direct catalog; see [MCP tools](#mcp-tools). |
 | A prompt immediately after startup does not see MCP tools | Expected. OpenCode connects MCP servers asynchronously and does not block startup on a slow server. The next turn in the same session includes tools that have connected. Do not treat this as a catalog bug or delay startup to wait for MCP. |

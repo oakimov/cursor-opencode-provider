@@ -34,7 +34,7 @@ Host guides: [OpenCode clones](https://github.com/oakimov/opencode-plugin-compat
 - Tools from the advertised OpenCode catalog (Task → `task` / `subagent`; OCP translates other host vocabularies)
 - Native Cursor compaction (`summarize_action`) for Cursor models; image input only where live probes recorded a positive result
 - Reasoning deltas, plan/todo display bridges, and priced Fast / long-context catalog entries
-- OpenCode 2.x: Cursor plan usage (lanes, pace, reset, 7-day spend, extra usage) in the TUI sidebar and prompt footer, as a desktop app composer pill, and as the `cursor.usage` RPC ([guide](docs/opencode-2.md#usage-limits))
+- OpenCode 2.x: Cursor plan usage (lanes, pace, reset, 7-day spend, extra usage) in the TUI sidebar and prompt footer and via the `cursor.usage` RPC. The [desktop usage pill](docs/opencode-2.md#usage-limits) is unavailable in OpenCode 2.6.
 
 ## Requirements
 
@@ -246,7 +246,7 @@ Module ownership and invariants live in [AGENTS.md](AGENTS.md). Cache / token / 
 | `./plugin/opencode2` / `./server` | OpenCode 2.x plugin. An npm install loads `./server`, which also re-exports classic for the 1.18 loader |
 | `./tui` | OpenCode 2.x TUI plugin: Cursor usage in the sidebar and prompt footer |
 | `./rpc` | `cursorUsageRpc` definition for `client.rpc(...)` callers |
-| `./gui-experimental` | OpenCode 2.x desktop app plugin (experimental host API): Cursor usage as a composer pill |
+| `./gui-experimental` | Legacy Electron usage pill (`.cjs`); OpenCode 2.6 ignores this bundle |
 | `./errors`, `./models`, `./pricing`, `./auth`, `./image-save` | Subpath APIs |
 
 ## Troubleshooting
