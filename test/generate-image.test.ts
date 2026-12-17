@@ -410,7 +410,9 @@ describe("cursor_image_save is not a general file writer", () => {
       const otherGraph = await import(pathToFileURL(copy).href)
       expect(otherGraph.stageCursorImage).not.toBe(stageCursorImage)
       const target = path.join(projectDir, "assets", "separate-graph.png")
+      const destination: { path?: string } = {}
       const id = otherGraph.stageCursorImage({
+        destination, keepExisting: true,
         path: target,
         projectDir,
         mime: "image/png",
@@ -418,6 +420,7 @@ describe("cursor_image_save is not a general file writer", () => {
       })
       const { ctx } = askRecorder()
       await executeCursorImageSave({ image_id: id }, ctx)
+      expect(destination.path).toBe(fs.realpathSync(target))
       expect(fs.readFileSync(target)).toEqual(Buffer.from(PNG))
       expect(otherGraph.pendingCursorImageCount()).toBe(0)
     } finally {

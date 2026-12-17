@@ -477,6 +477,12 @@ These are failure lessons shared by both hosts, not a replacement for
 
 ## Planning and file mutations
 
+- **An open generation and a unique owner answer different questions.** Two
+  outstanding calls lost collision protection because neither could own the
+  write. A capped map also evicted the first actual path before delivery.
+  Test both hosts with overlapping calls and delay one receipt past later
+  saves (`test/input-image-write.test.ts`).
+
 - **Concurrent host execution reorders a step.** An edit and a `git commit`
   in one step committed before the edit landed: both hosts run a step's calls
   at once, and Cursor sends an edit's write only after its read, so the command
