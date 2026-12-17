@@ -9,7 +9,7 @@ import { imageContentHash } from "../src/image-input.js"
 import {
   clearPendingCursorImages,
   discardPendingCursorImage,
-  distinctInputImagePath,
+  distinctImagePath,
   finishCursorImageSave,
   MAX_RETAINED_IMAGE_BYTES,
   MAX_STAGED_IMAGE_BYTES,
@@ -827,9 +827,130 @@ describe("a generated image's write", () => {
     expect(metadata).toMatchObject({ generateImageCallId: "gen-1" })
     expect(metadata?.inputImage).toBeUndefined()
   })
+
+  /** Pump to the next save step and return its call. */
+  async function nextSave(run: ReturnType<typeof imageRun>) {
+    const step = collect()
+    await pump(run.session, step.controller, ids)
+    const save = step.parts.find((part) => part.type === "tool-call")
+    if (save?.type !== "tool-call" || save.toolName !== CURSOR_IMAGE_SAVE_TOOL) throw new Error("missing image save")
+    return save
+  }
+  type Ask = (request: { permission: string; patterns: string[] }) => Promise<void>
+  /** Run this provider's own saver for `save`, as the session's host would. */
+  const realSave = (run: ReturnType<typeof imageRun>, save: { input: string }, ask: Ask = async () => {}) =>
+    executeCursorImageSave(JSON.parse(save.input), { worktree: run.workspace, directory: run.workspace, ask })
+  const deliver = (run: ReturnType<typeof imageRun>, execId: number, save: { toolCallId: string }, result: { output: string; error?: string }) =>
+    deliverContinuationResults(run.session, [{
+      sessionId: run.session.sessionId, execId, toolCallId: save.toolCallId, toolName: CURSOR_IMAGE_SAVE_TOOL, ...result,
+    }])
+  const besideName = (data: Uint8Array) => `cvs-${imageContentHash(data).slice(0, 12)}.png`
+
+  it("keeps two same-named generated images, each reported where it was saved", async () => {
+    const run = imageRun([
+      generateImageStarted("gen-1"), imageWrite(1, PNG_A), completed("gen-1"),
+      generateImageStarted("gen-2"), imageWrite(2, PNG_B), completed("gen-2"), ended(),
+    ])
+    const first = await nextSave(run)
+    await deliver(run, 1, first, { output: (await realSave(run, first)).output })
+    const second = await nextSave(run)
+    await deliver(run, 2, second, { output: (await realSave(run, second)).output })
+    const target = path.join(run.assets, "cvs.png")
+    const beside = path.join(run.assets, besideName(PNG_B))
+    expect(fs.readFileSync(target)).toEqual(Buffer.from(PNG_A))
+    expect(fs.readFileSync(beside)).toEqual(Buffer.from(PNG_B))
+    expect(writeResults(run.writes)).toMatchObject([
+      { success: { path: target, file_size: PNG_A.length } },
+      { success: { path: beside, file_size: PNG_B.length } },
+    ])
+  })
+
+  it("saves a generated image beside a different file of its name, leaving that file alone", async () => {
+    const run = imageRun([generateImageStarted("gen-1"), imageWrite(1, PNG_B), ended()])
+    const target = path.join(run.assets, "cvs.png")
+    fs.mkdirSync(run.assets, { recursive: true })
+    fs.writeFileSync(target, PNG_A)
+    const save = await nextSave(run)
+    await deliver(run, 1, save, { output: (await realSave(run, save)).output })
+    expect(fs.readFileSync(target)).toEqual(Buffer.from(PNG_A))
+    expect(writeResults(run.writes)).toMatchObject([
+      { success: { path: path.join(run.assets, besideName(PNG_B)), file_size: PNG_B.length } },
+    ])
+  })
+
+  it("asks again for a new name when another writer takes its name during the permission wait, and keeps the Run resumable", async () => {
+    const resume = Uint8Array.of(10, 2, 9, 8)
+    const run = imageRun([generateImageStarted("gen-1"), imageWrite(1, PNG_B), completed("gen-1"), checkpoint(resume), ended()])
+    const target = path.join(run.assets, "cvs.png")
+    const save = await nextSave(run)
+    const edits: string[] = []
+    await realSave(run, save, async ({ permission, patterns }) => {
+      if (permission !== "edit") return
+      edits.push(path.basename(patterns[0]!))
+      if (edits.length === 1) {
+        fs.mkdirSync(run.assets, { recursive: true })
+        fs.writeFileSync(target, PNG_A)
+      }
+    })
+    expect(edits).toEqual(["cvs.png", besideName(PNG_B)])
+    expect(fs.readFileSync(target)).toEqual(Buffer.from(PNG_A))
+    // The host's text names no path: the reported file is the one actually written.
+    await deliver(run, 1, save, { output: "done" })
+    expect(writeResults(run.writes)).toMatchObject([
+      { success: { path: path.join(run.assets, besideName(PNG_B)), file_size: PNG_B.length } },
+    ])
+    expect(fs.readFileSync(path.join(run.assets, besideName(PNG_B)))).toEqual(Buffer.from(PNG_B))
+    await pump(run.session, collect().controller, ids)
+    expect(run.session.unacknowledgedHostResults).toEqual([])
+    expect(run.session.resumeCheckpoint).toEqual(resume)
+  })
+
+  it("writes nothing when the new name's permission is refused after another writer took the first", async () => {
+    const run = imageRun([generateImageStarted("gen-1"), imageWrite(1, PNG_B), ended()])
+    const target = path.join(run.assets, "cvs.png")
+    const save = await nextSave(run)
+    let edits = 0
+    const error = await realSave(run, save, async ({ permission }) => {
+      if (permission !== "edit") return
+      if (++edits === 1) {
+        fs.mkdirSync(run.assets, { recursive: true })
+        fs.writeFileSync(target, PNG_A)
+      } else {
+        throw new Error("rejected by the user")
+      }
+    }).then(() => undefined, (failure: Error) => failure.message)
+    expect(error).toBe(`${IMAGE_PERMISSION_DENIED_PREFIX} rejected by the user`)
+    await deliver(run, 1, save, { output: error!, error })
+    expect(writeResults(run.writes)).toMatchObject([{ permission_denied: { error: "rejected by the user" } }])
+    expect(fs.readdirSync(run.assets)).toEqual(["cvs.png"])
+    expect(fs.readFileSync(target)).toEqual(Buffer.from(PNG_A))
+  })
+
+  it("keeps the ordinary path: a free name, one permission pair and one result", async () => {
+    const run = imageRun([generateImageStarted("gen-1"), imageWrite(1, PNG_B), ended()])
+    const save = await nextSave(run)
+    const asked: string[] = []
+    await deliver(run, 1, save, { output: (await realSave(run, save, async ({ permission }) => { asked.push(permission) })).output })
+    expect(asked).toEqual(["external_directory", "edit"])
+    expect(fs.readdirSync(run.assets)).toEqual(["cvs.png"])
+    expect(writeResults(run.writes)).toMatchObject([{ success: { path: path.join(run.assets, "cvs.png"), file_size: PNG_B.length } }])
+  })
+
+  it("leaves an explicit image write's overwrite alone", async () => {
+    const workspace = tempDir()
+    const target = path.join(workspace, "explicit.png")
+    fs.writeFileSync(target, PNG_A)
+    const run = imageRun([frame({ exec_server_message: { id: 1, write_args: {
+      path: target, file_bytes: PNG_B, tool_call_id: "model-write",
+    } } }), ended()], [], "input-image-run", workspace)
+    const save = await nextSave(run)
+    await deliver(run, 1, save, { output: (await realSave(run, save)).output })
+    expect(fs.readFileSync(target)).toEqual(Buffer.from(PNG_B))
+    expect(writeResults(run.writes)).toMatchObject([{ success: { path: target, file_size: PNG_B.length } }])
+  })
 })
 
-describe("distinctInputImagePath", () => {
+describe("distinctImagePath", () => {
   const hash = imageContentHash(PNG_B)
   const hashedName = `cvs-${hash.slice(0, 12)}.png`
 
@@ -837,9 +958,9 @@ describe("distinctInputImagePath", () => {
     const target = path.join(tempDir(), "cvs.png")
     const first = stageCursorImage({ path: target, mime: "image/png", data: PNG_A })
     expect(takePendingCursorImage(first)).toBeDefined()
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(path.join(path.dirname(target), hashedName))
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(path.join(path.dirname(target), hashedName))
     finishCursorImageSave(first)
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(target)
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(target)
   })
 
   it.each(["declined", "approved"] as const)("keeps the name reserved until a save is %s", async (outcome) => {
@@ -853,11 +974,11 @@ describe("distinctInputImagePath", () => {
       ask: async () => { if (!await asked) throw new Error("rejected") },
     }).catch((error: unknown) => error)
     await Promise.resolve()
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(path.join(dir, hashedName))
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(path.join(dir, hashedName))
     answer(outcome === "approved")
     await save
     // A declined save leaves the name free; an approved one leaves the first image there.
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(outcome === "approved" ? path.join(dir, hashedName) : target)
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(outcome === "approved" ? path.join(dir, hashedName) : target)
   })
 
   it("refuses rather than overwrite when every name beside a taken one is taken", () => {
@@ -867,7 +988,7 @@ describe("distinctInputImagePath", () => {
     for (let n = 1; n <= 100; n++) {
       fs.writeFileSync(path.join(dir, `cvs-${hash.slice(0, 12)}${n === 1 ? "" : `-${n}`}.png`), `unrelated ${n}`)
     }
-    expect(() => distinctInputImagePath(target, PNG_B, hash)).toThrow("nothing was overwritten")
+    expect(() => distinctImagePath(target, PNG_B, hash)).toThrow("nothing was overwritten")
   })
 
   it("checks the name beside a taken one too, and never overwrites another file there", () => {
@@ -876,50 +997,50 @@ describe("distinctInputImagePath", () => {
     fs.writeFileSync(target, PNG_A)
     fs.writeFileSync(path.join(dir, hashedName), "an unrelated file")
     const next = path.join(dir, `cvs-${hash.slice(0, 12)}-2.png`)
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(next)
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(next)
     fs.writeFileSync(next, PNG_B)
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(next)
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(next)
   })
 
   it("keeps a free target or one already holding the same bytes", () => {
     const dir = tempDir()
     const target = path.join(dir, "cvs.png")
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(target)
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(target)
     fs.writeFileSync(target, PNG_B)
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(target)
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(target)
   })
 
   it("moves aside from other bytes on disk, a link, or a directory", () => {
     const dir = tempDir()
     const target = path.join(dir, "cvs.png")
     fs.writeFileSync(target, PNG_A)
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(path.join(dir, hashedName))
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(path.join(dir, hashedName))
     fs.rmSync(target)
     fs.writeFileSync(path.join(dir, "real.png"), PNG_B)
     fs.symlinkSync(path.join(dir, "real.png"), target)
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(path.join(dir, hashedName))
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(path.join(dir, hashedName))
     fs.rmSync(target)
     fs.mkdirSync(target)
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(path.join(dir, hashedName))
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(path.join(dir, hashedName))
   })
 
   it.skipIf(process.getuid?.() === 0)("moves aside from a same-size file it cannot read", () => {
     const target = path.join(tempDir(), "cvs.png")
     fs.writeFileSync(target, PNG_A, { mode: 0o000 })
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(path.join(path.dirname(target), hashedName))
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(path.join(path.dirname(target), hashedName))
   })
 
   it("moves aside from a different image staged for the same name and not yet saved", () => {
     const target = path.join(tempDir(), "cvs.png")
     stageCursorImage({ path: target, mime: "image/png", data: PNG_A })
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(path.join(path.dirname(target), hashedName))
-    expect(distinctInputImagePath(target, PNG_A, imageContentHash(PNG_A))).toBe(target)
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(path.join(path.dirname(target), hashedName))
+    expect(distinctImagePath(target, PNG_A, imageContentHash(PNG_A))).toBe(target)
   })
 
   it("keeps an extensionless name readable", () => {
     const target = path.join(tempDir(), "cvs")
     fs.writeFileSync(target, PNG_A)
-    expect(distinctInputImagePath(target, PNG_B, hash)).toBe(`${target}-${hash.slice(0, 12)}`)
+    expect(distinctImagePath(target, PNG_B, hash)).toBe(`${target}-${hash.slice(0, 12)}`)
   })
 })
 

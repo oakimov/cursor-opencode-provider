@@ -321,10 +321,13 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   call id. Results without one can never be acknowledged: Cursor's copies of a
   Run's input images (matched by content hash) need no completion; a generated
   image's write takes its one open GenerateImage call id. Keep every other
-  uncorrelated result waiting. Input images still save through
-  `cursor_image_save`; a name taken by other bytes, on disk, staged or reserved
-  by a save still waiting for permission, moves to the first free
-  `<name>-<hash12>[-<n>]<ext>`, reported in the WriteResult; never overwrite.
+  uncorrelated result waiting. Input images and generated images with their one
+  open GenerateImage call still save through `cursor_image_save`; a name taken
+  by other bytes, on disk, staged or reserved by a save still waiting for
+  permission, moves to the first free `<name>-<hash12>[-<n>]<ext>`, reported in
+  the WriteResult; never overwrite. A generated image is created exclusively:
+  a name taken during the permission wait moves it again, with permission asked
+  for the new name, and its WriteResult names the file the save created.
 - Cursor CLI fires an input image's copy and ignores its result. Answer it when
   staged; the save step stays `answered` (not owed, no heartbeat, writes
   nothing). A clean close while only answered steps remain, or after their

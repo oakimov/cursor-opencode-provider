@@ -235,7 +235,7 @@ import {
   imageMimeForPath,
   remapCursorImageWritePath,
 } from "./protocol/generate-image.js"
-import { distinctInputImagePath, stageCursorImage } from "./image-staging.js"
+import { distinctImagePath, stageCursorImage, takeSavedImagePath } from "./image-staging.js"
 import { IMAGE_PERMISSION_DENIED_PREFIX } from "./image-save.js"
 import { checkpointTokenDetails, clearCheckpoint, getCheckpoint, setCheckpoint } from "./protocol/checkpoint.js"
 import {
@@ -5397,8 +5397,10 @@ async function deliverContinuationResultsNow(
             },
           })]
         }
-        // A committed image reports the file Cursor asked about, not the tool's
-        // prose. `buildExecClientMessages` would otherwise put the message's
+        // A committed image reports the file the save created, not the tool's
+        // prose: the staged path, or the name a generated image moved to when
+        // another file took that one during the permission wait.
+        // `buildExecClientMessages` would otherwise put the message's
         // character count in `WriteSuccess.file_size`.
         if (
           frames.length === 0
@@ -5406,9 +5408,11 @@ async function deliverContinuationResultsNow(
           && pending.toolName === CURSOR_IMAGE_SAVE_TOOL
           && pending.resultField === "write_result"
         ) {
+          const imageId = pending.resultMetadata?.imageId
+          const savedPath = typeof imageId === "string" ? takeSavedImagePath(imageId) : undefined
           frames = [imageWriteSuccessFrame(
             r.execId,
-            typeof pending.resultMetadata?.path === "string" ? pending.resultMetadata.path : "",
+            savedPath ?? (typeof pending.resultMetadata?.path === "string" ? pending.resultMetadata.path : ""),
             typeof pending.resultMetadata?.imageByteLength === "number" ? pending.resultMetadata.imageByteLength : 0,
           )]
         }
@@ -8486,13 +8490,15 @@ export async function pump(
             if (!refusal) {
               try {
                 ensureOpencodeProjectDir(workspaceRoot)
-                if (inputImage) target = distinctInputImagePath(remapped, binaryWrite.data, imageHash)
+                // A generated image, like an input image's copy, keeps any other file of its name.
+                if (inputImage || generateImageCallId) target = distinctImagePath(remapped, binaryWrite.data, imageHash)
                 imageId = stageCursorImage({
                   path: target,
                   projectDir,
                   mime: imageMimeForPath(target, binaryWrite.data),
                   data: binaryWrite.data,
                   sessionId: session.openCodeSessionId,
+                  ...(generateImageCallId ? { keepExisting: true } : {}),
                 })
               } catch (error) {
                 refusal = { reason: (error as Error).message, label: "binary write not staged" }
@@ -8572,6 +8578,7 @@ export async function pump(
                 ...parsed.resultMetadata,
                 path: target,
                 binaryWriteBytes: undefined,
+                imageId,
                 imageByteLength: binaryWrite.data.length,
                 ...(generateImageCallId ? { generateImageCallId } : {}),
                 ...(inputImage ? { inputImage: true } : {}),

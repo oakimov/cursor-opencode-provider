@@ -34,6 +34,8 @@ export type PendingCursorImage = {
   /** OpenCode session that may commit this image. */
   sessionId?: string
   createdAt: number
+  /** A generated image: never replace a file at its name, move beside it instead. */
+  keepExisting?: boolean
 }
 
 export type StageCursorImageInput = {
@@ -42,6 +44,7 @@ export type StageCursorImageInput = {
   mime: string
   data: Uint8Array
   sessionId?: string
+  keepExisting?: boolean
 }
 
 /** Cursor's own edit ceiling is 50 MB; images are far smaller in practice. */
@@ -59,13 +62,32 @@ export const MAX_RETAINED_IMAGE_BYTES = 8 * MAX_STAGED_IMAGE_BYTES
 // the same staged bytes. The UUID handle remains the only tool input.
 const PENDING_IMAGES = Symbol.for("cursor-opencode-provider.pending-images")
 const SAVING_IMAGES = Symbol.for("cursor-opencode-provider.saving-images")
+const SAVED_PATHS = Symbol.for("cursor-opencode-provider.saved-image-paths")
 const globals = globalThis as typeof globalThis & {
   [PENDING_IMAGES]?: Map<string, PendingCursorImage>
   [SAVING_IMAGES]?: Map<string, PendingCursorImage>
+  [SAVED_PATHS]?: Map<string, string>
 }
 const pending = globals[PENDING_IMAGES] ??= new Map<string, PendingCursorImage>()
 /** Claimed images whose save, permission wait included, has not finished; they keep their path. */
 const saving = globals[SAVING_IMAGES] ??= new Map<string, PendingCursorImage>()
+/** The file a generated image's save actually created, by handle, until its result is delivered. */
+const savedPaths = globals[SAVED_PATHS] ??= new Map<string, string>()
+const MAX_SAVED_PATHS = 256
+
+/** Remember where the save of `id` wrote, so its WriteResult names that file rather than the staged one. */
+export function recordSavedImagePath(id: string, savedPath: string): void {
+  savedPaths.delete(id)
+  savedPaths.set(id, savedPath)
+  while (savedPaths.size > MAX_SAVED_PATHS) savedPaths.delete(savedPaths.keys().next().value!)
+}
+
+/** Where the save of `id` wrote, once. */
+export function takeSavedImagePath(id: string): string | undefined {
+  const savedPath = savedPaths.get(id)
+  savedPaths.delete(id)
+  return savedPath
+}
 
 export class StagedImageTooLargeError extends Error {
   constructor(bytes: number) {
@@ -121,6 +143,7 @@ export function stageCursorImage(input: StageCursorImageInput, now = Date.now())
     data: input.data,
     sessionId: input.sessionId,
     createdAt: now,
+    ...(input.keepExisting ? { keepExisting: true } : {}),
   })
   return id
 }
@@ -175,16 +198,17 @@ function holdsOnlyBytes(target: string, data: Uint8Array): boolean {
 }
 
 /** Names tried beside a taken one before an image is refused rather than overwrite a file. */
-const MAX_DISTINCT_NAMES = 100
+export const MAX_DISTINCT_NAMES = 100
 
 /**
- * A Run's input images often share a file name (three different `cvs.png`).
- * Cursor writes each to `assets/<name>`, so the later ones would replace the
- * earlier. Keep an image whose name is taken by other bytes, on disk, staged or
- * being saved, beside it as `<name>-<hash12><ext>`, or `<name>-<hash12>-<n><ext>`
- * when that is taken too; the WriteResult reports that path.
+ * A Run's input images often share a file name (three different `cvs.png`),
+ * and so do generated images (two `fox.png`). Cursor writes each to
+ * `assets/<name>`, so the later ones would replace the earlier. Keep an image
+ * whose name is taken by other bytes, on disk, staged or being saved, beside it
+ * as `<name>-<hash12><ext>`, or `<name>-<hash12>-<n><ext>` when that is taken
+ * too; the WriteResult reports that path.
  */
-export function distinctInputImagePath(target: string, data: Uint8Array, hash: string): string {
+export function distinctImagePath(target: string, data: Uint8Array, hash: string): string {
   if (holdsOnlyBytes(target, data)) return target
   const extension = path.extname(target)
   const stem = `${target.slice(0, target.length - extension.length)}-${hash.slice(0, 12)}`
@@ -204,6 +228,7 @@ export function discardPendingCursorImage(id: string): void {
 export function clearPendingCursorImages(): void {
   pending.clear()
   saving.clear()
+  savedPaths.clear()
 }
 
 export function pendingCursorImageCount(): number {
