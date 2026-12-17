@@ -235,7 +235,7 @@ import {
   imageMimeForPath,
   remapCursorImageWritePath,
 } from "./protocol/generate-image.js"
-import { distinctImagePath, stageCursorImage, type ImageDestination } from "./image-staging.js"
+import { distinctImagePath, nextImagePath, stageCursorImage, type ImageDestination } from "./image-staging.js"
 import { IMAGE_PERMISSION_DENIED_PREFIX } from "./image-save.js"
 import { checkpointTokenDetails, clearCheckpoint, getCheckpoint, setCheckpoint } from "./protocol/checkpoint.js"
 import {
@@ -8494,14 +8494,16 @@ export async function pump(
               try {
                 ensureOpencodeProjectDir(workspaceRoot)
                 // A generated image, like an input image's copy, keeps any other file of its name.
-                if (inputImage || generation) target = distinctImagePath(remapped, binaryWrite.data, imageHash, generation ? new Set() : undefined)
+                const names = generation && { original: remapped, hash: imageHash, next: 0 }
+                if (names) target = nextImagePath(names, binaryWrite.data, "stage")
+                else if (inputImage) target = distinctImagePath(remapped, binaryWrite.data, imageHash)
                 imageId = stageCursorImage({
                   path: target,
                   projectDir,
                   mime: imageMimeForPath(target, binaryWrite.data),
                   data: binaryWrite.data,
                   sessionId: session.openCodeSessionId,
-                  ...(destination ? { keepExisting: true, destination } : {}),
+                  ...(destination ? { keepExisting: true, names, destination } : {}),
                 })
               } catch (error) {
                 refusal = { reason: (error as Error).message, label: "binary write not staged" }

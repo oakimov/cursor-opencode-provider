@@ -12,8 +12,8 @@ import path from "node:path"
 import { errorMessage, trace } from "./debug.js"
 import { imageContentHash } from "./image-input.js"
 import {
-  MAX_DISTINCT_NAMES,
-  distinctImagePath,
+  imageFileMatches,
+  nextImagePath,
   finishCursorImageSave,
   takePendingCursorImage,
   type PendingCursorImage,
@@ -166,34 +166,18 @@ export async function executeCursorImageSave(
 async function commitCursorImage(image: PendingCursorImage, ctx: ImageSaveToolContext): Promise<ImageSaveResult> {
   const workspace = ctx.worktree || ctx.directory
   const allowedRoots = [image.projectDir, workspace].filter((root): root is string => !!root)
-  // A generated image's name was free when it was staged, but another writer
-  // can take it while the permission waits. Never replace that file: move
-  // beside it, and ask again for the name actually written. Other images save
-  // at their target on the first pass.
-  const original = image.path
-  let target = original
-  const tried = new Set<string>()
-  for (let attempt = 0; attempt <= MAX_DISTINCT_NAMES; attempt++) {
-    const saved = await saveImageAt(image, ctx, target, allowedRoots, workspace)
-    if (saved !== "taken") {
-      if (image.destination) image.destination.path = saved.path
-      return saved.result
-    }
-    tried.add(target)
-    target = distinctImagePath(original, image.data, imageContentHash(image.data), tried)
-    image.path = target
+  // Each collision consumes one name. The selector owns the bound; each new
+  // attempt repeats containment and permission checks for the selected path.
+  const attempt = () => saveImageAt(image, ctx, image.path, allowedRoots, workspace)
+  let saved = await attempt()
+  while (saved === "taken") {
+    // Direct staging callers may have supplied the original path alone.
+    image.names ??= { original: image.path, hash: imageContentHash(image.data), next: 1 }
+    image.path = nextImagePath(image.names, image.data, "stage")
+    saved = await attempt()
   }
-  throw new Error(`No free name for the image beside ${image.path}; nothing was overwritten.`)
-}
-
-/** `target` already holds exactly `data` as a regular file. */
-function holdsBytes(target: string, data: Uint8Array): boolean {
-  try {
-    const stat = fs.lstatSync(target)
-    return stat.isFile() && stat.size === data.length && Buffer.compare(fs.readFileSync(target), data) === 0
-  } catch {
-    return false
-  }
+  if (image.destination) image.destination.path = saved.path
+  return saved.result
 }
 
 /**
@@ -285,7 +269,7 @@ async function saveImageAt(
       )
     } catch (error) {
       if (!image.keepExisting || (error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-      if (!holdsBytes(contained.path, image.data)) {
+      if (!imageFileMatches(contained.path, image.data, "confirm")) {
         trace(`image save: name taken by other content path=${JSON.stringify(contained.path)}; choosing another`)
         return "taken"
       }
