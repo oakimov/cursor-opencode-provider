@@ -129,7 +129,14 @@ Context limits prefer live `AvailableModels`, then the generated Cursor docs tab
 
 Image input is advertised only for models with a positive probe in [`src/image-input-data.ts`](src/image-input-data.ts). Probe with `bun run generate:images`; check coverage with `bun run generate:images:check`. Attachments go through Cursor's selected-images path; generated / copied images save via `cursor_image_save` under host write permissions.
 
-While one or more GenerateImage calls are open, an image write without a call id is protected even if its bytes match an attachment. A conflicting file is left in place; the saver requests permission for a distinct `<name>-<hash12>[-<n>]<ext>`. A refusal or failure names the last attempted target. Success names the file the saver confirmed. Only a unique generation can acknowledge the result for automatic recovery. Explicit writes with their own call id retain their overwrite behavior.
+While one or more GenerateImage calls are open, an image write without a call id is protected even if its bytes match an attachment. For example, if two different images target `assets/sample.png`:
+
+| Second write | Result |
+| --- | --- |
+| Alternate path approved and saved | The first image stays at `assets/sample.png`. The second write reports `assets/sample-<hash12>.png` (with a numeric suffix if needed). |
+| Alternate path refused or save failed | The first image stays in place. The error names the last path attempted. |
+
+The saver requests permission for the alternate path. Only a unique generation can acknowledge the result for automatic recovery. Explicit writes with their own call id retain their overwrite behavior.
 
 Max mode follows Cursor's variant markers (including `*-1m` and other max tiers) or `providerOptions.cursor.maxMode`. There is no separate Max Mode chrome in OpenCode.
 
