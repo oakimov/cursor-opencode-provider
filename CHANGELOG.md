@@ -10,7 +10,7 @@
 - Windows no longer flashes a console window at the start of each Cursor turn, or when the device id is read, under OpenCode's background service. The provider's `git`, `reg` and `ioreg` calls now run hidden and without a shell, and the `ps` PID-age check no longer runs on Windows ([#271](https://github.com/oakimov/cursor-opencode-provider/issues/271), [@lazyalex616](https://github.com/lazyalex616)).
 - OpenCode 2.x no longer repeats a background shell completion when a session returns from compaction in another location or after a plugin reload. Pending host notes also survive a failed snapshot transfer within the same process ([#269](https://github.com/oakimov/cursor-opencode-provider/issues/269), [@nkoynov](https://github.com/nkoynov)).
 - Skip automatic copies of input images into cache assets when the host plan agent is active or the session denies edits. Images stay in the conversation, and explicit workspace saves use host permissions. ([#274](https://github.com/oakimov/cursor-opencode-provider/pull/274), [@clouddra](https://github.com/clouddra))
-- Preserve same-named files during image generation, including parallel generations. Ask permission again if the target changes, and report only a path confirmed by the saver ([@lazyalex616](https://github.com/lazyalex616)).
+- Preserve same-named files during image generation, including parallel generations. Ask permission again if the target changes. Refusals and failures name the attempted file, and only a confirmed save reports success ([#289](https://github.com/oakimov/cursor-opencode-provider/pull/289), [@lazyalex616](https://github.com/lazyalex616)).
 
 ## [0.10.0] - 2026-12-13
 

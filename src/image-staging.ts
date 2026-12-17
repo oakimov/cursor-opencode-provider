@@ -43,6 +43,9 @@ export type PendingCursorImage = {
   /** A generated image: never replace a file at its name, move beside it instead. */
   keepExisting?: boolean
   names?: ImageNames
+  /** Last target checked or presented for permission, even if the save failed. */
+  attempted?: ImageDestination
+  /** Only a confirmed save may populate this receipt. */
   destination?: ImageDestination
 }
 
@@ -54,6 +57,7 @@ export type StageCursorImageInput = {
   sessionId?: string
   keepExisting?: boolean
   names?: ImageNames
+  attempted?: ImageDestination
   destination?: ImageDestination
 }
 
@@ -134,7 +138,10 @@ export function stageCursorImage(input: StageCursorImageInput, now = Date.now())
     data: input.data,
     sessionId: input.sessionId,
     createdAt: now,
-    ...(input.keepExisting ? { keepExisting: true, names: input.names && { ...input.names }, destination: input.destination } : {}),
+    ...(input.keepExisting ? {
+      keepExisting: true, names: input.names && { ...input.names },
+      attempted: input.attempted, destination: input.destination,
+    } : {}),
   })
   return id
 }
