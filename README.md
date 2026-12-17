@@ -127,7 +127,7 @@ Context limits prefer live `AvailableModels`, then the generated Cursor docs tab
 
 #### Image input and Max mode
 
-Image input is advertised only for models with a positive probe in [`src/image-input-data.ts`](src/image-input-data.ts). Probe with `bun run generate:images`; check coverage with `bun run generate:images:check`. Attachments go through Cursor's selected-images path; generated / copied images save via `cursor_image_save` under host write permissions.
+Image input is advertised only for models with a positive probe in [`src/image-input-data.ts`](src/image-input-data.ts). Probe with `bun run generate:images`; check coverage with `bun run generate:images:check`. Attachments go through Cursor's selected-images path; generated / copied images save via `cursor_image_save` under host write permissions. A generated or copied image never replaces another file of its name: it is saved beside it as `<name>-<hash12><ext>`, and Cursor is told that path.
 
 Max mode follows Cursor's variant markers (including `*-1m` and other max tiers) or `providerOptions.cursor.maxMode`. There is no separate Max Mode chrome in OpenCode.
 

@@ -22,7 +22,7 @@ import {
 import {
   clearPendingCursorImages,
   discardPendingCursorImage,
-  distinctInputImagePath,
+  distinctImagePath,
   finishCursorImageSave,
   MAX_RETAINED_IMAGE_BYTES,
   MAX_STAGED_IMAGE_BYTES,
@@ -304,10 +304,10 @@ describe("retained image budget", () => {
     expect(() => stageCursorImage(input, later)).toThrow(StagedImageNoRoomError)
     expect(ids.map(id => takePendingCursorImage(id, later))).toEqual(Array(fitting - 1).fill(undefined))
     expect(fresh.map(id => takePendingCursorImage(id, later)?.data)).toEqual(Array(fitting - 1).fill(largest))
-    expect(distinctInputImagePath(input.path, PNG, "0123456789abcdef")).not.toBe(input.path)
+    expect(distinctImagePath(input.path, PNG, "0123456789abcdef")).not.toBe(input.path)
     finishCursorImageSave(claimed)
     for (const id of fresh) finishCursorImageSave(id)
-    expect(distinctInputImagePath(input.path, PNG, "0123456789abcdef")).toBe(input.path)
+    expect(distinctImagePath(input.path, PNG, "0123456789abcdef")).toBe(input.path)
     expect(stageCursorImage(input, later)).toBeString()
   })
 
@@ -334,7 +334,7 @@ describe("retained image budget", () => {
         await asked
         expect(fs.existsSync(target)).toBe(false)
         expect(() => stageFor("ses_b", "later.png", PNG)).toThrow(StagedImageNoRoomError)
-        expect(distinctInputImagePath(target, Uint8Array.of(1), "0123456789abcdef")).not.toBe(target)
+        expect(distinctImagePath(target, Uint8Array.of(1), "0123456789abcdef")).not.toBe(target)
         // Discard only applies to unclaimed handoffs; it must not free an active save.
         discardPendingCursorImage(claimed)
         expect(() => stageFor("ses_b", "later.png", PNG)).toThrow(StagedImageNoRoomError)
