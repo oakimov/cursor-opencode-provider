@@ -5461,18 +5461,16 @@ async function deliverContinuationResultsNow(
             }
           }
         }
+        const imageSave = pending.toolName === CURSOR_IMAGE_SAVE_TOOL && pending.resultField === "write_result"
+        const metadata = pending.resultMetadata
+        const attemptedPath = imageSave && metadata?.generated
+          ? (metadata.attempted as ImageDestination | undefined)?.path : undefined
         // A refused image commit is Cursor's own `permission_denied` variant,
         // not a generic write error: its agent branches on that case. The
         // marker is set by this provider's own tool, so matching it is a
         // contract rather than a guess at someone else's message text.
-        if (
-          pending.toolName === CURSOR_IMAGE_SAVE_TOOL
-          && pending.resultField === "write_result"
-          && r.error?.includes(IMAGE_PERMISSION_DENIED_PREFIX)
-        ) {
-          const deniedPath = typeof pending.resultMetadata?.path === "string"
-            ? pending.resultMetadata.path
-            : ""
+        if (imageSave && r.error?.includes(IMAGE_PERMISSION_DENIED_PREFIX)) {
+          const deniedPath = attemptedPath ?? (typeof requestedPath === "string" ? requestedPath : "")
           frames = [encodeMessage("AgentClientMessage", {
             exec_client_message: {
               id: r.execId,
@@ -5493,19 +5491,13 @@ async function deliverContinuationResultsNow(
         // another file took that one during the permission wait.
         // `buildExecClientMessages` would otherwise put the message's
         // character count in `WriteSuccess.file_size`.
-        if (
-          frames.length === 0
-          && r.error === undefined && !r.interrupted && !r.refusal
-          && pending.toolName === CURSOR_IMAGE_SAVE_TOOL
-          && pending.resultField === "write_result"
-        ) {
-          const metadata = pending.resultMetadata
+        if (frames.length === 0 && imageSave && r.error === undefined && !r.interrupted && !r.refusal) {
           const destination = metadata?.destination as ImageDestination | undefined
           const file = metadata?.generated ? destination?.path : metadata?.path
           frames = [typeof file === "string" && file
             ? imageWriteSuccessFrame(r.execId, file, typeof metadata?.imageByteLength === "number" ? metadata.imageByteLength : 0)
             : encodeMessage("AgentClientMessage", { exec_client_message: {
-                id: r.execId, write_result: { error: { path: "", error: "The image saver did not confirm a file." } },
+                id: r.execId, write_result: { error: { path: attemptedPath ?? "", error: "The image saver did not confirm a file." } },
               } })]
         }
         if (frames.length === 0) {
@@ -5528,6 +5520,7 @@ async function deliverContinuationResultsNow(
             ))
           if (directPlanDeclined) endTurnAfterDelivery = true
           const error = directPlanReason ?? r.error ?? shellResult?.error
+            ?? (imageSave && metadata?.generated && (r.refusal || r.interrupted) ? "The image save did not complete." : undefined)
           const images = error ? [] : execResultImages(pending.resultField, r.images)
           // A failed host tool reports one text as both output and error. Include
           // failures captured by the shell hook when the SDK keeps only text.
@@ -5541,7 +5534,8 @@ async function deliverContinuationResultsNow(
             refusal: r.refusal,
             interrupted: r.interrupted,
             toolName: pending.toolName ?? r.toolName,
-            resultMetadata: pending.resultMetadata,
+            // Both native refusals and ordinary write errors read this path.
+            resultMetadata: attemptedPath ? { ...metadata, path: attemptedPath } : metadata,
             shellOutcome: shellResult?.outcome,
             workspaceRoot,
             images,
@@ -8554,7 +8548,8 @@ export async function pump(
             const imageHash = imageContentHash(binaryWrite.data)
             const generation = displayCallId ? undefined : openGeneration(session)
             const generateImageCallId = generation?.callId
-            const destination: ImageDestination | undefined = generation && {}
+            // Shared only with this exec's saver, including across shallow pending copies.
+            const imagePaths = generation && { attempted: {}, destination: {} }
             const inputImage = !displayCallId && !generation && !!session.historyImages
               && runHasHistoryImage(session.historyImages, imageHash)
             // Suppress passive copies to the default cache assets folder under edit
@@ -8598,7 +8593,7 @@ export async function pump(
                   mime: imageMimeForPath(target, binaryWrite.data),
                   data: binaryWrite.data,
                   sessionId: session.openCodeSessionId,
-                  ...(destination ? { keepExisting: true, names, destination } : {}),
+                  ...(imagePaths ? { keepExisting: true, names, ...imagePaths } : {}),
                 })
               } catch (error) {
                 refusal = { reason: (error as Error).message, label: "binary write not staged" }
@@ -8678,7 +8673,7 @@ export async function pump(
                 ...parsed.resultMetadata,
                 path: target,
                 binaryWriteBytes: undefined,
-                ...(destination ? { generated: true, destination } : {}),
+                ...(imagePaths ? { generated: true, ...imagePaths } : {}),
                 imageByteLength: binaryWrite.data.length,
                 ...(generateImageCallId ? { generateImageCallId } : {}),
                 ...(inputImage ? { inputImage: true } : {}),

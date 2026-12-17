@@ -843,7 +843,8 @@ describe("a generated image's write", () => {
   /** Run this provider's own saver for `save`, as the session's host would. */
   const realSave = (run: ReturnType<typeof imageRun>, save: { input: string }, ask: Ask = async () => {}) =>
     executeCursorImageSave(JSON.parse(save.input), { worktree: run.workspace, directory: run.workspace, ask })
-  const deliver = (run: ReturnType<typeof imageRun>, execId: number, save: { toolCallId: string }, result: { output: string; error?: string }) =>
+  const deliver = (run: ReturnType<typeof imageRun>, execId: number, save: { toolCallId: string },
+    result: { output: string; error?: string; refusal?: "permission_denied" | "rejected"; interrupted?: boolean }) =>
     deliverContinuationResults(run.session, [{
       sessionId: run.session.sessionId, execId, toolCallId: save.toolCallId, toolName: CURSOR_IMAGE_SAVE_TOOL, ...result,
     }])
@@ -952,6 +953,7 @@ describe("a generated image's write", () => {
     expect(results).toHaveLength(1)
     expect(results[0].success).toBeUndefined()
     expect(results[0].error.error).toContain("nothing was overwritten")
+    expect(results[0].error.path).toBe(path.join(fs.realpathSync(run.assets), besideName(PNG_B).replace(/\.png$/, "-100.png")))
   })
 
   it.each(["classic", "2.x"])("%s protects parallel generations without inventing a completion", async host => {
@@ -1123,9 +1125,119 @@ describe("a generated image's write", () => {
     }).then(() => undefined, (failure: Error) => failure.message)
     expect(error).toBe(`${IMAGE_PERMISSION_DENIED_PREFIX} rejected by the user`)
     await deliver(run, 1, save, { output: error!, error })
-    expect(writeResults(run.writes)).toMatchObject([{ permission_denied: { error: "rejected by the user" } }])
+    const directory = fs.realpathSync(run.assets)
+    expect(writeResults(run.writes)).toMatchObject([{ permission_denied: {
+      path: path.join(directory, besideName(PNG_B)), directory, operation: "write", error: "rejected by the user",
+    } }])
+    expect(writeResults(run.writes)[0].success).toBeUndefined()
     expect(fs.readdirSync(run.assets)).toEqual(["cvs.png"])
     expect(fs.readFileSync(target)).toEqual(Buffer.from(PNG_A))
+  })
+
+  it.each(["permission_denied", "rejected"] as const)("reports the renamed target on native %s", async refusal => {
+    const run = imageRun([generateImageStarted("one"), imageWrite(1, PNG_B), ended()])
+    fs.mkdirSync(run.assets, { recursive: true })
+    const directory = fs.realpathSync(run.assets)
+    const original = path.join(directory, "cvs.png")
+    const alternative = path.join(directory, besideName(PNG_B))
+    fs.writeFileSync(original, PNG_A)
+    const save = await nextSave(run)
+    const denied = new Error("host declined")
+    const edits: string[] = []
+    let execute!: ToolDefinition["execute"]
+    registerCursorImageSaveTool({ add(tool) { execute = tool.execute } }, {
+      session: { get: async () => ({ location: { directory: run.workspace } }) },
+      permission: { assert: async ({ action, metadata }: { action: string; metadata: { filepath: string } }) => {
+        if (action !== "edit") return
+        edits.push(metadata.filepath)
+        if (edits.length === 2) throw denied
+      } },
+    } as unknown as PluginContext)
+    await expect(execute(JSON.parse(save.input), {
+      sessionID: HOST_SESSION, id: save.toolCallId, agent: "build", messageID: "m", progress: async () => {},
+    })).rejects.toBe(denied)
+    expect(edits).toEqual([original, alternative])
+    expect(run.session.pending.get(1)?.resultMetadata?.destination).toEqual({})
+    await deliver(run, 1, save, { output: denied.message, error: denied.message, refusal })
+    const results = writeResults(run.writes)
+    expect(results).toHaveLength(1)
+    expect(results[0].success).toBeUndefined()
+    expect(results[0][refusal]).toMatchObject(refusal === "permission_denied"
+      ? { path: alternative, directory, operation: "write", error: denied.message }
+      : { path: alternative, reason: denied.message })
+    expect(fs.readdirSync(directory)).toEqual(["cvs.png"])
+    expect(fs.readFileSync(original)).toEqual(Buffer.from(PNG_A))
+  })
+
+  it.each([1, 2])("keeps the last attempted name for a delayed write failure after %i collision(s)", async collisions => {
+    const run = imageRun([generateImageStarted("one"), imageWrite(1, PNG_B), ended()])
+    fs.mkdirSync(run.assets, { recursive: true })
+    const directory = fs.realpathSync(run.assets)
+    const original = path.join(directory, "cvs.png")
+    const first = path.join(directory, besideName(PNG_B))
+    const last = collisions === 1 ? first : first.replace(/\.png$/, "-2.png")
+    fs.writeFileSync(original, PNG_A)
+    const save = await nextSave(run)
+    const pending = run.session.pending.get(1)!
+    pending.resultMetadata = { ...pending.resultMetadata }
+    const edits: string[] = []
+    const writes = spyOn(fs, "writeFileSync")
+    try {
+      await expect(realSave(run, save, async ({ permission, patterns }) => {
+        if (permission !== "edit") return
+        const target = path.resolve(fs.realpathSync(run.workspace), patterns[0]!)
+        expect(pending.resultMetadata?.destination).toEqual({})
+        edits.push(target)
+        if (collisions === 2 && target === first) fs.writeFileSync(first, PNG_A, { flag: "wx" })
+        if (target === last) writes.mockImplementationOnce(() => { throw new Error("disk full") })
+      })).rejects.toThrow("disk full")
+    } finally { writes.mockRestore() }
+    expect(edits).toEqual(collisions === 1 ? [original, last] : [original, first, last])
+    expect(pending.resultMetadata?.destination).toEqual({})
+    expect(fs.readFileSync(original)).toEqual(Buffer.from(PNG_A))
+    if (collisions === 2) expect(fs.readFileSync(first)).toEqual(Buffer.from(PNG_A))
+    expect(fs.existsSync(last)).toBe(false)
+    // A later save must not redirect this exec's failure receipt.
+    const id = stageCursorImage({
+      path: path.join(run.workspace, "other.png"), data: PNG_A, mime: "image/png", keepExisting: true,
+      attempted: {}, destination: {},
+    })
+    await executeCursorImageSave({ image_id: id }, { worktree: run.workspace, directory: run.workspace, ask: null })
+    await deliver(run, 1, save, { output: "disk full", error: "disk full" })
+    expect(writeResults(run.writes)).toMatchObject([{ error: { path: last, error: "disk full" } }])
+    expect(writeResults(run.writes)[0].success).toBeUndefined()
+  })
+
+  it.each(["interrupted", "rejected", "unconfirmed"] as const)("never treats an attempted path as saved (%s)", async outcome => {
+    const run = imageRun([generateImageStarted("one"), imageWrite(1, PNG_B), ended()])
+    fs.mkdirSync(run.assets, { recursive: true })
+    const directory = fs.realpathSync(run.assets)
+    const original = path.join(directory, "cvs.png")
+    const alternative = path.join(directory, besideName(PNG_B))
+    fs.writeFileSync(original, PNG_A)
+    const save = await nextSave(run)
+    let gates = 0
+    await expect(realSave(run, save, async ({ permission }) => {
+      if (permission === "external_directory" && ++gates === 2) throw new Error("gate closed")
+    })).rejects.toThrow("gate closed")
+    expect(run.session.pending.get(1)?.resultMetadata?.destination).toEqual({})
+    await deliver(run, 1, save, { output: "done", interrupted: outcome === "interrupted",
+      refusal: outcome === "rejected" ? "rejected" : undefined })
+    const results = writeResults(run.writes)
+    expect(results).toHaveLength(1)
+    expect(results[0].success).toBeUndefined()
+    expect(results[0][outcome === "rejected" ? "rejected" : "error"].path).toBe(alternative)
+    expect(fs.existsSync(alternative)).toBe(false)
+    expect(fs.readFileSync(original)).toEqual(Buffer.from(PNG_A))
+  })
+
+  it("uses the staged path when the host refuses before the saver runs", async () => {
+    const run = imageRun([generateImageStarted("one"), imageWrite(1, PNG_B), ended()])
+    const save = await nextSave(run)
+    await deliver(run, 1, save, { output: "denied", error: "denied", refusal: "permission_denied" })
+    expect(writeResults(run.writes)).toMatchObject([{ permission_denied: {
+      path: path.join(run.assets, "cvs.png"), directory: run.assets, operation: "write", error: "denied",
+    } }])
   })
 
   it("keeps the ordinary path: a free name, one permission pair and one result", async () => {

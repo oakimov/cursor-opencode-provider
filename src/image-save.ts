@@ -194,6 +194,9 @@ async function saveImageAt(
   workspace: string,
 ): Promise<{ path: string; result: ImageSaveResult } | "taken"> {
   const contained = resolveContainedImagePath(target, allowedRoots)
+  // Record each attempt before either permission gate. Only commitCursorImage
+  // can confirm a destination after the write or a byte-for-byte match.
+  if (image.attempted) image.attempted.path = "error" in contained ? target : contained.path
   if ("error" in contained) {
     trace(`image save: refused path=${JSON.stringify(target)} reason=${contained.error}`)
     throw new Error(`Refusing to save the generated image: ${contained.error}.`)

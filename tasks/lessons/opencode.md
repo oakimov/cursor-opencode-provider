@@ -480,6 +480,9 @@ These are failure lessons shared by both hosts, not a replacement for
 - **An open generation and a unique owner answer different questions.** Two
   outstanding calls lost collision protection because neither could own the
   write. A capped map also evicted the first actual path before delivery.
+  A retry can change the permission target after staging. Keep the latest
+  attempt separate from the confirmed destination on that exec, and assert
+  the decoded failure path as well as the reason.
   Test both hosts with overlapping calls and delay one receipt past later
   saves (`test/input-image-write.test.ts`).
 
