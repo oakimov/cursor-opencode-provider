@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from "bun:test"
+import { afterEach, describe, expect, it, spyOn } from "bun:test"
+import { registerCursorImageSaveTool } from "../src/opencode2/image-save-tool.js"
+import type { PluginContext, ToolDefinition } from "../src/opencode2/types.js"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -845,6 +847,100 @@ describe("a generated image's write", () => {
       sessionId: run.session.sessionId, execId, toolCallId: save.toolCallId, toolName: CURSOR_IMAGE_SAVE_TOOL, ...result,
     }])
   const besideName = (data: Uint8Array) => `cvs-${imageContentHash(data).slice(0, 12)}.png`
+
+  it.each(["classic", "2.x"])("%s protects parallel generations without inventing a completion", async host => {
+    const run = imageRun([generateImageStarted("one"), generateImageStarted("two"), imageWrite(1, PNG_A),
+      imageWrite(2, PNG_B), completed("one"), completed("two"), checkpoint(Uint8Array.of(10, 2, 9, 9)), ended()])
+    const actions: string[] = []
+    let execute!: ToolDefinition["execute"]
+    if (host === "2.x") registerCursorImageSaveTool({ add(tool) { execute = tool.execute } }, {
+      session: { get: async () => ({ location: { directory: run.workspace } }) },
+      permission: { assert: async ({ action }: { action: string }) => { actions.push(action) } },
+    } as unknown as PluginContext)
+    for (const id of [1, 2]) {
+      const save = await nextSave(run)
+      expect(run.session.pending.get(id)?.resultMetadata?.generateImageCallId).toBeUndefined()
+      if (host === "2.x") await execute(JSON.parse(save.input), { sessionID: HOST_SESSION, id: save.toolCallId, agent: "build", messageID: "m", progress: async () => {} })
+      else await realSave(run, save, async ({ permission }) => { actions.push(permission) })
+      await deliver(run, id, save, { output: "done" })
+    }
+    await pump(run.session, collect().controller, ids)
+    const paths = ["cvs.png", besideName(PNG_B)].map(file => path.join(run.assets, file))
+    expect(writeResults(run.writes).map(r => r.success.path)).toEqual(paths)
+    expect(paths.map(file => fs.readFileSync(file))).toEqual([Buffer.from(PNG_A), Buffer.from(PNG_B)])
+    expect(run.session.resumeCheckpoint).toBeUndefined()
+    // The existing file has the same length: compare only after approval,
+    // then authorize the alternative path separately.
+    expect(actions).toEqual(["external_directory", "edit", "external_directory", "edit", "external_directory", "edit"])
+  })
+
+  it("never answers an attachment match early during parallel generation", async () => {
+    const run = imageRun([generateImageStarted("one"), generateImageStarted("two"), imageWrite(1, PNG_A), ended()], [PNG_A])
+    const save = await nextSave(run)
+    expect(writeResults(run.writes)).toEqual([])
+    await realSave(run, save)
+    await deliver(run, 1, save, { output: "done" })
+    expect(run.session.unacknowledgedHostResults).toEqual([{ callId: undefined, afterFrame: expect.any(Number) }])
+  })
+
+  it("retains a moved file across 256 later saves and a shallow pending copy", async () => {
+    const run = imageRun([generateImageStarted("one"), imageWrite(1, PNG_B), ended()])
+    const save = await nextSave(run)
+    const pending = run.session.pending.get(1)!
+    pending.resultMetadata = { ...pending.resultMetadata }
+    fs.mkdirSync(run.assets, { recursive: true })
+    fs.writeFileSync(path.join(run.assets, "cvs.png"), PNG_A)
+    await realSave(run, save)
+    for (let n = 0; n < 256; n++) {
+      const id = stageCursorImage({ path: path.join(run.workspace, `${n}.png`), data: PNG_A, mime: "image/png", keepExisting: true })
+      await executeCursorImageSave({ image_id: id }, { worktree: run.workspace, directory: run.workspace, ask: async () => {} })
+    }
+    await deliver(run, 1, save, { output: "done" })
+    expect(writeResults(run.writes)[0].success.path).toBe(path.join(run.assets, besideName(PNG_B)))
+  })
+
+  it("requires a real save before reporting a generated path", async () => {
+    const run = imageRun([generateImageStarted("one"), imageWrite(1, PNG_A), ended()])
+    const save = await nextSave(run)
+    await deliver(run, 1, save, { output: "done" })
+    expect(writeResults(run.writes)[0].error).toBeDefined()
+  })
+
+  it("does not read a generated target before permission", async () => {
+    const run = imageRun([generateImageStarted("one"), imageWrite(1, PNG_A), ended()])
+    const file = path.join(run.assets, "cvs.png")
+    fs.mkdirSync(run.assets, { recursive: true })
+    fs.writeFileSync(file, PNG_A)
+    const reads = spyOn(fs, "readFileSync")
+    try {
+      const save = await nextSave(run)
+      expect(reads.mock.calls.some(([target]) => target === file)).toBe(false)
+      await realSave(run, save)
+      await deliver(run, 1, save, { output: "done" })
+      expect(writeResults(run.writes)[0].success.path).toBe(file)
+      expect(fs.readFileSync(file)).toEqual(Buffer.from(PNG_A))
+    } finally { reads.mockRestore() }
+  })
+
+  it.each([false, true])("cleans up only the failed creation (replaced: %p)", async replaced => {
+    const run = imageRun([generateImageStarted("one"), imageWrite(1, PNG_A), ended()])
+    const save = await nextSave(run)
+    const target = path.join(run.assets, "cvs.png")
+    const write = fs.writeFileSync
+    const fault = spyOn(fs, "writeFileSync").mockImplementationOnce(fd => {
+      write(fd, PNG_A.slice(0, 3))
+      if (replaced) {
+        fs.renameSync(target, `${target}.partial`)
+        write(target, PNG_B)
+      }
+      throw new Error("disk full")
+    })
+    try { await expect(realSave(run, save)).rejects.toThrow("disk full") } finally { fault.mockRestore() }
+    await deliver(run, 1, save, { output: "disk full", error: "disk full" })
+    expect(writeResults(run.writes)[0].error).toBeDefined()
+    if (replaced) expect(fs.readFileSync(target)).toEqual(Buffer.from(PNG_B))
+    else expect(fs.existsSync(target)).toBe(false)
+  })
 
   it("keeps two same-named generated images, each reported where it was saved", async () => {
     const run = imageRun([

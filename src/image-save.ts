@@ -15,7 +15,6 @@ import {
   MAX_DISTINCT_NAMES,
   distinctImagePath,
   finishCursorImageSave,
-  recordSavedImagePath,
   takePendingCursorImage,
   type PendingCursorImage,
 } from "./image-staging.js"
@@ -171,14 +170,18 @@ async function commitCursorImage(image: PendingCursorImage, ctx: ImageSaveToolCo
   // can take it while the permission waits. Never replace that file: move
   // beside it, and ask again for the name actually written. Other images save
   // at their target on the first pass.
-  let target = image.path
+  const original = image.path
+  let target = original
+  const tried = new Set<string>()
   for (let attempt = 0; attempt <= MAX_DISTINCT_NAMES; attempt++) {
     const saved = await saveImageAt(image, ctx, target, allowedRoots, workspace)
     if (saved !== "taken") {
-      if (image.keepExisting) recordSavedImagePath(image.id, saved.path)
+      if (image.destination) image.destination.path = saved.path
       return saved.result
     }
-    target = distinctImagePath(image.path, image.data, imageContentHash(image.data))
+    tried.add(target)
+    target = distinctImagePath(original, image.data, imageContentHash(image.data), tried)
+    image.path = target
   }
   throw new Error(`No free name for the image beside ${image.path}; nothing was overwritten.`)
 }
@@ -270,6 +273,7 @@ async function saveImageAt(
   // the permission, so a refusal leaves no directories behind.
   const directory = path.dirname(contained.path)
   let fd: number | undefined
+  let created: fs.BigIntStats | undefined
   try {
     fs.mkdirSync(directory, { recursive: true })
     try {
@@ -288,8 +292,21 @@ async function saveImageAt(
       trace(`image save: already holds these bytes path=${JSON.stringify(contained.path)}; nothing rewritten`)
       return { path: contained.path, result: savedImageResult(editPattern, contained.path, image) }
     }
-    fs.writeFileSync(fd, image.data)
+    if (image.keepExisting) created = fs.fstatSync(fd, { bigint: true })
+    try {
+      fs.writeFileSync(fd, image.data)
+    } finally {
+      const owned = fd
+      fd = undefined
+      fs.closeSync(owned)
+    }
   } catch (error) {
+    if (created && created.ino !== 0n) {
+      try {
+        const current = fs.lstatSync(contained.path, { bigint: true })
+        if (current.dev === created.dev && current.ino === created.ino) fs.unlinkSync(contained.path)
+      } catch { /* Preserve the original failure when cleanup cannot prove ownership. */ }
+    }
     // Most often something already occupies a path component (EEXIST/ENOTDIR).
     // Say which path is blocked; the raw errno alone tells the model nothing.
     const reason = errorMessage(error)

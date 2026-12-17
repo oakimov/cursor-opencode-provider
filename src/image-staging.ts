@@ -23,6 +23,9 @@ import { randomUUID } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
 
+/** Shared by reference with the pending exec, never passed through the host. */
+export type ImageDestination = { path?: string }
+
 export type PendingCursorImage = {
   id: string
   /** Absolute target, already remapped onto a real location under this host. */
@@ -36,6 +39,7 @@ export type PendingCursorImage = {
   createdAt: number
   /** A generated image: never replace a file at its name, move beside it instead. */
   keepExisting?: boolean
+  destination?: ImageDestination
 }
 
 export type StageCursorImageInput = {
@@ -45,6 +49,7 @@ export type StageCursorImageInput = {
   data: Uint8Array
   sessionId?: string
   keepExisting?: boolean
+  destination?: ImageDestination
 }
 
 /** Cursor's own edit ceiling is 50 MB; images are far smaller in practice. */
@@ -62,32 +67,13 @@ export const MAX_RETAINED_IMAGE_BYTES = 8 * MAX_STAGED_IMAGE_BYTES
 // the same staged bytes. The UUID handle remains the only tool input.
 const PENDING_IMAGES = Symbol.for("cursor-opencode-provider.pending-images")
 const SAVING_IMAGES = Symbol.for("cursor-opencode-provider.saving-images")
-const SAVED_PATHS = Symbol.for("cursor-opencode-provider.saved-image-paths")
 const globals = globalThis as typeof globalThis & {
   [PENDING_IMAGES]?: Map<string, PendingCursorImage>
   [SAVING_IMAGES]?: Map<string, PendingCursorImage>
-  [SAVED_PATHS]?: Map<string, string>
 }
 const pending = globals[PENDING_IMAGES] ??= new Map<string, PendingCursorImage>()
 /** Claimed images whose save, permission wait included, has not finished; they keep their path. */
 const saving = globals[SAVING_IMAGES] ??= new Map<string, PendingCursorImage>()
-/** The file a generated image's save actually created, by handle, until its result is delivered. */
-const savedPaths = globals[SAVED_PATHS] ??= new Map<string, string>()
-const MAX_SAVED_PATHS = 256
-
-/** Remember where the save of `id` wrote, so its WriteResult names that file rather than the staged one. */
-export function recordSavedImagePath(id: string, savedPath: string): void {
-  savedPaths.delete(id)
-  savedPaths.set(id, savedPath)
-  while (savedPaths.size > MAX_SAVED_PATHS) savedPaths.delete(savedPaths.keys().next().value!)
-}
-
-/** Where the save of `id` wrote, once. */
-export function takeSavedImagePath(id: string): string | undefined {
-  const savedPath = savedPaths.get(id)
-  savedPaths.delete(id)
-  return savedPath
-}
 
 export class StagedImageTooLargeError extends Error {
   constructor(bytes: number) {
@@ -143,7 +129,7 @@ export function stageCursorImage(input: StageCursorImageInput, now = Date.now())
     data: input.data,
     sessionId: input.sessionId,
     createdAt: now,
-    ...(input.keepExisting ? { keepExisting: true } : {}),
+    ...(input.keepExisting ? { keepExisting: true, destination: input.destination } : {}),
   })
   return id
 }
@@ -177,7 +163,8 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 /** Whether `target` is free for `data`: absent, or already holding those bytes. */
-function holdsOnlyBytes(target: string, data: Uint8Array): boolean {
+function available(target: string, data: Uint8Array, generated?: ReadonlySet<string>): boolean {
+  if (generated?.has(target)) return false
   for (const image of [...pending.values(), ...saving.values()]) {
     if (image.path === target && !sameBytes(image.data, data)) return false
   }
@@ -190,6 +177,8 @@ function holdsOnlyBytes(target: string, data: Uint8Array): boolean {
   // A link or directory is never overwritten through; the save refuses links.
   if (!stat.isFile()) return false
   if (stat.size !== data.length) return false
+  // A possible match is checked only after authorizing this exact path.
+  if (generated) return true
   try {
     return sameBytes(fs.readFileSync(target), data)
   } catch {
@@ -208,13 +197,13 @@ export const MAX_DISTINCT_NAMES = 100
  * as `<name>-<hash12><ext>`, or `<name>-<hash12>-<n><ext>` when that is taken
  * too; the WriteResult reports that path.
  */
-export function distinctImagePath(target: string, data: Uint8Array, hash: string): string {
-  if (holdsOnlyBytes(target, data)) return target
+export function distinctImagePath(target: string, data: Uint8Array, hash: string, tried?: ReadonlySet<string>): string {
+  if (available(target, data, tried)) return target
   const extension = path.extname(target)
   const stem = `${target.slice(0, target.length - extension.length)}-${hash.slice(0, 12)}`
   for (let n = 1; n <= MAX_DISTINCT_NAMES; n++) {
     const candidate = `${stem}${n === 1 ? "" : `-${n}`}${extension}`
-    if (holdsOnlyBytes(candidate, data)) return candidate
+    if (available(candidate, data, tried)) return candidate
   }
   throw new Error(`No free name for the image beside ${target}; nothing was overwritten.`)
 }
@@ -228,7 +217,6 @@ export function discardPendingCursorImage(id: string): void {
 export function clearPendingCursorImages(): void {
   pending.clear()
   saving.clear()
-  savedPaths.clear()
 }
 
 export function pendingCursorImageCount(): number {
