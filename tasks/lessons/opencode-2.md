@@ -115,6 +115,14 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   verify a different build's manifest. Check conditional exports in their
   declared order so an earlier default cannot be mistaken for a later import
   (`resolveAiSdkPackageSpec`, `test/opencode2-aisdk-package.test.ts`).
+- **Scope Cursor request options to Cursor.** Unscoped `session.context`,
+  `compaction`, `generate` and `title` hooks run for every provider so
+  `preserveNativeToolResults` can replay Cursor edit history for other models.
+  Cursor's private request options are accepted by Cursor's language model but
+  rejected as unknown parameters by strict protocols such as Google AI plan.
+  Keep the activity refresh in `context` and `preserveNativeToolResults` in all
+  four hooks, then return before setting Cursor options for non-Cursor
+  providers (`plugin-opencode2.ts`).
 
 ## Catalog and permissions
 

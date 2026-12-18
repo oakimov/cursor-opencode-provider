@@ -2570,7 +2570,7 @@ describe("opencode2 setup", () => {
       return { id: "s-retry", location: { directory: "/proj" }, permissions: [{ action: "edit", resource: "*", effect: "deny" }] }
     }
     await setupPlugin(ctx)
-    const event = { sessionID: "s-retry", agent: "plan", options: {} as Record<string, unknown> }
+    const event = { sessionID: "s-retry", agent: "plan", model: { providerID: "cursor" }, options: {} as Record<string, unknown> }
     await hooks.get("session.context")!(event)
     expect(reads).toBe(2)
     expect(event.options.opencodeSessionEditsDenied).toBe(true)
@@ -2591,6 +2591,7 @@ describe("opencode2 setup", () => {
     const event = {
       sessionID: "s-compact",
       agent: "compaction",
+      model: { providerID: "cursor" },
       options: { opencodeSessionEditsDenied: true } as Record<string, unknown>,
     }
     await hooks.get("session.context")!(event)
@@ -3555,6 +3556,27 @@ describe("opencode2 setup", () => {
     }
     await hooks.get("session.title")!(event)
     expect(event.options.opencodeCompaction).toBe(false)
+  })
+
+  test("Cursor provider options stay off other providers' requests", async () => {
+    const { ctx, hooks, sessionLocations } = fakeContext()
+    sessionLocations.set("s-foreign", "/proj")
+    await setupPlugin(ctx)
+
+    for (const name of ["context", "compaction", "generate", "title"] as const) {
+      const event: any = {
+        sessionID: "s-foreign",
+        agent: "build",
+        model: { providerID: "google-ai-plan", id: "gemini-4-neon" },
+        system: [],
+        messages: [],
+        tools: {},
+        options: {},
+      }
+      await hooks.get(`session.${name}`)!(event)
+      expect(event.options).toEqual({})
+      expect(event.messages).toEqual([])
+    }
   })
 })
 

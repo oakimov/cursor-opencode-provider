@@ -647,12 +647,13 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         // Count turns as activity even when the event stream is unavailable.
         refreshModelsOnContext?.()
         event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
+        // Cursor's provider options are request-level; other providers'
+        // protocols validate or forward them as unknown parameters.
+        if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
         markCompactionAndOptions(event, event.agent === "compaction")
         event.options ??= {}
         event.options[CURSOR_HOST_AGENT_OPTION] = event.agent
-        if (event.model?.providerID === CURSOR_PROVIDER_ID) {
-          await awaitHostHistoryRewrite(opencodeGlobalCacheDir(), event.sessionID)
-        }
+        await awaitHostHistoryRewrite(opencodeGlobalCacheDir(), event.sessionID)
         delete event.options[CURSOR_SESSION_EDITS_DENIED_OPTION]
         delete event.options[CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION]
         // A compaction that delivers a plan approval applies the held turn's
@@ -720,9 +721,9 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     await track(
       ctx.session.hook("compaction", async (event) => {
         event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
+        if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
         markCompactionAndOptions(event, true)
         await rememberSessionDirectory(event.sessionID)
-        if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
         await answerCursorCompaction(event)
       }),
     )
@@ -730,6 +731,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     await track(
       ctx.session.hook("generate", async (event) => {
         event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
+        if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
         markCompactionAndOptions(event, false)
         await rememberSessionDirectory(event.sessionID)
       }),
@@ -738,6 +740,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     await track(
       ctx.session.hook("title", async (event) => {
         event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
+        if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
         markCompactionAndOptions(event, false)
         await rememberSessionDirectory(event.sessionID)
       }),
