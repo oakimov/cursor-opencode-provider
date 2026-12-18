@@ -10,8 +10,17 @@ import { runRunEnd, runTestEnd } from "./test-end.js"
  * Every test run gets a private TMPDIR. Whatever a test leaves in it fails the
  * run, and the directory is removed either way, so a run never leaves anything
  * in the caller's TMPDIR. Child processes inherit it through the environment.
+ *
+ * TMPDIR is reached through a link, as macOS reaches its temp folder through
+ * `/var` → `/private/var`. A path the code resolves (realpath) then differs
+ * from the one it was given on every platform, so a test that compares them
+ * fails on Linux CI too, not only on a Mac.
  */
-const runTmp = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-test-"))
+const runRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-test-"))
+const runReal = path.join(runRoot, "real")
+fs.mkdirSync(runReal)
+const runTmp = path.join(runRoot, "tmp")
+fs.symlinkSync(runReal, runTmp, process.platform === "win32" ? "junction" : "dir")
 process.env.TMPDIR = runTmp
 process.env.TMP = runTmp
 process.env.TEMP = runTmp
@@ -65,7 +74,7 @@ delete process.env.CURSOR_PROGRESS_CONTINUATION
 /** Nothing a test does reaches Cursor or any other host (`test/network-guard.ts`). */
 installNetworkGuard()
 
-const removeRunTmp = () => fs.rmSync(runTmp, { recursive: true, force: true })
+const removeRunTmp = () => fs.rmSync(runRoot, { recursive: true, force: true })
 process.on("exit", removeRunTmp)
 
 /** Files under the leftover entries, so a CI failure shows what wrote them. */

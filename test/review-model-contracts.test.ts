@@ -281,7 +281,7 @@ test("a contract failure that already fails on the merge base opens the live cre
     expect(result.stdout).toContain("MODEL_CONTRACTS_PREEXISTING=MODEL_CONTRACT=effort|OpenCode 1.x lost an upstream tuple")
     expect(result.stdout).toContain("MODEL_CONTRACTS_NEW=none")
     expect(result.stdout).not.toContain("MODEL_CONTRACTS=failed")
-    expect(result.stdout).toContain("CHECK_SUMMARY pr=156 checks=0 new_contracts=0 preexisting_contracts=3 blocking=none live_exit=0")
+    expect(result.stdout).toContain("CHECK_SUMMARY pr=156 checks=0 new_contracts=0 preexisting_contracts=3 blocking=none live_exit=0 live_needed=none")
     expect(result.stdout).toContain("LIVE_PRICING=skipped (no pricing changes)")
     expect(result.stdout).toContain("KEY_PRESENT=1")
     expect(result.stdout).not.toContain("test-only-no-credential")

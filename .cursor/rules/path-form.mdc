@@ -1,0 +1,11 @@
+---
+description: Medium. Reported paths keep the requested or staged form, not the realpath.
+globs: src/**,test/**
+alwaysApply: false
+---
+
+Greptile id: path-form
+Severity: medium
+Scope: src/**, test/**
+
+A file path reported to Cursor or the host keeps the form the request or the staged save named. Containment may resolve symlinks, but results, receipts and notes must not switch to the realpath. Compare the form across every reporter of the same file, and test under a symlinked root such as macOS /var, which Linux-only CI cannot see.

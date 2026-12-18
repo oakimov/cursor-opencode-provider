@@ -420,7 +420,7 @@ describe("cursor_image_save is not a general file writer", () => {
       })
       const { ctx } = askRecorder()
       await executeCursorImageSave({ image_id: id }, ctx)
-      expect(destination.path).toBe(fs.realpathSync(target))
+      expect(destination.path).toBe(target)
       expect(fs.readFileSync(target)).toEqual(Buffer.from(PNG))
       expect(otherGraph.pendingCursorImageCount()).toBe(0)
     } finally {

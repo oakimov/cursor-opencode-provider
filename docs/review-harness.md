@@ -48,6 +48,7 @@ That path is not the untrusted-PR boundary.
 | `scripts/isolated-check.sh` / `isolate-run.sh` | untrusted PR checks |
 | `scripts/live-shell.py` | live completion across a restart, for parallel jobs and during compaction on OpenCode 1.x and 2.x; native job visibility, Stop, daemon handoff, and hard deadline on 2.x |
 | `scripts/live-switch.py` | live sessions switched between Cursor and a scripted strict model, and compacted by either, on both majors |
+| `scripts/live-image.py` | two generated images saved under one name on both majors: the first file is kept, the second is saved beside it, and Cursor is told where |
 | `scripts/review-model-contracts.mjs` | catalog invariants and OpenCode 2.x alias selection against archived source |
 | `scripts/review-model-cache-contract.mjs` | Node localhost Run capture across equal-timestamp cache generations and recovery after corrupt metadata |
 | `scripts/review-retention-contracts.mjs` | expiry, quarantine recovery, provenance, writer temps and inherited test settings against archived source |
@@ -109,7 +110,8 @@ a finding; an unknown cause keeps the review incomplete. See
 verify the gate, not whether an agent's assessment is correct. Maintainers
 still test reviewer behavior before accepting an instruction change.
 
-Re-review keeps one summary post and publishes current-diff findings as native
+Re-review keeps one current summary post (updated on the same head, superseded
+by a new one on a new head) and publishes current-diff findings as native
 code threads. Existing inline findings bind their comment snapshots so their
 bodies can be updated without duplication. A summary receipt alone does not
 complete publication: every approved inline anchor needs readback, and partial
@@ -344,6 +346,32 @@ offline versions, which need no key: the `switch-*` conditions of
 `COMPACTION_RETRY_CONTRACTS`, its `pending-*` conditions for a request the host
 compacted before sending, and the edit row checks of `COMPACTION_CONTRACTS`.
 
+#### Generated image scenario
+
+`scripts/live-image.py` asks Cursor, in one session per major, for a red circle
+and then a blue square, both under one file name. The first save must keep that
+name. The second must land in the same folder as `<name>-<hash12>[-<n>]<ext>`
+with other bytes, leave the first file unchanged, and reach Cursor: the answer
+names the second file. Each save asks for the project assets folder outside the
+workspace and for the edit, so the scenario allows only those.
+
+```bash
+bun run build
+python3 -B scripts/live-image.py
+```
+
+`OPENCODE_LIVE_IMAGE_MODEL`, else `OPENCODE_LIVE_MODEL`, picks another Cursor
+model; the default is `cursor/composer-2.5`. It prints
+`LIVE_IMAGE_<major>_FIRST`, `LIVE_IMAGE_<major>_SAME_NAME`, `MODEL_STATS`, and
+`LIVE_IMAGE`. Four image generations take a few minutes.
+`scripts/isolated-check.sh` prints `LIVE_IMAGE_DIFF` for each changed file in
+`CHECK_IMAGE_PATHS` and runs it under the same rules as the shell scenario;
+`--live-image` runs it for any other diff.
+
+A scenario the diff or a flag asked for that did not run (no trust, failed
+checks, or a diff that could not be read) is named in `CHECK_SUMMARY`'s
+`live_needed`. Until it passes, the review is incomplete.
+
 #### Incorporating a live test into a review
 
 1. Run it when the diff can break real OpenCode ↔ Cursor behavior: provider,
@@ -572,14 +600,14 @@ backend. Details of that runner stay in [pr-review.md](pr-review.md#local-checks
 ## What gets posted
 
 Only after `approve` of the exact preview digest does `post` call GitHub. It
-creates an initial **pull-request review**, or updates that review's summary
-on re-review:
+creates a **pull-request review**, updates that review's summary on a
+same-head re-review, or posts a new one that supersedes it on a new head:
 
 | Piece | Content |
 |-------|---------|
 | Author | App bot (default), or the user account for a `--token-env` PAT |
 | Event | `COMMENT` only — never Approve or Request changes |
-| Commit | initial review: the approved `head` SHA; updates keep the original metadata and name the new head in the summary |
+| Commit | a new review: the approved `head` SHA; a same-head update keeps it |
 | Summary body | review summary text, plus a stamp `<!-- cursor-review:<digest> -->` used to find the same review on retry |
 | Inline comments | optional; each has repository-relative `path`, diff `line`, `side` (`LEFT`/`RIGHT`), and `body` |
 
@@ -592,12 +620,12 @@ chat reply. Those are not a submitted review receipt.
 
 On a re-review, the approved payload may list `resolve` actions for earlier
 threads. First use `review-publish.py reviews` to inventory this reviewer's
-existing post and set the result's `update` target as described in
-[re-reviewing](pr-review.md#re-review-and-thread-resolution). Replace its
-summary in place; do not post another top-level review. Updates require a new
-approved preview and put new findings in the summary, preserving old inline
-anchors. Failure to update must not create a replacement post.
-Thread actions run only after the initial review or summary update is confirmed and the thread
+existing post and set the result's `update` (same head) or `supersede` (new
+head) target as described in
+[re-reviewing](pr-review.md#re-review-and-thread-resolution). Either requires a
+new approved preview. A failed update must not create a replacement post; a
+superseding review is confirmed before the earlier summary is marked superseded.
+Thread actions run only after the review or summary update is confirmed and the thread
 still matches the inventoried snapshot. Reply proposals in the payload are not
 sent. Publication never merges the pull request.
 

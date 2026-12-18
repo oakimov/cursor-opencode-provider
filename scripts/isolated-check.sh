@@ -2,7 +2,7 @@
 # Run a contributor tree's install, build, typecheck, and unit tests where
 # the command cannot see reviewer files. This is not the review.
 #
-#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch]
+#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image]
 #
 # The pull request is fetched and copied with git archive of that commit id,
 # not the moving FETCH_HEAD name. There is no linked worktree and no parent
@@ -36,11 +36,13 @@
 # /src, so the boundary also mounts this checkout's src and node_modules
 # beside the scripts. It does not execute the subject's TypeScript.
 #
-# This checkout's scripts/live-shell.py and scripts/live-switch.py need no
-# flag. Each runs with that same trust decision whenever the diff touches a
-# CHECK_SHELL_PATHS or CHECK_SWITCH_PATHS file, so the trust variables alone
-# pass the key to it. Without them the run reports that the scenario is still
-# needed. --live-shell and --live-switch run them for any other diff.
+# This checkout's scripts/live-shell.py, scripts/live-switch.py and
+# scripts/live-image.py need no flag. Each runs with that same trust decision
+# whenever the diff touches a CHECK_SHELL_PATHS, CHECK_SWITCH_PATHS or
+# CHECK_IMAGE_PATHS file, so the trust variables alone pass the key to it.
+# Without them the run reports that the scenario is still needed.
+# --live-shell, --live-switch and --live-image run them for any other diff.
+# CHECK_SUMMARY's live_needed names each scenario asked for that did not run.
 #
 # Exit 0 when install, build, typecheck, unit tests, and any contract failure
 # the pull request introduces all pass. A contract diagnostic that already
@@ -67,6 +69,7 @@ check_fetched=""
 check_new=0
 check_preexisting=0
 check_blocking=""
+check_live_needed=""
 isolate_home=""
 isolate_tmp=""
 isolate_contracts=""
@@ -124,6 +127,20 @@ CHECK_SWITCH_PATHS=(
   src/protocol/turn-provenance.ts
 )
 
+# Generated and copied image saves: staging, the save itself, the tools that
+# commit it, and every source file that reports a save to Cursor.
+CHECK_IMAGE_PATHS=(
+  src/classic-tools.ts
+  src/image-save.ts
+  src/image-save-tool.ts
+  src/image-staging.ts
+  src/language-model.ts
+  src/opencode2/image-save-tool.ts
+  src/plugin-opencode2.ts
+  src/protocol/generate-image.ts
+  src/protocol/interactions.ts
+)
+
 check_is_contract() {
   local needle="$1" spec
   for spec in "${CHECK_CONTRACTS[@]}"; do
@@ -163,7 +180,7 @@ check_cleanup() {
 }
 
 usage() {
-  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch]" >&2
+  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image]" >&2
   exit 2
 }
 
@@ -434,6 +451,21 @@ check_run_live_shell() {
     -- python3 -B /opt/harness/scripts/live-shell.py
 }
 
+# Two images under one name, on both majors. Each save asks for the project
+# assets folder outside the workspace.
+check_run_live_image() {
+  local worktree="$1"
+  TMPDIR=/tmp check_supervise --src "$worktree" \
+    --tool bun --tool node --tool git --tool python3 --tool ps --tool opencode --tool opencode1 \
+    --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
+    --env CURSOR_API_KEY \
+    --set OPENCODE_CONFIG_ROOT=/src \
+    --set OPENCODE_REVIEW_SHELL_TMP=/tmp \
+    --set "OPENCODE_LIVE_MODEL=${OPENCODE_LIVE_MODEL:-}" \
+    --set "OPENCODE_LIVE_IMAGE_MODEL=${OPENCODE_LIVE_IMAGE_MODEL:-}" \
+    -- python3 -B /opt/harness/scripts/live-image.py
+}
+
 # The other model is a scripted server inside the boundary. It needs no key.
 check_run_live_switch() {
   local worktree="$1"
@@ -528,6 +560,9 @@ check_live_scenario() {
     if [[ "$touched" -eq 0 ]]; then requested=1; fi
   fi
   action="$(check_live_action "$requested" "$checks")"
+  if [[ "$action" != run && ( "$requested" -eq 1 || "$touched" -eq 2 ) ]]; then
+    check_note_live_needed "$label"
+  fi
   case "$action" in
     skip)
       echo "${label}=skipped"
@@ -556,6 +591,15 @@ check_live_scenario() {
       echo "${label}=failed unknown action" >&2
       exit 2
       ;;
+  esac
+}
+
+# A live scenario the diff or a flag asked for that did not run. The review
+# that relies on this check is incomplete until it passes.
+check_note_live_needed() {
+  case ",${check_live_needed}," in
+    *",$1,"*) ;;
+    *) check_live_needed="${check_live_needed:+$check_live_needed,}$1" ;;
   esac
 }
 
@@ -894,7 +938,7 @@ check_live_pricing() {
 
 check_main() {
   cd "$ROOT"
-  local live=0 live_narration=0 live_compaction=0 live_shell=0 live_switch=0 target="" arg
+  local live=0 live_narration=0 live_compaction=0 live_shell=0 live_switch=0 live_image=0 target="" arg
   for arg in "$@"; do
     case "$arg" in
       --live) live=1 ;;
@@ -902,6 +946,7 @@ check_main() {
       --live-compaction) live_compaction=1 ;;
       --live-shell) live_shell=1 ;;
       --live-switch) live_switch=1 ;;
+      --live-image) live_image=1 ;;
       --help|-h) usage ;;
       -*) usage ;;
       *)
@@ -1036,6 +1081,9 @@ check_main() {
 
   local compaction_code=0 compaction_action touched=0
   compaction_action="$(check_live_action "$live_compaction" "$checks")"
+  if [[ "$live_compaction" -eq 1 && "$compaction_action" != run ]]; then
+    check_note_live_needed LIVE_COMPACTION
+  fi
   case "$compaction_action" in
     skip)
       echo "LIVE_COMPACTION=skipped"
@@ -1068,6 +1116,7 @@ check_main() {
       else
         echo "LIVE_COMPACTION=skipped"
         echo "The diff could not be verified, so the live compaction test did not run and did not receive CURSOR_API_KEY."
+        check_note_live_needed LIVE_COMPACTION
         compaction_code=2
       fi
       ;;
@@ -1086,8 +1135,11 @@ check_main() {
   scenario_code=0
   check_live_scenario LIVE_SWITCH switch "model switching" "$live_switch" "$checks" "${CHECK_SWITCH_PATHS[@]}" || scenario_code=$?
   if [[ "$scenario_code" -gt "$live_code" ]]; then live_code="$scenario_code"; fi
+  scenario_code=0
+  check_live_scenario LIVE_IMAGE image "image saves" "$live_image" "$checks" "${CHECK_IMAGE_PATHS[@]}" || scenario_code=$?
+  if [[ "$scenario_code" -gt "$live_code" ]]; then live_code="$scenario_code"; fi
 
-  echo "CHECK_SUMMARY pr=${pr} checks=${checks} new_contracts=${check_new} preexisting_contracts=${check_preexisting} blocking=${check_blocking:-none} live_exit=${live_code}"
+  echo "CHECK_SUMMARY pr=${pr} checks=${checks} new_contracts=${check_new} preexisting_contracts=${check_preexisting} blocking=${check_blocking:-none} live_exit=${live_code} live_needed=${check_live_needed:-none}"
   if [[ "$checks" -ne 0 || "$live_code" -ne 0 ]]; then
     exit 1
   fi

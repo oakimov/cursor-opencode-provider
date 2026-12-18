@@ -866,7 +866,7 @@ describe("a generated image's write", () => {
       } })
       expect(hashes).toHaveBeenCalledTimes(1)
     } finally { hashes.mockRestore() }
-    expect(destination.path).toBe(fs.realpathSync(next))
+    expect(destination.path).toBe(next)
     expect(fs.readFileSync(target)).toEqual(Buffer.from(PNG_A))
     expect(fs.readFileSync(first)).toEqual(Buffer.from(PNG_A))
     expect(fs.readFileSync(next)).toEqual(Buffer.from(PNG_B))
@@ -953,7 +953,7 @@ describe("a generated image's write", () => {
     expect(results).toHaveLength(1)
     expect(results[0].success).toBeUndefined()
     expect(results[0].error.error).toContain("nothing was overwritten")
-    expect(results[0].error.path).toBe(path.join(fs.realpathSync(run.assets), besideName(PNG_B).replace(/\.png$/, "-100.png")))
+    expect(results[0].error.path).toBe(path.join(run.assets, besideName(PNG_B).replace(/\.png$/, "-100.png")))
   })
 
   it.each(["classic", "2.x"])("%s protects parallel generations without inventing a completion", async host => {
@@ -1125,7 +1125,7 @@ describe("a generated image's write", () => {
     }).then(() => undefined, (failure: Error) => failure.message)
     expect(error).toBe(`${IMAGE_PERMISSION_DENIED_PREFIX} rejected by the user`)
     await deliver(run, 1, save, { output: error!, error })
-    const directory = fs.realpathSync(run.assets)
+    const directory = run.assets
     expect(writeResults(run.writes)).toMatchObject([{ permission_denied: {
       path: path.join(directory, besideName(PNG_B)), directory, operation: "write", error: "rejected by the user",
     } }])
@@ -1162,9 +1162,11 @@ describe("a generated image's write", () => {
     const results = writeResults(run.writes)
     expect(results).toHaveLength(1)
     expect(results[0].success).toBeUndefined()
+    // The prompt shows the resolved file; Cursor gets the path in its own form.
+    const reported = path.join(run.assets, besideName(PNG_B))
     expect(results[0][refusal]).toMatchObject(refusal === "permission_denied"
-      ? { path: alternative, directory, operation: "write", error: denied.message }
-      : { path: alternative, reason: denied.message })
+      ? { path: reported, directory: run.assets, operation: "write", error: denied.message }
+      : { path: reported, reason: denied.message })
     expect(fs.readdirSync(directory)).toEqual(["cvs.png"])
     expect(fs.readFileSync(original)).toEqual(Buffer.from(PNG_A))
   })
@@ -1204,7 +1206,7 @@ describe("a generated image's write", () => {
     })
     await executeCursorImageSave({ image_id: id }, { worktree: run.workspace, directory: run.workspace, ask: null })
     await deliver(run, 1, save, { output: "disk full", error: "disk full" })
-    expect(writeResults(run.writes)).toMatchObject([{ error: { path: last, error: "disk full" } }])
+    expect(writeResults(run.writes)).toMatchObject([{ error: { path: path.join(run.assets, path.basename(last)), error: "disk full" } }])
     expect(writeResults(run.writes)[0].success).toBeUndefined()
   })
 
@@ -1221,12 +1223,14 @@ describe("a generated image's write", () => {
       if (permission === "external_directory" && ++gates === 2) throw new Error("gate closed")
     })).rejects.toThrow("gate closed")
     expect(run.session.pending.get(1)?.resultMetadata?.destination).toEqual({})
-    await deliver(run, 1, save, { output: "done", interrupted: outcome === "interrupted",
+    // As OpenCode reports them: an interrupted or rejected call is an error.
+    await deliver(run, 1, save, outcome === "unconfirmed" ? { output: "done" } : {
+      output: "stopped", error: "stopped", interrupted: outcome === "interrupted",
       refusal: outcome === "rejected" ? "rejected" : undefined })
     const results = writeResults(run.writes)
     expect(results).toHaveLength(1)
     expect(results[0].success).toBeUndefined()
-    expect(results[0][outcome === "rejected" ? "rejected" : "error"].path).toBe(alternative)
+    expect(results[0][outcome === "rejected" ? "rejected" : "error"].path).toBe(path.join(run.assets, besideName(PNG_B)))
     expect(fs.existsSync(alternative)).toBe(false)
     expect(fs.readFileSync(original)).toEqual(Buffer.from(PNG_A))
   })

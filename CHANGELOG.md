@@ -9,6 +9,7 @@
 ### Changed
 
 - `scripts/isolated-check.sh` switches live sessions between Cursor and a scripted strict model, and compacts them with either, when a trusted pull request changes what the next model receives. `--live-switch` runs it for any other diff ([#278](https://github.com/oakimov/cursor-opencode-provider/pull/278)).
+- A re-review of a new head posts its summary on that head and marks the earlier summary superseded, so GitHub records the commit that was reviewed. Same-head re-reviews still update the summary in place.
 
 ### Fixed
 

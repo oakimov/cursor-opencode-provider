@@ -196,7 +196,9 @@ async function saveImageAt(
   const contained = resolveContainedImagePath(target, allowedRoots)
   // Record each attempt before either permission gate. Only commitCursorImage
   // can confirm a destination after the write or a byte-for-byte match.
-  if (image.attempted) image.attempted.path = "error" in contained ? target : contained.path
+  // Both keep the staged form of the path, the one Cursor's write named, not
+  // its realpath: a symlinked project root (macOS /var) must not change it.
+  if (image.attempted) image.attempted.path = target
   if ("error" in contained) {
     trace(`image save: refused path=${JSON.stringify(target)} reason=${contained.error}`)
     throw new Error(`Refusing to save the generated image: ${contained.error}.`)
@@ -277,7 +279,7 @@ async function saveImageAt(
         return "taken"
       }
       trace(`image save: already holds these bytes path=${JSON.stringify(contained.path)}; nothing rewritten`)
-      return { path: contained.path, result: savedImageResult(editPattern, contained.path, image) }
+      return { path: target, result: savedImageResult(editPattern, contained.path, image) }
     }
     if (image.keepExisting) created = fs.fstatSync(fd, { bigint: true })
     try {
@@ -309,7 +311,7 @@ async function saveImageAt(
     `image save: wrote path=${JSON.stringify(contained.path)} ` +
       `bytes=${image.data.length} mime=${image.mime}`,
   )
-  return { path: contained.path, result: savedImageResult(editPattern, contained.path, image) }
+  return { path: target, result: savedImageResult(editPattern, contained.path, image) }
 }
 
 function savedImageResult(editPattern: string, savedPath: string, image: PendingCursorImage): ImageSaveResult {

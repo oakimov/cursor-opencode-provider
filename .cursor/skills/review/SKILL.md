@@ -308,10 +308,13 @@ done. It is not machine proof of semantic correctness.
 First inventory submitted reviews with
 `python3 scripts/review-publish.py reviews <owner> <repo> <pull>` (use the same
 publisher identity as before). When this reviewer already has a stamped
-COMMENT review on the PR, update that existing summary post in place. Do not
-create another summary post, even when the head or verdict changed. Put
-`update: { review, author, bodySha256 }` in the new result, using the existing
-review's `id`, `user.id`, and inventory digest. If multiple own posts exist,
+COMMENT review on the PR, check its `commit_id`. On the head under review,
+update that summary in place with `update: { review, author, bodySha256 }`. On
+another commit, post a new summary on the current head with
+`supersede: { review, author, bodySha256 }`; the publisher then replaces the
+earlier body with a "Superseded by" link, so one current summary remains. Use
+the existing review's `id`, `user.id`, and inventory digest; never set both
+fields. If multiple own posts exist,
 use the latest stamped COMMENT review; leave other authors' reviews alone.
 The revised summary states the current verdict, checks, reviewed head, and
 findings that are not posted inline. An inlined finding stays in its comment;
@@ -320,10 +323,13 @@ approval of the exact updated payload before `post`; an earlier publication
 approval does not approve a new verdict. Put new findings at verified
 current-diff locations in `diff` so they render as inline comments. `post`
 reads the pull diff and refuses the update, before any write, when a located
-finding sits in a hunk but not in those comments. The publisher updates the
-one summary in place. New comments from that re-review go in one new review
-with an empty body. A second review whose body contains summary text is
-refused when this publishing identity already has a stamped summary. The App
+finding sits in a hunk but not in those comments. On the same head the
+publisher updates the one summary in place, and new comments from that
+re-review go in one new review with an empty body; on a new head they go in
+the new summary review. A second review whose body contains summary text is
+refused when this publishing identity already has a stamped summary it does
+not supersede. If marking the earlier summary superseded fails, run `post`
+again; it finishes that edit without posting again. The App
 uses its `<slug>[bot]` login from `GET /app`; a personal access token uses
 `GET /user`. Another author's summary does not block the first post. The publisher checks the new anchors on readback. GitHub does not move the
 original review's commit or inline anchors when its summary is edited.
@@ -359,7 +365,7 @@ Apply the same standard to Greptile and Cursor findings.
 For each fixed or refuted inline finding, add a `resolve` action with the prior
 finding id, thread id and discussion `snapshot` from that inventory, plus the
 reason and source/test evidence. Include those actions in the exact preview.
-After approval, `post` updates the existing summary and resolves those threads through
+After approval, `post` updates or supersedes the existing summary and resolves those threads through
 the App. Confirm every `THREAD_RESOLVED` receipt. Do not claim resolution from
 a posted summary, a reply, or a proposed action. If any action fails, report
 the submitted review and remaining thread actions separately, then finish the
@@ -509,6 +515,17 @@ next model lost or whether the conversation was rebuilt. `FREE` lines with
 `inconclusive` are not evidence. See
 [the model switch scenarios](../../../docs/review-harness.md#model-switch-scenarios).
 
+For a diff that touches image saves, the check prints `LIVE_IMAGE_DIFF` and
+runs the generated image scenario the same way; `--live-image` runs it for any
+other diff. Record `LIVE_IMAGE_<major>_FIRST` and `LIVE_IMAGE_<major>_SAME_NAME`.
+See [the generated image scenario](../../../docs/review-harness.md#generated-image-scenario).
+
+`CHECK_SUMMARY`'s `live_needed` names each live scenario the diff or a flag
+asked for that did not run. Record it as an `unavailable` check, and a failed
+live scenario as a `failed` one, so the outcome is `incomplete`; never list a
+needed live scenario only as a limitation. Ask the maintainer for the trust
+decision and rerun.
+
 For a diff that touches compaction, pass `--live-compaction` with the same
 trust variables. The trigger is `src/compaction-run.ts`,
 `src/opencode2/compaction-hook.ts`, `src/language-model.ts`, `src/plugin.ts`,
@@ -520,7 +537,7 @@ not cover a Stop during a held turn, a lost request, or an unanswered steer.
 See `docs/review-harness.md` for local runs and result retention.
 
 Record the `MODEL_STATS` lines from `live-test`, `live-compaction`,
-`live-shell`, `live-switch`, and `compaction-eval` (per call, by category, plus the computed total and
+`live-shell`, `live-switch`, `live-image`, and `compaction-eval` (per call, by category, plus the computed total and
 `missing_calls`). A script exit of 0 does not mean every call had usage.
 Say when `usage` is `missing` or `partial`. Do not print token values from
 prompts, and do not print credentials.

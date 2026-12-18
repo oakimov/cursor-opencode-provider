@@ -571,6 +571,15 @@ describe("review rule scopes", () => {
     for (const file of scope) expect(bugbot).toContain(`\`${file}\``)
   })
 
+  it.each(config.rules.filter(rule => rule.scope).map(rule => [rule.id, rule.scope!] as const))(
+    "gives %s the same scope in every copy", (id, scope) => {
+      const rule = read(`.cursor/rules/${id}.mdc`)
+      expect(/^globs: (.*)$/m.exec(rule)![1]!.split(",")).toEqual(scope)
+      expect(/^Scope: (.*)$/m.exec(rule)![1]!.split(", ")).toEqual(scope)
+      const bugbot = read(".cursor/BUGBOT.md").split("\n").find(line => line.startsWith(`\`${id}\` (`))!
+      for (const file of scope) expect(bugbot).toContain(`\`${file}\``)
+    })
+
   it("loads the cache runbook for the same files in every reviewer", () => {
     const files = JSON.parse(read(".greptile/files.json")) as { files: { path: string; scope: string[] }[] }
     const runbook = files.files.find(file => file.path === "docs/cache-log-runbook.md")!.scope
@@ -746,7 +755,8 @@ describe("configure opencode", () => {
       expect(result.status, result.stderr).toBe(0)
       expect(fs.existsSync(path.join(directory, ".opencode-local/opencode.json"))).toBe(true)
       const plugin = fs.readFileSync(path.join(directory, ".opencode-local/plugins/cursor/index.js"), "utf8")
-      expect(plugin).toContain(directory)
+      // The plugin imports the resolved root (configure-opencode.sh resolves it).
+      expect(plugin).toContain(fs.realpathSync(directory))
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
@@ -899,6 +909,18 @@ with TemporaryDirectory() as root:
       expect(refused.status).toBe(1)
       expect(refused.stdout).toContain(`LIVE_SWITCH=failed (${reason}`)
     }
+  })
+
+  it("skips the image scenario without a key and refuses a model that is not Cursor's", () => {
+    const skipped = run("python3", ["-B", "scripts/live-image.py"], { env: without(["CURSOR_API_KEY"]) })
+    expect(skipped.status, skipped.stderr).toBe(0)
+    expect(skipped.stdout).toContain("LIVE_IMAGE=skipped")
+    const refused = run("python3", ["-B", "scripts/live-image.py"], {
+      // No host is on this PATH, so a missed refusal cannot start one.
+      env: { ...process.env, OPENCODE_LIVE_IMAGE_MODEL: "other/model", CURSOR_API_KEY: "harmless", PATH: SYSTEM_PATH },
+    })
+    expect(refused.status).toBe(1)
+    expect(refused.stdout).toContain("LIVE_IMAGE=failed (select a Cursor model)")
   })
 
   it("plays a strict other model in the switch scenario", () => {
@@ -1782,6 +1804,7 @@ exit 0
     ["--live", "check_run_live"],
     ["--live-shell", "check_run_live_shell"],
     ["--live-switch", "check_run_live_switch"],
+    ["--live-image", "check_run_live_image"],
   ])("%s receives the captured commit and key after the trust gate", (flag, runner) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-archive-sha-"))
     const log = path.join(directory, "git.log")
@@ -1855,6 +1878,7 @@ exit 0
       "--live-compaction": "check_run_live_compaction",
       "--live-shell": "check_run_live_shell",
       "--live-switch": "check_run_live_switch",
+      "--live-image": "check_run_live_image",
     } as const
     const flags = Object.keys(runners) as Array<keyof typeof runners>
 
@@ -2002,6 +2026,7 @@ exit 0
         ["src/protocol/host-notes.ts"]],
       ["CHECK_SWITCH_PATHS", ["turn-provenance", "early-tool-rows", "classic-tool-results", "tool-results",
         "host-history-rewrite", "compaction-run", "compaction-hook", "host-tail-note"], []],
+      ["CHECK_IMAGE_PATHS", ["image-save", "image-save-tool", "image-staging", "generate-image"], []],
     ])("%s lists its modules and every file that imports one", (variable, modules, extra) => {
       const listed = bashHere(`source scripts/isolated-check.sh; printf '%s\\n' "\${${variable}[@]}"`, {})
       expect(listed.status, listed.stderr).toBe(0)
@@ -2017,6 +2042,7 @@ exit 0
     describe.each([
       { name: "shell", changed: "src/shell-native.ts" },
       { name: "switch", changed: "src/early-tool-rows.ts" },
+      { name: "image", changed: "src/image-staging.ts" },
     ])("automatic live $name scenario", ({ name, changed }) => {
       const label = `LIVE_${name.toUpperCase()}`
       const ran = `check_run_live_${name} tree=reviewed key=present`
@@ -2040,6 +2066,7 @@ exit 0
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
         expect(result.stdout).toContain(`${label}_DIFF=${changed}`)
         expect(result.stdout).toContain(`${label}=skipped\nThis revision needs the live ${name} test.`)
+        expect(result.stdout).toContain(`live_needed=${label}\n`)
         expect(result.stdout).not.toContain("key=")
       })
 
@@ -2047,6 +2074,7 @@ exit 0
         const skipped = checkLive([], { changed: "README.md" })
         expect(skipped.status, `${skipped.stdout}\n${skipped.stderr}`).toBe(0)
         expect(skipped.stdout).toContain(`${label}_DIFF=none\n${label}=skipped`)
+        expect(skipped.stdout).toContain("live_needed=none")
         expect(skipped.stdout).not.toContain("key=")
         const forced = checkLive([`--live-${name}` as keyof typeof runners], { changed: "README.md" })
         expect(forced.status, `${forced.stdout}\n${forced.stderr}`).toBe(0)
@@ -2064,6 +2092,7 @@ exit 0
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1)
         expect(result.stdout).toContain(`${label}_DIFF=unavailable`)
         expect(result.stdout).toContain("The diff could not be verified")
+        expect(result.stdout).toMatch(new RegExp(`live_needed=\\S*${label}`))
         expect(result.stdout).not.toContain("key=")
       })
     })

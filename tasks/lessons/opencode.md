@@ -484,7 +484,10 @@ These are failure lessons shared by both hosts, not a replacement for
   attempt separate from the confirmed destination on that exec, and assert
   the decoded failure path as well as the reason.
   Test both hosts with overlapping calls and delay one receipt past later
-  saves (`test/input-image-write.test.ts`).
+  saves (`test/input-image-write.test.ts`). Report those paths in the staged
+  form Cursor's write named, never the resolved realpath used for containment:
+  under a symlinked root (macOS `/var`) the receipt otherwise names another
+  path, and Linux-only CI cannot see it. Run such tests on macOS too.
 
 - **Concurrent host execution reorders a step.** An edit and a `git commit`
   in one step committed before the edit landed: both hosts run a step's calls

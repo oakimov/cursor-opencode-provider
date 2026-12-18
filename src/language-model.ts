@@ -5491,7 +5491,7 @@ async function deliverContinuationResultsNow(
         // another file took that one during the permission wait.
         // `buildExecClientMessages` would otherwise put the message's
         // character count in `WriteSuccess.file_size`.
-        if (frames.length === 0 && imageSave && r.error === undefined && !r.interrupted && !r.refusal) {
+        if (frames.length === 0 && imageSave && r.error === undefined) {
           const destination = metadata?.destination as ImageDestination | undefined
           const file = metadata?.generated ? destination?.path : metadata?.path
           frames = [typeof file === "string" && file
@@ -5520,7 +5520,6 @@ async function deliverContinuationResultsNow(
             ))
           if (directPlanDeclined) endTurnAfterDelivery = true
           const error = directPlanReason ?? r.error ?? shellResult?.error
-            ?? (imageSave && metadata?.generated && (r.refusal || r.interrupted) ? "The image save did not complete." : undefined)
           const images = error ? [] : execResultImages(pending.resultField, r.images)
           // A failed host tool reports one text as both output and error. Include
           // failures captured by the shell hook when the SDK keeps only text.
