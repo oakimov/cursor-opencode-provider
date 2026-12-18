@@ -1884,7 +1884,7 @@ exit 0
 
     function checkLive(
       selected: ReadonlyArray<keyof typeof runners>,
-      { pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "" } = {},
+      { pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "", key = "harmless" } = {},
     ) {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-live-fetch-"))
       const origin = path.join(directory, "origin")
@@ -1944,7 +1944,7 @@ exit 0
           DURING_CONTROL: pushDuringControl ? pushed : "",
           CURSOR_REVIEW_TRUST: trust ? "1" : "",
           CURSOR_REVIEW_TRUST_SHA: trust ? reviewed : "",
-          CURSOR_API_KEY: "harmless",
+          CURSOR_API_KEY: key,
         })
         return { ...result, reviewed, pushed }
       } finally {
@@ -2068,6 +2068,14 @@ exit 0
         expect(result.stdout).toContain(`${label}=skipped\nThis revision needs the live ${name} test.`)
         expect(result.stdout).toContain(`live_needed=${label}\n`)
         expect(result.stdout).not.toContain("key=")
+      })
+
+      it("is reported as needed, not run, when trusted without a key", () => {
+        const result = checkLive([], { changed, key: "" })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.stdout).toContain(`${label}=skipped\nCURSOR_API_KEY is unset, so the live ${name} test did not run.`)
+        expect(result.stdout).toContain(`live_needed=${label}\n`)
+        expect(result.stdout).not.toContain(`check_run_live_${name}`)
       })
 
       it("leaves other diffs to its flag", () => {

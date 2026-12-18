@@ -5494,6 +5494,7 @@ async function deliverContinuationResultsNow(
         if (frames.length === 0 && imageSave && r.error === undefined) {
           const destination = metadata?.destination as ImageDestination | undefined
           const file = metadata?.generated ? destination?.path : metadata?.path
+          if (typeof file === "string" && file) trace(`image save: reported path=${JSON.stringify(file)} execId=${r.execId}`)
           frames = [typeof file === "string" && file
             ? imageWriteSuccessFrame(r.execId, file, typeof metadata?.imageByteLength === "number" ? metadata.imageByteLength : 0)
             : encodeMessage("AgentClientMessage", { exec_client_message: {

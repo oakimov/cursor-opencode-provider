@@ -4,6 +4,9 @@
 Cursor writes a generated image to the name it chose. The first image keeps that
 name. The second, with other bytes, is saved beside it as `<name>-<hash12><ext>`:
 the first file is not overwritten, and Cursor is told where the second one went.
+
+The run's root is reached through a symlink. Each receipt must name the saved
+file in that form, the one the host's paths use, never its resolved realpath.
 """
 
 import hashlib
@@ -39,6 +42,7 @@ SECOND = (
     f"image was saved to, as the tool reported it."
 )
 SAVED = re.compile(r'image save: wrote path="((?:[^"\\]|\\.)*)"')
+REPORTED = re.compile(r'image save: reported path="((?:[^"\\]|\\.)*)"')
 
 
 class Server(SHELL["Server"]):
@@ -84,6 +88,16 @@ class Server(SHELL["Server"]):
     def saved(self, start):
         return [json.loads(f'"{path}"') for path in SAVED.findall(self.trace_since(start))]
 
+    def receipt(self, start, saved):
+        """The one path the provider reported to Cursor for this save, in the run's own form."""
+        reported = [json.loads(f'"{path}"') for path in REPORTED.findall(self.trace_since(start))]
+        require(len(reported) == 1, f"The provider reported {len(reported)} saved paths to Cursor, not one")
+        receipt = reported[0]
+        require(os.path.realpath(receipt) == str(saved), "The path reported to Cursor is not the saved file")
+        require(receipt.startswith(f"{self.root}{os.sep}"),
+                "The path reported to Cursor is the resolved realpath, not the form the host named")
+        return receipt
+
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -98,6 +112,7 @@ def same_name(server):
     require(len(first) == 1, f"Cursor saved {len(first)} images for the first request, not one")
     original = Path(first[0])
     require(original.is_file(), "The first image is not on disk")
+    named = Path(server.receipt(start, original))
     before = digest(original)
     print(f"LIVE_IMAGE_{server.major}_FIRST=passed name={original.name}", flush=True)
 
@@ -107,6 +122,8 @@ def same_name(server):
     require(len(second) == 1, f"Cursor saved {len(second)} images for the second request, not one")
     beside = Path(second[0])
     require(beside.parent == original.parent, "The second image was saved in another folder")
+    receipt = server.receipt(start, beside)
+    require(Path(receipt).parent == named.parent, "Cursor was told of another folder for the second image")
     if beside == original:
         raise Failure("The second image replaced the first one under the same name")
     pattern = re.escape(original.stem) + r"-[0-9a-f]{12}(?:-\d+)?" + re.escape(original.suffix)
@@ -114,8 +131,8 @@ def same_name(server):
             f"Cursor named the second image {beside.name}; this scenario needs a second image under the first one's name")
     require(digest(original) == before, "The first image changed when the second one was saved")
     require(beside.is_file() and digest(beside) != before, "The second image is missing or holds the first one's bytes")
-    # The receipt reached the model: it names the path the second image took.
-    require(beside.name in answer["text"], "Cursor did not report the path the second image was saved to")
+    # The receipt reached the model: it names the full path the second image took.
+    require(receipt in answer["text"], "Cursor did not report the full path the second image was saved to")
     print(f"LIVE_IMAGE_{server.major}_SAME_NAME=passed", flush=True)
 
 
@@ -154,7 +171,10 @@ def main():
             require(binary, f"OpenCode {major}.x binary is unavailable")
             scratch = os.environ.get("OPENCODE_REVIEW_SHELL_TMP") or "/tmp"
             with tempfile.TemporaryDirectory(prefix="", dir=scratch) as directory:
-                server = Server(major, binary, tree, Path(directory).resolve(), key, model)
+                # A short root: the 2.x process daemon puts a Unix socket under it.
+                (Path(directory).resolve() / "r").mkdir()
+                (Path(directory).resolve() / "l").symlink_to("r", target_is_directory=True)
+                server = Server(major, binary, tree, Path(directory).resolve() / "l", key, model)
                 try:
                     server.start()
                     same_name(server)

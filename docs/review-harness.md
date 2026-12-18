@@ -352,7 +352,9 @@ compacted before sending, and the edit row checks of `COMPACTION_CONTRACTS`.
 and then a blue square, both under one file name. The first save must keep that
 name. The second must land in the same folder as `<name>-<hash12>[-<n>]<ext>`
 with other bytes, leave the first file unchanged, and reach Cursor: the answer
-names the second file. Each save asks for the project assets folder outside the
+names the second file. The run's root is reached through a symlink, and each
+path the provider reports to Cursor must name the saved file in that form, not
+its realpath. Each save asks for the project assets folder outside the
 workspace and for the edit, so the scenario allows only those.
 
 ```bash
@@ -368,9 +370,9 @@ model; the default is `cursor/composer-2.5`. It prints
 `CHECK_IMAGE_PATHS` and runs it under the same rules as the shell scenario;
 `--live-image` runs it for any other diff.
 
-A scenario the diff or a flag asked for that did not run (no trust, failed
-checks, or a diff that could not be read) is named in `CHECK_SUMMARY`'s
-`live_needed`. Until it passes, the review is incomplete.
+A live run the diff or a flag asked for that did not run (no trust, no
+`CURSOR_API_KEY`, failed checks, or a diff that could not be read) is named in
+`CHECK_SUMMARY`'s `live_needed`. Until it passes, the review is incomplete.
 
 #### Incorporating a live test into a review
 

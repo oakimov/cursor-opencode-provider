@@ -285,6 +285,12 @@ check_live_action() {
     printf 'skip-untrusted'
     return 0
   fi
+  # Every live script skips itself without a key and exits 0, which would
+  # read as a pass.
+  if [[ -z "${CURSOR_API_KEY:-}" ]]; then
+    printf 'skip-no-key'
+    return 0
+  fi
   printf 'run'
 }
 
@@ -579,6 +585,10 @@ check_live_scenario() {
     skip-untrusted)
       echo "${label}=skipped"
       echo "This revision needs the live ${name} test. Passing checks is not a decision to trust it. Set CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA to the reviewed commit. CURSOR_API_KEY was not passed."
+      ;;
+    skip-no-key)
+      echo "${label}=skipped"
+      echo "CURSOR_API_KEY is unset, so the live ${name} test did not run."
       ;;
     run)
       echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
@@ -1047,6 +1057,10 @@ check_main() {
       echo "LIVE_TEST=skipped"
       echo "Passing checks is not a decision to trust this revision. Set CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA to the reviewed commit. CURSOR_API_KEY was not passed."
       ;;
+    skip-no-key)
+      echo "LIVE_TEST=skipped"
+      echo "CURSOR_API_KEY is unset, so the live test did not run."
+      ;;
     run)
       echo "Loading /src/dist/plugin.js with opencode1 and /src/dist/plugin-opencode2.js with opencode."
       echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
@@ -1064,6 +1078,7 @@ check_main() {
       exit 2
       ;;
   esac
+  if [[ "$live" -eq 1 && "$action" != run ]]; then check_note_live_needed LIVE_TEST; fi
 
   if [[ "$live_narration" -eq 1 ]]; then
     action="$(check_live_action "$live_narration" "$checks")"
@@ -1076,6 +1091,7 @@ check_main() {
     else
       echo "NARRATION_EVAL=skipped ($action)"
       echo "NARRATION_QUESTION=skipped ($action)"
+      check_note_live_needed NARRATION_EVAL
     fi
   fi
 
@@ -1096,6 +1112,10 @@ check_main() {
     skip-untrusted)
       echo "LIVE_COMPACTION=skipped"
       echo "Passing checks is not a decision to trust this revision. Set CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA to the reviewed commit. CURSOR_API_KEY was not passed."
+      ;;
+    skip-no-key)
+      echo "LIVE_COMPACTION=skipped"
+      echo "CURSOR_API_KEY is unset, so the live compaction test did not run."
       ;;
     run)
       set +e
