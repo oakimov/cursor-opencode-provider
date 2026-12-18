@@ -33,7 +33,8 @@ It does **not** decide that a diff is correct; a human (or Cloud Agent following
    `--live` runs the reply smoke test and `--live-compaction` checks native
    compaction on both majors with `CURSOR_API_KEY`. A trusted diff that touches
    background shells runs the [shell scenario](#native-shell-lifecycle) without
-   a flag.
+   a flag, and one that changes what the next model receives runs the
+   [model switch scenarios](#model-switch-scenarios).
 
 Trusted local edits use `scripts/test-harness.py` (full suite / Docker backend).
 That path is not the untrusted-PR boundary.
@@ -46,12 +47,13 @@ That path is not the untrusted-PR boundary.
 | `scripts/review-ledger.py` | private completion evidence |
 | `scripts/isolated-check.sh` / `isolate-run.sh` | untrusted PR checks |
 | `scripts/live-shell.py` | live completion across a restart, for parallel jobs and during compaction on OpenCode 1.x and 2.x; native job visibility, Stop, daemon handoff, and hard deadline on 2.x |
+| `scripts/live-switch.py` | live sessions switched between Cursor and a scripted strict model, and compacted by either, on both majors |
 | `scripts/review-model-contracts.mjs` | catalog invariants and OpenCode 2.x alias selection against archived source |
 | `scripts/review-model-cache-contract.mjs` | Node localhost Run capture across equal-timestamp cache generations and recovery after corrupt metadata |
 | `scripts/review-retention-contracts.mjs` | expiry, quarantine recovery, provenance, writer temps and inherited test settings against archived source |
 | `scripts/review-supervisor-contracts.mjs` | idle wait cleanup, record finalization and payload shutdown after supervisor or group-leader death on Linux |
-| `scripts/review-compaction-contracts.mjs` | summarize wire shape, history cap, persistence and host hook registration |
-| `scripts/review-compaction-retry.mjs` | history-import replay, shared retry budget, native Stop during backoff, usage settlement, and checkpoint preservation, in Node against the archived build |
+| `scripts/review-compaction-contracts.mjs` | summarize wire shape, history cap, persistence, host hook registration, and Cursor's edit rows in another model's request |
+| `scripts/review-compaction-retry.mjs` | history-import replay, shared retry budget, native Stop during backoff, usage settlement, checkpoint preservation, and model switches in repeated words or after a summary, in Node against the archived build |
 | `scripts/complete-resolutions.py` | finish approved thread resolves after a confirmed review |
 | `scripts/cloud-agent-install.sh` | Cloud Agent bootstrap |
 | `eval/review/` | offline detection fixtures and scorer |
@@ -295,6 +297,52 @@ without token data in the transcript is `missing`.
 Record the `LIVE_SHELL` results separately from the reply smoke test and
 supervisor contract probes. These checks use the native APIs that back job
 controls. Interactive rendering in a client needs separate evidence.
+
+#### Model switch scenarios
+
+Use these when a diff changes what a model receives after another one answered
+or compacted: edit rows, the identity of the latest answer, summaries, or the
+host's history rewrites.
+
+| Scenario | Evidence |
+|---|---|
+| `rows` | Cursor fails one edit and creates files in parallel. A Chat and a Responses model then accept the history and receive each stored edit row once. Back on Cursor, the conversation is rebuilt once, knows the failed edit, and stays warm. |
+| `same-words`, `same-words-restart` | The other model answers in Cursor's exact words: after an edit, after a new fact, and after the same request. Cursor rebuilds each time and knows what happened. The second name also restarts OpenCode before returning. |
+| `other-compactor` | The other model writes the summary and OpenCode stops at once. After the restart Cursor rebuilds from the host's history. |
+| `cursor-compactor` | Cursor summarizes in place. Its conversation stays warm through the tail OpenCode 1.x replays, the 2.x summary message and a restart. Another model's later turn is still noticed. |
+| `same-request-after-summary` | Cursor summarizes in place. The other model then gives a new fact and repeats the request and words of Cursor's last turn. Cursor rebuilds and knows the fact. |
+| `imported-history` | Cursor compacts a history the other model wrote, and the next turns continue from that import. |
+| `automatic`, `automatic-other` | A low context limit makes OpenCode compact by itself, once. Cursor's own summary keeps the conversation; the other model's replaces it. Cursor then knows the first fact and stays warm. OpenCode 2.x compacts before it sends the question, so after its own summary Cursor has to answer it at once. |
+| `automatic-long-request` | The same with a question too long for the recent turns OpenCode 1.x keeps. There the question goes to a Cursor model with a lower limit, which makes 1.x compact before sending it too. |
+| `overflow`, `overflow-other` | The other model's history is over the measured limit of `cursor/gpt-5.4-mini`, so the provider refuses it and OpenCode compacts inside the turn. The turn is answered with the newest fact, and the next one stays warm. |
+
+Cursor is live. The other model is a server inside the script with an OpenAI
+Chat and a Responses endpoint. It refuses a request whose tool calls and outputs
+do not pair up, as strict backends do, and repeats the words it is told to. It
+needs no account, quota or network, so a failure is not another provider's.
+
+```bash
+bun run build
+python3 -B scripts/live-switch.py
+```
+
+`LIVE_SWITCH_SCENARIOS="rows same-words"` selects scenarios,
+`OPENCODE_LIVE_MODEL` another Cursor model, and `OPENCODE_CONFIG_ROOT` another
+built tree, such as the merge base. A failed scenario does not stop the others.
+All scenarios take about 11 minutes. The overflow ones always use
+`cursor/gpt-5.4-mini`.
+
+`OPENCODE_LIVE_FREE_MODELS="<model> …"` also sends the `rows` history to real
+models of the `opencode` provider. Each prints a `FREE` line. A spent quota or no
+answer is `inconclusive` and does not fail the run; a refused history or a lost
+edit does.
+
+`scripts/isolated-check.sh` prints `LIVE_SWITCH_DIFF` for each changed file in
+`CHECK_SWITCH_PATHS` and runs the scenarios under the same rules as the shell
+one. `--live-switch` runs them for any other diff. Every review also runs the
+offline versions, which need no key: the `switch-*` conditions of
+`COMPACTION_RETRY_CONTRACTS`, its `pending-*` conditions for a request the host
+compacted before sending, and the edit row checks of `COMPACTION_CONTRACTS`.
 
 #### Incorporating a live test into a review
 

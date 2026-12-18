@@ -13,6 +13,7 @@ const ORIGIN = "https://agentn.review-compaction.cursor.sh"
 const ACK = "The earlier turns above are this session's conversation so far, imported from OpenCode. Reply only: OK"
 const SUMMARY = "The earlier build succeeded. The remaining work is to check the reports and record the results before continuing the next task."
 const user = (text) => ({ role: "user", content: [{ type: "text", text }] })
+const assistant = (text) => ({ role: "assistant", content: [{ type: "text", text }] })
 const tools = [{ type: "function", name: "bash", inputSchema: { type: "object" } }]
 const checkpoint = (n) => Uint8Array.from([0x2a, 5, 8, 42, 16, 0x80, n])
 const text = (parts) => parts.filter((part) => part.type === "text-delta").map((part) => part.delta).join("")
@@ -91,11 +92,12 @@ function peer({ decodeMessage, encodeMessage }, { decodeFramePayload, encodeFram
 }
 
 async function checkCompactionRetries() {
-  const [{ createCursor }, language, transport, messages, framing, sessions, shared, interrupts, paths, persistence] =
+  const [{ createCursor }, language, transport, messages, framing, sessions, shared, interrupts, paths, persistence, plugin] =
     await Promise.all([
       load("index"), load("language-model"), load("transport/connect"),
       load("protocol/messages"), load("protocol/framing"), load("session"),
       load("shared"), load("host-interrupt"), load("context/paths"), load("protocol/conversation-persistence"),
+      load("plugin"),
     ])
 
   const acknowledge = (run, bytes = checkpoint(run.index + 1), counters = {}) => {
@@ -139,7 +141,7 @@ async function checkCompactionRetries() {
       globalThis.fetch = denyNetwork("fetch")
       let receive = answer
       const { connection, runs } = peer(messages, framing, (run, message) => receive(run, message))
-      const read = async (prompt, { classic = false, compact = true, rewrite = false, retry, getAccessToken } = {}) => {
+      const read = async (prompt, { classic = false, compact = true, rewrite = false, inPlace = false, host = {}, retry, getAccessToken } = {}) => {
         const model = createCursor({
           name: "cursor", agentBaseURL: ORIGIN, workspaceRoot: root, cacheDir: root,
           getAccessToken: getAccessToken ?? (async () => "review-fixture-token"),
@@ -153,7 +155,9 @@ async function checkCompactionRetries() {
           providerOptions: { cursor: {
             ...(compact ? { [shared.CURSOR_COMPACTION_OPTION]: true } : {}),
             ...(compact && !classic ? { [shared.CURSOR_COMPACTION_HOOK_OPTION]: "hook" } : {}),
+            ...(inPlace && classic ? { [shared.CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "cursor" } : {}),
             ...(rewrite ? { [shared.CURSOR_HISTORY_REWRITE_OPTION]: true } : {}),
+            ...host,
           } },
         })
         const parts = []
@@ -384,6 +388,119 @@ async function checkCompactionRetries() {
     assert.ok(finish(next))
     assert.equal(runs[2].request.conversation_id, prior, "unfinished import replaced the prior conversation")
     assert.deepEqual(Array.from(runs[2].request.conversation_state), Array.from(checkpoint(1)))
+  })
+
+  // Another model can answer between two Cursor turns in words Cursor used too,
+  // and a compaction shortens and reorders the history that tells them apart.
+  const OK = "Reply with exactly: ok"
+  const FACT = "The meeting code is 4217. Reply with exactly: ok"
+  const QUESTION = "What is the meeting code?"
+  const asked = [user(OK), assistant("ok")]
+  // OpenCode 1.x replays its compaction request, the summary, then the turns it kept.
+  const classicSummary = [user("What did we do so far?"), assistant(SUMMARY)]
+  const modernSummary = [user(`<conversation-checkpoint>\n<summary>\n${SUMMARY}\n</summary>\n</conversation-checkpoint>`)]
+  const other = [user(FACT), assistant("ok")]
+  const transcript = [user("<conversation>\n[User]: Reply with exactly: ok\n[Assistant]: ok\n</conversation>\n\nSummarize.")]
+  const switches = {
+    // [history of the last turn, compaction before it, whether Cursor's conversation is complete].
+    // An incomplete one ends on the other model's answer.
+    "switch-own-repeat": [[...asked], undefined, true],
+    "switch-same-words": [[...asked, ...other], undefined, false],
+    "switch-same-request": [[...asked, user(FACT), assistant("Noted."), ...asked], undefined, false],
+    "switch-classic-kept-tail": [[...classicSummary, ...asked], "classic", true],
+    "switch-classic-after-summary": [[...classicSummary, ...other], "classic", false],
+    "switch-classic-same-request": [[...classicSummary, user(FACT), assistant("Noted."), ...asked], "classic", false],
+    "switch-modern-summary": [[...modernSummary], "hook", true],
+    "switch-modern-after-summary": [[...modernSummary, ...other], "hook", false],
+    "switch-modern-same-request": [[...modernSummary, user(FACT), assistant("Noted."), ...asked], "hook", false],
+  }
+  const sayOk = (run, message) => {
+    if (message.run_request && !run.request.action.summarize_action) {
+      run.send({ interaction_update: { text_delta: { text: "ok" } } })
+    }
+    answer(run, message)
+  }
+  for (const [name, [history, compaction, kept]] of Object.entries(switches)) {
+    await scenario(name, async ({ runs, read, receive, sessionKey }) => {
+      receive(sayOk)
+      assert.equal(text(await read([user(OK)], { compact: false })), "ok")
+      if (compaction) {
+        const summary = await read(compaction === "classic" ? transcript : asked, { classic: compaction === "classic", inPlace: true })
+        assert.equal(text(summary), SUMMARY)
+        assert.equal(runs.length, 2, "Cursor did not summarize its own conversation in place")
+      }
+      let host
+      if (compaction === "classic") {
+        // The 1.x host gives its plugin the messages of the prompt, then asks for the request's options.
+        const hooks = await plugin.CursorPlugin({ directory: subject })
+        const info = { sessionID: sessionKey, role: "assistant", providerID: kept ? "cursor" : "fixture" }
+        await hooks["experimental.chat.messages.transform"]({}, { messages: [{ info, parts: [{ type: "text", text: "ok" }] }] })
+        const output = { options: {} }
+        await hooks["chat.params"]({ sessionID: sessionKey, agent: "build", model: { providerID: "cursor" } }, output)
+        host = output.options
+      }
+      await read([...history, user(QUESTION)], { compact: false, host })
+      const [first, last] = [runs[0].request, runs.at(-1).request]
+      const seed = JSON.stringify(last.action.user_message_action.prepend_user_messages ?? [])
+      if (kept) {
+        assert.equal(last.conversation_id, first.conversation_id, "Cursor's own history was taken for another model's")
+        assert.deepEqual(Array.from(last.conversation_state), Array.from(checkpoint(runs.length - 1)))
+      } else {
+        assert.ok(last.conversation_id !== first.conversation_id, "Cursor continued a conversation without the other model's turn")
+        assert.match(seed, /4217/, "the rebuilt history lost the other model's turn")
+      }
+    })
+  }
+
+  // The kept tail ends on Cursor's own answer, so only the host's events tell
+  // the 1.x plugin that another model wrote the summary before it.
+  await scenario("switch-classic-other-summary", async ({ runs, read, receive, sessionKey }) => {
+    receive(sayOk)
+    const hooks = await plugin.CursorPlugin({ directory: subject })
+    await read([user(OK)], { compact: false })
+    const info = { id: "msg_summary", sessionID: sessionKey, role: "assistant", summary: true, finish: "stop", providerID: "fixture" }
+    await hooks.event({ event: { id: "evt_summary", type: "message.updated", properties: { info } } })
+    await hooks.event({ event: { id: "evt_compacted", type: "session.compacted", properties: { sessionID: sessionKey } } })
+    const history = [user("What did we do so far?"), assistant("The meeting code is 4217."), ...asked]
+    await read([...history, user(QUESTION)], { compact: false })
+    assert.ok(runs[1].request.conversation_id !== runs[0].request.conversation_id, "Cursor kept the conversation another model's summary replaced")
+    assert.match(JSON.stringify(runs[1].request.action.user_message_action.prepend_user_messages ?? []), /4217/, "the rebuilt history lost the summary")
+    await read([...history, user(QUESTION), assistant("ok"), user(OK)], { compact: false })
+    assert.equal(runs[2].request.conversation_id, runs[1].request.conversation_id, "one compaction replaced the conversation twice")
+  })
+
+  // A host can accept a message and compact before sending it. OpenCode 2 then
+  // shows it only inside its summary copy; OpenCode 1.x shows a long one nowhere.
+  const sentOnce = (runs, sessionRuns) => {
+    assert.equal(runs.length, sessionRuns)
+    const [first, last] = [runs[0].request, runs.at(-1).request]
+    assert.equal(last.conversation_id, first.conversation_id, "the summarized conversation was replaced")
+    assert.equal(last.action.user_message_action.user_message.text.split(QUESTION).length - 1, 1,
+      "the request the host took before the compaction was not sent exactly once")
+  }
+  await scenario("pending-modern", async ({ runs, read, receive }) => {
+    receive(sayOk)
+    await read([user(OK)], { compact: false })
+    await read([...asked, user(QUESTION)])
+    const recent = `<recent-context>\n[User]: ${QUESTION}\n</recent-context>`
+    await read([user(`<conversation-checkpoint>\n<summary>\n${SUMMARY}\n</summary>\n\n${recent}\n</conversation-checkpoint>`)], { compact: false })
+    sentOnce(runs, 3)
+  })
+  await scenario("pending-classic", async ({ runs, read, receive, sessionKey }) => {
+    receive(sayOk)
+    await read([user(OK)], { compact: false })
+    const message = (info, text) => ({ info: { sessionID: sessionKey, ...info }, parts: [{ type: "text", text }] })
+    const data = [
+      message({ id: "msg_1", role: "user" }, OK),
+      message({ id: "msg_2", role: "assistant", providerID: "cursor", parentID: "msg_1", finish: "stop" }, "ok"),
+      message({ id: "msg_3", role: "user" }, QUESTION),
+    ]
+    const hooks = await plugin.CursorPlugin({ directory: subject, client: { session: { messages: async () => ({ data }) } } })
+    const output = { options: {} }
+    await hooks["chat.params"]({ sessionID: sessionKey, agent: "compaction", model: { providerID: "cursor" } }, output)
+    await read(transcript, { classic: true, host: output.options })
+    await read([...classicSummary, user("Continue if you have next steps.")], { compact: false, host: { [shared.CURSOR_LATEST_ANSWER_OPTION]: "cursor" } })
+    sentOnce(runs, 3)
   })
 }
 

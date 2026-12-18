@@ -38,6 +38,36 @@ Operator setup: [OpenCode 1.x](../../docs/opencode-1.md).
 - **Reasoning can return as text after a model switch.** A text-only provenance
   comparison mistook our own answer for a foreign provider. Match both emission
   projections (`src/protocol/turn-provenance.ts`).
+- **History after a compaction is not in order.** OpenCode 1.19.6
+  `filterCompacted` sends its compaction request, the summary, then the tail it
+  kept, so the latest answer is one from before the summary. Our own tail looked
+  foreign and every automatic compaction rebuilt the conversation; the test had
+  the tail before the summary. Keep the step an in-place summary covered and
+  match the tail to it. An import never saw the tail, so one after an imported
+  summary still rebuilds (`test/native-compaction.test.ts`).
+- **A prompt cannot show who wrote an answer.** Counting repeated requests took
+  another model's turn for the kept tail when it repeated Cursor's request and
+  words. `chat.params` follows `experimental.chat.messages.transform`, whose
+  messages name their provider: take the writer from there
+  (`CURSOR_LATEST_ANSWER_OPTION`). 2.x needs no such fact after a summary: it
+  sends the turns it keeps as text inside `<conversation-checkpoint>`, so every
+  later assistant message is newer (2.5.1 `recent-text.ts`).
+- **The kept tail hides who wrote the summary.** With another summary model, the
+  tail can still end on Cursor's own answer, so the prompt looks like Cursor's
+  and the old checkpoint resumed. The summary then freed nothing and OpenCode
+  compacted again on the next turns. Take the writer from the host: the finished
+  summary's `message.updated` names its provider and `session.compacted` commits
+  it, both published before the next prompt (1.19.6 `compaction.ts`,
+  `recordCompaction`).
+- **A hosted row is not portable after a model switch.** The AI SDK's OpenAI
+  Chat converters drop a hosted result and keep its call, and the Responses one
+  references the row's id. Other providers get Cursor's edit rows as text, put
+  before the step's first host call: left in place, a deferred row's text split
+  a Responses call from its output, which a strict backend refused with a 400
+  while another accepted it. The same holds on 2.x (`replayCursorRows`). The
+  transform hook names no model; read the last user message's
+  (`replayClassicCursorRows`, `test/plugin.test.ts`). 1.x compaction already
+  serializes history as text.
 - **Plan entry can exist without `plan_enter`.** The primary-agent continuation
   and native `plan_exit` review still work. Resolve `Session.plan`, not a config
   directory, and never inject primary turns into helpers

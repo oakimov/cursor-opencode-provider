@@ -501,6 +501,14 @@ restart, for parallel jobs, and during compaction on both majors, and native
 job visibility, Stop, and the hard deadline on OpenCode 2.x. See
 [the native shell lifecycle scenario](../../../docs/review-harness.md#native-shell-lifecycle).
 
+For a diff that changes what a model receives after another one answered or
+compacted, the check prints `LIVE_SWITCH_DIFF` and runs the live model switch
+scenarios the same way; `--live-switch` runs them for any other diff. Record
+each `LIVE_SWITCH_<major>_<SCENARIO>` result. A failed scenario names what the
+next model lost or whether the conversation was rebuilt. `FREE` lines with
+`inconclusive` are not evidence. See
+[the model switch scenarios](../../../docs/review-harness.md#model-switch-scenarios).
+
 For a diff that touches compaction, pass `--live-compaction` with the same
 trust variables. The trigger is `src/compaction-run.ts`,
 `src/opencode2/compaction-hook.ts`, `src/language-model.ts`, `src/plugin.ts`,
@@ -512,7 +520,7 @@ not cover a Stop during a held turn, a lost request, or an unanswered steer.
 See `docs/review-harness.md` for local runs and result retention.
 
 Record the `MODEL_STATS` lines from `live-test`, `live-compaction`,
-`live-shell`, and `compaction-eval` (per call, by category, plus the computed total and
+`live-shell`, `live-switch`, and `compaction-eval` (per call, by category, plus the computed total and
 `missing_calls`). A script exit of 0 does not mean every call had usage.
 Say when `usage` is `missing` or `partial`. Do not print token values from
 prompts, and do not print credentials.

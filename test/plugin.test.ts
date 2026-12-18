@@ -5,6 +5,7 @@ import { createManagedTerminal } from "../src/terminal-runner.js"
 import os from "node:os"
 import path from "node:path"
 import { CursorPlugin } from "../src/plugin.js"
+import { earlyRowToolCallId } from "../src/early-tool-rows.js"
 import { modelInfoToConfig, thinkingSuffixBaseNames } from "../src/model-config.js"
 import { isExpiringSoon } from "../src/auth.js"
 import { resetAuthRenewalState } from "../src/auth-renewal.js"
@@ -125,6 +126,31 @@ describe("package root exports", () => {
     for (const variant of ["High", "default", undefined]) {
       expect(await dropped("build", message(variant))).toBeUndefined()
     }
+  })
+
+  it("tells the provider who wrote the last answer of the prompt that follows", async () => {
+    const hooks = await CursorPlugin({} as any)
+    const message = (role: string, providerID: string, parts: unknown[], extra = {}) =>
+      ({ info: { sessionID: "ses_1", role, providerID, ...extra }, parts })
+    const text = [{ type: "text", text: "ok" }]
+    const own = message("assistant", "cursor", text)
+    const other = message("assistant", "fixture", text)
+    const next = { info: { sessionID: "ses_1", role: "user" }, parts: text }
+    const writer = async (messages: unknown[] | undefined, agent = "build", sessionID = "ses_1") => {
+      if (messages) await hooks["experimental.chat.messages.transform"]!({}, { messages } as any)
+      const params = { options: { opencodeLatestAnswer: "earlier" } as Record<string, unknown> }
+      await hooks["chat.params"]!({ sessionID, model: { providerID: "cursor" }, agent } as any, params as any)
+      return params.options.opencodeLatestAnswer
+    }
+    expect(await writer([other, next, own, next])).toBe("cursor")
+    expect(await writer([own, next, other, next])).toBe("other")
+    expect(await writer(undefined, "compaction")).toBeUndefined()
+    expect(await writer(undefined, "build", "ses_2")).toBeUndefined()
+    // The host leaves these out of the prompt, so the answer before them is the last one.
+    expect(await writer([own, next, message("assistant", "fixture", text, { error: { name: "APIError" } }), next])).toBe("cursor")
+    expect(await writer([own, next, message("assistant", "fixture", [{ type: "step-start" }]), next])).toBe("cursor")
+    expect(await writer([own, next, message("assistant", "fixture", text, { error: { name: "MessageAbortedError" } }), next])).toBe("other")
+    expect(await writer([next])).toBeUndefined()
   })
 
   it("leaves a switch a compaction hands over for the end of the turn the host continues", async () => {
@@ -791,6 +817,66 @@ describe("CursorPlugin shell result hooks", () => {
     expect(output.messages).toBe(messages)
     expect(messages[0]!.parts[0]!.state.status).toBe("error")
     expect(original.parts[0]!.state.status).toBe("completed")
+  })
+
+  it("gives another provider Cursor's edit rows as text and leaves Cursor's own request alone", async () => {
+    const plugin = await CursorPlugin({ directory: process.cwd() } as never)
+    const row = (key: string, state: Record<string, unknown>, metadata: unknown = { providerExecuted: true }) => ({
+      id: `prt_${key}`, sessionID: "ses_1", messageID: "msg_1", type: "tool", tool: "edit",
+      callID: earlyRowToolCallId("session", key), state: { input: {}, ...state }, metadata,
+    })
+    const bound = row("bound", { status: "completed", output: "applied" }, {})
+    const hosted = { ...row("hosted", { status: "completed", output: "searched" }), callID: "srvtoolu_1" }
+    const text = { type: "text", text: "between" }
+    const user = (providerID: string) => ({ info: { role: "user", model: { providerID, modelID: "m" } }, parts: [] })
+    const stored = { info: { role: "assistant", providerID: "cursor" }, parts: [
+      row("failed", { status: "error", error: "Cursor's edit of a.ts failed" }), text,
+      row("done", { status: "completed", output: "Cursor finished" }),
+      row("cut", { status: "running" }), bound, hosted,
+    ] }
+    const saved = structuredClone(stored)
+    const send = async (providerID: string) => {
+      const messages = [user("cursor"), stored, user(providerID)]
+      await plugin["experimental.chat.messages.transform"]?.({} as never, { messages } as never)
+      return (messages[1] as typeof stored).parts as Array<Record<string, unknown>>
+    }
+    const parts = await send("other")
+    const history = (key: string, result: unknown) => ({
+      id: `prt_${key}`, sessionID: "ses_1", messageID: "msg_1", type: "text",
+      text: `\n[Cursor tool history] ${JSON.stringify({ id: earlyRowToolCallId("session", key), name: "edit", input: {}, result })}\n`,
+    })
+    expect(parts).toEqual([
+      history("failed", { type: "error", value: "Cursor's edit of a.ts failed" }), text,
+      history("done", { type: "text", value: "Cursor finished" }),
+      history("cut", { type: "error", value: "[Tool execution was interrupted]" }), bound, hosted,
+    ])
+    expect(await send("cursor")).toEqual(saved.parts)
+    expect(stored).toEqual(saved)
+  })
+
+  it("keeps a host call next to its result when a later edit row of the step becomes text", async () => {
+    const plugin = await CursorPlugin({ directory: process.cwd() } as never)
+    const tool = (key: string, hosted: boolean) => ({
+      id: `prt_${key}`, sessionID: "ses_1", messageID: "msg_1", type: "tool", tool: "write",
+      callID: earlyRowToolCallId("session", key), state: { status: "completed", input: {}, output: key },
+      metadata: hosted ? { providerExecuted: true } : {},
+    })
+    const start = { type: "step-start" }
+    const before = { type: "text", text: "Creating files." }
+    const messages = [
+      { info: { role: "assistant" }, parts: [
+        start, before, tool("one", false), tool("two", true), tool("three", true),
+        start, tool("four", false), tool("five", true),
+      ] },
+      { info: { role: "user", model: { providerID: "other", modelID: "m" } }, parts: [] },
+    ]
+    await plugin["experimental.chat.messages.transform"]?.({} as never, { messages } as never)
+    const order = (messages[0]!.parts as Array<Record<string, unknown>>).map(part =>
+      part.type === "text" && part !== before ? `text ${part.id}` : part.type === "tool" ? `call ${part.id}` : part.type)
+    expect(order).toEqual([
+      "step-start", "text", "text prt_two", "text prt_three", "call prt_one",
+      "step-start", "text prt_five", "call prt_four",
+    ])
   })
 
   it("releases an unstarted reservation on persisted error state without an after hook or continuation", async () => {
@@ -1773,6 +1859,29 @@ describe("chat.params on a compaction turn", () => {
       .toMatchObject({ opencodeCompactionLatestAnswer: "cursor" })
     expect((await compactionParams(async () => [user, assistant("cursor"), failed, current])))
       .toMatchObject({ opencodeCompactionLatestAnswer: "cursor" })
+  })
+
+  it("passes the user messages no answer follows, and whether a model was already asked", async () => {
+    const asked = (id: string, parts: unknown[]) => ({ info: { id, role: "user" }, parts })
+    const text = (value: string, extra = {}) => ({ type: "text", text: value, ...extra })
+    const reply = (parentID: string, extra: Record<string, unknown>, parts: unknown[] = []) =>
+      ({ info: { role: "assistant", providerID: "cursor", parentID, ...extra }, parts })
+    const marker = asked("msg_compact", [{ type: "compaction", auto: true }])
+    const running = reply("msg_compact", { summary: true, mode: "compaction" })
+    const answered = [asked("msg_1", [text("Hello")]), reply("msg_1", { finish: "stop" }, [text("Hi")])]
+    const pending = async (...messages: unknown[]) =>
+      (await compactionParams(async () => ({ data: [...messages, marker, running] as never }))).opencodeCompactionPending
+
+    expect(await pending(...answered)).toBeUndefined()
+    expect(await pending(...answered, asked("msg_2", [text("Read this"), text("hidden", { ignored: true }), text("FILE TEXT", { synthetic: true })])))
+      .toEqual([{ text: "Read this\nFILE TEXT", attempted: false }])
+    expect(await pending(...answered, asked("msg_2", [text("Stopped")]), reply("msg_2", { error: { name: "MessageAbortedError" } }), asked("msg_3", [text("Next")])))
+      .toEqual([{ text: "Stopped", attempted: true }, { text: "Next", attempted: false }])
+    // A finished summary covers what came before it; a failed one does not.
+    expect(await pending(asked("msg_2", [text("Covered")]), reply("msg_c", { summary: true, finish: "stop" }, [text("S")]), asked("msg_3", [text("Continue")])))
+      .toEqual([{ text: "Continue", attempted: false }])
+    expect(await pending(asked("msg_2", [text("Open")]), reply("msg_c", { summary: true, finish: "error", error: { name: "APIError" } })))
+      .toEqual([{ text: "Open", attempted: false }])
   })
 
   it("passes the latest Cursor step's tool results, as OpenCode 1.x gives them to the model", async () => {

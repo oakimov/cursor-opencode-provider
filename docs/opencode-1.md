@@ -284,6 +284,10 @@ output](https://github.com/anomalyco/opencode/blob/v1.18.31/packages/opencode/sr
 The plugin adjusts only the request's projection of Cursor-owned results;
 stored messages are preserved.
 
+After a switch to another provider, the same projection renders Cursor's edit
+status rows as labeled text with their outcome. The AI SDK's OpenAI converters
+otherwise send those rows as calls without a result.
+
 ## Interrupted model requests
 
 Name-resolution and routing outages wait inside the provider under the

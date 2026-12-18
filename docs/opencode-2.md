@@ -111,8 +111,26 @@ conversation id, and the next turn resumes Cursor's checkpoint.
 
 ## Compaction with another provider
 
-You can use another provider's model for the host's compaction summary. After
-OpenCode commits that summary, the next normal Cursor request starts from the
+By default, `agents.compaction.model` applies to every session. To keep that
+setting for other providers and use Cursor's `summarize_action` for Cursor
+sessions, set `CURSOR_OPENCODE2_NATIVE_COMPACTION=1` (or `true`) before
+starting OpenCode. Restart a running service after changing the setting.
+
+The plugin follows the session model OpenCode resolves for each step or
+`/compact`, including agent defaults and model switches. When the compaction
+agent selects a different provider, OpenCode falls back to the session's
+Cursor model and variant. An explicitly configured Cursor compaction model
+still wins. The same choice applies to overflow recovery and background
+preparation. Cursor declines background summaries as described above.
+
+When another provider reads Cursor history, the plugin renders completed
+Cursor edit status rows as labeled text with the original call id, tool,
+input and result. This lets Chat models read the outcome without requesting
+another edit. The saved transcript and ordinary tool calls stay intact.
+If Cursor needs to import history before summarizing, it also receives
+those outcomes as completed observations.
+
+After OpenCode commits a foreign summary, the next normal Cursor request starts from the
 compacted host history, keeping the recent messages and completed tool results.
 The conversation group stays stable; subsequent turns reuse the new checkpoint.
 Preparing a background summary or failing a summary does not reset Cursor.

@@ -572,7 +572,10 @@ to verify two summaries and recall on the original Cursor conversation on both
 OpenCode majors. Record its exit and live results separately from the
 credential-free compaction probes. `COMPACTION_RETRY_CONTRACTS` injects failures
 through the subject's built provider in Node and checks the retried request,
-native Stop, reported usage and the checkpoint consumed by the next turn. Use
+native Stop, reported usage and the checkpoint consumed by the next turn. Its
+`switch-*` conditions check that another model's turn rebuilds the history, also
+in Cursor's own words or after a summary, and that Cursor's own turns do not.
+`pending-*` check that a request the host took before a compaction is sent after it. Use
 each head outcome in the verdict, including a failed condition already present
 on base when the diff reaches it.
 
@@ -661,7 +664,9 @@ A diff that touches background shells runs the
 through that same trust gate, without a flag. `--live-shell` runs it for any
 other diff.
 Record its per-host results and `MODEL_STATS` lines separately from the reply
-smoke test.
+smoke test. The [model switch scenarios](review-harness.md#model-switch-scenarios)
+work the same way, with `--live-switch`, for a diff that changes what the next
+model receives.
 
 Cancelling a check is safe when the signal reaches only the script's own process, as a tool runner's `kill <pid>` does. `isolated-check.sh` passes TERM, INT, HUP, or QUIT on to `isolate-run.sh` as TERM, for the checks and for the `--live` run that holds `CURSOR_API_KEY` alike. `isolate-run.sh` forwards the signal it receives to the boundary's session and kills that session if it is still running `ISOLATE_TERM_GRACE` seconds later (default 10). Only after the boundary has stopped does the check exit with 128 plus the signal number and remove the archive. Inside the live boundary, `scripts/live-test.sh` stops the OpenCode process it started on the same four signals before it removes its own files. SIGKILL cannot be forwarded; killing either script that way can still leave the boundary running.
 
