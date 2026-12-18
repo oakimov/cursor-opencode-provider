@@ -39,8 +39,9 @@ const hostCacheLeftovers = () => fs.readdirSync(hostCacheHome).filter((entry) =>
 
 /**
  * So does the native data root (`$XDG_DATA_HOME/opencode`), which holds the
- * credential store `auth.json`; it starts empty and `OPENCODE_AUTH_CONTENT` is
- * cleared. No test reads the operator's Cursor login or renews its session: a
+ * credential store `auth.json`; it starts empty, and `OPENCODE_AUTH_CONTENT` and
+ * `CURSOR_API_KEY` are cleared, so a script a test starts cannot inherit the
+ * operator's key either. No test reads the operator's Cursor login or renews its session: a
  * test that needs a credential writes a fake one. A test that points the store
  * elsewhere puts it back, and anything left in the root fails the run.
  */
@@ -49,6 +50,7 @@ const hostDataHome = path.join(runTmp, HOST_DATA_HOME)
 fs.mkdirSync(hostDataHome)
 process.env.XDG_DATA_HOME = hostDataHome
 delete process.env.OPENCODE_AUTH_CONTENT
+delete process.env.CURSOR_API_KEY
 
 /**
  * The client version sent to Cursor is fixed. Unset, it is the newest Cursor
@@ -103,10 +105,12 @@ function networkFailure(): string | undefined {
 afterEach(() => {
   runTestEnd()
   const failures = [networkFailure()]
-  if (process.env.XDG_DATA_HOME !== hostDataHome || process.env.OPENCODE_AUTH_CONTENT !== undefined) {
+  if (process.env.XDG_DATA_HOME !== hostDataHome || process.env.OPENCODE_AUTH_CONTENT !== undefined
+    || process.env.CURSOR_API_KEY !== undefined) {
     process.env.XDG_DATA_HOME = hostDataHome
     delete process.env.OPENCODE_AUTH_CONTENT
-    failures.push("left XDG_DATA_HOME or OPENCODE_AUTH_CONTENT changed; restore what the test sets")
+    delete process.env.CURSOR_API_KEY
+    failures.push("left XDG_DATA_HOME, OPENCODE_AUTH_CONTENT or CURSOR_API_KEY changed; restore what the test sets")
   }
   if (process.env.CURSOR_PROVIDER_CACHE_TTL_MS !== undefined) {
     delete process.env.CURSOR_PROVIDER_CACHE_TTL_MS

@@ -1515,12 +1515,16 @@ describe("isolated check", () => {
         CURSOR_REVIEW_TRUST_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         check_live_action 1 0
         printf '\\n'
+        CURSOR_API_KEY=harmless
+        check_live_action 1 0
+        printf '\\n'
         CURSOR_REVIEW_TRUST_SHA=not-a-commit
         check_live_action 1 0
         printf '\\n'
       `)
       expect(decision.status, decision.stderr).toBe(0)
-      expect(decision.stdout).toBe("skip\nskip-failed\nskip-untrusted\nskip-failed\nskip-untrusted\nrun\nskip-untrusted\n")
+      // The key is unset until the second trusted call.
+      expect(decision.stdout).toBe("skip\nskip-failed\nskip-untrusted\nskip-failed\nskip-untrusted\nskip-no-key\nrun\nskip-untrusted\n")
 
       const result = bashHere(`
         set -euo pipefail

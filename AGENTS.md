@@ -38,7 +38,7 @@ agent protocol. TypeScript ESM; Bun installs/tests; `tsc` builds `dist/`.
   import `test/node-tmpdir.mjs` first for the TMPDIR guard.
 - Tests never read the operator's credentials or reach Cursor. `test/preload.ts`
   points the credential store (`XDG_DATA_HOME`) into the run's TMPDIR, clears
-  `OPENCODE_AUTH_CONTENT`, fixes `CURSOR_CLIENT_VERSION`, and refuses every
+  `OPENCODE_AUTH_CONTENT` and `CURSOR_API_KEY`, fixes `CURSOR_CLIENT_VERSION`, and refuses every
   `fetch`, redirect and socket that leaves the machine (`test/network-guard.ts`);
   a test that tries one, or leaves the store pointing elsewhere, fails. Write a
   fake credential, stub `fetch` or serve from localhost, and set a fake `HOME`
