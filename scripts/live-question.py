@@ -228,6 +228,9 @@ class Server:
 
         require(once("CURSOR_REVIEW_PLUGIN=", marker) and once("CURSOR_REVIEW_PLUGIN_INIT ", init),
                 "Checkout's Cursor plugin did not initialize exactly once")
+        if not getattr(self, "plugin_logged", False):
+            self.plugin_logged = True
+            print(f"PLUGIN_LOADED major={self.major} {marker} init=1", flush=True)
 
     def cleanup(self):
         if self.process is None:

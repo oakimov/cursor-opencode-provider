@@ -383,7 +383,7 @@ For every pull request, run the isolated check. It fetches that revision, copies
 scripts/isolated-check.sh <pr-number-or-url>
 ```
 
-A pull URL must name this checkout's origin. The copy has no `.git` directory. Install, build, typecheck, harness contracts, and `bun test` run inside `scripts/isolate-run.sh`. Exit 0 means those checks passed. Exit 1 is a check failure. Exit 2 is a bad invocation or an unavailable isolation mechanism. The log line `Check root:` is private.
+A pull URL must name this checkout's origin. The copy has no `.git` directory. Install, build, typecheck, harness contracts, and `bun test` run inside `scripts/isolate-run.sh`. Exit 0 means those checks passed and no live scenario is still needed. Exit 1 is a check failure. Exit 2 is a bad invocation or an unavailable isolation mechanism. Exit 3 means the checks passed but `live_needed` names a live scenario that did not run. The log line `Check root:` is private.
 
 `LIVE_PRICING` compares the archived head's pricing snapshot with public
 Grok Build documentation for changes to pricing code, data, or fixtures.
@@ -526,8 +526,9 @@ live scenario as a `failed` one, so the outcome is `incomplete`; never list a
 needed live scenario only as a limitation. Ask the maintainer for the trust
 decision and rerun.
 
-For a diff that touches compaction, pass `--live-compaction` with the same
-trust variables. The trigger is `src/compaction-run.ts`,
+A diff that touches compaction runs the live compaction check under the same
+trust variables, with or without `--live-compaction`. The trigger
+(`CHECK_COMPACTION_PATHS`) is `src/compaction-run.ts`,
 `src/opencode2/compaction-hook.ts`, `src/language-model.ts`, `src/plugin.ts`,
 `src/plugin-opencode2.ts`, `src/host-steer.ts`, `src/host-history-rewrite.ts`,
 `src/lost-request.ts`, or `src/protocol/turn-provenance.ts`. A change only in

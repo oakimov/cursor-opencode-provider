@@ -279,7 +279,7 @@ async function saveImageAt(
         return "taken"
       }
       trace(`image save: already holds these bytes path=${JSON.stringify(contained.path)}; nothing rewritten`)
-      return { path: target, result: savedImageResult(editPattern, contained.path, image) }
+      return { path: target, result: savedImageResult(editPattern, target, image) }
     }
     if (image.keepExisting) created = fs.fstatSync(fd, { bigint: true })
     try {
@@ -298,11 +298,12 @@ async function saveImageAt(
     }
     // Most often something already occupies a path component (EEXIST/ENOTDIR).
     // Say which path is blocked; the raw errno alone tells the model nothing.
+    // Name it as staged, like the attempt and the receipt, not as its realpath.
     const reason = errorMessage(error)
     trace(`image save: write failed path=${JSON.stringify(contained.path)} reason=${reason}`)
     throw new Error(
-      `Could not save the generated image to ${contained.path}: ${reason}. `
-      + `Check that ${directory} is a writable directory.`,
+      `Could not save the generated image to ${target}: ${withoutSyscallPaths(error, reason)}. `
+      + `Check that ${path.dirname(target)} is a writable directory.`,
     )
   } finally {
     if (fd !== undefined) fs.closeSync(fd)
@@ -311,7 +312,20 @@ async function saveImageAt(
     `image save: wrote path=${JSON.stringify(contained.path)} ` +
       `bytes=${image.data.length} mime=${image.mime}`,
   )
-  return { path: target, result: savedImageResult(editPattern, contained.path, image) }
+  return { path: target, result: savedImageResult(editPattern, target, image) }
+}
+
+/**
+ * Node's errno text ends with the syscall's paths (`mkdir '<path>'`, `-> '<dest>'`).
+ * Those are realpaths here, because the write goes to the contained path; the
+ * message names the staged form itself, so drop them and keep code and syscall.
+ */
+function withoutSyscallPaths(error: unknown, reason: string): string {
+  const { path: from, dest } = (error ?? {}) as NodeJS.ErrnoException & { dest?: unknown }
+  let text = reason
+  if (typeof dest === "string") text = text.replace(` -> '${dest}'`, "")
+  if (typeof from === "string") text = text.replace(` '${from}'`, "")
+  return text
 }
 
 function savedImageResult(editPattern: string, savedPath: string, image: PendingCursorImage): ImageSaveResult {

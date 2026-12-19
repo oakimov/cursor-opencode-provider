@@ -101,8 +101,10 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
   expect(docs.stdout).not.toContain("COMPACTION_INVOKED")
   expect(docs.stdout).not.toContain("test-only-no-credential")
 
+  // A needed live run that did not happen exits 3, not 0.
   const untrusted = invoke("src/language-model.ts", false)
-  expect(untrusted.status, untrusted.stderr).toBe(0)
+  expect(untrusted.status, untrusted.stderr).toBe(3)
+  expect(untrusted.stdout).toContain("live_needed=LIVE_COMPACTION")
   expect(untrusted.stdout).toContain("LIVE_COMPACTION=skipped")
   expect(untrusted.stdout).not.toContain("COMPACTION_INVOKED")
 
@@ -124,7 +126,7 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
       expect(history.stdout + history.stderr, changed).not.toContain("test-only-no-credential")
 
       const withheld = invoke(changed, false)
-      expect(withheld.status, `${changed}\n${withheld.stdout}\n${withheld.stderr}`).toBe(0)
+      expect(withheld.status, `${changed}\n${withheld.stdout}\n${withheld.stderr}`).toBe(3)
       expect(withheld.stdout, changed).toContain("LIVE_COMPACTION=skipped")
       expect(withheld.stdout, changed).toContain("CURSOR_API_KEY was not passed")
       expect(withheld.stdout, changed).not.toContain("COMPACTION_INVOKED")

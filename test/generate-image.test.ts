@@ -486,7 +486,10 @@ describe("committing a staged image", () => {
     expect(calls[0]!.patterns).toEqual([path.join(fs.realpathSync(path.dirname(target)), "*")])
     expect((calls[1]!.metadata as any).bytes).toBe(PNG.length)
     expect(new Uint8Array(fs.readFileSync(target))).toEqual(PNG)
-    expect(result.output).toContain("logo.png")
+    // test/preload.ts reaches TMPDIR through a symlink, so the realpath differs
+    // and the output must keep the staged form.
+    expect(fs.realpathSync(projectDir)).not.toBe(projectDir)
+    expect(result.output).toBe(`Saved the generated image to ${target} (${PNG.length} bytes).`)
   })
 
   it("returns no attachments, which would break the held-Run continuation", () => {
@@ -557,8 +560,13 @@ describe("committing a staged image", () => {
     const { ctx } = askRecorder()
     fs.writeFileSync(path.join(projectDir, "assets"), "not a directory")
     const target = path.join(projectDir, "assets", "logo.png")
-    await expect(executeCursorImageSave({ image_id: stage(target) }, ctx))
-      .rejects.toThrow(/writable directory/)
+    expect(fs.realpathSync(projectDir)).not.toBe(projectDir)
+    const error = await executeCursorImageSave({ image_id: stage(target) }, ctx).then(() => undefined, e => e as Error)
+    expect(error?.message).toStartWith(`Could not save the generated image to ${target}: `)
+    // The errno code and syscall stay; Node's realpath argument does not.
+    expect(error?.message).toMatch(/: E[A-Z]+: [^']*, mkdir\. Check/)
+    expect(error?.message).toEndWith(` Check that ${path.dirname(target)} is a writable directory.`)
+    expect(error?.message).not.toContain(fs.realpathSync(projectDir))
   })
 
   it("writes bytes verbatim, with no text transformation", async () => {

@@ -243,6 +243,11 @@ class Server:
                 and max(log.count(init) for log in logs) == 1
                 and max(log.count("CURSOR_REVIEW_PLUGIN_INIT ") for log in logs) == 1,
                 "Archived Cursor plugin did not initialize exactly once")
+        # The private log records which plugin was proven, once per major, as
+        # live-test.sh and live-compaction.sh do.
+        if not getattr(self, "plugin_logged", False):
+            self.plugin_logged = True
+            print(f"PLUGIN_LOADED major={self.major} {marker} init=1", flush=True)
 
     def stop(self):
         if self.process is not None and self.process.poll() is None:

@@ -127,6 +127,20 @@ CHECK_SWITCH_PATHS=(
   src/protocol/turn-provenance.ts
 )
 
+# Native compaction and the history it rebuilds: a change here needs the live
+# compaction run, which plants facts, forces two summaries and checks recall.
+CHECK_COMPACTION_PATHS=(
+  src/compaction-run.ts
+  src/opencode2/compaction-hook.ts
+  src/language-model.ts
+  src/plugin.ts
+  src/plugin-opencode2.ts
+  src/host-steer.ts
+  src/host-history-rewrite.ts
+  src/lost-request.ts
+  src/protocol/turn-provenance.ts
+)
+
 # Generated and copied image saves: staging, the save itself, the tools that
 # commit it, and every source file that reports a save to Cursor.
 CHECK_IMAGE_PATHS=(
@@ -263,7 +277,7 @@ check_live_path() {
   printf '%s' "$path"
 }
 
-# Prints skip, skip-failed, skip-untrusted, or run.
+# Prints skip, skip-failed, skip-untrusted, skip-no-key, or run.
 # Arguments: 0|1 --live, then the check exit code.
 # CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA are both required before
 # run. Passing checks is not trust, and trust is one commit, not a boolean.
@@ -510,14 +524,15 @@ check_compaction_touching() {
     echo "LIVE_COMPACTION_DIFF=unavailable"
     return 2
   fi
+  local trigger
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
-    case "$path" in
-      src/compaction-run.ts|src/opencode2/compaction-hook.ts|src/language-model.ts|src/plugin.ts|src/plugin-opencode2.ts|src/host-steer.ts|src/host-history-rewrite.ts|src/lost-request.ts|src/protocol/turn-provenance.ts)
+    for trigger in "${CHECK_COMPACTION_PATHS[@]}"; do
+      if [[ "$path" == "$trigger" ]]; then
         echo "LIVE_COMPACTION_DIFF=$path"
         found=1
-        ;;
-    esac
+      fi
+    done
   done <<EOF
 $diff_names
 EOF
@@ -554,6 +569,8 @@ EOF
 
 # Run one live scenario when its flag was given or the diff touches its paths,
 # after passing checks and the trust decision. Returns the scenario's exit code.
+# The diff is read even when checks failed (git diff, no key), so live_needed
+# still names every scenario the next run owes.
 #
 #   check_live_scenario LABEL NAME SUBJECT REQUESTED CHECKS PATH...
 #
@@ -561,23 +578,25 @@ EOF
 check_live_scenario() {
   local label="$1" name="$2" subject="$3" requested="$4" checks="$5" touched=0 action
   shift 5
-  if [[ "$requested" -eq 0 && "$checks" -eq 0 ]]; then
+  if [[ "$requested" -eq 0 ]]; then
     check_live_touching "$label" "$check_fetched" "$@" || touched=$?
     if [[ "$touched" -eq 0 ]]; then requested=1; fi
   fi
+  if [[ "$requested" -eq 0 ]]; then
+    echo "${label}=skipped"
+    if [[ "$touched" -eq 2 ]]; then
+      check_note_live_needed "$label"
+      echo "The diff could not be verified, so the live ${name} test did not run and did not receive CURSOR_API_KEY."
+      return 2
+    fi
+    echo "The diff does not touch ${subject}. Pass --live-${name} to run the live ${name} test anyway."
+    return 0
+  fi
   action="$(check_live_action "$requested" "$checks")"
-  if [[ "$action" != run && ( "$requested" -eq 1 || "$touched" -eq 2 ) ]]; then
+  if [[ "$action" != run ]]; then
     check_note_live_needed "$label"
   fi
   case "$action" in
-    skip)
-      echo "${label}=skipped"
-      if [[ "$touched" -eq 2 ]]; then
-        echo "The diff could not be verified, so the live ${name} test did not run and did not receive CURSOR_API_KEY."
-        return 2
-      fi
-      echo "The diff does not touch ${subject}. Pass --live-${name} to run the live ${name} test anyway."
-      ;;
     skip-failed)
       echo "${label}=skipped"
       echo "Checks failed, so the live ${name} test did not run and did not receive CURSOR_API_KEY."
@@ -1096,15 +1115,31 @@ check_main() {
   fi
 
   local compaction_code=0 compaction_action touched=0
-  compaction_action="$(check_live_action "$live_compaction" "$checks")"
-  if [[ "$live_compaction" -eq 1 && "$compaction_action" != run ]]; then
-    check_note_live_needed LIVE_COMPACTION
+  # Without the flag the diff decides, as for the other scenarios: a change to
+  # compaction needs the live run whether or not the reviewer asked for it.
+  if [[ "$live_compaction" -eq 0 ]]; then
+    check_live_touching LIVE_COMPACTION "$fetched" "${CHECK_COMPACTION_PATHS[@]}" || touched=$?
+    if [[ "$touched" -eq 0 ]]; then live_compaction=1; fi
+  fi
+  if [[ "$live_compaction" -eq 0 ]]; then
+    # Not needed, or not decidable; failed checks do not change either answer.
+    compaction_action=none
+    echo "LIVE_COMPACTION=skipped"
+    if [[ "$touched" -eq 2 ]]; then
+      check_note_live_needed LIVE_COMPACTION
+      echo "The diff could not be verified, so the live compaction test did not run and did not receive CURSOR_API_KEY."
+      compaction_code=2
+    else
+      echo "The diff does not touch compaction, so the live compaction test did not run and did not receive CURSOR_API_KEY."
+    fi
+  else
+    compaction_action="$(check_live_action "$live_compaction" "$checks")"
+    if [[ "$compaction_action" != run ]]; then
+      check_note_live_needed LIVE_COMPACTION
+    fi
   fi
   case "$compaction_action" in
-    skip)
-      echo "LIVE_COMPACTION=skipped"
-      echo "Pass --live-compaction only when this change touches compaction. Passing checks does not grant CURSOR_API_KEY."
-      ;;
+    none) ;;
     skip-failed)
       echo "LIVE_COMPACTION=skipped"
       echo "Checks failed, so the live compaction test did not run and did not receive CURSOR_API_KEY."
@@ -1162,6 +1197,11 @@ check_main() {
   echo "CHECK_SUMMARY pr=${pr} checks=${checks} new_contracts=${check_new} preexisting_contracts=${check_preexisting} blocking=${check_blocking:-none} live_exit=${live_code} live_needed=${check_live_needed:-none}"
   if [[ "$checks" -ne 0 || "$live_code" -ne 0 ]]; then
     exit 1
+  fi
+  # Checks passed, but a live scenario the diff or a flag asked for did not
+  # run: not a success for a caller that reads only the exit code.
+  if [[ -n "$check_live_needed" ]]; then
+    exit 3
   fi
   exit 0
 }

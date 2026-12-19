@@ -30,8 +30,9 @@ It does **not** decide that a diff is correct; a human (or Cloud Agent following
    only an exact local `approve` lets `post` talk to GitHub. Artifacts live in
    gitignored `.review-artifacts/` (or `REVIEW_ARTIFACT_DIR`).
 4. **Optionally live-tests the plugin** — after a separate trust decision,
-   `--live` runs the reply smoke test and `--live-compaction` checks native
-   compaction on both majors with `CURSOR_API_KEY`. A trusted diff that touches
+   `--live` runs the reply smoke test. A trusted diff that touches compaction
+   (`CHECK_COMPACTION_PATHS`) checks native compaction on both majors with
+   `CURSOR_API_KEY`, also without `--live-compaction`. A trusted diff that touches
    background shells runs the [shell scenario](#native-shell-lifecycle) without
    a flag, and one that changes what the next model receives runs the
    [model switch scenarios](#model-switch-scenarios).
@@ -236,8 +237,10 @@ wire order, and each major prints a count per result.
 | `inconclusive` | The visible text matched no single wire block, or the wire record was unreadable. |
 | `failed` | The reason says what failed. `hidden-marked` means a marked block was kept as reasoning. `no-explanation` can also be the model asking without explaining, and `question-failed` the host rejecting its question call. |
 
-Use `--live-compaction` with the same trust variables to exercise changes to
-compaction. The harness checks the PR diff before forwarding the key. The
+A trusted diff that touches `CHECK_COMPACTION_PATHS` runs the live compaction
+check with the same trust variables, with or without `--live-compaction`; the
+flag never runs it for a diff that does not. The harness checks the PR diff
+before forwarding the key. The
 boundary mounts this checkout's `src` and `node_modules` beside `scripts`
 so the context helper loads this checkout's catalog. On macOS, the harness
 stages these three directories under a private parent so Bun can resolve
@@ -372,7 +375,10 @@ model; the default is `cursor/composer-2.5`. It prints
 
 A live run the diff or a flag asked for that did not run (no trust, no
 `CURSOR_API_KEY`, failed checks, or a diff that could not be read) is named in
-`CHECK_SUMMARY`'s `live_needed`. Until it passes, the review is incomplete.
+`CHECK_SUMMARY`'s `live_needed`; the diff is read even when checks fail. With
+passing checks and nothing failed, a nonempty `live_needed` exits 3, not 0.
+Until each one passes, the review is incomplete. Every live script prints
+`PLUGIN_LOADED major=<n>` with the proven plugin path for the private log.
 
 #### Incorporating a live test into a review
 

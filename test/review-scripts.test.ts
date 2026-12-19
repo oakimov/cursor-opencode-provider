@@ -923,6 +923,48 @@ with TemporaryDirectory() as root:
     expect(refused.stdout).toContain("LIVE_IMAGE=failed (select a Cursor model)")
   })
 
+  it("matches the image receipt to either form of the write trace, and logs the proven plugin once", () => {
+    const result = run("python3", ["-B", "-c", `
+import io, os, contextlib
+from pathlib import Path
+from runpy import run_path
+from tempfile import TemporaryDirectory
+
+harness = run_path("scripts/live-image.py")
+with TemporaryDirectory() as scratch:
+    real = Path(scratch, "r"); (real / "assets").mkdir(parents=True)
+    link = Path(scratch, "l"); link.symlink_to(real, target_is_directory=True)
+    saved = real.resolve() / "assets" / "marker.png"; saved.write_bytes(b"x")
+    staged = link / "assets" / "marker.png"
+    server = object.__new__(harness["Server"])
+    server.root = link
+    def receipt(reported, wrote):
+        server.trace_since = lambda start: f'image save: reported path="{reported}"\\n'
+        return server.receipt(0, wrote)
+    for wrote in (saved, staged):
+        assert receipt(staged, wrote) == str(staged), wrote
+    try:
+        receipt(saved, saved)
+    except harness["Failure"]:
+        pass
+    else:
+        raise AssertionError("a realpath receipt passed")
+
+    plugin = "/src/dist/plugin-opencode2.js"
+    logs = [Path(scratch, "out"), Path(scratch, "err")]
+    logs[0].write_text(f"CURSOR_REVIEW_PLUGIN={plugin} version=1.0.0\\nCURSOR_REVIEW_PLUGIN_INIT count=1 path={plugin}\\n")
+    logs[1].write_text("")
+    server.major, server.stdout, server.stderr = 2, logs[0], logs[1]
+    server.env = {"CURSOR_REVIEW_PLUGIN_PATH": plugin, "CURSOR_REVIEW_PLUGIN_VERSION": "1.0.0"}
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        server.prove_plugin()
+        server.prove_plugin()
+    assert printed.getvalue() == f"PLUGIN_LOADED major=2 CURSOR_REVIEW_PLUGIN={plugin} version=1.0.0 init=1\\n", printed.getvalue()
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
   it("plays a strict other model in the switch scenario", () => {
     const result = run("python3", ["-B", "-c", `
 import json, urllib.error, urllib.request
@@ -1957,8 +1999,11 @@ exit 0
     }
 
     it.each([...flags, flags.join(" ")])("runs the trusted commit with %s", (selected) => {
-      const wanted = flags.filter((flag) => selected.split(" ").includes(flag))
-      const result = checkLive(wanted)
+      const requested = flags.filter((flag) => selected.split(" ").includes(flag))
+      // The fixture's diff changes src/host-steer.ts, a compaction trigger, so
+      // the live compaction run follows from the diff whatever the flags say.
+      const wanted = [...new Set<typeof flags[number]>([...requested, "--live-compaction"])]
+      const result = checkLive(requested)
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
       for (const flag of flags) {
         const line = `${runners[flag]} tree=reviewed key=present`
@@ -2067,7 +2112,7 @@ exit 0
 
       it("is reported as needed and gets no key without trust", () => {
         const result = checkLive([], { changed, trust: false })
-        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
         expect(result.stdout).toContain(`${label}_DIFF=${changed}`)
         expect(result.stdout).toContain(`${label}=skipped\nThis revision needs the live ${name} test.`)
         expect(result.stdout).toContain(`live_needed=${label}\n`)
@@ -2076,7 +2121,7 @@ exit 0
 
       it("is reported as needed, not run, when trusted without a key", () => {
         const result = checkLive([], { changed, key: "" })
-        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
         expect(result.stdout).toContain(`${label}=skipped\nCURSOR_API_KEY is unset, so the live ${name} test did not run.`)
         expect(result.stdout).toContain(`live_needed=${label}\n`)
         expect(result.stdout).not.toContain(`check_run_live_${name}`)
@@ -2093,6 +2138,21 @@ exit 0
         expect(forced.stdout).toContain(ran)
       })
 
+      it("is still reported as needed when checks fail", () => {
+        const failed = "check_unit_tests() { echo UNIT_TESTS=failed; return 1; }"
+        const result = checkLive([], { changed, before: failed })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1)
+        expect(result.stdout).toContain(`${label}_DIFF=${changed}`)
+        expect(result.stdout).toContain(`${label}=skipped\nChecks failed, so the live ${name} test did not run`)
+        expect(result.stdout).toContain(`live_needed=${label}\n`)
+        expect(result.stdout).not.toContain("key=")
+        const other = checkLive([], { changed: "README.md", before: failed })
+        expect(other.status, `${other.stdout}\n${other.stderr}`).toBe(1)
+        expect(other.stdout).toContain(`${label}=skipped\nThe diff does not touch`)
+        expect(other.stdout).not.toContain(`Checks failed, so the live ${name} test`)
+        expect(other.stdout).toContain("live_needed=none")
+      })
+
       it("fails the check when its run fails", () => {
         const result = checkLive([], { changed, before: `check_run_live_${name}() { return 1; }` })
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1)
@@ -2106,6 +2166,44 @@ exit 0
         expect(result.stdout).toContain("The diff could not be verified")
         expect(result.stdout).toMatch(new RegExp(`live_needed=\\S*${label}`))
         expect(result.stdout).not.toContain("key=")
+      })
+    })
+
+    describe("automatic live compaction", () => {
+      const ran = "check_run_live_compaction tree=reviewed key=present"
+
+      it("runs without a flag when a trusted diff touches compaction", () => {
+        const result = checkLive([])
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.stdout).toContain("LIVE_COMPACTION_DIFF=src/host-steer.ts")
+        expect(result.stdout.split("\n").filter((line) => line.includes("key="))).toEqual([ran])
+      })
+
+      it("is reported as needed, exit 3, without trust or a key", () => {
+        for (const options of [{ trust: false }, { key: "" }]) {
+          const result = checkLive([], options)
+          expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
+          expect(result.stdout).toContain("LIVE_COMPACTION=skipped")
+          expect(result.stdout).toContain("live_exit=0 live_needed=LIVE_COMPACTION\n")
+          expect(result.stdout).not.toContain("key=")
+        }
+      })
+
+      it("is still reported as needed when checks fail", () => {
+        const result = checkLive([], { before: "check_unit_tests() { echo UNIT_TESTS=failed; return 1; }" })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1)
+        expect(result.stdout).toContain("live_needed=LIVE_COMPACTION\n")
+        expect(result.stdout).not.toContain("key=")
+      })
+
+      it("does not run for a diff that does not touch compaction, flag or not", () => {
+        for (const selected of [[], ["--live-compaction"]] as Array<Array<keyof typeof runners>>) {
+          const result = checkLive(selected, { changed: "README.md" })
+          expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+          expect(result.stdout).toContain("LIVE_COMPACTION=skipped\nThe diff does not touch compaction")
+          expect(result.stdout).toContain("live_needed=none")
+          expect(result.stdout).not.toContain("key=")
+        }
       })
     })
   })

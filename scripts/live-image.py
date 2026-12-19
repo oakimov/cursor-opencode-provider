@@ -93,7 +93,8 @@ class Server(SHELL["Server"]):
         reported = [json.loads(f'"{path}"') for path in REPORTED.findall(self.trace_since(start))]
         require(len(reported) == 1, f"The provider reported {len(reported)} saved paths to Cursor, not one")
         receipt = reported[0]
-        require(os.path.realpath(receipt) == str(saved), "The path reported to Cursor is not the saved file")
+        # Resolve both: the write trace may name either form of the same file.
+        require(os.path.realpath(receipt) == os.path.realpath(saved), "The path reported to Cursor is not the saved file")
         require(receipt.startswith(f"{self.root}{os.sep}"),
                 "The path reported to Cursor is the resolved realpath, not the form the host named")
         return receipt

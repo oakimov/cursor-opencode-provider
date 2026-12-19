@@ -586,7 +586,7 @@ OpenCode keeps the last matching permission rule. The broad read and edit allows
 
 Run that live test when a change affects plugin behavior: the provider, protocol, transport, session, entrypoints, tools, auth, or anything the unit tests do not execute against a real OpenCode process. Skip it for docs, rules, or a refactor the unit tests already cover, and say why. Record the OpenCode version and the plugin path in the private log. They do not go in the public review.
 
-When a diff touches compaction, `--live-compaction` uses the same trust gate
+When a diff touches compaction, the live compaction check (with or without `--live-compaction`) uses the same trust gate
 to verify two summaries and recall on the original Cursor conversation on both
 OpenCode majors. Record its exit and live results separately from the
 credential-free compaction probes. `COMPACTION_RETRY_CONTRACTS` injects failures
@@ -664,7 +664,9 @@ withholds the key, as do install, build,
 typecheck, and unit-test failures. The other contracts and the unit suite
 still run after a contract failure. An unavailable isolation boundary stops
 immediately; later successes cannot replace an earlier new failure in the
-wrapper's exit status. Exit 0 means there is no new check failure. The log
+wrapper's exit status. Exit 0 means there is no new check failure and no
+live scenario is still needed; exit 3 means the checks passed but
+`live_needed` is not empty. The log
 names each contract `passed`, `pre-existing exit=N`, or `failed exit=N`, and
 `CHECK_SUMMARY` includes `new_contracts`, `preexisting_contracts`,
 `blocking`, `live_exit`, and `live_needed`: the live scenarios the diff or a
