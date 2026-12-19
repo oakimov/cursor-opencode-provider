@@ -527,7 +527,9 @@ needed live scenario only as a limitation. Ask the maintainer for the trust
 decision and rerun.
 
 A diff that touches compaction runs the live compaction check under the same
-trust variables, with or without `--live-compaction`. The trigger
+trust variables, with or without `--live-compaction`. It mounts the harness
+checkout's own `src` and `node_modules`, so run `bun install --frozen-lockfile`
+there first; without it the run is named in `live_needed`. The trigger
 (`CHECK_COMPACTION_PATHS`) is `src/compaction-run.ts`,
 `src/opencode2/compaction-hook.ts`, `src/language-model.ts`, `src/plugin.ts`,
 `src/plugin-opencode2.ts`, `src/host-steer.ts`, `src/host-history-rewrite.ts`,

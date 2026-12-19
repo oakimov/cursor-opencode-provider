@@ -936,19 +936,24 @@ with TemporaryDirectory() as scratch:
     link = Path(scratch, "l"); link.symlink_to(real, target_is_directory=True)
     saved = real.resolve() / "assets" / "marker.png"; saved.write_bytes(b"x")
     staged = link / "assets" / "marker.png"
+    workspace = Path(scratch, "ws"); workspace.mkdir()
     server = object.__new__(harness["Server"])
-    server.root = link
-    def receipt(reported, wrote):
-        server.trace_since = lambda start: f'image save: reported path="{reported}"\\n'
+    server.workspace = workspace
+    def receipt(reported, wrote, title=None):
+        trace = f'image save: tool title="{staged if title is None else title}"\\nimage save: reported path="{reported}"\\n'
+        server.trace_since = lambda start: trace
         return server.receipt(0, wrote)
+    def refused(*args):
+        try:
+            receipt(*args)
+        except harness["Failure"]:
+            return True
+        return False
     for wrote in (saved, staged):
         assert receipt(staged, wrote) == str(staged), wrote
-    try:
-        receipt(saved, saved)
-    except harness["Failure"]:
-        pass
-    else:
-        raise AssertionError("a realpath receipt passed")
+    assert receipt(staged, saved, os.path.relpath(staged, workspace)) == str(staged)
+    assert refused(saved, saved), "a realpath receipt passed"
+    assert refused(staged, saved, os.path.relpath(saved, workspace)), "a realpath-relative title passed"
 
     plugin = "/src/dist/plugin-opencode2.js"
     logs = [Path(scratch, "out"), Path(scratch, "err")]
@@ -1930,7 +1935,7 @@ exit 0
 
     function checkLive(
       selected: ReadonlyArray<keyof typeof runners>,
-      { pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "", key = "harmless" } = {},
+      { pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "", key = "harmless", modules = true } = {},
     ) {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-live-fetch-"))
       const origin = path.join(directory, "origin")
@@ -1957,6 +1962,8 @@ exit 0
         fs.mkdirSync(path.join(origin, path.dirname(changed)), { recursive: true })
         const base = commit("base")
         git("clone", "-q", origin, checkout)
+        // The live compaction run mounts the harness checkout's own dependencies.
+        if (modules) fs.mkdirSync(path.join(checkout, "node_modules"))
         git("-C", origin, "checkout", "-q", "-b", "change")
         const reviewed = commit("reviewed")
         const pushed = commit("pushed later")
@@ -2192,6 +2199,14 @@ exit 0
       it("is still reported as needed when checks fail", () => {
         const result = checkLive([], { before: "check_unit_tests() { echo UNIT_TESTS=failed; return 1; }" })
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1)
+        expect(result.stdout).toContain("live_needed=LIVE_COMPACTION\n")
+        expect(result.stdout).not.toContain("key=")
+      })
+
+      it("is reported as needed, exit 3, when the harness checkout has no node_modules", () => {
+        const result = checkLive([], { modules: false })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
+        expect(result.stdout).toContain("LIVE_COMPACTION=skipped\nThis checkout has no node_modules")
         expect(result.stdout).toContain("live_needed=LIVE_COMPACTION\n")
         expect(result.stdout).not.toContain("key=")
       })

@@ -242,7 +242,9 @@ check with the same trust variables, with or without `--live-compaction`; the
 flag never runs it for a diff that does not. The harness checks the PR diff
 before forwarding the key. The
 boundary mounts this checkout's `src` and `node_modules` beside `scripts`
-so the context helper loads this checkout's catalog. On macOS, the harness
+so the context helper loads this checkout's catalog. Run
+`bun install --frozen-lockfile` in the harness checkout first: without its
+`node_modules` the run is skipped, gets no key, and is named in `live_needed`. On macOS, the harness
 stages these three directories under a private parent so Bun can resolve
 dependencies without access to the rest of the checkout. The
 local equivalent, `scripts/live-compaction.sh`, plants facts, forces two
@@ -355,9 +357,11 @@ compacted before sending, and the edit row checks of `COMPACTION_CONTRACTS`.
 and then a blue square, both under one file name. The first save must keep that
 name. The second must land in the same folder as `<name>-<hash12>[-<n>]<ext>`
 with other bytes, leave the first file unchanged, and reach Cursor: the answer
-names the second file. The run's root is reached through a symlink, and each
-path the provider reports to Cursor must name the saved file in that form, not
-its realpath. Each save asks for the project assets folder outside the
+names the second file. The host caches, where the images land, are reached
+through a symlink and the workspace is not. Each path the provider reports to
+Cursor must name the saved file in that linked form, not its realpath, and the
+save tool's title must name the same path, absolute or relative to the
+workspace as the host names it. Each save asks for the project assets folder outside the
 workspace and for the edit, so the scenario allows only those.
 
 ```bash

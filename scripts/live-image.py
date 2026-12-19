@@ -43,10 +43,20 @@ SECOND = (
 )
 SAVED = re.compile(r'image save: wrote path="((?:[^"\\]|\\.)*)"')
 REPORTED = re.compile(r'image save: reported path="((?:[^"\\]|\\.)*)"')
+TITLE = re.compile(r'image save: tool title="((?:[^"\\]|\\.)*)"')
 
 
 class Server(SHELL["Server"]):
     def __init__(self, major, binary, tree, root, key, model):
+        # Generated images land under the host cache, which is reached through
+        # a link; the workspace is not. A reported path that switches to the
+        # realpath, or is relative to the workspace's realpath, then names
+        # another form of the file or another file.
+        for cache in (root / "cache", root / "opencode1" / "cache"):
+            real = root / "linked" / cache.relative_to(root)
+            real.mkdir(parents=True)
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.symlink_to(real, target_is_directory=True)
         super().__init__(major, binary, tree, root, key, model)
         config = Path(self.env["OPENCODE_CONFIG_DIR"]) / "opencode.json"
         data = json.loads(config.read_text(encoding="utf-8"))
@@ -95,8 +105,14 @@ class Server(SHELL["Server"]):
         receipt = reported[0]
         # Resolve both: the write trace may name either form of the same file.
         require(os.path.realpath(receipt) == os.path.realpath(saved), "The path reported to Cursor is not the saved file")
-        require(receipt.startswith(f"{self.root}{os.sep}"),
+        require(receipt != os.path.realpath(receipt),
                 "The path reported to Cursor is the resolved realpath, not the form the host named")
+        # The host tool shows the same file in the same form: absolute, or
+        # relative to the workspace as the host names it.
+        titles = [json.loads(f'"{title}"') for title in TITLE.findall(self.trace_since(start))]
+        require(len(titles) == 1, f"The save tool returned {len(titles)} titles, not one")
+        require(os.path.normpath(os.path.join(str(self.workspace), titles[0])) == receipt,
+                "The save tool's title does not name the file Cursor was told about")
         return receipt
 
 
@@ -173,9 +189,7 @@ def main():
             scratch = os.environ.get("OPENCODE_REVIEW_SHELL_TMP") or "/tmp"
             with tempfile.TemporaryDirectory(prefix="", dir=scratch) as directory:
                 # A short root: the 2.x process daemon puts a Unix socket under it.
-                (Path(directory).resolve() / "r").mkdir()
-                (Path(directory).resolve() / "l").symlink_to("r", target_is_directory=True)
-                server = Server(major, binary, tree, Path(directory).resolve() / "l", key, model)
+                server = Server(major, binary, tree, Path(directory).resolve(), key, model)
                 try:
                     server.start()
                     same_name(server)

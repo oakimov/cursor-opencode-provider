@@ -492,6 +492,34 @@ describe("committing a staged image", () => {
     expect(result.output).toBe(`Saved the generated image to ${target} (${PNG.length} bytes).`)
   })
 
+  it("titles the saved file in its staged form, relative only inside the workspace", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-image-title-"))
+    try {
+      // A cache reached through a link while the workspace is not, and a
+      // workspace whose link adds path components the cache does not share.
+      fs.mkdirSync(path.join(base, "real", "cache"), { recursive: true })
+      fs.symlinkSync(path.join(base, "real"), path.join(base, "link"), "dir")
+      fs.mkdirSync(path.join(base, "ws"))
+      fs.mkdirSync(path.join(base, "deep", "a", "b", "ws"), { recursive: true })
+      fs.symlinkSync(path.join(base, "deep", "a", "b", "ws"), path.join(base, "wslink"), "dir")
+      fs.mkdirSync(path.join(base, "home", "cache"), { recursive: true })
+      const cases = [
+        { workspace: path.join(base, "ws"), target: path.join(base, "link", "cache", "assets", "a.png") },
+        { workspace: path.join(base, "wslink"), target: path.join(base, "home", "cache", "assets", "a.png") },
+        { workspace: path.join(base, "wslink"), target: path.join(base, "wslink", "assets", "a.png"), title: path.join("assets", "a.png") },
+        // OpenCode 1.x without VCS: worktree "/", so the session directory decides.
+        { worktree: "/", workspace: path.join(base, "ws"), target: path.join(base, "link", "cache", "assets", "b.png") },
+        { worktree: "/", workspace: path.join(base, "ws"), target: path.join(base, "ws", "assets", "b.png"), title: path.join("assets", "b.png") },
+      ]
+      for (const { worktree, workspace, target, title } of cases) {
+        const id = stageCursorImage({ path: target, data: PNG, mime: "image/png", projectDir: path.dirname(path.dirname(target)) })
+        const result = await executeCursorImageSave({ image_id: id }, { worktree: worktree ?? workspace, directory: workspace, ask: null }) as any
+        expect(result.title).toBe(title ?? target)
+        expect(fs.realpathSync(path.resolve(workspace, result.title))).toBe(fs.realpathSync(target))
+      }
+    } finally { fs.rmSync(base, { recursive: true, force: true }) }
+  })
+
   it("returns no attachments, which would break the held-Run continuation", () => {
     // OpenCode extracts media from tool results into a separate user message
     // for every provider outside its @ai-sdk/* allowlist. That trailing user

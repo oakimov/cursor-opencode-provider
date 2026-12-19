@@ -47,8 +47,10 @@
 # Exit 0 when install, build, typecheck, unit tests, and any contract failure
 # the pull request introduces all pass. A contract diagnostic that already
 # fails on the merge base is pre-existing: it is logged and does not withhold
-# the live credential. Exit 1 when a check the pull request introduces fails,
-# 2 when the invocation or the isolation mechanism is unusable, and 128 plus
+# the live credential. Exit 1 when a check the pull request introduces fails
+# or a live run fails, 2 when the invocation or the isolation mechanism is
+# unusable, 3 when the checks pass but live_needed names a live run that did
+# not run (no trust, no key, or no harness dependencies), and 128 plus
 # the signal number when TERM, INT, HUP, or QUIT cancels a check or the live
 # test. A cancelled run waits for the boundary to stop before it removes the
 # archive. SIGKILL cannot be forwarded: killing this script that way can leave
@@ -1157,7 +1159,13 @@ check_main() {
       check_compaction_touching "$fetched"
       touched=$?
       set -e
-      if [[ "$touched" -eq 0 ]]; then
+      if [[ "$touched" -eq 0 && ! -d "$ROOT/node_modules" ]]; then
+        # The run mounts this checkout's src and node_modules, not the
+        # archive's; without them the boundary refuses to start.
+        echo "LIVE_COMPACTION=skipped"
+        echo "This checkout has no node_modules, so the live compaction test did not run and did not receive CURSOR_API_KEY. Run bun install --frozen-lockfile in the harness checkout and rerun."
+        check_note_live_needed LIVE_COMPACTION
+      elif [[ "$touched" -eq 0 ]]; then
         echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
         git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
         check_refuse_moved_commit "$fetched"

@@ -211,6 +211,9 @@ async function saveImageAt(
   // case `assertExternalDirectory` exists for. Asking only for `edit` would
   // quietly skip a boundary the host enforces for every one of its own writes.
   const editPattern = path.relative(realRoot(workspace), contained.path)
+  // OpenCode 1.x gives a project with no VCS the worktree "/"; a title
+  // relative to it reads as "private/var/…". Use the session directory then.
+  const titleRoot = ctx.worktree && ctx.worktree !== "/" ? ctx.worktree : ctx.directory || workspace
   if (typeof ctx.ask === "function") {
     try {
       if (!isInsideProject(contained.path, workspace, ctx.directory)) {
@@ -279,7 +282,7 @@ async function saveImageAt(
         return "taken"
       }
       trace(`image save: already holds these bytes path=${JSON.stringify(contained.path)}; nothing rewritten`)
-      return { path: target, result: savedImageResult(editPattern, target, image) }
+      return { path: target, result: savedImageResult(target, titleRoot, image) }
     }
     if (image.keepExisting) created = fs.fstatSync(fd, { bigint: true })
     try {
@@ -312,7 +315,7 @@ async function saveImageAt(
     `image save: wrote path=${JSON.stringify(contained.path)} ` +
       `bytes=${image.data.length} mime=${image.mime}`,
   )
-  return { path: target, result: savedImageResult(editPattern, target, image) }
+  return { path: target, result: savedImageResult(target, titleRoot, image) }
 }
 
 /**
@@ -328,7 +331,19 @@ function withoutSyscallPaths(error: unknown, reason: string): string {
   return text
 }
 
-function savedImageResult(editPattern: string, savedPath: string, image: PendingCursorImage): ImageSaveResult {
+/**
+ * The saved file as the host tool shows it, in the staged form: relative when
+ * it is lexically inside the workspace, else absolute. A path relative to the
+ * workspace's realpath would name the realpath, or another file when the
+ * workspace path itself goes through a link.
+ */
+function hostImagePath(savedPath: string, workspace: string): string {
+  const relative = path.relative(path.resolve(workspace), savedPath)
+  const inside = relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+  return inside ? relative : savedPath
+}
+
+function savedImageResult(savedPath: string, workspace: string, image: PendingCursorImage): ImageSaveResult {
   // No `attachments`, deliberately. OpenCode gates media-in-tool-result on an
   // allowlist of `model.api.npm` values (@ai-sdk/anthropic, @ai-sdk/openai, …)
   // that no third-party provider can join, so an image attachment is always
@@ -339,8 +354,10 @@ function savedImageResult(editPattern: string, savedPath: string, image: Pending
   // with pending=1 and a full 1.7 MB rebase was paid. Text only keeps the
   // held-Run contract intact; the file is on disk and Cursor holds the image
   // server-side already.
+  const title = hostImagePath(savedPath, workspace)
+  trace(`image save: tool title=${JSON.stringify(title)}`)
   return {
-    title: editPattern,
+    title,
     output: `Saved the generated image to ${savedPath} (${image.data.length} bytes).`,
     bytes: image.data.length,
   }
