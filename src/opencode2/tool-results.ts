@@ -86,10 +86,13 @@ export function preserveNativeToolResults(
   if (!Array.isArray(messages)) return []
   return messages.map(message => {
     const msg = record(message)
-    if (providerID && providerID !== CURSOR_PROVIDER_ID && msg?.role === "assistant" && Array.isArray(msg.content)) {
+    if (!msg || !Array.isArray(msg.content)) return message
+    // OpenCode forwards part metadata as provider options to the selected SDK.
+    // Other providers need Cursor edit history, but no Cursor status metadata.
+    if (providerID !== undefined && providerID !== CURSOR_PROVIDER_ID) {
+      if (msg.role !== "assistant") return message
       return replayCursorRows(msg, msg.content)
     }
-    if (!msg || !Array.isArray(msg.content)) return message
     // The host lowers a hosted error inside an assistant message to text too.
     // Other assistant messages keep their identity.
     const hosted = msg.role === "assistant" && providerID === CURSOR_PROVIDER_ID
