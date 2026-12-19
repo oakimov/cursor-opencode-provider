@@ -9520,9 +9520,11 @@ export function extractTrailingToolResults(
   return results
 }
 
-// OpenCode 2 replaces a tool result that was only media with this text. Its
-// read tool answers an image or PDF with a text matching MEDIA_READ_OUTPUT
-// plus one file; from 2.6.4 that text also names the path and MIME type.
+// OpenCode 2 replaces a tool result that was only media with this text. A
+// media read answers with one file and a text matching MEDIA_READ_OUTPUT:
+// OpenCode 1.x sends the bare text, 2.6.4 also names the path and MIME type.
+// OpenCode 2 detaches only media the model takes; it appends an error to the
+// text of any other read, so for Cursor models only images arrive detached.
 const TOOL_MEDIA_PLACEHOLDER = "Media attached in the following user message."
 const MEDIA_READ_OUTPUT = /^(?:Image read successfully(?:: .+ \[image\/[\w.+-]+\])?|PDF read successfully(?:: .+ \[application\/pdf\])?)$/s
 
