@@ -1,4 +1,6 @@
 """Question eval regressions with synthetic host replies and real child processes."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -88,7 +90,14 @@ class QuestionTest(unittest.TestCase):
                 host.stderr.write_text(host.stdout.read_text() if stream == "stdout" else "")
                 host.prove_plugin = Server.prove_plugin.__get__(host)
 
-                host.prove_plugin()
+                printed = io.StringIO()
+                with contextlib.redirect_stdout(printed):
+                    host.prove_plugin()
+                    host.prove_plugin()
+                # Once per major: the host's own --version, then the proven plugin.
+                self.assertEqual(printed.getvalue(),
+                                 "OPENCODE_VERSION major=2 opencode v9.9.9\n"
+                                 "PLUGIN_LOADED major=2 CURSOR_REVIEW_PLUGIN=plugin.js version=test init=1\n")
 
                 def reply(session, request):
                     with getattr(host, stream).open("a") as log:
