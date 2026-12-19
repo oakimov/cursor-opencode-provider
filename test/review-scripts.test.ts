@@ -902,12 +902,12 @@ with TemporaryDirectory() as root:
       ["rows typo", "", "unknown scenario typo"],
       ["", "other/model", "select a Cursor model"],
     ]) {
-      const refused = run("python3", ["-B", "scripts/live-switch.py"], {
+      const refused = run(selectedPython(), ["-B", "scripts/live-switch.py"], {
         // No host is on this PATH, so a missed refusal cannot start one.
         env: { ...process.env, LIVE_SWITCH_SCENARIOS: scenarios, OPENCODE_LIVE_MODEL: model, CURSOR_API_KEY: "harmless", PATH: SYSTEM_PATH },
       })
       expect(refused.status).toBe(1)
-      expect(refused.stdout).toContain(`LIVE_SWITCH=failed (${reason}`)
+      expect(refused.stdout, refused.stderr).toContain(`LIVE_SWITCH=failed (${reason}`)
     }
   })
 

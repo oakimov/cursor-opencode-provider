@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- OpenCode 2.x no longer adds Cursor request options to other providers' turns and compactions, addressing the HTTP 400 errors reported with Google AI plan. It also leaves their local tool results unchanged ([#291](https://github.com/oakimov/cursor-opencode-provider/issues/291), [#292](https://github.com/oakimov/cursor-opencode-provider/pull/292), [@adonm](https://github.com/adonm)).
 - OpenAI Chat models can compact or continue an OpenCode 2.x session containing Cursor edit status rows, and continue an OpenCode 1.x one. The request keeps each row's outcome as history ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273)).
 - Switching from another model back to Cursor no longer hides that model's work when its last reply had the same words as Cursor's last one, such as "done", also when the requests were the same or a compaction lies between. Cursor now gets the rebuilt history in those cases too ([#278](https://github.com/oakimov/cursor-opencode-provider/pull/278)).
 - After Cursor compacts an OpenCode 1.x session, the next turn continues Cursor's conversation instead of rebuilding it from history. The recent turns OpenCode repeats after the summary were taken for another model's ([#278](https://github.com/oakimov/cursor-opencode-provider/pull/278)).
