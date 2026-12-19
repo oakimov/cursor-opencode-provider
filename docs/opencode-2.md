@@ -37,7 +37,7 @@ host activity and the startup retry window can recover. The host may still
 report `Model unavailable` when discovery actually fails: its public plugin API
 has no hook to replace that routing error before a model exists. Results from
 superseded credentials, expired attempts or disposed setups cannot publish a
-new inventory. See [startup acceptance checks](host-compat-acceptance.md#opencode-2-model-startup).
+new inventory. See [startup acceptance checks](host-compat-acceptance.md#opencode-2x-model-startup).
 
 You do **not** need a hand-written `providers` entry, and there is no `enabled` flag.
 
@@ -147,7 +147,7 @@ if Cursor cannot load its saved checkpoint, the rebuilt request carries them.
 If saving that
 requirement fails, the next Cursor request reports the error and retries saving
 on a later request. No extra configuration is needed. See the
-[compaction acceptance checks](host-compat-acceptance.md#opencode-2-foreign-compaction).
+[compaction acceptance checks](host-compat-acceptance.md#opencode-2x-foreign-compaction).
 
 If a full conversation save fails, the provider invalidates the older snapshot
 and its quarantine copies without allocating a directory or inode. After a
@@ -158,7 +158,7 @@ older checkpoint. See [conversation persistence](../README.md#known-limitations)
 ## Network interruptions
 
 Name-resolution and routing outages wait inside the provider under the
-[shared retry limits](../README.md#retry-limits). Native Stop cancels the wait
+[shared retry limits](../README.md#programmatic-usage). Native Stop cancels the wait
 even before a Run opens or while its replacement cannot connect. Another
 session's Stop does not cancel this turn.
 
@@ -256,7 +256,7 @@ that hook also require the display label.
 The plugin supplies its own Cursor SDK even when the host's generic package loader already created one. Each new Run resolves the active integration credential and applies on-demand renewal; a token captured by the generic loader or its options cannot bypass that resolver.
 
 Image copies and generation use `cursor_image_save` with native permission
-assertions; see [image staging limits](../README.md#saving-cursor-images).
+assertions; see [how Cursor saves images](../README.md#image-input-and-max-mode).
 
 ## From a local clone
 
@@ -492,7 +492,7 @@ Cursor Task attachments reach the native `subagent` prompt as exact, quoted
 file paths, retaining Cursor's description input. The child opens each file
 through its own permission-checked tools; attachment bytes are not read into
 the parent. Choose an image-capable child model for image inspection. See
-[shared subagent routing](../README.md#native-subagent-routing).
+[the Task tool mapping](../README.md#features).
 
 ## File editing
 
@@ -508,7 +508,7 @@ Direct writes keep their requested bytes.
 OpenCode 2.x starts every tool call of a step as soon as it arrives. In a step
 that changes a file, calls the model wrote after the change reach OpenCode in a
 later step, once the change finished. A denied or stopped change cancels them,
-and Cursor is told they did not run. See [tool call order](../README.md#tool-call-order-around-file-changes).
+and Cursor is told they did not run.
 
 ## Interrupted model requests
 
@@ -570,7 +570,7 @@ Set `CURSOR_ENDLESS_RETRIES=1` or `true` before starting the host (or its daemon
 to bypass count limits while retaining replay guards, Stop, final errors, the
 two-resume cutoff and the 180 s consecutive semantic-stall retry window. A step
 the host receives ends that window; the next stall starts a new one.
-See [retry limits](../README.md#retry-limits) for classification and SDK options.
+See [Programmatic usage](../README.md#programmatic-usage) for the SDK option and retry limits.
 
 ## Mid-turn steers and Stop
 
@@ -587,7 +587,7 @@ if the import would lose a promoted steer. The next turn sends any answered
 steer's host copy that arrives after the import. Stop
 notifies the Cursor Run and saves recoverable state; the next turn preserves the checkpoint
 when safe and otherwise rebuilds from host history. See [2.x incident lessons](../tasks/lessons/opencode-2.md#early-steers-stop-and-restart)
-and [acceptance checks](host-compat-acceptance.md#opencode-2-early-steers-and-stop).
+and [acceptance checks](host-compat-acceptance.md#opencode-2x-early-steers-and-stop).
 
 ## Planning and prompt ownership
 

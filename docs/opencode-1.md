@@ -103,7 +103,7 @@ Saved 500k variants on the base/Fast entries remain valid after upgrading;
 reselect the dedicated 500k entry to use its full host context budget.
 
 Image copies and generation use the classic plugin's permission-gated
-`cursor_image_save`; see [image staging limits](../README.md#saving-cursor-images).
+`cursor_image_save`; see [how Cursor saves images](../README.md#image-input-and-max-mode).
 
 ## Progress notes
 
@@ -210,7 +210,7 @@ Cursor Task attachments reach the native `task` prompt as exact, quoted file
 paths, retaining Cursor's description. The child opens each file through its
 own permission-checked tools; attachment bytes are not read into the parent.
 Choose an image-capable child model for image inspection. See
-[shared subagent routing](../README.md#native-subagent-routing).
+[the Task tool mapping](../README.md#features).
 
 ## File editing
 
@@ -240,7 +240,6 @@ change reach OpenCode in a later step, once the change finished. Denying the
 change's permission stops the turn, so the held calls never run, and the next
 message tells Cursor so. With `experimental.continue_loop_on_deny`, OpenCode 1.x
 reports the denial as an ordinary failed result, and the held calls then run.
-See [tool call order](../README.md#tool-call-order-around-file-changes).
 
 ## Shell failures and interruption
 
@@ -291,7 +290,7 @@ otherwise send those rows as calls without a result.
 ## Interrupted model requests
 
 Name-resolution and routing outages wait inside the provider under the
-[shared retry limits](../README.md#retry-limits). Stop cancels that wait,
+[shared retry limits](../README.md#programmatic-usage). Stop cancels that wait,
 including while a turn is opening or recovering.
 
 OpenCode retries a transient failure after only text or reasoning when the
@@ -347,7 +346,7 @@ Set `CURSOR_ENDLESS_RETRIES=1` or `true` before starting the host
 to bypass count limits while retaining replay guards, Stop, final errors, the
 two-resume cutoff and the 180 s consecutive semantic-stall retry window. A step
 the host receives ends that window; the next stall starts a new one.
-See [retry limits](../README.md#retry-limits) for classification and SDK options.
+See [Programmatic usage](../README.md#programmatic-usage) for the SDK option and retry limits.
 
 ## Troubleshooting
 
