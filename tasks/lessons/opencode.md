@@ -1148,7 +1148,10 @@ These are failure lessons shared by both hosts, not a replacement for
   subprocess fixtures
   cover long, short and invalid settings while preserving explicit test-owned
   overrides and child-writer inheritance (`test/test-isolation.test.ts`).
-- **Match CI environments.** Narrow PATH fixtures omitted mkdir. Queued
+- **Match CI environments.** Narrow PATH fixtures omitted mkdir. The model
+  switch test hid OpenCode by narrowing PATH and also lost the sandbox's
+  Python. The macOS launcher then failed before the script ran. Resolve the
+  interpreter first (`selectedPython` in `test/review-scripts.test.ts`). Queued
   publication tests once read Linux's `/proc/locks`, which macOS lacks;
   observe the test contender at the real `flock` call after its approval peek,
   while a separate holder owns the lock (`test/review-publish.test.ts`). Files of

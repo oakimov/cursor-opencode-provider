@@ -122,7 +122,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   rejected as unknown parameters by strict protocols such as Google AI plan.
   Keep the activity refresh in `context` and `preserveNativeToolResults` in all
   four hooks, then return before setting Cursor options for non-Cursor
-  providers (`plugin-opencode2.ts`).
+  providers. OpenCode also forwards tool-part `providerMetadata` as AI SDK
+  `providerOptions`. Only stamp result status for Cursor. Compare the entire
+  tool result on a provider switch, since a partial match missed the extra
+  metadata (`test/plugin-opencode2.test.ts`).
 
 ## Catalog and permissions
 

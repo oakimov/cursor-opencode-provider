@@ -3448,7 +3448,7 @@ describe("opencode2 setup", () => {
     expect(parts.map(part => part.type)).toEqual(["text", "text", "text", "tool-call"])
     expect(parts[1]).toEqual(text)
     expect(parts[3]).toEqual(ordinary)
-    expect(replay[1]!.content[0]).toMatchObject(messages[1]!.content[0]!)
+    expect(replay[1]).toStrictEqual(saved[1])
     for (const [index, key, result] of [[0, "one", failed], [2, "two", success]] as const) {
       const part = parts[index]
       if (!part || !("text" in part)) throw new Error("Missing edit history")
@@ -3558,25 +3558,40 @@ describe("opencode2 setup", () => {
     expect(event.options.opencodeCompaction).toBe(false)
   })
 
-  test("Cursor provider options stay off other providers' requests", async () => {
-    const { ctx, hooks, sessionLocations } = fakeContext()
-    sessionLocations.set("s-foreign", "/proj")
+  test.each(["context", "compaction", "generate", "title"])("%s leaves other providers' options and tool results alone", async name => {
+    const { ctx, hooks } = fakeContext()
     await setupPlugin(ctx)
-
-    for (const name of ["context", "compaction", "generate", "title"] as const) {
-      const event: any = {
-        sessionID: "s-foreign",
-        agent: "build",
-        model: { providerID: "google-ai-plan", id: "gemini-4-neon" },
-        system: [],
-        messages: [],
-        tools: {},
-        options: {},
-      }
-      await hooks.get(`session.${name}`)!(event)
-      expect(event.options).toEqual({})
-      expect(event.messages).toEqual([])
+    const get = spyOn(ctx.session, "get")
+    setupCleanups.push(clearCompactionSessions, clearSessionDirectories)
+    const sessionID = "s-foreign"
+    // A concurrent Cursor request owns the opposite compaction marker.
+    const compacting = name !== "compaction"
+    markCompactionSession(sessionID, compacting)
+    markSessionDirectory(sessionID, "/cursor")
+    const messages = [{ role: "tool", content: [{
+      type: "tool-result", id: "local", name: "edit",
+      result: { type: "error", value: { error: { type: "tool.execution", message: "edit failed" } } },
+      providerMetadata: { other: { keep: true } },
+    }] }]
+    const event = {
+      sessionID,
+      ...(name === "title" ? {} : { agent: "build", tools: {} }),
+      model: { providerID: "google-ai-plan", id: "gemini-4-neon" },
+      system: [],
+      messages: structuredClone(messages),
+      options: { maxTokens: 512 },
     }
+    const hook = hooks.get(`session.${name}`)!
+    const empty = { ...event, messages: [], options: {} }
+    await hook(empty)
+    expect(empty.options).toStrictEqual({})
+    expect(empty.messages).toStrictEqual([])
+    await hook(event)
+    expect(event.options).toStrictEqual({ maxTokens: 512 })
+    expect(event.messages).toStrictEqual(messages)
+    expect(get).not.toHaveBeenCalled()
+    expect(isCompactionSession(sessionID)).toBe(compacting)
+    expect(getSessionDirectory(sessionID)).toBe("/cursor")
   })
 })
 
