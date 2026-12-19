@@ -105,6 +105,17 @@ def defer_interrupts():
         raise KeyboardInterrupt
 
 
+def host_version(binary, env):
+    """The host's own --version line for the private log, or unknown."""
+    try:
+        result = subprocess.run([binary, "--version"], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return lines[0] if result.returncode == 0 and lines else "unknown"
+
+
 class Server:
     def __init__(self, major, binary, tree, root, key, model, variant):
         self.major = major
@@ -228,6 +239,10 @@ class Server:
 
         require(once("CURSOR_REVIEW_PLUGIN=", marker) and once("CURSOR_REVIEW_PLUGIN_INIT ", init),
                 "Checkout's Cursor plugin did not initialize exactly once")
+        if not getattr(self, "plugin_logged", False):
+            self.plugin_logged = True
+            print(f"OPENCODE_VERSION major={self.major} {host_version(self.binary, self.env)}", flush=True)
+            print(f"PLUGIN_LOADED major={self.major} {marker} init=1", flush=True)
 
     def cleanup(self):
         if self.process is None:

@@ -477,6 +477,18 @@ These are failure lessons shared by both hosts, not a replacement for
 
 ## Planning and file mutations
 
+- **An open generation and a unique owner answer different questions.** Two
+  outstanding calls lost collision protection because neither could own the
+  write. A capped map also evicted the first actual path before delivery.
+  A retry can change the permission target after staging. Keep the latest
+  attempt separate from the confirmed destination on that exec, and assert
+  the decoded failure path as well as the reason.
+  Test both hosts with overlapping calls and delay one receipt past later
+  saves (`test/input-image-write.test.ts`). Report those paths in the staged
+  form Cursor's write named, never the resolved realpath used for containment:
+  under a symlinked root (macOS `/var`) the receipt otherwise names another
+  path, and Linux-only CI cannot see it. Run such tests on macOS too.
+
 - **Concurrent host execution reorders a step.** An edit and a `git commit`
   in one step committed before the edit landed: both hosts run a step's calls
   at once, and Cursor sends an edit's write only after its read, so the command

@@ -22,7 +22,7 @@ import {
 import {
   clearPendingCursorImages,
   discardPendingCursorImage,
-  distinctInputImagePath,
+  distinctImagePath,
   finishCursorImageSave,
   MAX_RETAINED_IMAGE_BYTES,
   MAX_STAGED_IMAGE_BYTES,
@@ -304,10 +304,10 @@ describe("retained image budget", () => {
     expect(() => stageCursorImage(input, later)).toThrow(StagedImageNoRoomError)
     expect(ids.map(id => takePendingCursorImage(id, later))).toEqual(Array(fitting - 1).fill(undefined))
     expect(fresh.map(id => takePendingCursorImage(id, later)?.data)).toEqual(Array(fitting - 1).fill(largest))
-    expect(distinctInputImagePath(input.path, PNG, "0123456789abcdef")).not.toBe(input.path)
+    expect(distinctImagePath(input.path, PNG, "0123456789abcdef")).not.toBe(input.path)
     finishCursorImageSave(claimed)
     for (const id of fresh) finishCursorImageSave(id)
-    expect(distinctInputImagePath(input.path, PNG, "0123456789abcdef")).toBe(input.path)
+    expect(distinctImagePath(input.path, PNG, "0123456789abcdef")).toBe(input.path)
     expect(stageCursorImage(input, later)).toBeString()
   })
 
@@ -334,7 +334,7 @@ describe("retained image budget", () => {
         await asked
         expect(fs.existsSync(target)).toBe(false)
         expect(() => stageFor("ses_b", "later.png", PNG)).toThrow(StagedImageNoRoomError)
-        expect(distinctInputImagePath(target, Uint8Array.of(1), "0123456789abcdef")).not.toBe(target)
+        expect(distinctImagePath(target, Uint8Array.of(1), "0123456789abcdef")).not.toBe(target)
         // Discard only applies to unclaimed handoffs; it must not free an active save.
         discardPendingCursorImage(claimed)
         expect(() => stageFor("ses_b", "later.png", PNG)).toThrow(StagedImageNoRoomError)
@@ -410,7 +410,9 @@ describe("cursor_image_save is not a general file writer", () => {
       const otherGraph = await import(pathToFileURL(copy).href)
       expect(otherGraph.stageCursorImage).not.toBe(stageCursorImage)
       const target = path.join(projectDir, "assets", "separate-graph.png")
+      const destination: { path?: string } = {}
       const id = otherGraph.stageCursorImage({
+        destination, keepExisting: true,
         path: target,
         projectDir,
         mime: "image/png",
@@ -418,6 +420,7 @@ describe("cursor_image_save is not a general file writer", () => {
       })
       const { ctx } = askRecorder()
       await executeCursorImageSave({ image_id: id }, ctx)
+      expect(destination.path).toBe(target)
       expect(fs.readFileSync(target)).toEqual(Buffer.from(PNG))
       expect(otherGraph.pendingCursorImageCount()).toBe(0)
     } finally {
@@ -483,7 +486,38 @@ describe("committing a staged image", () => {
     expect(calls[0]!.patterns).toEqual([path.join(fs.realpathSync(path.dirname(target)), "*")])
     expect((calls[1]!.metadata as any).bytes).toBe(PNG.length)
     expect(new Uint8Array(fs.readFileSync(target))).toEqual(PNG)
-    expect(result.output).toContain("logo.png")
+    // test/preload.ts reaches TMPDIR through a symlink, so the realpath differs
+    // and the output must keep the staged form.
+    expect(fs.realpathSync(projectDir)).not.toBe(projectDir)
+    expect(result.output).toBe(`Saved the generated image to ${target} (${PNG.length} bytes).`)
+  })
+
+  it("titles the saved file in its staged form, relative only inside the workspace", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-image-title-"))
+    try {
+      // A cache reached through a link while the workspace is not, and a
+      // workspace whose link adds path components the cache does not share.
+      fs.mkdirSync(path.join(base, "real", "cache"), { recursive: true })
+      fs.symlinkSync(path.join(base, "real"), path.join(base, "link"), "dir")
+      fs.mkdirSync(path.join(base, "ws"))
+      fs.mkdirSync(path.join(base, "deep", "a", "b", "ws"), { recursive: true })
+      fs.symlinkSync(path.join(base, "deep", "a", "b", "ws"), path.join(base, "wslink"), "dir")
+      fs.mkdirSync(path.join(base, "home", "cache"), { recursive: true })
+      const cases = [
+        { workspace: path.join(base, "ws"), target: path.join(base, "link", "cache", "assets", "a.png") },
+        { workspace: path.join(base, "wslink"), target: path.join(base, "home", "cache", "assets", "a.png") },
+        { workspace: path.join(base, "wslink"), target: path.join(base, "wslink", "assets", "a.png"), title: path.join("assets", "a.png") },
+        // OpenCode 1.x without VCS: worktree "/", so the session directory decides.
+        { worktree: "/", workspace: path.join(base, "ws"), target: path.join(base, "link", "cache", "assets", "b.png") },
+        { worktree: "/", workspace: path.join(base, "ws"), target: path.join(base, "ws", "assets", "b.png"), title: path.join("assets", "b.png") },
+      ]
+      for (const { worktree, workspace, target, title } of cases) {
+        const id = stageCursorImage({ path: target, data: PNG, mime: "image/png", projectDir: path.dirname(path.dirname(target)) })
+        const result = await executeCursorImageSave({ image_id: id }, { worktree: worktree ?? workspace, directory: workspace, ask: null }) as any
+        expect(result.title).toBe(title ?? target)
+        expect(fs.realpathSync(path.resolve(workspace, result.title))).toBe(fs.realpathSync(target))
+      }
+    } finally { fs.rmSync(base, { recursive: true, force: true }) }
   })
 
   it("returns no attachments, which would break the held-Run continuation", () => {
@@ -554,8 +588,13 @@ describe("committing a staged image", () => {
     const { ctx } = askRecorder()
     fs.writeFileSync(path.join(projectDir, "assets"), "not a directory")
     const target = path.join(projectDir, "assets", "logo.png")
-    await expect(executeCursorImageSave({ image_id: stage(target) }, ctx))
-      .rejects.toThrow(/writable directory/)
+    expect(fs.realpathSync(projectDir)).not.toBe(projectDir)
+    const error = await executeCursorImageSave({ image_id: stage(target) }, ctx).then(() => undefined, e => e as Error)
+    expect(error?.message).toStartWith(`Could not save the generated image to ${target}: `)
+    // The errno code and syscall stay; Node's realpath argument does not.
+    expect(error?.message).toMatch(/: E[A-Z]+: [^']*, mkdir\. Check/)
+    expect(error?.message).toEndWith(` Check that ${path.dirname(target)} is a writable directory.`)
+    expect(error?.message).not.toContain(fs.realpathSync(projectDir))
   })
 
   it("writes bytes verbatim, with no text transformation", async () => {

@@ -571,6 +571,15 @@ describe("review rule scopes", () => {
     for (const file of scope) expect(bugbot).toContain(`\`${file}\``)
   })
 
+  it.each(config.rules.filter(rule => rule.scope).map(rule => [rule.id, rule.scope!] as const))(
+    "gives %s the same scope in every copy", (id, scope) => {
+      const rule = read(`.cursor/rules/${id}.mdc`)
+      expect(/^globs: (.*)$/m.exec(rule)![1]!.split(",")).toEqual(scope)
+      expect(/^Scope: (.*)$/m.exec(rule)![1]!.split(", ")).toEqual(scope)
+      const bugbot = read(".cursor/BUGBOT.md").split("\n").find(line => line.startsWith(`\`${id}\` (`))!
+      for (const file of scope) expect(bugbot).toContain(`\`${file}\``)
+    })
+
   it("loads the cache runbook for the same files in every reviewer", () => {
     const files = JSON.parse(read(".greptile/files.json")) as { files: { path: string; scope: string[] }[] }
     const runbook = files.files.find(file => file.path === "docs/cache-log-runbook.md")!.scope
@@ -746,7 +755,8 @@ describe("configure opencode", () => {
       expect(result.status, result.stderr).toBe(0)
       expect(fs.existsSync(path.join(directory, ".opencode-local/opencode.json"))).toBe(true)
       const plugin = fs.readFileSync(path.join(directory, ".opencode-local/plugins/cursor/index.js"), "utf8")
-      expect(plugin).toContain(directory)
+      // The plugin imports the resolved root (configure-opencode.sh resolves it).
+      expect(plugin).toContain(fs.realpathSync(directory))
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
@@ -899,6 +909,68 @@ with TemporaryDirectory() as root:
       expect(refused.status).toBe(1)
       expect(refused.stdout, refused.stderr).toContain(`LIVE_SWITCH=failed (${reason}`)
     }
+  })
+
+  it("skips the image scenario without a key and refuses a model that is not Cursor's", () => {
+    const skipped = run("python3", ["-B", "scripts/live-image.py"], { env: without(["CURSOR_API_KEY"]) })
+    expect(skipped.status, skipped.stderr).toBe(0)
+    expect(skipped.stdout).toContain("LIVE_IMAGE=skipped")
+    const refused = run("python3", ["-B", "scripts/live-image.py"], {
+      // No host is on this PATH, so a missed refusal cannot start one.
+      env: { ...process.env, OPENCODE_LIVE_IMAGE_MODEL: "other/model", CURSOR_API_KEY: "harmless", PATH: SYSTEM_PATH },
+    })
+    expect(refused.status).toBe(1)
+    expect(refused.stdout).toContain("LIVE_IMAGE=failed (select a Cursor model)")
+  })
+
+  it("matches the image receipt to either form of the write trace, and logs the proven plugin once", () => {
+    const result = run("python3", ["-B", "-c", `
+import io, os, contextlib
+from pathlib import Path
+from runpy import run_path
+from tempfile import TemporaryDirectory
+
+harness = run_path("scripts/live-image.py")
+with TemporaryDirectory() as scratch:
+    real = Path(scratch, "r"); (real / "assets").mkdir(parents=True)
+    link = Path(scratch, "l"); link.symlink_to(real, target_is_directory=True)
+    saved = real.resolve() / "assets" / "marker.png"; saved.write_bytes(b"x")
+    staged = link / "assets" / "marker.png"
+    workspace = Path(scratch, "ws"); workspace.mkdir()
+    server = object.__new__(harness["Server"])
+    server.workspace = workspace
+    def receipt(reported, wrote, title=None):
+        trace = f'image save: tool title="{staged if title is None else title}"\\nimage save: reported path="{reported}"\\n'
+        server.trace_since = lambda start: trace
+        return server.receipt(0, wrote)
+    def refused(*args):
+        try:
+            receipt(*args)
+        except harness["Failure"]:
+            return True
+        return False
+    for wrote in (saved, staged):
+        assert receipt(staged, wrote) == str(staged), wrote
+    assert receipt(staged, saved, os.path.relpath(staged, workspace)) == str(staged)
+    assert refused(saved, saved), "a realpath receipt passed"
+    assert refused(staged, saved, os.path.relpath(saved, workspace)), "a realpath-relative title passed"
+
+    plugin = "/src/dist/plugin-opencode2.js"
+    logs = [Path(scratch, "out"), Path(scratch, "err")]
+    logs[0].write_text(f"CURSOR_REVIEW_PLUGIN={plugin} version=1.0.0\\nCURSOR_REVIEW_PLUGIN_INIT count=1 path={plugin}\\n")
+    logs[1].write_text("")
+    host = Path(scratch, "opencode"); host.write_text("#!/bin/sh\\necho 'opencode v9.9.9'\\n"); host.chmod(0o755)
+    server.major, server.stdout, server.stderr, server.binary = 2, logs[0], logs[1], str(host)
+    server.env = {"CURSOR_REVIEW_PLUGIN_PATH": plugin, "CURSOR_REVIEW_PLUGIN_VERSION": "1.0.0"}
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        server.prove_plugin()
+        server.prove_plugin()
+    assert printed.getvalue() == (
+        "OPENCODE_VERSION major=2 opencode v9.9.9\\n"
+        f"PLUGIN_LOADED major=2 CURSOR_REVIEW_PLUGIN={plugin} version=1.0.0 init=1\\n"), printed.getvalue()
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
   })
 
   it("plays a strict other model in the switch scenario", () => {
@@ -1493,12 +1565,16 @@ describe("isolated check", () => {
         CURSOR_REVIEW_TRUST_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         check_live_action 1 0
         printf '\\n'
+        CURSOR_API_KEY=harmless
+        check_live_action 1 0
+        printf '\\n'
         CURSOR_REVIEW_TRUST_SHA=not-a-commit
         check_live_action 1 0
         printf '\\n'
       `)
       expect(decision.status, decision.stderr).toBe(0)
-      expect(decision.stdout).toBe("skip\nskip-failed\nskip-untrusted\nskip-failed\nskip-untrusted\nrun\nskip-untrusted\n")
+      // The key is unset until the second trusted call.
+      expect(decision.stdout).toBe("skip\nskip-failed\nskip-untrusted\nskip-failed\nskip-untrusted\nskip-no-key\nrun\nskip-untrusted\n")
 
       const result = bashHere(`
         set -euo pipefail
@@ -1782,6 +1858,7 @@ exit 0
     ["--live", "check_run_live"],
     ["--live-shell", "check_run_live_shell"],
     ["--live-switch", "check_run_live_switch"],
+    ["--live-image", "check_run_live_image"],
   ])("%s receives the captured commit and key after the trust gate", (flag, runner) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-archive-sha-"))
     const log = path.join(directory, "git.log")
@@ -1855,12 +1932,13 @@ exit 0
       "--live-compaction": "check_run_live_compaction",
       "--live-shell": "check_run_live_shell",
       "--live-switch": "check_run_live_switch",
+      "--live-image": "check_run_live_image",
     } as const
     const flags = Object.keys(runners) as Array<keyof typeof runners>
 
     function checkLive(
       selected: ReadonlyArray<keyof typeof runners>,
-      { pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "" } = {},
+      { pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "", key = "harmless", modules = true } = {},
     ) {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-live-fetch-"))
       const origin = path.join(directory, "origin")
@@ -1887,6 +1965,8 @@ exit 0
         fs.mkdirSync(path.join(origin, path.dirname(changed)), { recursive: true })
         const base = commit("base")
         git("clone", "-q", origin, checkout)
+        // The live compaction run mounts the harness checkout's own dependencies.
+        if (modules) fs.mkdirSync(path.join(checkout, "node_modules"))
         git("-C", origin, "checkout", "-q", "-b", "change")
         const reviewed = commit("reviewed")
         const pushed = commit("pushed later")
@@ -1920,7 +2000,7 @@ exit 0
           DURING_CONTROL: pushDuringControl ? pushed : "",
           CURSOR_REVIEW_TRUST: trust ? "1" : "",
           CURSOR_REVIEW_TRUST_SHA: trust ? reviewed : "",
-          CURSOR_API_KEY: "harmless",
+          CURSOR_API_KEY: key,
         })
         return { ...result, reviewed, pushed }
       } finally {
@@ -1929,8 +2009,11 @@ exit 0
     }
 
     it.each([...flags, flags.join(" ")])("runs the trusted commit with %s", (selected) => {
-      const wanted = flags.filter((flag) => selected.split(" ").includes(flag))
-      const result = checkLive(wanted)
+      const requested = flags.filter((flag) => selected.split(" ").includes(flag))
+      // The fixture's diff changes src/host-steer.ts, a compaction trigger, so
+      // the live compaction run follows from the diff whatever the flags say.
+      const wanted = [...new Set<typeof flags[number]>([...requested, "--live-compaction"])]
+      const result = checkLive(requested)
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
       for (const flag of flags) {
         const line = `${runners[flag]} tree=reviewed key=present`
@@ -2002,6 +2085,7 @@ exit 0
         ["src/protocol/host-notes.ts"]],
       ["CHECK_SWITCH_PATHS", ["turn-provenance", "early-tool-rows", "classic-tool-results", "tool-results",
         "host-history-rewrite", "compaction-run", "compaction-hook", "host-tail-note"], []],
+      ["CHECK_IMAGE_PATHS", ["image-save", "image-save-tool", "image-staging", "generate-image"], []],
     ])("%s lists its modules and every file that imports one", (variable, modules, extra) => {
       const listed = bashHere(`source scripts/isolated-check.sh; printf '%s\\n' "\${${variable}[@]}"`, {})
       expect(listed.status, listed.stderr).toBe(0)
@@ -2017,6 +2101,7 @@ exit 0
     describe.each([
       { name: "shell", changed: "src/shell-native.ts" },
       { name: "switch", changed: "src/early-tool-rows.ts" },
+      { name: "image", changed: "src/image-staging.ts" },
     ])("automatic live $name scenario", ({ name, changed }) => {
       const label = `LIVE_${name.toUpperCase()}`
       const ran = `check_run_live_${name} tree=reviewed key=present`
@@ -2037,20 +2122,45 @@ exit 0
 
       it("is reported as needed and gets no key without trust", () => {
         const result = checkLive([], { changed, trust: false })
-        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
         expect(result.stdout).toContain(`${label}_DIFF=${changed}`)
         expect(result.stdout).toContain(`${label}=skipped\nThis revision needs the live ${name} test.`)
+        expect(result.stdout).toContain(`live_needed=${label}\n`)
         expect(result.stdout).not.toContain("key=")
+      })
+
+      it("is reported as needed, not run, when trusted without a key", () => {
+        const result = checkLive([], { changed, key: "" })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
+        expect(result.stdout).toContain(`${label}=skipped\nCURSOR_API_KEY is unset, so the live ${name} test did not run.`)
+        expect(result.stdout).toContain(`live_needed=${label}\n`)
+        expect(result.stdout).not.toContain(`check_run_live_${name}`)
       })
 
       it("leaves other diffs to its flag", () => {
         const skipped = checkLive([], { changed: "README.md" })
         expect(skipped.status, `${skipped.stdout}\n${skipped.stderr}`).toBe(0)
         expect(skipped.stdout).toContain(`${label}_DIFF=none\n${label}=skipped`)
+        expect(skipped.stdout).toContain("live_needed=none")
         expect(skipped.stdout).not.toContain("key=")
         const forced = checkLive([`--live-${name}` as keyof typeof runners], { changed: "README.md" })
         expect(forced.status, `${forced.stdout}\n${forced.stderr}`).toBe(0)
         expect(forced.stdout).toContain(ran)
+      })
+
+      it("is still reported as needed when checks fail", () => {
+        const failed = "check_unit_tests() { echo UNIT_TESTS=failed; return 1; }"
+        const result = checkLive([], { changed, before: failed })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1)
+        expect(result.stdout).toContain(`${label}_DIFF=${changed}`)
+        expect(result.stdout).toContain(`${label}=skipped\nChecks failed, so the live ${name} test did not run`)
+        expect(result.stdout).toContain(`live_needed=${label}\n`)
+        expect(result.stdout).not.toContain("key=")
+        const other = checkLive([], { changed: "README.md", before: failed })
+        expect(other.status, `${other.stdout}\n${other.stderr}`).toBe(1)
+        expect(other.stdout).toContain(`${label}=skipped\nThe diff does not touch`)
+        expect(other.stdout).not.toContain(`Checks failed, so the live ${name} test`)
+        expect(other.stdout).toContain("live_needed=none")
       })
 
       it("fails the check when its run fails", () => {
@@ -2064,7 +2174,54 @@ exit 0
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1)
         expect(result.stdout).toContain(`${label}_DIFF=unavailable`)
         expect(result.stdout).toContain("The diff could not be verified")
+        expect(result.stdout).toMatch(new RegExp(`live_needed=\\S*${label}`))
         expect(result.stdout).not.toContain("key=")
+      })
+    })
+
+    describe("automatic live compaction", () => {
+      const ran = "check_run_live_compaction tree=reviewed key=present"
+
+      it("runs without a flag when a trusted diff touches compaction", () => {
+        const result = checkLive([])
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.stdout).toContain("LIVE_COMPACTION_DIFF=src/host-steer.ts")
+        expect(result.stdout.split("\n").filter((line) => line.includes("key="))).toEqual([ran])
+      })
+
+      it("is reported as needed, exit 3, without trust or a key", () => {
+        for (const options of [{ trust: false }, { key: "" }]) {
+          const result = checkLive([], options)
+          expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
+          expect(result.stdout).toContain("LIVE_COMPACTION=skipped")
+          expect(result.stdout).toContain("live_exit=0 live_needed=LIVE_COMPACTION\n")
+          expect(result.stdout).not.toContain("key=")
+        }
+      })
+
+      it("is still reported as needed when checks fail", () => {
+        const result = checkLive([], { before: "check_unit_tests() { echo UNIT_TESTS=failed; return 1; }" })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1)
+        expect(result.stdout).toContain("live_needed=LIVE_COMPACTION\n")
+        expect(result.stdout).not.toContain("key=")
+      })
+
+      it("is reported as needed, exit 3, when the harness checkout has no node_modules", () => {
+        const result = checkLive([], { modules: false })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
+        expect(result.stdout).toContain("LIVE_COMPACTION=skipped\nThis checkout has no node_modules")
+        expect(result.stdout).toContain("live_needed=LIVE_COMPACTION\n")
+        expect(result.stdout).not.toContain("key=")
+      })
+
+      it("does not run for a diff that does not touch compaction, flag or not", () => {
+        for (const selected of [[], ["--live-compaction"]] as Array<Array<keyof typeof runners>>) {
+          const result = checkLive(selected, { changed: "README.md" })
+          expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+          expect(result.stdout).toContain("LIVE_COMPACTION=skipped\nThe diff does not touch compaction")
+          expect(result.stdout).toContain("live_needed=none")
+          expect(result.stdout).not.toContain("key=")
+        }
       })
     })
   })

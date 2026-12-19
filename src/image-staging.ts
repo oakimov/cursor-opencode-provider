@@ -23,6 +23,12 @@ import { randomUUID } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
 
+/** Shared by reference with the pending exec, never passed through the host. */
+export type ImageDestination = { path?: string }
+
+/** Staging and permission retries advance through one original set of names. */
+type ImageNames = { readonly original: string; readonly hash: string; next: number }
+
 export type PendingCursorImage = {
   id: string
   /** Absolute target, already remapped onto a real location under this host. */
@@ -34,6 +40,13 @@ export type PendingCursorImage = {
   /** OpenCode session that may commit this image. */
   sessionId?: string
   createdAt: number
+  /** A generated image: never replace a file at its name, move beside it instead. */
+  keepExisting?: boolean
+  names?: ImageNames
+  /** Last target checked or presented for permission, even if the save failed. */
+  attempted?: ImageDestination
+  /** Only a confirmed save may populate this receipt. */
+  destination?: ImageDestination
 }
 
 export type StageCursorImageInput = {
@@ -42,6 +55,10 @@ export type StageCursorImageInput = {
   mime: string
   data: Uint8Array
   sessionId?: string
+  keepExisting?: boolean
+  names?: ImageNames
+  attempted?: ImageDestination
+  destination?: ImageDestination
 }
 
 /** Cursor's own edit ceiling is 50 MB; images are far smaller in practice. */
@@ -121,6 +138,10 @@ export function stageCursorImage(input: StageCursorImageInput, now = Date.now())
     data: input.data,
     sessionId: input.sessionId,
     createdAt: now,
+    ...(input.keepExisting ? {
+      keepExisting: true, names: input.names && { ...input.names },
+      attempted: input.attempted, destination: input.destination,
+    } : {}),
   })
   return id
 }
@@ -153,23 +174,16 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
     .equals(Buffer.from(b.buffer, b.byteOffset, b.length))
 }
 
-/** Whether `target` is free for `data`: absent, or already holding those bytes. */
-function holdsOnlyBytes(target: string, data: Uint8Array): boolean {
-  for (const image of [...pending.values(), ...saving.values()]) {
-    if (image.path === target && !sameBytes(image.data, data)) return false
-  }
-  let stat: fs.Stats
+/** A missing file is a candidate, never proof of a completed write. Generated
+ * candidates defer the byte comparison until the exact path is authorized. */
+export function imageFileMatches(target: string, data: Uint8Array, mode: "input" | "stage" | "confirm"): boolean {
   try {
-    stat = fs.lstatSync(target)
+    const stat = fs.lstatSync(target, { throwIfNoEntry: false })
+    if (!stat) return mode !== "confirm"
+    if (!stat.isFile() || stat.size !== data.length) return false
+    return mode === "stage" || sameBytes(fs.readFileSync(target), data)
   } catch {
-    return true
-  }
-  // A link or directory is never overwritten through; the save refuses links.
-  if (!stat.isFile()) return false
-  if (stat.size !== data.length) return false
-  try {
-    return sameBytes(fs.readFileSync(target), data)
-  } catch {
+    // An unreadable or disappearing file cannot confirm a match.
     return false
   }
 }
@@ -178,19 +192,29 @@ function holdsOnlyBytes(target: string, data: Uint8Array): boolean {
 const MAX_DISTINCT_NAMES = 100
 
 /**
- * A Run's input images often share a file name (three different `cvs.png`).
- * Cursor writes each to `assets/<name>`, so the later ones would replace the
- * earlier. Keep an image whose name is taken by other bytes, on disk, staged or
- * being saved, beside it as `<name>-<hash12><ext>`, or `<name>-<hash12>-<n><ext>`
- * when that is taken too; the WriteResult reports that path.
+ * A Run's input images often share a file name (three different `cvs.png`),
+ * and so do generated images (two `fox.png`). Cursor writes each to
+ * `assets/<name>`, so the later ones would replace the earlier. Keep an image
+ * whose name is taken by other bytes, on disk, staged or being saved, beside it
+ * as `<name>-<hash12><ext>`, or `<name>-<hash12>-<n><ext>` when that is taken
+ * too; the WriteResult reports that path.
  */
-export function distinctInputImagePath(target: string, data: Uint8Array, hash: string): string {
-  if (holdsOnlyBytes(target, data)) return target
+export function distinctImagePath(target: string, data: Uint8Array, hash: string): string {
+  return nextImagePath({ original: target, hash, next: 0 }, data, "input")
+}
+
+export function nextImagePath(names: ImageNames, data: Uint8Array, mode: "input" | "stage"): string {
+  const { original: target, hash } = names
   const extension = path.extname(target)
   const stem = `${target.slice(0, target.length - extension.length)}-${hash.slice(0, 12)}`
-  for (let n = 1; n <= MAX_DISTINCT_NAMES; n++) {
-    const candidate = `${stem}${n === 1 ? "" : `-${n}`}${extension}`
-    if (holdsOnlyBytes(candidate, data)) return candidate
+  while (names.next <= MAX_DISTINCT_NAMES) {
+    // Consume the name before returning it. A lost race never restarts the
+    // sequence, even when the competing file disappears before the retry.
+    const n = names.next++
+    const candidate = n === 0 ? target : `${stem}${n === 1 ? "" : `-${n}`}${extension}`
+    const reserved = [...pending.values(), ...saving.values()].some(image =>
+      image.path === candidate && !sameBytes(image.data, data))
+    if (!reserved && imageFileMatches(candidate, data, mode)) return candidate
   }
   throw new Error(`No free name for the image beside ${target}; nothing was overwritten.`)
 }

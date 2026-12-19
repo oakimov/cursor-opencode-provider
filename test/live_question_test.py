@@ -1,4 +1,6 @@
 """Question eval regressions with synthetic host replies and real child processes."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -78,13 +80,24 @@ class QuestionTest(unittest.TestCase):
             with self.subTest(stream=stream), tempfile.TemporaryDirectory() as root:
                 host = Host(2, Path(root), NOTE)
                 host.env = {"CURSOR_REVIEW_PLUGIN_PATH": "plugin.js", "CURSOR_REVIEW_PLUGIN_VERSION": "test"}
+                # The proof logs the host's --version once.
+                host.binary = Path(root) / "opencode"
+                host.binary.write_text("#!/bin/sh\necho 'opencode v9.9.9'\n")
+                host.binary.chmod(0o755)
                 host.stdout, host.stderr = Path(root) / "out", Path(root) / "err"
                 host.stdout.write_text("CURSOR_REVIEW_PLUGIN=plugin.js version=test\n"
                                        "CURSOR_REVIEW_PLUGIN_INIT count=1 path=plugin.js\n")
                 host.stderr.write_text(host.stdout.read_text() if stream == "stdout" else "")
                 host.prove_plugin = Server.prove_plugin.__get__(host)
 
-                host.prove_plugin()
+                printed = io.StringIO()
+                with contextlib.redirect_stdout(printed):
+                    host.prove_plugin()
+                    host.prove_plugin()
+                # Once per major: the host's own --version, then the proven plugin.
+                self.assertEqual(printed.getvalue(),
+                                 "OPENCODE_VERSION major=2 opencode v9.9.9\n"
+                                 "PLUGIN_LOADED major=2 CURSOR_REVIEW_PLUGIN=plugin.js version=test init=1\n")
 
                 def reply(session, request):
                     with getattr(host, stream).open("a") as log:

@@ -1321,7 +1321,8 @@ describe("opencode2 setup", () => {
       })
       expect(asked.map(entry => entry.permission)).toEqual(["external_directory", "edit"])
       expect(readFileSync(target)).toEqual(Buffer.from(png))
-      expect(result.output.path).toContain("asked.png")
+      // Outside the workspace the path is absolute, in the staged form.
+      expect(result.output.path).toBe(target)
     } finally {
       rmSync(workspace, { recursive: true, force: true })
       rmSync(projectDir, { recursive: true, force: true })

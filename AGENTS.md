@@ -38,7 +38,7 @@ agent protocol. TypeScript ESM; Bun installs/tests; `tsc` builds `dist/`.
   import `test/node-tmpdir.mjs` first for the TMPDIR guard.
 - Tests never read the operator's credentials or reach Cursor. `test/preload.ts`
   points the credential store (`XDG_DATA_HOME`) into the run's TMPDIR, clears
-  `OPENCODE_AUTH_CONTENT`, fixes `CURSOR_CLIENT_VERSION`, and refuses every
+  `OPENCODE_AUTH_CONTENT` and `CURSOR_API_KEY`, fixes `CURSOR_CLIENT_VERSION`, and refuses every
   `fetch`, redirect and socket that leaves the machine (`test/network-guard.ts`);
   a test that tries one, or leaves the store pointing elsewhere, fails. Write a
   fake credential, stub `fetch` or serve from localhost, and set a fake `HOME`
@@ -321,10 +321,11 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   call id. Results without one can never be acknowledged: Cursor's copies of a
   Run's input images (matched by content hash) need no completion; a generated
   image's write takes its one open GenerateImage call id. Keep every other
-  uncorrelated result waiting. Input images still save through
-  `cursor_image_save`; a name taken by other bytes, on disk, staged or reserved
-  by a save still waiting for permission, moves to the first free
-  `<name>-<hash12>[-<n>]<ext>`, reported in the WriteResult; never overwrite.
+  uncorrelated result waiting. Any open generation protects an unnamed image
+  write from overwrite and early input-copy acknowledgement. Create exclusively,
+  compare file contents only after permission and reauthorize a changed target.
+  Report the path confirmed by the saver through that exec's own destination.
+  Input copies keep their existing staging and early-answer rules otherwise.
 - Cursor CLI fires an input image's copy and ignores its result. Answer it when
   staged; the save step stays `answered` (not owed, no heartbeat, writes
   nothing). A clean close while only answered steps remain, or after their
