@@ -63,6 +63,17 @@ describe("buildDynamicCatalogRoutingInstruction", () => {
     expect(line).not.toContain("holds only Cursor's built-in tools")
   })
 
+  it("routes a mixed catalog without advertising a configured but unlisted server", () => {
+    const line = buildDynamicCatalogRoutingInstruction({
+      toolNames: ["skill", "execute", "native_lookup"],
+      knownMcpServers: ["native", "hidden"],
+    })
+    expect(line).toContain("MCP servers such as `native`")
+    expect(line).not.toContain("hidden")
+    expect(line).toContain('"namespace":"opencode","toolName":"execute"')
+    expect(line).toContain("before Grep/Shell fallbacks")
+  })
+
   it("reports servers beyond the listed limit", () => {
     const servers = Array.from({ length: 10 }, (_, i) => `srv${i}`)
     const line = buildDynamicCatalogRoutingInstruction({

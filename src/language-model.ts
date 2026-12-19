@@ -3356,6 +3356,7 @@ async function startSession(
     trace(`web tool alias: ${alias} -> ${original}`)
   }
   const allowTools = toolState.allowTools
+  const currentToolNames = new Set(incomingTools.map((tool) => tool.name).filter(Boolean))
   const discoveredSubagentCatalog = extractHostSubagentCatalog(cursorTools)
   let recovery = startOptions?.recovery
   const unfinishedPriorRun = recovery?.kind === "rebase" && recovery.reason === "unfinished-prior-run"
@@ -3387,6 +3388,7 @@ async function startSession(
   const interactionGuidance = buildOpenCodeInteractionGuidance(cursorTools, false, workspaceRoot, {
     knownMcpServers,
     allowTools: allowTools || isCompaction,
+    currentToolNames: isCompaction ? undefined : currentToolNames,
   })
   // Prompt-identity diagnostics are filled after Context Epoch admission below
   // (baseline hash is the epoch baseline, not a per-turn host hash).
@@ -3949,9 +3951,7 @@ async function startSession(
     subagentCatalog,
     requestContext,
     allowTools,
-    permittedToolNames: new Set(
-      allowTools ? incomingTools.map((tool) => tool.name).filter((name): name is string => !!name) : [],
-    ),
+    permittedToolNames: allowTools ? currentToolNames : new Set(),
     usageEstimate,
     pumpActive: false,
     pumpOwner: null,
@@ -9732,10 +9732,10 @@ export function groundCheckpointTurnText(
  * compaction keeps its dedicated summary prompt unchanged.
  */
 export function buildOpenCodeInteractionGuidance(
-  tools: OpencodeToolDef[],
+  advertised: OpencodeToolDef[],
   isCompaction: boolean,
   workspaceRoot: string,
-  options: { knownMcpServers?: Iterable<string>; allowTools?: boolean } = {},
+  options: { knownMcpServers?: Iterable<string>; allowTools?: boolean; currentToolNames?: ReadonlySet<string> } = {},
 ): string | undefined {
   if (options.allowTools === false) {
     return "This request permits text output only. All tools, including native tools and "
@@ -9746,6 +9746,12 @@ export function buildOpenCodeInteractionGuidance(
       + "do those things. Do not attempt tools or describe their unavailability."
   }
   if (isCompaction) return undefined
+  // A warm epoch can still advertise a formerly direct MCP tool, or `execute`
+  // after an agent switch. Guide the current route without rewriting that prefix.
+  const current = options.currentToolNames
+  const tools = current && advertised.some((tool) => tool.name === "execute")
+    ? advertised.filter((tool) => current.has(tool.sourceName ?? tool.name))
+    : advertised
   const names = new Set(tools.map((tool) => tool.name))
   if (names.size === 0) return undefined
   const patchTool = hostPatchTool(names)

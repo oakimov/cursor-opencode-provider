@@ -231,6 +231,13 @@ Run on stock MiMo, Kilo, Pi, OMP, and DSH through OCP, using the shared
 
 ## Catalog/cache diagnostics
 
+On OpenCode 2.x, connect MCP servers with `codemode` unset, true and false.
+Compare the direct tool list and Code Mode search results before and after
+loading the plugin, switching providers in one location and adding a tool.
+The MCP placement must match the host at each step. Check a permitted call
+through `execute`, an explicitly direct call, a denied tool, and the host's
+direct fallback when `execute` is denied.
+
 For one cold session followed by a normal continuation:
 
 - host-empty lifecycle calls advertise `[]` on an ephemeral conversation and do not wait for a sibling catalog;

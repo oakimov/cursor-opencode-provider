@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- OpenCode 2.x: loading Cursor no longer puts MCP tools on every provider's direct list. Servers that omit `codemode` follow OpenCode's default. Set `codemode: false` on a server if you need individual tools instead of `execute` ([#284](https://github.com/oakimov/cursor-opencode-provider/issues/284)).
+
 ### Added
 
 - OpenCode 2.x can keep native compaction for Cursor sessions while other sessions use `agents.compaction.model`. Set `CURSOR_OPENCODE2_NATIVE_COMPACTION=1` before startup ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273), [@clouddra](https://github.com/clouddra)).

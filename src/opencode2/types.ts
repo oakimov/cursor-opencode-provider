@@ -259,18 +259,6 @@ export type ToolDraft = {
   /** Host ToolEditor.get — used to skip registering tools the host already owns. */
   get?(id: string): (ToolDefinition & { readonly id?: string }) | undefined
   list?(): readonly (ToolDefinition & { readonly id: string })[]
-  /** Host ToolEditor.update — missing ids are ignored. */
-  update?(
-    id: string,
-    update: (tool: {
-      options?: {
-        namespace?: string
-        permission?: string
-        codemode?: boolean
-        pinned?: boolean
-      }
-    }) => void,
-  ): void
 }
 
 export type ToolHookBaseFields = {
@@ -442,25 +430,6 @@ export type WebSearchDomain = {
   readonly reload: () => Promise<void>
 }
 
-// ── MCP ──
-
-/**
- * MCP config reader this plugin uses. Server `codemode` is observed and not
- * written: writing it also changes the remote raw-tool URL. The host
- * `MCPEditor` is a superset.
- */
-export type McpServerConfig = {
-  readonly codemode?: boolean
-}
-
-export type McpEditor = {
-  list(): readonly (readonly [string, McpServerConfig])[]
-}
-
-export type McpDomain = {
-  readonly transform: Transform<McpEditor>
-}
-
 /** Only the fields this plugin reads from a registered skill. */
 export type SkillInfo = {
   readonly id: string
@@ -517,7 +486,6 @@ export type PluginContext = {
   readonly location?: PluginLocation
   readonly shell?: ShellDomain
   readonly websearch?: WebSearchDomain
-  readonly mcp?: McpDomain
   readonly skill?: SkillDomain
   readonly rpc?: RpcDomain
 }

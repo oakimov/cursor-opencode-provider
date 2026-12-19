@@ -362,21 +362,18 @@ The plugin also forces OpenCode 2.x's `path` / `shell` tool dialect when adverti
 
 ## MCP tools
 
-OpenCode 2.x routes MCP servers through Code Mode unless their config sets `codemode: false` (the host default is `true`). Code Mode tools do not reach the model individually: the provider only sees a single `execute` tool, so Cursor cannot call an MCP tool such as `github_create_pull_request` by name.
+OpenCode owns [MCP tool placement](https://opencode.ai/docs/mcp-servers/#permissions). Loading this plugin no longer moves MCP tools onto other providers' direct lists. The same server settings apply to Cursor:
 
-The plugin leaves that server config alone. `codemode` on the server also decides whether OpenCode asks a remote MCP server for its raw tools. Catalog placement is separate: `ctx.tool.transform` sets `options.codemode: false` on tools whose namespace belongs to an MCP server that did not set `"codemode": true`. Those tools join the direct catalog. Explicit `"codemode": true` stays inside `execute`, as do OpenCode's own Code Mode tools.
+- **Code Mode (default):** Cursor looks up `execute` under `opencode` in GetDynamicTools. It uses CallDynamicTool to run `execute` with `{ code }`. The host's Code Mode catalog and its `search` function supply the nested tool's path and signature. The full MCP definitions stay out of the direct tool list.
+- **Direct:** set `codemode: false` on a server if you need Cursor to find each tool individually, as in previous plugin releases. This is a host setting for all providers at that location, and can also change how OpenCode connects to remote servers that bundle their own Code Mode.
 
-The tool registry is shared by every provider in the process. A server that should stay in Code Mode for other models needs `"codemode": true` in its MCP config.
-
-**Cursor layer (OpenCode 1.x and 2.x):** joining the AI SDK / direct catalog is what lets this provider advertise the tool in RequestContext. Cursor still keeps those tools off its native top-level function list — models reach them through GetDynamicTools / CallDynamicTool (and the provider's `mcp_args` exec path). When the host advertises `skill` and/or tools of MCP servers configured in `opencode.json`, shared interaction guidance names those routes and mirrors OpenCode's load-when-matches / do-not-reinvoke rules. Mid-Conversation skill reminders fire only when the available-skills catalog changes after baseline admission (same contract as OpenCode `SkillGuidance` / `SkillInstructions`) — not on every user turn that happens to mention a skill id ([issue #29](https://github.com/oakimov/cursor-opencode-provider/issues/29)). Classic OpenCode 1.x already puts MCP tools in the AI SDK catalog; only OpenCode 2.x needs the direct-catalog transform above.
-
-No extra configuration is needed. Declare MCP servers in `opencode.json` as usual:
+If an agent cannot use `execute`, OpenCode lists its permitted tools directly. Neither route grants permission to call a tool. The provider follows the catalog OpenCode supplies, including after discovery or a reload.
 
 ```json
 {
   "mcp": {
     "servers": {
-      "github": { "type": "local", "command": ["github-mcp-server", "stdio"] },
+      "github": { "type": "local", "command": ["github-mcp-server", "stdio"], "codemode": false },
       "docs": { "type": "remote", "url": "https://example.com/mcp" },
       "executor": { "type": "local", "command": ["my-executor"], "codemode": true }
     }
@@ -384,13 +381,13 @@ No extra configuration is needed. Declare MCP servers in `opencode.json` as usua
 }
 ```
 
-`github` and `docs` leave `codemode` unset, so their tools join the direct catalog and this provider can advertise them to Cursor (for example `github_create_pull_request` via GetDynamicTools / CallDynamicTool). `executor` sets `"codemode": true` and stays inside `execute`. The plugin does not rewrite these entries.
+Here `github` is direct. With `execute` allowed, `docs` and `executor` are in Code Mode. For a partial catalog, a Cursor lookup for the `docs` namespace uses this CallDynamicTool payload:
 
-Server names are normalized into tool namespaces (`my.docs` becomes `my_docs`). If names collide, an explicit `"codemode": true` prevents this plugin from moving that namespace. The `opencode` namespace is always left alone to preserve OpenCode's own tools; choose another MCP server name to use automatic direct placement.
+```json
+{ "namespace": "opencode", "toolName": "execute", "arguments": { "code": "return search({ namespace: 'docs' })" } }
+```
 
-OpenCode's `<mcp_instructions>` still say to use `execute` for a server that left `codemode` unset, because that sentence reads the server config and not the tool option. The provider guidance tells Cursor to ignore that sentence for tools that are on the direct list. Discovery reloads replay the tool transform, so tools that connect after startup join the same catalog.
-
-A prompt sent before those servers finish connecting will not see their tools. OpenCode connects MCP servers asynchronously and does not block startup on a slow server. The next turn in the same session includes the tools that have connected. That first-turn gap is expected host behavior, not a missing catalog placement.
+Cursor uses the returned path in a subsequent `execute` call. For a direct tool, it uses the namespace, tool name and input schema from GetDynamicTools instead. OpenCode 1.x still advertises MCP tools individually. The [skill routing rules](https://github.com/oakimov/cursor-opencode-provider/issues/29) apply on both majors; skill reminders follow changes to the skill catalog.
 
 ## Feature parity vs the classic plugin
 
@@ -607,7 +604,7 @@ continuation turn.
 
 OpenCode 2.x owns its full system prompt and its vendor-maintained Plan agent. The provider forwards the host prompt verbatim as Cursor's always-apply system-instructions rule (Cursor does not follow a client-seeded `system` message); it does not copy or replace the 2.x prompt templates. Provider-added guidance is limited to protocol facts the host cannot know, such as Cursor interaction bridging and the advertised direct tool catalog.
 
-MCP tools whose server did not set `"codemode": true` are on the direct catalog and are called by name. `execute` remains Code Mode for tools that are still absent from that list, including an explicit `"codemode": true` server and OpenCode's own Code Mode tools. Cursor calls `execute` with `{ code }` and uses the exact paths and signatures from the host Code Mode catalog (or its `search` function). OpenCode still applies its own tool availability and permission checks when `execute` runs.
+For [MCP tools](#mcp-tools), the provider distinguishes individual tools in the direct list from tools called inside OpenCode's `execute`.
 
 When Cursor raises SwitchMode for `plan` or `spec`, the plugin selects OpenCode 2.x's `plan` primary agent after the current Cursor Run has safely ended. Approved implementing targets select `build`. Cursor's read-only Ask targets (`chat`, `ask`, `search`) keep the current agent, so they are approved even under the `plan` agent or a session edit deny. While the session runs the `plan` agent and no native `plan_exit` tool exists, a Cursor SwitchMode out of plan mode is declined with a pointer to CreatePlan, whose `question` prompt is the approval to start implementing (without `question`, the user switches agents). A user switching agents in the OpenCode UI follows the same state path because `session.hook("context")` carries the active agent into the provider. After its own switch the plugin waits briefly for OpenCode's plan-mode note before continuing the turn, so that note is written once.
 
@@ -724,8 +721,8 @@ Then `/connect` → **Cursor** if credentials are missing. Filter the picker by 
 | No *Cursor Usage* sidebar section or footer | **No `/cursor-usage` command in the palette:** the TUI half did not load. A local wrapper needs `tui.js`, or a `"./tui"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); restart OpenCode after adding it. **The command is there:** check that it reads *Hide Cursor usage*; *Show Cursor usage* means the display is off. The footer shows only in a session on a Cursor model, and so does the section until a first snapshot exists. **Still nothing:** the TUI waits for the server plugin's `cursor.usage` RPC, retrying up to every 30 s, so the server half (`index.js`) must load too. With `CURSOR_PROVIDER_DEBUG=1`, a host that refuses the RPC logs `opencode2 usage: rpc registration failed`. `Usage unavailable: …` in the section is the fetch's error; every process retries it 30 min later. |
 | No Cursor usage pill in OpenCode Desktop | The pill shows only on a session whose composer uses a Cursor model, once the server answered. Check that the plugin is listed in `opencode.json(c)` (the desktop app ignores `cli.json`) and that **Settings › Extensions › Plugins** lists it as loaded and switched on. A local wrapper needs the linked `gui-experimental.cjs`, or a `"./gui-experimental"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); rebuilding the clone (`bun run build`) reloads it. |
 | Usage cards but no cost grid | The grid needs every usage event of the last 7 days. A page that fails, a count that changes while paging, or a malformed event drops the grid until the next refresh; the cards stay. |
-| The model cannot find an MCP tool and searches files for it instead | The server set `"codemode": true`, so its tools stay inside `execute`. Remove that field to put them on the direct catalog; see [MCP tools](#mcp-tools). |
-| A prompt immediately after startup does not see MCP tools | Expected. OpenCode connects MCP servers asynchronously and does not block startup on a slow server. The next turn in the same session includes tools that have connected. Do not treat this as a catalog bug or delay startup to wait for MCP. |
+| The model searches files for an MCP tool | Ask it to discover `execute` and use Code Mode search. To expose that server's tools individually, set `codemode: false`; see [MCP tools](#mcp-tools). |
+| A server's tools are missing | Check that it is connected and the agent permits its tools. With Code Mode enabled, look in `execute` rather than only the direct list. |
 | Picker / auth broke after an upgrade | You are likely still on the next-era `ctx.catalog` build or the dump-era plugin. Follow [Safe transition](#safe-transition) and restart. |
 | `opencode.json` ballooned to thousands of lines | That was the dump-era `providers.cursor.models` map. Remove `providers.cursor` as above. The current plugin will not recreate it. |
 | `401` / "sign in to Cursor again" | A browser login is renewed through Cursor's `/oauth/token` when a request needs a token and less than 1272 h of the 60-day session remain. The credential stores the JWT expiry as `expires`; the 2.x host refreshes it within five minutes of that and persists the renewal the plugin already holds in memory. A daemon that serves no request for the whole 60 days lets the session expire; reconnect (`/connect` → **Cursor**) then. API keys (`/connect` key or `CURSOR_API_KEY`) are re-exchanged within five minutes of the exchanged JWT's expiry. |
