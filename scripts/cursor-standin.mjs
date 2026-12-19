@@ -1,0 +1,215 @@
+// A local stand-in for Cursor's backend, for live checks that need a real
+// OpenCode host but no Cursor account or model.
+//
+//   node scripts/cursor-standin.mjs <subject checkout> <state dir>
+//
+// It serves, on loopback only:
+// - the API host (CURSOR_API_BASE_URL, plain HTTP): API key exchange,
+//   AvailableModels and GetServerConfig, which names the agent host below;
+// - an HTTPS_PROXY that tunnels only that agent host to a TLS HTTP/2 Run
+//   server, with a certificate from a CA written to <state>/ca.pem for
+//   NODE_EXTRA_CA_CERTS. The provider's own `*.cursor.sh` check is unchanged.
+//
+// <state>/plan.json lists the reads Cursor asks for in one step:
+// {"marker": "...", "reads": ["/abs/a.png", ...]}. A Run whose request holds
+// the marker gets those read execs at once. When every result is back, one
+// JSON line per read goes to <state>/reads.jsonl and the turn ends. Any other
+// Run, such as a title, answers "ok". Messages are encoded with the subject's
+// own dist/protocol, as the review contracts do.
+//
+// Prints `CURSOR_STANDIN_READY {"api":..., "proxy":..., "ca":...}` once
+// listening, and stops on SIGTERM or when stdin closes.
+
+import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
+import http from "node:http"
+import http2 from "node:http2"
+import net from "node:net"
+import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+
+export const AGENT_HOST = "agentn.standin.cursor.sh"
+export const MODEL = "composer-2.5"
+const RUN_PATH = "/agent.v1.AgentService/Run"
+
+const subject = resolve(process.argv[2] ?? ".")
+const state = resolve(process.argv[3] ?? ".")
+const load = (name) => import(pathToFileURL(join(subject, "dist", `${name}.js`)).href)
+const { encodeMessage, decodeMessage } = await load("protocol/messages")
+const { encodeFrame, decodeFramePayload } = await load("protocol/framing")
+
+const log = (line) => appendFileSync(join(state, "standin.log"), `${line}\n`)
+
+function certificates() {
+  const file = (name) => join(state, name)
+  const openssl = (...args) => execFileSync("openssl", args, { stdio: ["ignore", "ignore", "pipe"] })
+  openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Cursor stand-in CA",
+    "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign",
+    "-keyout", file("ca.key"), "-out", file("ca.pem"))
+  openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", `/CN=${AGENT_HOST}`,
+    "-keyout", file("agent.key"), "-out", file("agent.csr"))
+  writeFileSync(file("agent.ext"), `subjectAltName=DNS:${AGENT_HOST}\nextendedKeyUsage=serverAuth\n`)
+  openssl("x509", "-req", "-in", file("agent.csr"), "-CA", file("ca.pem"), "-CAkey", file("ca.key"),
+    "-CAcreateserial", "-days", "1", "-extfile", file("agent.ext"), "-out", file("agent.pem"))
+  return { key: readFileSync(file("agent.key")), cert: readFileSync(file("agent.pem")), ca: file("ca.pem") }
+}
+
+const base64url = (value) => Buffer.from(JSON.stringify(value)).toString("base64url")
+// Unsigned: only the provider reads it, for its account key and expiry.
+const accessToken = `${base64url({ alg: "none", typ: "JWT" })}.${base64url({
+  sub: "standin|live-check", exp: Math.floor(Date.now() / 1000) + 86_400,
+})}.standin`
+
+function api(agentOrigin) {
+  // A switch, not a lookup table: no request path picks a function to call.
+  const answer = (path) => {
+    switch (path) {
+      case "/auth/exchange_user_api_key":
+        return { accessToken, refreshToken: "standin-refresh" }
+      case "/aiserver.v1.AiService/AvailableModels":
+        return {
+          models: [{ name: MODEL, client_display_name: "Composer 2.5", supports_agent: true,
+            context_token_limit: 200_000, variants: [] }],
+        }
+      case "/aiserver.v1.ServerConfigService/GetServerConfig":
+        return { agentUrlConfig: { agentnUrl: agentOrigin } }
+      default:
+        return undefined
+    }
+  }
+  return http.createServer((request, response) => {
+    request.resume()
+    request.on("end", () => {
+      const body = answer(request.url?.split("?", 1)[0] ?? "")
+      log(`api ${request.method} ${request.url} ${body ? 200 : 404}`)
+      response.writeHead(body ? 200 : 404, { "content-type": "application/json" })
+      response.end(JSON.stringify(body ?? { error: { code: "not_found" } }))
+    })
+  })
+}
+
+function proxy(agentPort) {
+  return net.createServer((client) => {
+    let head = Buffer.alloc(0)
+    const onData = (chunk) => {
+      head = Buffer.concat([head, chunk])
+      const end = head.indexOf("\r\n\r\n")
+      if (end < 0) return
+      client.off("data", onData)
+      const [method, authority] = head.subarray(0, end).toString("latin1").split(" ")
+      if (method !== "CONNECT" || authority !== `${AGENT_HOST}:443`) {
+        // Nothing else leaves the machine through this proxy.
+        log(`proxy refused ${method} ${authority}`)
+        client.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        return
+      }
+      const upstream = net.connect(agentPort, "127.0.0.1", () => {
+        client.write("HTTP/1.1 200 Connection Established\r\n\r\n")
+        const rest = head.subarray(end + 4)
+        if (rest.length) upstream.write(rest)
+        client.pipe(upstream).pipe(client)
+      })
+      upstream.on("error", () => client.destroy())
+      client.on("error", () => upstream.destroy())
+    }
+    client.on("data", onData)
+  })
+}
+
+function strings(value, out = []) {
+  if (typeof value === "string") out.push(value)
+  else if (value && typeof value === "object" && !ArrayBuffer.isView(value)) {
+    for (const item of Object.values(value)) strings(item, out)
+  }
+  return out
+}
+
+function summary(path, result) {
+  const success = result?.success
+  const data = success?.data ? Buffer.from(success.data) : undefined
+  return {
+    path,
+    ok: success !== undefined,
+    dataBytes: data?.length ?? 0,
+    dataSha256: data?.length ? createHash("sha256").update(data).digest("hex") : null,
+    content: typeof success?.content === "string" ? success.content : null,
+    error: success === undefined ? JSON.stringify(result ?? null) : null,
+  }
+}
+
+function run(stream) {
+  const send = (message) => stream.write(encodeFrame(0, encodeMessage("AgentServerMessage", message)))
+  const finish = (text) => {
+    send({ interaction_update: { text_delta: { text } } })
+    send({ interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } } })
+    stream.end(encodeFrame(2, Buffer.from("{}")))
+  }
+  stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
+  let buffer = Buffer.alloc(0)
+  let pending
+  stream.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, chunk])
+    while (buffer.length >= 5) {
+      const length = buffer.readUInt32BE(1)
+      if (buffer.length < 5 + length) break
+      const frame = { flags: buffer[0], payload: buffer.subarray(5, 5 + length) }
+      buffer = buffer.subarray(5 + length)
+      const message = decodeMessage("AgentClientMessage", decodeFramePayload(frame))
+      if (message.run_request) {
+        const plan = JSON.parse(readFileSync(join(state, "plan.json"), "utf8"))
+        if (!strings(message.run_request).some((text) => text.includes(plan.marker))) {
+          log("run other")
+          finish("ok")
+          continue
+        }
+        log(`run reads ${plan.reads.length}`)
+        pending = new Map(plan.reads.map((path, index) => [index + 1, path]))
+        const results = new Map()
+        pending.results = results
+        send({ interaction_update: { tool_requests_listed: { call_count: plan.reads.length } } })
+        for (const [id, path] of pending) {
+          send({ exec_server_message: { id, read_args: { path, tool_call_id: `standin-read-${id}` } } })
+        }
+        continue
+      }
+      const exec = message.exec_client_message
+      if (pending && exec?.read_result && pending.has(exec.id) && !pending.results.has(exec.id)) {
+        pending.results.set(exec.id, summary(pending.get(exec.id), exec.read_result))
+        if (pending.results.size === pending.size) {
+          for (const id of pending.keys()) {
+            appendFileSync(join(state, "reads.jsonl"), `${JSON.stringify(pending.results.get(id))}\n`)
+          }
+          pending = undefined
+          finish("done")
+        }
+      }
+    }
+  })
+  stream.on("error", () => {})
+}
+
+const { key, cert, ca } = certificates()
+const agent = http2.createSecureServer({ key, cert, allowHTTP1: false })
+agent.on("stream", (stream, headers) => {
+  if (headers[":path"] === RUN_PATH) return run(stream)
+  log(`agent ${headers[":path"]} 404`)
+  stream.respond({ ":status": 404 })
+  stream.end()
+})
+const listen = (server) => new Promise((done) => server.listen(0, "127.0.0.1", () => done(server.address().port)))
+const agentPort = await listen(agent)
+const apiServer = api(`https://${AGENT_HOST}`)
+const proxyServer = proxy(agentPort)
+const [apiPort, proxyPort] = [await listen(apiServer), await listen(proxyServer)]
+
+const stop = () => {
+  for (const server of [apiServer, proxyServer, agent]) server.close()
+  process.exit(0)
+}
+process.on("SIGTERM", stop)
+process.stdin.on("end", stop)
+process.stdin.resume()
+console.log(`CURSOR_STANDIN_READY ${JSON.stringify({
+  api: `http://127.0.0.1:${apiPort}`, proxy: `http://127.0.0.1:${proxyPort}`, ca,
+})}`)

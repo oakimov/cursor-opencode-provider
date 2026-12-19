@@ -1933,12 +1933,13 @@ exit 0
       "--live-shell": "check_run_live_shell",
       "--live-switch": "check_run_live_switch",
       "--live-image": "check_run_live_image",
+      "--live-read": "check_run_live_read",
     } as const
     const flags = Object.keys(runners) as Array<keyof typeof runners>
 
     function checkLive(
       selected: ReadonlyArray<keyof typeof runners>,
-      { pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "", key = "harmless", modules = true } = {},
+      { pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "", key = "harmless", modules = true, hosts = undefined as { recorded?: string; installed: Record<string, string> } | undefined } = {},
     ) {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-live-fetch-"))
       const origin = path.join(directory, "origin")
@@ -1967,6 +1968,21 @@ exit 0
         git("clone", "-q", origin, checkout)
         // The live compaction run mounts the harness checkout's own dependencies.
         if (modules) fs.mkdirSync(path.join(checkout, "node_modules"))
+        // The record lives in the harness checkout; the hosts answer --version
+        // with a stub on PATH and print the variables they were given.
+        const bin = path.join(directory, "bin")
+        fs.mkdirSync(bin)
+        if (hosts) {
+          if (hosts.recorded !== undefined) {
+            fs.mkdirSync(path.join(checkout, "scripts"), { recursive: true })
+            fs.writeFileSync(path.join(checkout, "scripts", "live-host-versions.txt"), hosts.recorded)
+          }
+          for (const [binary, version] of Object.entries(hosts.installed)) {
+            fs.writeFileSync(path.join(bin, binary),
+              `#!/bin/sh\n[ "$1" = --version ] || exit 1\nenv > "${path.join(directory, `${binary}.env`)}"\necho ${JSON.stringify(version)}\n`)
+            fs.chmodSync(path.join(bin, binary), 0o755)
+          }
+        }
         git("-C", origin, "checkout", "-q", "-b", "change")
         const reviewed = commit("reviewed")
         const pushed = commit("pushed later")
@@ -1989,6 +2005,7 @@ exit 0
           }
           ${Object.values(runners).filter(name => !pushDuringControl || name !== "check_run_live_narration").map((name) => `${name}() { live_stub ${name} "$1"; }`).join("\n")}
           ${before}
+          ${hosts ? "check_ask_hosts=1" : ""}
           check_main 156 ${selected.join(" ")}
         `, {
           ...env,
@@ -2001,8 +2018,13 @@ exit 0
           CURSOR_REVIEW_TRUST: trust ? "1" : "",
           CURSOR_REVIEW_TRUST_SHA: trust ? reviewed : "",
           CURSOR_API_KEY: key,
+          PATH: `${bin}${path.delimiter}${SYSTEM_PATH}`,
         })
-        return { ...result, reviewed, pushed }
+        const hostEnv = Object.fromEntries(Object.keys(hosts?.installed ?? {}).map((binary) => {
+          const file = path.join(directory, `${binary}.env`)
+          return [binary, fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined]
+        }))
+        return { ...result, reviewed, pushed, hostEnv }
       } finally {
         fs.rmSync(directory, { recursive: true, force: true })
       }
@@ -2086,6 +2108,7 @@ exit 0
       ["CHECK_SWITCH_PATHS", ["turn-provenance", "early-tool-rows", "classic-tool-results", "tool-results",
         "host-history-rewrite", "compaction-run", "compaction-hook", "host-tail-note"], []],
       ["CHECK_IMAGE_PATHS", ["image-save", "image-save-tool", "image-staging", "generate-image"], []],
+      ["CHECK_READ_PATHS", ["image-input", "host-tail-note"], []],
     ])("%s lists its modules and every file that imports one", (variable, modules, extra) => {
       const listed = bashHere(`source scripts/isolated-check.sh; printf '%s\\n' "\${${variable}[@]}"`, {})
       expect(listed.status, listed.stderr).toBe(0)
@@ -2176,6 +2199,92 @@ exit 0
         expect(result.stdout).toContain("The diff could not be verified")
         expect(result.stdout).toMatch(new RegExp(`live_needed=\\S*${label}`))
         expect(result.stdout).not.toContain("key=")
+      })
+    })
+
+    describe("automatic live read", () => {
+      const changed = "src/image-input.ts"
+
+      it("runs on trust alone when the diff touches host media reads, with or without a key", () => {
+        for (const key of ["harmless", ""]) {
+          const result = checkLive([], { changed, key })
+          expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+          expect(result.stdout).toContain(`LIVE_READ_DIFF=${changed}`)
+          expect(result.stdout).toContain(`check_run_live_read tree=reviewed key=${key ? "present" : ""}\n`)
+          expect(result.stdout).toContain("live_needed=none")
+        }
+      })
+
+      it("is reported as needed without trust", () => {
+        const result = checkLive([], { changed, trust: false })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
+        expect(result.stdout).toContain("LIVE_READ=skipped\nThis revision needs the live read test.")
+        expect(result.stdout).toContain("live_needed=LIVE_READ\n")
+        expect(result.stdout).not.toContain("check_run_live_read")
+      })
+
+      it("passes no key into the boundary", () => {
+        const result = bashHere(`
+          source scripts/isolated-check.sh
+          check_supervise() { printf '%s\\n' "$@"; }
+          check_run_live_read /archive
+        `, { PATH: SYSTEM_PATH })
+        expect(result.status, result.stderr).toBe(0)
+        const args = result.stdout.trim().split("\n")
+        expect(args).not.toContain("CURSOR_API_KEY")
+        expect(args.filter((_arg, index) => args[index - 1] === "--tool")).toContain("openssl")
+        expect(args.slice(-3)).toEqual(["python3", "-B", "/opt/harness/scripts/live-read.py"])
+      })
+    })
+
+    describe("installed host releases", () => {
+      const recorded = "# comment\nopencode v2.6.4\nopencode1 1.19.6\n"
+      const every = Object.values(runners).map((name) => `${name} tree=reviewed key=present`)
+
+      it("asks for no live run while the installed hosts match the record", () => {
+        const result = checkLive([], { changed: "README.md", hosts: { recorded, installed: { opencode: "opencode v2.6.4", opencode1: "1.19.6" } } })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.stdout).toContain('LIVE_HOSTS=unchanged binary=opencode version="v2.6.4"')
+        expect(result.stdout).toContain('LIVE_HOSTS=unchanged binary=opencode1 version="1.19.6"')
+        expect(result.stdout).not.toContain("key=")
+        // The host learns its version without the key in its environment.
+        expect(result.hostEnv.opencode).toBeDefined()
+        expect(result.hostEnv.opencode).not.toContain("CURSOR_API_KEY")
+      })
+
+      it("asks for every live run when a host reports another release, whatever the diff touches", () => {
+        const result = checkLive([], { changed: "README.md", hosts: { recorded, installed: { opencode: "opencode v2.6.5", opencode1: "1.19.6" } } })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.stdout).toContain('LIVE_HOSTS=changed binary=opencode recorded="v2.6.4" installed="v2.6.5"')
+        expect(result.stdout).toContain("every live run is needed")
+        expect(result.stdout.split("\n").filter((line) => line.includes("key=")).sort()).toEqual([...every].sort())
+      })
+
+      it("names every live run as needed when the new release cannot run them", () => {
+        const result = checkLive([], { changed: "README.md", trust: false, hosts: { recorded, installed: { opencode: "opencode v2.6.4", opencode1: "1.20.0" } } })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
+        expect(result.stdout).toContain(
+          "live_needed=LIVE_TEST,NARRATION_EVAL,LIVE_COMPACTION,LIVE_SHELL,LIVE_SWITCH,LIVE_IMAGE,LIVE_READ\n")
+        expect(result.stdout).not.toContain("key=")
+      })
+
+      it("asks no host when a test sources the script and calls check_main", () => {
+        const result = checkLive([], { changed: "README.md" })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.stdout).not.toContain("LIVE_HOSTS")
+      })
+
+      it("leaves the diff to decide when there is no record or a host cannot be asked", () => {
+        const cases: { recorded?: string; installed: Record<string, string> }[] = [
+          { installed: {} },
+          { recorded, installed: { opencode: "opencode v2.6.4" } },
+        ]
+        for (const hosts of cases) {
+          const result = checkLive([], { changed: "README.md", hosts })
+          expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+          expect(result.stdout).toMatch(hosts.recorded ? /LIVE_HOSTS=unavailable binary=opencode1/ : /LIVE_HOSTS=unrecorded/)
+          expect(result.stdout).not.toContain("key=")
+        }
       })
     })
 

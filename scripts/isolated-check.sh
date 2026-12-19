@@ -2,7 +2,7 @@
 # Run a contributor tree's install, build, typecheck, and unit tests where
 # the command cannot see reviewer files. This is not the review.
 #
-#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image]
+#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read]
 #
 # The pull request is fetched and copied with git archive of that commit id,
 # not the moving FETCH_HEAD name. There is no linked worktree and no parent
@@ -42,6 +42,15 @@
 # CHECK_IMAGE_PATHS file, so the trust variables alone pass the key to it.
 # Without them the run reports that the scenario is still needed.
 # --live-shell, --live-switch and --live-image run them for any other diff.
+#
+# scripts/live-read.py reads media through each host's read tool against
+# scripts/cursor-standin.mjs, a local stand-in for Cursor's backend. It runs
+# on the same trust decision whenever the diff touches a CHECK_READ_PATHS
+# file, or with --live-read, and never receives CURSOR_API_KEY.
+#
+# scripts/live-host-versions.txt records the OpenCode releases the live runs
+# last passed on. When an installed opencode or opencode1 reports another
+# version, every live run above is needed, whatever the diff touches.
 # CHECK_SUMMARY's live_needed names each scenario asked for that did not run.
 #
 # Exit 0 when install, build, typecheck, unit tests, and any contract failure
@@ -157,6 +166,30 @@ CHECK_IMAGE_PATHS=(
   src/protocol/interactions.ts
 )
 
+# Media a host read returns: the trailing message OpenCode moves it to, the
+# decode that turns it into Cursor's read data, and every file that imports one.
+CHECK_READ_PATHS=(
+  src/image-input.ts
+  src/image-save.ts
+  src/language-model.ts
+  src/protocol/host-tail-note.ts
+  src/protocol/request.ts
+  src/protocol/tools.ts
+  src/protocol/turn-provenance.ts
+)
+
+# Live scenarios whose Cursor is a local stand-in: they run on trust alone and
+# never receive CURSOR_API_KEY.
+CHECK_KEYLESS_SCENARIOS=(read)
+
+# The OpenCode releases the live runs last passed on, one `<binary> <first
+# line of --version>` per line. A host that now reports another version needs
+# every live run, whatever the diff touches.
+CHECK_HOST_VERSIONS_FILE=scripts/live-host-versions.txt
+# Set when the script runs as a command, so a test that sources it and calls
+# check_main does not run the installed hosts.
+check_ask_hosts=0
+
 check_is_contract() {
   local needle="$1" spec
   for spec in "${CHECK_CONTRACTS[@]}"; do
@@ -196,7 +229,7 @@ check_cleanup() {
 }
 
 usage() {
-  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image]" >&2
+  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read]" >&2
   exit 2
 }
 
@@ -488,6 +521,52 @@ check_run_live_image() {
     -- python3 -B /opt/harness/scripts/live-image.py
 }
 
+# Media reads through each host's read tool, against a local stand-in for
+# Cursor's backend inside the boundary. No key is passed.
+check_run_live_read() {
+  local worktree="$1"
+  TMPDIR=/tmp check_supervise --src "$worktree" \
+    --tool bun --tool node --tool git --tool python3 --tool ps --tool openssl --tool opencode --tool opencode1 \
+    --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
+    --set OPENCODE_CONFIG_ROOT=/src \
+    --set OPENCODE_REVIEW_SHELL_TMP=/tmp \
+    -- python3 -B /opt/harness/scripts/live-read.py
+}
+
+# 0 when every recorded host still reports its recorded version, 1 when one
+# reports another, 2 when there is no record or a host cannot be asked.
+# Prints one LIVE_HOSTS line per host, or one for the whole record. Each host
+# runs with only PATH and HOME, so it never sees CURSOR_API_KEY.
+check_host_versions() {
+  local file="$ROOT/$CHECK_HOST_VERSIONS_FILE" line binary recorded installed result=0
+  if [[ ! -f "$file" ]]; then
+    echo "LIVE_HOSTS=unrecorded"
+    return 2
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" && "$line" != \#* ]] || continue
+    binary="${line%% *}"
+    recorded="${line#* }"
+    if ! installed="$(env -i PATH="$PATH" HOME="${HOME:-/}" "$binary" --version 2>/dev/null)" ||
+      [[ -z "$installed" ]]; then
+      echo "LIVE_HOSTS=unavailable binary=$binary"
+      [[ "$result" -eq 1 ]] || result=2
+      continue
+    fi
+    # The version is the first line's last word: 2.x prints "opencode v2.6.4",
+    # 1.x only "1.19.6".
+    installed="${installed%%$'\n'*}"
+    installed="${installed##* }"
+    if [[ "$installed" == "$recorded" ]]; then
+      echo "LIVE_HOSTS=unchanged binary=$binary version=\"$installed\""
+    else
+      echo "LIVE_HOSTS=changed binary=$binary recorded=\"$recorded\" installed=\"$installed\""
+      result=1
+    fi
+  done <"$file"
+  return "$result"
+}
+
 # The other model is a scripted server inside the boundary. It needs no key.
 check_run_live_switch() {
   local worktree="$1"
@@ -595,6 +674,9 @@ check_live_scenario() {
     return 0
   fi
   action="$(check_live_action "$requested" "$checks")"
+  if [[ "$action" == skip-no-key && " ${CHECK_KEYLESS_SCENARIOS[*]} " == *" ${name} "* ]]; then
+    action=run
+  fi
   if [[ "$action" != run ]]; then
     check_note_live_needed "$label"
   fi
@@ -969,7 +1051,7 @@ check_live_pricing() {
 
 check_main() {
   cd "$ROOT"
-  local live=0 live_narration=0 live_compaction=0 live_shell=0 live_switch=0 live_image=0 target="" arg
+  local live=0 live_narration=0 live_compaction=0 live_shell=0 live_switch=0 live_image=0 live_read=0 target="" arg
   for arg in "$@"; do
     case "$arg" in
       --live) live=1 ;;
@@ -978,6 +1060,7 @@ check_main() {
       --live-shell) live_shell=1 ;;
       --live-switch) live_switch=1 ;;
       --live-image) live_image=1 ;;
+      --live-read) live_read=1 ;;
       --help|-h) usage ;;
       -*) usage ;;
       *)
@@ -1063,7 +1146,17 @@ check_main() {
     fi
   fi
 
-  local live_code=0 action
+  local live_code=0 action hosts=0 host_changed=0
+  # A host release can break what the provider reads from it without any diff:
+  # until the record names the installed releases, every live run is owed.
+  if [[ "$check_ask_hosts" -eq 1 ]]; then
+    check_host_versions || hosts=$?
+  fi
+  if [[ "$hosts" -eq 1 ]]; then
+    host_changed=1
+    live=1 live_narration=1 live_compaction=1 live_shell=1 live_switch=1 live_image=1 live_read=1
+    echo "An installed OpenCode release is not the one the live runs last passed on, so every live run is needed. Once they pass, record the installed releases in ${CHECK_HOST_VERSIONS_FILE}."
+  fi
   action="$(check_live_action "$live" "$checks")"
   case "$action" in
     skip)
@@ -1155,10 +1248,15 @@ check_main() {
       echo "CURSOR_API_KEY is unset, so the live compaction test did not run."
       ;;
     run)
-      set +e
-      check_compaction_touching "$fetched"
-      touched=$?
-      set -e
+      if [[ "$host_changed" -eq 1 ]]; then
+        # A new host release needs it whatever the diff touches.
+        touched=0
+      else
+        set +e
+        check_compaction_touching "$fetched"
+        touched=$?
+        set -e
+      fi
       if [[ "$touched" -eq 0 && ! -d "$ROOT/node_modules" ]]; then
         # The run mounts this checkout's src and node_modules, not the
         # archive's; without them the boundary refuses to start.
@@ -1201,6 +1299,9 @@ check_main() {
   scenario_code=0
   check_live_scenario LIVE_IMAGE image "image saves" "$live_image" "$checks" "${CHECK_IMAGE_PATHS[@]}" || scenario_code=$?
   if [[ "$scenario_code" -gt "$live_code" ]]; then live_code="$scenario_code"; fi
+  scenario_code=0
+  check_live_scenario LIVE_READ read "host media reads" "$live_read" "$checks" "${CHECK_READ_PATHS[@]}" || scenario_code=$?
+  if [[ "$scenario_code" -gt "$live_code" ]]; then live_code="$scenario_code"; fi
 
   echo "CHECK_SUMMARY pr=${pr} checks=${checks} new_contracts=${check_new} preexisting_contracts=${check_preexisting} blocking=${check_blocking:-none} live_exit=${live_code} live_needed=${check_live_needed:-none}"
   if [[ "$checks" -ne 0 || "$live_code" -ne 0 ]]; then
@@ -1215,5 +1316,6 @@ check_main() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  check_ask_hosts=1
   check_main "$@"
 fi

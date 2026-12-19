@@ -8,6 +8,7 @@
 
 ### Changed
 
+- `scripts/isolated-check.sh` reads media through each OpenCode major's read tool against a local Cursor stand-in, with no key, when a trusted pull request changes how read media reaches Cursor; `--live-read` runs it for any other diff. Every live run is needed while an installed OpenCode release differs from `scripts/live-host-versions.txt`.
 - `scripts/isolated-check.sh` switches live sessions between Cursor and a scripted strict model, and compacts them with either, when a trusted pull request changes what the next model receives. `--live-switch` runs it for any other diff ([#278](https://github.com/oakimov/cursor-opencode-provider/pull/278)).
 - A re-review of a new head posts its summary on that head and marks the earlier summary superseded, so GitHub records the commit that was reviewed. Same-head re-reviews still update the summary in place.
 - `scripts/isolated-check.sh` runs the live compaction check without `--live-compaction` when a trusted pull request changes compaction. It names needed live runs in `live_needed` even when checks fail, and exits 3 instead of 0 while any of them did not run.
