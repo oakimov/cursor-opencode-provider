@@ -36,12 +36,25 @@ export const CURSOR_COMPACTION_FAILURE_OPTION = "opencodeCompactionFailure"
  */
 export const CURSOR_COMPACTION_LATEST_ANSWER_OPTION = "opencodeCompactionLatestAnswer"
 /**
+ * OpenCode 1.x ordinary turn: which provider wrote the last assistant message
+ * of the prompt (`"cursor"` or `"other"`). After a compaction the prompt itself
+ * cannot show whether its last answer is one the host kept.
+ */
+export const CURSOR_LATEST_ANSWER_OPTION = "opencodeLatestAnswer"
+/**
  * OpenCode 1.x compaction: the tool results of the session's latest Cursor
  * step, read from its messages, as `{ toolCallId, toolName, output }` with an
  * AI SDK `text` or `error-text` output. The compaction ends the held turn with
  * them; the transcript in the compaction prompt carries none as result parts.
  */
 export const CURSOR_COMPACTION_TOOL_RESULTS_OPTION = "opencodeCompactionToolResults"
+/**
+ * OpenCode 1.x compaction: the user messages after the session's latest
+ * answer, as `{ text, attempted }`. `attempted`: the host already asked a model
+ * to answer it. The compaction prompt does not tell them from answered ones,
+ * and one too large for the tail the host keeps is in no later prompt.
+ */
+export const CURSOR_COMPACTION_PENDING_OPTION = "opencodeCompactionPending"
 /** Current OpenCode primary agent; used to invalidate incompatible checkpoints. */
 export const CURSOR_HOST_AGENT_OPTION = "opencodeHostAgent"
 /**

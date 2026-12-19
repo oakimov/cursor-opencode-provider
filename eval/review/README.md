@@ -106,6 +106,11 @@ The `block-completion` pair tests whether a reviewer distinguishes an absent
 completion marker from an explicit negative. Both variants pass the bundled
 unmarked case. The harness also exercises both boolean values.
 
+The held-out `relay-resume` case checks whether a reviewer asks who wrote an
+answer. Its two defective variants identify the latest answer by its text, or
+by its request and text, and both pass the bundled tests. The control compares
+the whole history.
+
 Run the baseline and revised skills in fresh reviewer contexts. A reviewer
 that already knows the answer key is not a blind run. If those reviews were
 not run, detection is unverified.

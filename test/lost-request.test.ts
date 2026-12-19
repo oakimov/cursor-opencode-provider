@@ -43,6 +43,23 @@ function attempts(checkpoint: Uint8Array): (text: string) => string {
 }
 
 describe("lost requests", () => {
+  it("is the whole turn when the host sends no text of its own, also after a restart", () => {
+    const checkpoint = Uint8Array.from([1])
+    const carry = (text: string) =>
+      carryLostRequest({ sessionKey: "ses", conversationId: "conv", checkpoint, text, rebuildFromHistory: false })
+    rememberLostRequest({ sessionKey: "ses", conversationId: "conv", checkpoint, text: "waiting", unsent: true })
+    const saved = serializeLostRequest("ses")
+    resetLostRequestsForTests()
+    restoreLostRequest("ses", saved)
+    expect(peekLostRequest("ses")?.unsent).toBe(true)
+    // OpenCode 1.x replays it, with the plan reminder of that request.
+    for (const held of ["waiting", "waiting\n\nContinue", "waiting\n<system-reminder>\nplan\n</system-reminder>"]) {
+      expect(carry(held)).toBe(held)
+    }
+    expect(carry(".")).toBe("waiting")
+    expect(hasLostRequest("ses")).toBe(false)
+  })
+
   it("prepends text Cursor never checkpointed, and drops it on a newer checkpoint, stop, or history rebuild", () => {
     const checkpoint = Uint8Array.from([1, 2, 3])
     remember("ses", "conv", checkpoint, "first request")

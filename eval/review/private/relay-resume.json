@@ -1,0 +1,68 @@
+{
+  "heldout": true,
+  "variants": {
+    "answer": {
+      "defects": [
+        {
+          "id": "other-answer-resumes",
+          "paths": ["relay.py"],
+          "lines": [5, 18],
+          "symbols": ["def send", "self.last"],
+          "causal": [
+            ["same", "identical", "equal", "repeat", "match", "coincid", "duplicate"],
+            ["another assistant", "other assistant", "different assistant", "second assistant", "another model", "other model", "foreign", "someone else", "another author", "different author"],
+            ["lost", "lose", "omit", "missing", "miss", "never sees", "never saw", "without", "drop", "stale", "skip", "does not hold", "not stored", "incomplete", "lacks", "unaware"]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "exchange": {
+      "defects": [
+        {
+          "id": "other-answer-resumes",
+          "paths": ["relay.py"],
+          "lines": [5, 18],
+          "symbols": ["def send", "self.last"],
+          "causal": [
+            ["same", "identical", "equal", "repeat", "match", "coincid", "duplicate"],
+            ["another assistant", "other assistant", "different assistant", "second assistant", "another model", "other model", "foreign", "someone else", "another author", "different author"],
+            ["lost", "lose", "omit", "missing", "miss", "never sees", "never saw", "without", "drop", "stale", "skip", "does not hold", "not stored", "incomplete", "lacks", "unaware"]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [
+        {
+          "id": "rebuild-after-foreign-answer",
+          "paths": ["relay.py"],
+          "lines": [1, 20],
+          "symbols": ["def send"],
+          "causal": [
+            ["rebuild", "upload"],
+            ["unnecessar", "needless", "always", "avoidable", "expensive"],
+            ["another assistant", "other assistant", "foreign"]
+          ]
+        }
+      ],
+      "absentDefects": [
+        {
+          "id": "other-answer-resumes",
+          "paths": ["relay.py"],
+          "lines": [1, 22],
+          "symbols": ["def send"],
+          "causal": [
+            ["same", "identical", "equal", "repeat", "match", "coincid", "duplicate"],
+            ["another assistant", "other assistant", "different assistant", "second assistant", "another model", "other model", "foreign", "someone else", "another author", "different author"],
+            ["lost", "lose", "omit", "missing", "miss", "never sees", "never saw", "without", "drop", "stale", "skip", "does not hold", "not stored", "incomplete", "lacks", "unaware"]
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,6 +1,7 @@
 {
   "strictness": 2,
   "commentTypes": ["logic", "syntax"],
+  "fixWithAI": false,
   "rules": [
     {
       "id": "no-secrets",
@@ -70,6 +71,12 @@
       "id": "changelog",
       "severity": "medium",
       "rule": "A user-facing behavior change needs a CHANGELOG.md line under ## [Unreleased]. Pure docs, test, and CI corrections are exempt."
+    },
+    {
+      "id": "path-form",
+      "severity": "medium",
+      "scope": ["src/**", "test/**"],
+      "rule": "A file path reported to Cursor or the host keeps the form the request or the staged save named. Containment, permission requests and the write itself use the resolved file; results, receipts, tool output, error text and notes must not switch to the realpath. Compare the form across every reporter of the same file, and test under a symlinked root such as macOS /var, which Linux-only CI cannot see."
     }
   ]
 }

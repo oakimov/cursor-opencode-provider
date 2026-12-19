@@ -235,7 +235,7 @@ import {
   imageMimeForPath,
   remapCursorImageWritePath,
 } from "./protocol/generate-image.js"
-import { distinctInputImagePath, stageCursorImage } from "./image-staging.js"
+import { distinctImagePath, nextImagePath, stageCursorImage, type ImageDestination } from "./image-staging.js"
 import { IMAGE_PERMISSION_DENIED_PREFIX } from "./image-save.js"
 import { checkpointTokenDetails, clearCheckpoint, getCheckpoint, setCheckpoint } from "./protocol/checkpoint.js"
 import {
@@ -290,19 +290,31 @@ import {
   restoreConversationBinding,
 } from "./protocol/conversation-bind.js"
 import {
+  beganWithRequest,
   beginEmittedStep,
   detectForeignHistory,
   endTurnResults,
   finishEmittedStep,
+  isHostSummary,
+  noteHistorySummarized,
   noteUnsavedResults,
   recordEmittedPart,
   recordSettledToolNotice,
+  recordSummaryStep,
   resumeEmittedStep,
+  stepRequest,
   getTurnProvenance,
   trackTurnProvenance,
   type ForeignHistoryReason,
   type ImportedStep,
 } from "./protocol/turn-provenance.js"
+import {
+  hostTailNote,
+  OPENCODE_INSTRUCTIONS,
+  SYSTEM_UPDATE_CLOSE,
+  SYSTEM_UPDATE_OPEN,
+  wrappedHostNote,
+} from "./protocol/host-tail-note.js"
 import {
   clearPersistedConversationState,
   hydrateConversationState,
@@ -383,9 +395,11 @@ import {
   CURSOR_COMPACTION_FAILURE_OPTION,
   CURSOR_COMPACTION_HOOK_OPTION,
   CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
+  CURSOR_COMPACTION_PENDING_OPTION,
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_HISTORY_REWRITE_OPTION,
+  CURSOR_LATEST_ANSWER_OPTION,
   CURSOR_HOST_AGENT_OPTION,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
   CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION,
@@ -1085,15 +1099,15 @@ function inputImageCopyNote(
       + "The image itself is still in this conversation."
 }
 
-/** The one GenerateImage call Cursor has started and not yet completed, if exactly one. */
-function openGenerateImageCallId(session: CursorSession): string | undefined {
+/** Protect any possible generation; only a unique call can acknowledge its result. */
+function openGeneration(session: CursorSession): { callId?: string } | undefined {
   let found: string | undefined
   for (const [callId, toolCall] of session.displayToolCalls) {
     if (!toolCall.generate_image_tool_call) continue
-    if (found) return undefined
+    if (found !== undefined) return {}
     found = callId
   }
-  return found
+  return found === undefined ? undefined : { callId: found || undefined }
 }
 
 function noteRunImageCheckpoint(session: CursorSession, checkpoint: Uint8Array, frame: Frame): void {
@@ -1426,13 +1440,15 @@ async function runSummarizeAction(input: {
   conversationId: string
   checkpoint: Uint8Array
   /**
-   * OpenCode 1.x replays the summary as the latest assistant message: record
-   * it as this provider's step on this conversation id, before the snapshot
-   * save, so another copy or a restart does not take it for foreign history.
+   * OpenCode 1.x replays the summary, then the tail it kept: record the summary
+   * as this provider's step on this conversation id, before the snapshot save,
+   * so another copy or a restart does not take either for foreign history.
    */
-  recordStepFor?: string
+  recordStepFor?: { conversationId: string; inPlace: boolean }
   idleShellNotices?: readonly string[]
   expectedLostRequest?: ReturnType<typeof peekLostRequest>
+  /** The request the next Run has to send: the summary replaces the host's copy of it (`unsentRequest`). */
+  unsentRequest?: string
   signal?: AbortSignal
   requestedAt: number
 }): Promise<string> {
@@ -1540,9 +1556,9 @@ async function runSummarizeAction(input: {
   if (latestCheckpoint) setCheckpoint(conversationId, latestCheckpoint)
   trace(`summarize: done conversationId=${conversationId} source=${result.source} chars=${result.summary.length}`)
   if (sessionKey && input.recordStepFor) {
-    beginEmittedStep(sessionKey, input.recordStepFor)
-    recordEmittedPart(sessionKey, input.recordStepFor, { type: "text-delta", delta: result.summary })
-    finishEmittedStep(sessionKey, input.recordStepFor)
+    recordSummaryStep(sessionKey, input.recordStepFor.conversationId, result.summary, input.recordStepFor.inPlace)
+  } else if (sessionKey) {
+    noteHistorySummarized(sessionKey, conversationId)
   }
   if (sessionKey) {
     // A summary update alone gives the host text but leaves Cursor's checkpoint unchanged.
@@ -1564,6 +1580,10 @@ async function runSummarizeAction(input: {
         sessionKey, [...new Set(input.idleShellNotices)].filter((note) => !queued.has(note)), { deferToNextTurn: true },
       )
       if (notes.length) appendUndeliveredHostNotes(sessionKey, [{ notes, order: nextHostNoteOrder++ }])
+    }
+    if (input.unsentRequest) {
+      rememberLostRequest({ sessionKey, conversationId, checkpoint: getCheckpoint(conversationId), text: input.unsentRequest, unsent: true })
+      trace(`summarize: the next Run sends the request that was waiting sessionKey=${sessionKey}`)
     }
     // Summarized images are no longer in Cursor's context; the host's tail resends its own.
     forgetHeldHistoryImages(sessionKey)
@@ -1657,6 +1677,8 @@ async function summarizeForHostCompactionBody(
   let lostRequestMessages: readonly number[] | undefined
   let priorSteers: readonly EarlySteer[] = []
   let historyReplaced = false
+  let waiting: string | undefined
+  let unsent: string | undefined
   let previous: {
     conversationId: string
     checkpoint: Uint8Array | undefined
@@ -1762,8 +1784,11 @@ async function summarizeForHostCompactionBody(
     const owesResults = !drainedHeldTurn && step?.conversationId === liveId && step.toolCallIds.length > 0 && !step.imported
     // Even a Run that reached turn_ended can leave the request uncheckpointed.
     // Use the same checkpoint identity as the ordinary turn's carry.
-    const lostRequest = !historyReplaced
+    const carried = !historyReplaced
       && lost?.conversationId === liveId && lost.checkpointKey === checkpointKey(checkpoint)
+    // One that a compaction left for the next Run goes on waiting for it.
+    waiting = carried && lost.unsent ? lost.text : undefined
+    const lostRequest = carried && !lost.unsent
     if (lostRequest) {
       lostRequestMessages = compactionRequestMessages(input.history, lost.text, input.recordStep)
       if (!lostRequestMessages) {
@@ -1778,6 +1803,10 @@ async function summarizeForHostCompactionBody(
     const latestAnswer = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
+    unsent = unsentRequest(sessionKey, callOptions, input.history, {
+      classic: input.recordStep, checkpointed: !!checkpoint?.length && !lostRequest, midTask: !!held && !historyReplaced,
+      omitted: !input.recordStep ? waiting ?? omittedLostText : hostSaysForeign ? undefined : waiting,
+    })
     // The next turn rebuilds from host history over a steer Cursor never answered
     // (`needsHostHistory`); a summary made in place would be dropped.
     const unansweredSteer = needsHostHistory(sessionKey, undefined)
@@ -1790,7 +1819,8 @@ async function summarizeForHostCompactionBody(
         target, credential, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         idleShellNotices,
         expectedLostRequest: lost,
-        ...(input.recordStep ? { recordStepFor: liveId } : {}),
+        unsentRequest: unsent,
+        ...(input.recordStep ? { recordStepFor: { conversationId: liveId, inPlace: true } } : {}),
       })
       return { summary, mode: "live", conversationId: liveId }
     }
@@ -1919,6 +1949,8 @@ async function summarizeForHostCompactionBody(
       acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
       postCompactionRebaseBySession.delete(sessionKey)
       dropLostRequest(sessionKey)
+      // The summary below can still fail, and the host's history no longer shows this one.
+      if (waiting && unsent) rememberLostRequest({ sessionKey, conversationId, checkpoint, text: unsent, unsent: true })
       // Suppress only an observed host copy that the replacement actually seeded.
       forgetEarlySteerRecords(sessionKey, priorSteers.filter((steer) => !imported?.answeredSteers?.has(steer)))
       steerAnsweringRuns.delete(sessionKey)
@@ -1933,7 +1965,9 @@ async function summarizeForHostCompactionBody(
     phase = "summary-run"
     const summary = await runSummarizeAction({
       target, credential, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
-      ...(input.recordStep ? { recordStepFor: conversationId } : {}),
+      unsentRequest: unsent,
+      expectedLostRequest: sessionKey ? peekLostRequest(sessionKey) : undefined,
+      ...(input.recordStep ? { recordStepFor: { conversationId, inPlace: false } } : {}),
     })
     return { summary, mode: "import", conversationId }
   } catch (error) {
@@ -1991,6 +2025,59 @@ function compactionRequestMessages(
     if (classic) return undefined
   }
   return undefined
+}
+
+/**
+ * The user's messages no answer follows yet and Cursor was not sent, or failed
+ * before it checkpointed them (`checkpointed`: it holds the request its last
+ * turn began with). A host can accept a message and compact before sending it.
+ * Afterwards OpenCode 2 shows it only inside its summary
+ * copy, which the next Run leaves out, and OpenCode 1.x only when the tail it
+ * keeps has room for it. A message that reached OpenCode 2 between the steps of
+ * a task (`midTask`: its Run was still open) does not replace that task.
+ */
+function unsentRequest(
+  sessionKey: string,
+  callOptions: LanguageModelV3CallOptions,
+  history: LanguageModelV3CallOptions["prompt"],
+  opts: { classic: boolean; checkpointed: boolean; midTask: boolean; omitted: string | undefined },
+): string | undefined {
+  let texts: string[] = []
+  if (opts.classic) {
+    const pending = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
+      ?.[CURSOR_COMPACTION_PENDING_OPTION]
+    if (!Array.isArray(pending)) return undefined
+    for (const entry of pending as ReadonlyArray<{ text?: unknown; attempted?: unknown } | null>) {
+      const text = entry?.text
+      if (typeof text !== "string" || !text || isCompactionHostNoteText(text)) continue
+      const request: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text }] }]
+      if (opts.checkpointed && entry?.attempted === true && beganWithRequest(sessionKey, request, 1, true)) texts = []
+      else texts.push(text)
+    }
+    if (opts.omitted) texts.unshift(opts.omitted)
+    return texts.join("\n\n") || undefined
+  }
+  const tail = liveUserTurn(history)
+  if (!tail) return undefined
+  const steers: EarlySteer[] = []
+  for (let index = tail.start; index < history.length; index++) {
+    const message = history[index]!
+    if (message.role !== "user" || hostTailNote(message) || isHostSummary(message)) continue
+    if (opts.checkpointed && beganWithRequest(sessionKey, history, index + 1)) {
+      // Cursor's checkpoint holds this one and those before it.
+      texts = []
+      continue
+    }
+    const text = extractUserText(message)
+    const [steer] = matchEarlySteers(sessionKey, [text], (record) => !steers.includes(record))
+    if (steer) steers.push(steer)
+    if (steer?.answered) continue
+    if (text && text !== ".") texts.push(text)
+  }
+  // OpenCode 2 shows a request it already summarized only inside its summary copy.
+  if (opts.omitted && history.slice(tail.start).some(isHostSummary)) texts.unshift(opts.omitted)
+  else if (texts.length && opts.midTask) texts.unshift(COMPACTION_CONTINUE_TEXT)
+  return texts.join("\n\n") || undefined
 }
 
 /** Host-note shapes after classic `[User]:` unwrap (compaction transcript only). */
@@ -2157,7 +2244,10 @@ async function doStreamImpl(
       sessionManager.close(held, "superseded-by-new-run")
     }
   }
-  const withoutAnswered = await leaveOutAnsweredEarlySteers(callOptions.prompt, opencodeSessionKey(callOptions))
+  const hostPrompt = callOptions.prompt
+  const withoutAnswered = await leaveOutAnsweredEarlySteers(
+    hostPrompt, opencodeSessionKey(callOptions), callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION],
+  )
   if (withoutAnswered === "all") return { stream: finishedHostStepStream() }
   if (withoutAnswered) callOptions = { ...callOptions, prompt: withoutAnswered }
   const prompt = callOptions.prompt
@@ -2425,7 +2515,7 @@ async function doStreamImpl(
             return
           }
           if (activeSession.openCodeSessionId) {
-            beginEmittedStep(activeSession.openCodeSessionId, activeSession.conversationId)
+            beginEmittedStep(activeSession.openCodeSessionId, activeSession.conversationId, hostPrompt)
           }
           pumpingThisStream = true
           try {
@@ -3325,6 +3415,7 @@ async function startSession(
           sessionKey,
           conversationId: peekConversationId(sessionKey),
           prompt,
+          latestAnswer: providerOptions?.[CURSOR_LATEST_ANSWER_OPTION],
         })
       : undefined
   // Compaction must not reuse the prior conversation; its first normal turn
@@ -5370,18 +5461,16 @@ async function deliverContinuationResultsNow(
             }
           }
         }
+        const imageSave = pending.toolName === CURSOR_IMAGE_SAVE_TOOL && pending.resultField === "write_result"
+        const metadata = pending.resultMetadata
+        const attemptedPath = imageSave && metadata?.generated
+          ? (metadata.attempted as ImageDestination | undefined)?.path : undefined
         // A refused image commit is Cursor's own `permission_denied` variant,
         // not a generic write error: its agent branches on that case. The
         // marker is set by this provider's own tool, so matching it is a
         // contract rather than a guess at someone else's message text.
-        if (
-          pending.toolName === CURSOR_IMAGE_SAVE_TOOL
-          && pending.resultField === "write_result"
-          && r.error?.includes(IMAGE_PERMISSION_DENIED_PREFIX)
-        ) {
-          const deniedPath = typeof pending.resultMetadata?.path === "string"
-            ? pending.resultMetadata.path
-            : ""
+        if (imageSave && r.error?.includes(IMAGE_PERMISSION_DENIED_PREFIX)) {
+          const deniedPath = attemptedPath ?? (typeof requestedPath === "string" ? requestedPath : "")
           frames = [encodeMessage("AgentClientMessage", {
             exec_client_message: {
               id: r.execId,
@@ -5397,20 +5486,20 @@ async function deliverContinuationResultsNow(
             },
           })]
         }
-        // A committed image reports the file Cursor asked about, not the tool's
-        // prose. `buildExecClientMessages` would otherwise put the message's
+        // A committed image reports the file the save created, not the tool's
+        // prose: the staged path, or the name a generated image moved to when
+        // another file took that one during the permission wait.
+        // `buildExecClientMessages` would otherwise put the message's
         // character count in `WriteSuccess.file_size`.
-        if (
-          frames.length === 0
-          && !r.error
-          && pending.toolName === CURSOR_IMAGE_SAVE_TOOL
-          && pending.resultField === "write_result"
-        ) {
-          frames = [imageWriteSuccessFrame(
-            r.execId,
-            typeof pending.resultMetadata?.path === "string" ? pending.resultMetadata.path : "",
-            typeof pending.resultMetadata?.imageByteLength === "number" ? pending.resultMetadata.imageByteLength : 0,
-          )]
+        if (frames.length === 0 && imageSave && r.error === undefined) {
+          const destination = metadata?.destination as ImageDestination | undefined
+          const file = metadata?.generated ? destination?.path : metadata?.path
+          if (typeof file === "string" && file) trace(`image save: reported path=${JSON.stringify(file)} execId=${r.execId}`)
+          frames = [typeof file === "string" && file
+            ? imageWriteSuccessFrame(r.execId, file, typeof metadata?.imageByteLength === "number" ? metadata.imageByteLength : 0)
+            : encodeMessage("AgentClientMessage", { exec_client_message: {
+                id: r.execId, write_result: { error: { path: attemptedPath ?? "", error: "The image saver did not confirm a file." } },
+              } })]
         }
         if (frames.length === 0) {
           const directPlanStage = pending.toolName === CURSOR_PLAN_STAGE_TOOL
@@ -5445,7 +5534,8 @@ async function deliverContinuationResultsNow(
             refusal: r.refusal,
             interrupted: r.interrupted,
             toolName: pending.toolName ?? r.toolName,
-            resultMetadata: pending.resultMetadata,
+            // Both native refusals and ordinary write errors read this path.
+            resultMetadata: attemptedPath ? { ...metadata, path: attemptedPath } : metadata,
             shellOutcome: shellResult?.outcome,
             workspaceRoot,
             images,
@@ -6149,13 +6239,15 @@ function importedAnswer(
     const seed = seeds.get(at)
     return !!seed && history.includes(seed)
   }
-  const results = new Set(prompt.flatMap((message, at) => at > index && message.role === "tool" && kept(at)
+  const results = new Set(prompt.flatMap((message, at) =>
+    ((at === index && message.role === "assistant") || (at > index && message.role === "tool")) && kept(at)
     ? message.content.flatMap((part) => part.type === "tool-result" ? [part.toolCallId] : []) : []))
   const calls = step.content.flatMap((part) => part.type === "tool-call" ? [part.toolCallId] : [])
   const toolCallIds = calls.filter((id) => results.has(id))
   const text = extractAssistantHistoryText(step)
   const seeded = text ? kept(index) : calls.length > 0 && toolCallIds.length === calls.length
-  return seeded ? { text, toolCallIds } : undefined
+  const request = stepRequest(prompt, index)
+  return seeded ? { text, toolCallIds, ...(request ? { request } : {}) } : undefined
 }
 
 function compactionSteerCopies(
@@ -6227,12 +6319,13 @@ function rememberSteerAnsweringRun(sessionKey: string, session: SnapshotSource):
 async function leaveOutAnsweredEarlySteers(
   prompt: LanguageModelV3CallOptions["prompt"],
   sessionKey: string | undefined,
+  latestAnswer: unknown,
 ): Promise<"all" | LanguageModelV3CallOptions["prompt"] | undefined> {
   if (!sessionKey || sessionManager.findOpenByOpenCodeSessionId(sessionKey)?.pending.size) return undefined
   const tail = trailingUserTexts(prompt)
   if (!tail || !["assistant", "tool"].includes(prompt[tail.start - 1]?.role)) return undefined
   if (prompt[tail.start - 1]?.role === "assistant" && detectForeignHistory({
-    sessionKey, conversationId: peekConversationId(sessionKey), prompt,
+    sessionKey, conversationId: peekConversationId(sessionKey), prompt, latestAnswer,
   })) return undefined
   const hostTurn = steerHostTurn(prompt, tail.start)
   const notes = tail.notes.map(hostTailNote)
@@ -6281,7 +6374,8 @@ async function endQuietShellWake(callOptions: LanguageModelV3CallOptions): Promi
   if (notes.length === 0 || media.length > 0 || prompt[end - 1]?.role !== "assistant"
     || notes.some((note) => !quietShellNotice(sessionKey, note))) return false
   const conversationId = peekConversationId(sessionKey)
-  if (detectForeignHistory({ sessionKey, conversationId, prompt })) return false
+  const latestAnswer = callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION]
+  if (detectForeignHistory({ sessionKey, conversationId, prompt, latestAnswer })) return false
   if (notes.every((note) => quietShellNotice(sessionKey, note) === "drop")) return true
   // A superseded conversation applies nothing: the host's copy then reaches the next message's turn.
   await saveSettledToolReplay(sessionKey, conversationId, callOptions.abortSignal, () => {
@@ -8452,8 +8546,11 @@ export async function pump(
             // after reading this write's result; a Run's input images are Cursor's
             // own copies, never completed, and repeat byte-identical on a resume.
             const imageHash = imageContentHash(binaryWrite.data)
-            const generateImageCallId = displayCallId ? undefined : openGenerateImageCallId(session)
-            const inputImage = !displayCallId && !generateImageCallId && !!session.historyImages
+            const generation = displayCallId ? undefined : openGeneration(session)
+            const generateImageCallId = generation?.callId
+            // Shared only with this exec's saver, including across shallow pending copies.
+            const imagePaths = generation && { attempted: {}, destination: {} }
+            const inputImage = !displayCallId && !generation && !!session.historyImages
               && runHasHistoryImage(session.historyImages, imageHash)
             // Suppress passive copies to the default cache assets folder under edit
             // restrictions. Explicit targets still go through native path permissions.
@@ -8486,13 +8583,17 @@ export async function pump(
             if (!refusal) {
               try {
                 ensureOpencodeProjectDir(workspaceRoot)
-                if (inputImage) target = distinctInputImagePath(remapped, binaryWrite.data, imageHash)
+                // A generated image, like an input image's copy, keeps any other file of its name.
+                const names = generation && { original: remapped, hash: imageHash, next: 0 }
+                if (names) target = nextImagePath(names, binaryWrite.data, "stage")
+                else if (inputImage) target = distinctImagePath(remapped, binaryWrite.data, imageHash)
                 imageId = stageCursorImage({
                   path: target,
                   projectDir,
                   mime: imageMimeForPath(target, binaryWrite.data),
                   data: binaryWrite.data,
                   sessionId: session.openCodeSessionId,
+                  ...(imagePaths ? { keepExisting: true, names, ...imagePaths } : {}),
                 })
               } catch (error) {
                 refusal = { reason: (error as Error).message, label: "binary write not staged" }
@@ -8572,6 +8673,7 @@ export async function pump(
                 ...parsed.resultMetadata,
                 path: target,
                 binaryWriteBytes: undefined,
+                ...(imagePaths ? { generated: true, ...imagePaths } : {}),
                 imageByteLength: binaryWrite.data.length,
                 ...(generateImageCallId ? { generateImageCallId } : {}),
                 ...(inputImage ? { inputImage: true } : {}),
@@ -9358,55 +9460,6 @@ function extractToolResults(prompt: LanguageModelV3CallOptions["prompt"]): Extra
   return correlateToolResults(extractToolResultContent(prompt))
 }
 
-// OpenCode appends host notes after tool results: system updates, plan-agent
-// reminders, and detached tool media with a synthetic caption.
-const SYSTEM_UPDATE_OPEN = "<system-update>"
-const SYSTEM_UPDATE_CLOSE = "</system-update>"
-const SYSTEM_REMINDER_OPEN = "<system-reminder>"
-const SYSTEM_REMINDER_CLOSE = "</system-reminder>"
-const TOOL_MEDIA_CAPTION = "Attached media from tool result:"
-// OpenCode 2 loads a nested AGENTS.md during a step as a synthetic user message
-// of `Instructions from: <absolute path>\n<content>` blocks (the same text
-// OpenCode 1 puts in a read's <system-reminder>). No marker reaches the provider.
-const OPENCODE_INSTRUCTIONS = /^Instructions from: (?:\/|[A-Za-z]:[\\/])/
-type HostTailNote = { notes?: string[]; media?: unknown[] }
-
-function wrappedHostNote(text: string, open: string, close: string): boolean {
-  return text.startsWith(open) && text.endsWith(close)
-}
-
-function hostTailNote(message: LanguageModelV3CallOptions["prompt"][number]): HostTailNote | undefined {
-  if (message.role === "system") return { notes: [message.content] }
-  if (message.role !== "user" || !Array.isArray(message.content) || message.content.length === 0) return undefined
-  const [first, ...media] = message.content
-  if (first?.type === "text" && first.text === TOOL_MEDIA_CAPTION) return { media }
-  const texts: string[] = []
-  let append = false
-  let reminderOnly = false
-  for (const part of message.content) {
-    if (part.type !== "text") return undefined
-    const text = part.text.trim()
-    if (
-      wrappedHostNote(text, SYSTEM_UPDATE_OPEN, SYSTEM_UPDATE_CLOSE)
-      || OPENCODE_INSTRUCTIONS.test(text)
-      || isBackgroundResultHostNote(text)
-    ) {
-      texts.push(text)
-      append = true
-      continue
-    }
-    if (wrappedHostNote(text, SYSTEM_REMINDER_OPEN, SYSTEM_REMINDER_CLOSE)) {
-      reminderOnly = true
-      continue
-    }
-    return undefined
-  }
-  // Plan-mode reminders must not ride onto the tool result: they would tell
-  // Cursor to keep planning after the user already approved execution.
-  if (!append) return reminderOnly ? {} : undefined
-  return { notes: texts }
-}
-
 /**
  * Host notes between the previous reply and the closing user message, e.g. an
  * OpenCode 2 `<system-update>` after MCP servers reconnect. The host's leading
@@ -10043,9 +10096,11 @@ export function extractPromptHistory(
         const seed = appendSeedHistory(out, "assistant", text)
         options?.seeds?.set(messageIndex, seed)
       }
-      continue
+      // Provider-executed results live inside the assistant turn. They
+      // belong in full history, never in the trailing host reply batch.
+      if (toolResults !== "all") continue
     }
-    if (m.role === "tool" && Array.isArray(m.content)) {
+    if ((m.role === "tool" || m.role === "assistant") && Array.isArray(m.content)) {
       if (
         toolResults === "omit" ||
         (toolResults === "trailing" && messageIndex < trailingToolStart)
@@ -10067,7 +10122,9 @@ export function extractPromptHistory(
       }
       if (results.length > 0) {
         const seed = appendSeedHistory(out, "user", results.join("\n\n"))
-        options?.seeds?.set(messageIndex, seed)
+        // With both text and hosted results, importedAnswer must still
+        // check whether the earlier assistant text survived trimming.
+        if (!options?.seeds?.has(messageIndex)) options?.seeds?.set(messageIndex, seed)
       }
     }
   }

@@ -245,7 +245,9 @@ a correct or complete review. Tests can pass, including helper tests, while
 the orchestration that owns a later retry or consumer is still wrong. A live
 `pong` covers plugin loading and the reply path only. Missing optional live
 evidence is a limitation. Required analysis that could not be performed is an
-incomplete review.
+incomplete review. A live scenario `isolated-check.sh` names in
+`live_needed`, or one it ran that failed, is required: record its check as
+`unavailable` or `failed`, so the outcome is `incomplete`.
 
 When a change generates ids or aliases, verify the receiving host's reserved
 values and selection behavior. Exercise schema-valid input beyond the current
@@ -365,22 +367,30 @@ handoff while waiting; a successful `show` is not publication.
 
 ## Re-review and thread resolution
 
-Re-review updates this reviewer's existing summary post in place, including a
-clean-to-findings verdict change on the same head. It must not leave an old
-clean verdict as the apparent current result or create a duplicate summary
-post. Inventory the posts using the same publishing identity:
+Re-review of the same head updates this reviewer's existing summary post in
+place, including a clean-to-findings verdict change. Re-review of a new head
+posts a new summary review on that head, so GitHub records the commit that was
+reviewed, and marks the earlier summary superseded. Neither leaves an old
+verdict as the apparent current result or two current summaries. Inventory the
+posts using the same publishing identity:
 
 ```bash
 python3 scripts/review-publish.py reviews owner repo 156 > "$review_dir/reviews.json"
 ```
 
 Choose the latest stamped COMMENT review by that reviewer, never another
-author's review. Add this optional field to the structured result, using the
-inventory's review `id`, `user.id`, and exact UTF-8 body digest:
+author's review. Add one optional field to the structured result, using the
+inventory's review `id`, `user.id`, and exact UTF-8 body digest: `update` when
+that review's `commit_id` is the head under review, `supersede` when it is
+another commit.
 
 ```json
 "update": { "review": 123, "author": 456, "bodySha256": "<64-character-inventory-digest>" }
+"supersede": { "review": 123, "author": 456, "bodySha256": "<64-character-inventory-digest>" }
 ```
+
+A result carries at most one of them. `post` refuses, before any write, an
+`update` whose target was posted on another commit.
 
 Use the normal render → stamp → show → approve → post flow. The approval binds
 the replacement summary, inline findings and target snapshots; old approval
@@ -400,15 +410,24 @@ on readback. A changed/missing target, rejected request or ambiguous delivery
 never falls back to a new review or discussion comment. A lost response is
 recovered from the existing post; an unsettled update is not blindly resent.
 
-The review URL remains the same. GitHub retains its original `commit_id` and
-inline anchors, so the updated summary explicitly names the newly reviewed
-head and verdict. A finding that is posted inline is omitted from that summary;
+With `supersede`, `post` checks the earlier summary's id, author, COMMENT
+state, stamp, body digest, and that its `commit_id` is not the head, before it
+creates the new review on the approved head. After the new summary is
+confirmed, it replaces the earlier body with one unstamped line,
+`Superseded by the review of <head>: <link>`, and reads it back; that review no
+longer counts as a summary. If this edit fails, the new summary stays posted
+and `post` reports it; running `post` again finishes the edit without posting
+again. The earlier review's inline threads stay where they are.
+
+An update keeps the review URL, `commit_id` and inline anchors, so the updated
+summary names the reviewed head and verdict. A finding that is posted inline is omitted from that summary;
 the summary keeps the finding count, the checks, and any finding outside the
 diff. A submitted review cannot accept new threads through the summary update.
 New anchored findings from one re-review go out together as one COMMENT review
 whose body is empty, using the approved head, path, line and side. That review
 is not a second summary. `post` refuses to create another review when its body
-contains summary text and this publishing identity already has a stamped summary.
+contains summary text and this publishing identity already has a stamped
+summary other than the one it supersedes.
 The App identity is the `<slug>[bot]` login from `GET /app` with the App JWT.
 A `--token-env` personal access token still uses `GET /user`. Another author's
 summary does not block the first post. An owned comment
@@ -567,12 +586,15 @@ OpenCode keeps the last matching permission rule. The broad read and edit allows
 
 Run that live test when a change affects plugin behavior: the provider, protocol, transport, session, entrypoints, tools, auth, or anything the unit tests do not execute against a real OpenCode process. Skip it for docs, rules, or a refactor the unit tests already cover, and say why. Record the OpenCode version and the plugin path in the private log. They do not go in the public review.
 
-When a diff touches compaction, `--live-compaction` uses the same trust gate
+When a diff touches compaction, the live compaction check (with or without `--live-compaction`) uses the same trust gate
 to verify two summaries and recall on the original Cursor conversation on both
 OpenCode majors. Record its exit and live results separately from the
 credential-free compaction probes. `COMPACTION_RETRY_CONTRACTS` injects failures
 through the subject's built provider in Node and checks the retried request,
-native Stop, reported usage and the checkpoint consumed by the next turn. Use
+native Stop, reported usage and the checkpoint consumed by the next turn. Its
+`switch-*` conditions check that another model's turn rebuilds the history, also
+in Cursor's own words or after a summary, and that Cursor's own turns do not.
+`pending-*` check that a request the host took before a compaction is sent after it. Use
 each head outcome in the verdict, including a failed condition already present
 on base when the diff reaches it.
 
@@ -642,10 +664,13 @@ withholds the key, as do install, build,
 typecheck, and unit-test failures. The other contracts and the unit suite
 still run after a contract failure. An unavailable isolation boundary stops
 immediately; later successes cannot replace an earlier new failure in the
-wrapper's exit status. Exit 0 means there is no new check failure. The log
+wrapper's exit status. Exit 0 means there is no new check failure and no
+live scenario is still needed; exit 3 means the checks passed but
+`live_needed` is not empty. The log
 names each contract `passed`, `pre-existing exit=N`, or `failed exit=N`, and
-`CHECK_SUMMARY` includes `new_contracts`, `preexisting_contracts`, and
-`blocking`.
+`CHECK_SUMMARY` includes `new_contracts`, `preexisting_contracts`,
+`blocking`, `live_exit`, and `live_needed`: the live scenarios the diff or a
+flag asked for that did not run.
 The archived source is not patched. Record this check separately from the
 subject's own tests, with both the harness and subject revisions. A new test
 only in the harness checkout would otherwise be absent from an older PR's
@@ -661,7 +686,11 @@ A diff that touches background shells runs the
 through that same trust gate, without a flag. `--live-shell` runs it for any
 other diff.
 Record its per-host results and `MODEL_STATS` lines separately from the reply
-smoke test.
+smoke test. The [model switch scenarios](review-harness.md#model-switch-scenarios)
+work the same way, with `--live-switch`, for a diff that changes what the next
+model receives, and so does the
+[generated image scenario](review-harness.md#generated-image-scenario), with
+`--live-image`, for a diff that touches image saves.
 
 Cancelling a check is safe when the signal reaches only the script's own process, as a tool runner's `kill <pid>` does. `isolated-check.sh` passes TERM, INT, HUP, or QUIT on to `isolate-run.sh` as TERM, for the checks and for the `--live` run that holds `CURSOR_API_KEY` alike. `isolate-run.sh` forwards the signal it receives to the boundary's session and kills that session if it is still running `ISOLATE_TERM_GRACE` seconds later (default 10). Only after the boundary has stopped does the check exit with 128 plus the signal number and remove the archive. Inside the live boundary, `scripts/live-test.sh` stops the OpenCode process it started on the same four signals before it removes its own files. SIGKILL cannot be forwarded; killing either script that way can still leave the boundary running.
 

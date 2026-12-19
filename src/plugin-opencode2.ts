@@ -54,7 +54,7 @@ import { clearSessionTodos } from "./todo-store.js"
 import { markCompactionSession } from "./compaction-marker.js"
 import { compactionFailure, type CompactionFailure } from "./compaction-run.js"
 import { compactionModelSettings, hookPrompt, isBackgroundCompaction, modelRequestSettings, summarizeThroughModel } from "./opencode2/compaction-hook.js"
-import { awaitHostHistoryRewrite, noteHostHistoryRewrite } from "./host-history-rewrite.js"
+import { awaitHostHistoryRewrite, noteHostHistoryRewrite, settleHostHistoryRewrites } from "./host-history-rewrite.js"
 import { getSessionDirectory, markSessionDirectory } from "./session-directory.js"
 import { rememberHostSkillFiles } from "./context/skills.js"
 import { errorMessage, trace } from "./debug.js"
@@ -84,6 +84,7 @@ import type {
   Plugin2,
   SessionCompaction,
   SessionContext,
+  SessionModelResolve,
 } from "./opencode2/types.js"
 
 /**
@@ -299,13 +300,35 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     // ── Credentials ─────────────────────────────────────────
     await track(ctx.integration.transform(applyCursorIntegration))
 
-    // Keep the picker and saved labels unchanged. Resolve aliases against the
-    // host's effective catalog so an explicit variant in config takes priority.
+    // OpenCode 2.x session/runner/llm.ts resolves the session model first:
+    // primary for automatic, overflow and precompute, compaction with the
+    // selected agent for /compact. Only then can selectModel resolve the
+    // global compaction agent. Track the active resolution per Location and
+    // session, so agent defaults, switches and aliases need no history guess.
+    // That resolution always precedes the summary's. An execution's end event
+    // can arrive after the next turn has resolved, so it must not clear this.
+    const nativeCompaction = /^(1|true)$/i.test(process.env.CURSOR_OPENCODE2_NATIVE_COMPACTION ?? "")
+    const cursorPrimaries = new Map<string, SessionModelResolve>()
     const hostModels = ctx.model
     if (hostModels) {
       try {
         await track(ctx.session.hook("experimental.model.resolve", async (event) => {
           const ref = event.model
+          if (nativeCompaction) {
+            const summary = event.kind === "compaction" && event.agent === "compaction"
+            if (event.kind === "primary" || (event.kind === "compaction" && !summary)) {
+              if (ref.providerID === CURSOR_PROVIDER_ID) cursorPrimaries.set(event.sessionID, event)
+              else cursorPrimaries.delete(event.sessionID)
+            } else if (summary && ref.providerID !== CURSOR_PROVIDER_ID) {
+              // Request the complete session selection. The host resolves
+              // only same-provider overrides, so selectModel uses the
+              // original context model with its own credentials and hooks.
+              const primary = cursorPrimaries.get(event.sessionID)
+              if (primary) event.model = { ...primary.model }
+            }
+          }
+          // Keep the picker and saved labels unchanged. An explicit variant
+          // in the host's effective catalog takes priority over an alias.
           if (ref.providerID !== CURSOR_PROVIDER_ID || !ref.variant || !/^[a-z][a-z0-9.-]*$/.test(ref.variant)) return
           const listed = await hostModels.list().catch((error: unknown) => {
             trace(`opencode2 variants: model lookup failed: ${String(error)}`)
@@ -315,7 +338,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           if (!model) return
           const variant = shortVariantAliases(model.variants, model.limit.context).get(ref.variant)
           if (variant) event.model = { ...ref, variant }
-        }, { providerID: CURSOR_PROVIDER_ID }))
+        }, nativeCompaction ? undefined : { providerID: CURSOR_PROVIDER_ID }))
       } catch (error) {
         // Earlier hosts can still select the display IDs.
         trace(`opencode2 variants: model resolve hook unavailable: ${String(error)}`)
@@ -607,7 +630,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       ctx.session.hook("context", async (event) => {
         // Count turns as activity even when the event stream is unavailable.
         refreshModelsOnContext?.()
-        event.messages = preserveNativeToolResults(event.messages, refusals)
+        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
         markCompactionAndOptions(event, event.agent === "compaction")
         event.options ??= {}
         event.options[CURSOR_HOST_AGENT_OPTION] = event.agent
@@ -680,7 +703,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     await track(
       ctx.session.hook("compaction", async (event) => {
-        event.messages = preserveNativeToolResults(event.messages, refusals)
+        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
         markCompactionAndOptions(event, true)
         await rememberSessionDirectory(event.sessionID)
         if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
@@ -690,7 +713,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     await track(
       ctx.session.hook("generate", async (event) => {
-        event.messages = preserveNativeToolResults(event.messages, refusals)
+        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
         markCompactionAndOptions(event, false)
         await rememberSessionDirectory(event.sessionID)
       }),
@@ -698,7 +721,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     await track(
       ctx.session.hook("title", async (event) => {
-        event.messages = preserveNativeToolResults(event.messages, refusals)
+        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
         markCompactionAndOptions(event, false)
         await rememberSessionDirectory(event.sessionID)
       }),
@@ -826,10 +849,11 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     const onHostEvent = (event: unknown) => {
       toolLifecycle(event)
       const type = (event as { type?: unknown } | null)?.type
-      if (usage && typeof type === "string" && EXECUTION_ENDED.has(type)) {
-        const sessionID = eventPayload(event)?.sessionID
-        if (typeof sessionID === "string") usage.executionEnded(sessionID)
-      }
+      if (typeof type !== "string") return
+      const sessionID = eventPayload(event)?.sessionID
+      if (typeof sessionID !== "string") return
+      if (type === "session.deleted") cursorPrimaries.delete(sessionID)
+      else if (EXECUTION_ENDED.has(type)) usage?.executionEnded(sessionID)
     }
 
     // Own the observer before iteration: an iterator can throw synchronously
@@ -855,9 +879,10 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     return async () => {
       disposed = true
       clearInterval(retry)
+      // Still subscribed: a compaction that has just ended may not have reached the observer yet.
+      await saveForShutdown()
       unsubscribe?.()
       releasePermissionCalls()
-      await saveOpenTurnsForShutdown()
       disposeHostAgentModeSwitch?.()
       disposeNativePlansDir()
       trace(`opencode2 plugin: cleanup directory=${workspaceRoot}`)
@@ -882,15 +907,16 @@ function modelReadinessTimeout(): CursorTransportError {
   )
 }
 
-/** Save every open turn for the next server start, without holding shutdown up for long. */
-async function saveOpenTurnsForShutdown(): Promise<void> {
+/** Save every open turn and committed compaction for the next server start, without holding shutdown up for long. */
+async function saveForShutdown(): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined
   const timedOut = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, SHUTDOWN_SAVE_TIMEOUT_MS)
     timer.unref?.()
   })
   try {
-    await Promise.race([notifyHostInterrupt(undefined, "shutdown"), timedOut])
+    const receipts = new Promise<void>((resolve) => setImmediate(resolve)).then(settleHostHistoryRewrites)
+    await Promise.race([Promise.all([notifyHostInterrupt(undefined, "shutdown"), receipts]), timedOut])
   } finally {
     clearTimeout(timer)
   }

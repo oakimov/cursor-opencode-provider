@@ -477,6 +477,18 @@ These are failure lessons shared by both hosts, not a replacement for
 
 ## Planning and file mutations
 
+- **An open generation and a unique owner answer different questions.** Two
+  outstanding calls lost collision protection because neither could own the
+  write. A capped map also evicted the first actual path before delivery.
+  A retry can change the permission target after staging. Keep the latest
+  attempt separate from the confirmed destination on that exec, and assert
+  the decoded failure path as well as the reason.
+  Test both hosts with overlapping calls and delay one receipt past later
+  saves (`test/input-image-write.test.ts`). Report those paths in the staged
+  form Cursor's write named, never the resolved realpath used for containment:
+  under a symlinked root (macOS `/var`) the receipt otherwise names another
+  path, and Linux-only CI cannot see it. Run such tests on macOS too.
+
 - **Concurrent host execution reorders a step.** An edit and a `git commit`
   in one step committed before the edit landed: both hosts run a step's calls
   at once, and Cursor sends an edit's write only after its read, so the command
@@ -810,6 +822,16 @@ These are failure lessons shared by both hosts, not a replacement for
   The three-process regression forces replacement while a stale inspector waits.
   See the [log recycling design](../../docs/cache-log-runbook.md#log-recycling-design)
   for the upstream policy and concurrency tradeoffs.
+- **Equal words do not prove who answered.** Both models ended a turn with
+  "done", so the latest answer passed for Cursor's and the old checkpoint
+  resumed without the other model's edit. A text match also needs the turn's
+  tool calls to be ours and the request it answered to be the recorded one.
+  A host note is stored as a user message but is no request, nor is the 2.x
+  summary message. Requests can repeat too ("ok" twice), so count how often the
+  text occurs; a compaction takes requests away, so counts from before it say
+  nothing (`answeredElsewhere`, `test/turn-provenance.test.ts`). Unit fixtures
+  agreed with each wrong rule: only live switches with repeated words and a
+  compaction between them showed it (`scripts/live-switch.py`).
 - **A restart snapshot is more than a checkpoint.** Bindings, reachable blobs,
   context, provenance, deferred notes and steer receipts must agree. Preserve
   all blobs if reachability is uncertain (`test/conversation-persistence.test.ts`).

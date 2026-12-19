@@ -10,7 +10,14 @@
 import fs from "node:fs"
 import path from "node:path"
 import { errorMessage, trace } from "./debug.js"
-import { finishCursorImageSave, takePendingCursorImage, type PendingCursorImage } from "./image-staging.js"
+import { imageContentHash } from "./image-input.js"
+import {
+  imageFileMatches,
+  nextImagePath,
+  finishCursorImageSave,
+  takePendingCursorImage,
+  type PendingCursorImage,
+} from "./image-staging.js"
 
 /**
  * Marks a refusal that must reach Cursor as `WriteResult.permission_denied`
@@ -159,9 +166,41 @@ export async function executeCursorImageSave(
 async function commitCursorImage(image: PendingCursorImage, ctx: ImageSaveToolContext): Promise<ImageSaveResult> {
   const workspace = ctx.worktree || ctx.directory
   const allowedRoots = [image.projectDir, workspace].filter((root): root is string => !!root)
-  const contained = resolveContainedImagePath(image.path, allowedRoots)
+  // Each collision consumes one name. The selector owns the bound; each new
+  // attempt repeats containment and permission checks for the selected path.
+  const attempt = () => saveImageAt(image, ctx, image.path, allowedRoots, workspace)
+  let saved = await attempt()
+  while (saved === "taken") {
+    // Direct staging callers may have supplied the original path alone.
+    image.names ??= { original: image.path, hash: imageContentHash(image.data), next: 1 }
+    image.path = nextImagePath(image.names, image.data, "stage")
+    saved = await attempt()
+  }
+  if (image.destination) image.destination.path = saved.path
+  return saved.result
+}
+
+/**
+ * Check, authorize and write `target`. A generated image is created
+ * exclusively: a name taken meanwhile by other bytes is reported as "taken",
+ * one already holding these bytes is the saved file. Any other image keeps
+ * replacing what is at its target.
+ */
+async function saveImageAt(
+  image: PendingCursorImage,
+  ctx: ImageSaveToolContext,
+  target: string,
+  allowedRoots: string[],
+  workspace: string,
+): Promise<{ path: string; result: ImageSaveResult } | "taken"> {
+  const contained = resolveContainedImagePath(target, allowedRoots)
+  // Record each attempt before either permission gate. Only commitCursorImage
+  // can confirm a destination after the write or a byte-for-byte match.
+  // Both keep the staged form of the path, the one Cursor's write named, not
+  // its realpath: a symlinked project root (macOS /var) must not change it.
+  if (image.attempted) image.attempted.path = target
   if ("error" in contained) {
-    trace(`image save: refused path=${JSON.stringify(image.path)} reason=${contained.error}`)
+    trace(`image save: refused path=${JSON.stringify(target)} reason=${contained.error}`)
     throw new Error(`Refusing to save the generated image: ${contained.error}.`)
   }
 
@@ -172,6 +211,9 @@ async function commitCursorImage(image: PendingCursorImage, ctx: ImageSaveToolCo
   // case `assertExternalDirectory` exists for. Asking only for `edit` would
   // quietly skip a boundary the host enforces for every one of its own writes.
   const editPattern = path.relative(realRoot(workspace), contained.path)
+  // OpenCode 1.x gives a project with no VCS the worktree "/"; a title
+  // relative to it reads as "private/var/…". Use the session directory then.
+  const titleRoot = ctx.worktree && ctx.worktree !== "/" ? ctx.worktree : ctx.directory || workspace
   if (typeof ctx.ask === "function") {
     try {
       if (!isInsideProject(contained.path, workspace, ctx.directory)) {
@@ -213,7 +255,7 @@ async function commitCursorImage(image: PendingCursorImage, ctx: ImageSaveToolCo
 
   // Permission may wait on the user. Re-resolve afterward so a directory
   // replaced during that wait cannot redirect the authorized write.
-  const current = resolveContainedImagePath(image.path, allowedRoots)
+  const current = resolveContainedImagePath(target, allowedRoots)
   if ("error" in current || current.path !== contained.path) {
     throw new Error(`${IMAGE_PERMISSION_DENIED_PREFIX} The image target changed while permission was pending.`)
   }
@@ -223,22 +265,48 @@ async function commitCursorImage(image: PendingCursorImage, ctx: ImageSaveToolCo
   // the permission, so a refusal leaves no directories behind.
   const directory = path.dirname(contained.path)
   let fd: number | undefined
+  let created: fs.BigIntStats | undefined
   try {
     fs.mkdirSync(directory, { recursive: true })
-    fd = fs.openSync(
-      contained.path,
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0),
-      0o666,
-    )
-    fs.writeFileSync(fd, image.data)
+    try {
+      fd = fs.openSync(
+        contained.path,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT
+          | (image.keepExisting ? fs.constants.O_EXCL : fs.constants.O_TRUNC) | (fs.constants.O_NOFOLLOW ?? 0),
+        0o666,
+      )
+    } catch (error) {
+      if (!image.keepExisting || (error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      if (!imageFileMatches(contained.path, image.data, "confirm")) {
+        trace(`image save: name taken by other content path=${JSON.stringify(contained.path)}; choosing another`)
+        return "taken"
+      }
+      trace(`image save: already holds these bytes path=${JSON.stringify(contained.path)}; nothing rewritten`)
+      return { path: target, result: savedImageResult(target, titleRoot, image) }
+    }
+    if (image.keepExisting) created = fs.fstatSync(fd, { bigint: true })
+    try {
+      fs.writeFileSync(fd, image.data)
+    } finally {
+      const owned = fd
+      fd = undefined
+      fs.closeSync(owned)
+    }
   } catch (error) {
+    if (created && created.ino !== 0n) {
+      try {
+        const current = fs.lstatSync(contained.path, { bigint: true })
+        if (current.dev === created.dev && current.ino === created.ino) fs.unlinkSync(contained.path)
+      } catch { /* Preserve the original failure when cleanup cannot prove ownership. */ }
+    }
     // Most often something already occupies a path component (EEXIST/ENOTDIR).
     // Say which path is blocked; the raw errno alone tells the model nothing.
+    // Name it as staged, like the attempt and the receipt, not as its realpath.
     const reason = errorMessage(error)
     trace(`image save: write failed path=${JSON.stringify(contained.path)} reason=${reason}`)
     throw new Error(
-      `Could not save the generated image to ${contained.path}: ${reason}. `
-      + `Check that ${directory} is a writable directory.`,
+      `Could not save the generated image to ${target}: ${withoutSyscallPaths(error, reason)}. `
+      + `Check that ${path.dirname(target)} is a writable directory.`,
     )
   } finally {
     if (fd !== undefined) fs.closeSync(fd)
@@ -247,7 +315,35 @@ async function commitCursorImage(image: PendingCursorImage, ctx: ImageSaveToolCo
     `image save: wrote path=${JSON.stringify(contained.path)} ` +
       `bytes=${image.data.length} mime=${image.mime}`,
   )
+  return { path: target, result: savedImageResult(target, titleRoot, image) }
+}
 
+/**
+ * Node's errno text ends with the syscall's paths (`mkdir '<path>'`, `-> '<dest>'`).
+ * Those are realpaths here, because the write goes to the contained path; the
+ * message names the staged form itself, so drop them and keep code and syscall.
+ */
+function withoutSyscallPaths(error: unknown, reason: string): string {
+  const { path: from, dest } = (error ?? {}) as NodeJS.ErrnoException & { dest?: unknown }
+  let text = reason
+  if (typeof dest === "string") text = text.replace(` -> '${dest}'`, "")
+  if (typeof from === "string") text = text.replace(` '${from}'`, "")
+  return text
+}
+
+/**
+ * The saved file as the host tool shows it, in the staged form: relative when
+ * it is lexically inside the workspace, else absolute. A path relative to the
+ * workspace's realpath would name the realpath, or another file when the
+ * workspace path itself goes through a link.
+ */
+function hostImagePath(savedPath: string, workspace: string): string {
+  const relative = path.relative(path.resolve(workspace), savedPath)
+  const inside = relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+  return inside ? relative : savedPath
+}
+
+function savedImageResult(savedPath: string, workspace: string, image: PendingCursorImage): ImageSaveResult {
   // No `attachments`, deliberately. OpenCode gates media-in-tool-result on an
   // allowlist of `model.api.npm` values (@ai-sdk/anthropic, @ai-sdk/openai, …)
   // that no third-party provider can join, so an image attachment is always
@@ -258,9 +354,11 @@ async function commitCursorImage(image: PendingCursorImage, ctx: ImageSaveToolCo
   // with pending=1 and a full 1.7 MB rebase was paid. Text only keeps the
   // held-Run contract intact; the file is on disk and Cursor holds the image
   // server-side already.
+  const title = hostImagePath(savedPath, workspace)
+  trace(`image save: tool title=${JSON.stringify(title)}`)
   return {
-    title: editPattern,
-    output: `Saved the generated image to ${contained.path} (${image.data.length} bytes).`,
+    title,
+    output: `Saved the generated image to ${savedPath} (${image.data.length} bytes).`,
     bytes: image.data.length,
   }
 }
