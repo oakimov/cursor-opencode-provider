@@ -7917,11 +7917,14 @@ export async function pump(
     }
 
     const malformed = replayFrame?.barrier === "unknown-or-malformed-frame"
-    const beforeOutput = !!(iu?.partial_tool_call || iu?.tool_call_started || iu?.tool_call_delta
-      || iu?.tool_requests_listed || iu?.text_delta || iu?.turn_ended || interactionQuery || newExec)
-    if (malformed || beforeOutput || iu?.tool_call_completed || iu?.user_message_appended
+    // Ordinary text is already visible. A second thinking block before it can
+    // be more reasoning, not a progress note. Marked notes were emitted at completion.
+    if (malformed || iu?.text_delta || iu?.tool_call_completed || iu?.user_message_appended
       || iu?.step_started || iu?.step_completed || iu?.summary_started || iu?.summary || iu?.summary_completed) {
-      thinking.boundary(beforeOutput && !malformed)
+      thinking.boundary()
+    } else if (iu?.partial_tool_call || iu?.tool_call_started || iu?.tool_call_delta
+      || iu?.tool_requests_listed || iu?.turn_ended || interactionQuery || newExec) {
+      thinking.boundary(true)
     }
     if (iu?.text_delta && !session.planReviewDeclined) {
       emitText(((iu.text_delta as Record<string, unknown>).text as string) ?? "")
