@@ -45,6 +45,8 @@ Flag these. The Greptile id is the rule id.
 
 `changelog` (all files). A user-facing behavior change needs a `CHANGELOG.md` line under `## [Unreleased]`. Pure docs, test, and CI corrections are exempt. Keep released changelog sections immutable.
 
+`path-form` (`src/**`, `test/**`). A file path reported to Cursor or the host keeps the form the request or the staged save named. Containment, permission requests and the write itself use the resolved file; results, receipts, tool output, error text and notes must not switch to the realpath. Compare the form across every reporter of the same file, and test under a symlinked root such as macOS /var, which Linux-only CI cannot see.
+
 ## Review rubric
 
 These have no Greptile id. Use `blocker` or `important` as the rule id.

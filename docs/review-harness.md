@@ -30,10 +30,12 @@ It does **not** decide that a diff is correct; a human (or Cloud Agent following
    only an exact local `approve` lets `post` talk to GitHub. Artifacts live in
    gitignored `.review-artifacts/` (or `REVIEW_ARTIFACT_DIR`).
 4. **Optionally live-tests the plugin** — after a separate trust decision,
-   `--live` runs the reply smoke test and `--live-compaction` checks native
-   compaction on both majors with `CURSOR_API_KEY`. A trusted diff that touches
+   `--live` runs the reply smoke test. A trusted diff that touches compaction
+   (`CHECK_COMPACTION_PATHS`) checks native compaction on both majors with
+   `CURSOR_API_KEY`, also without `--live-compaction`. A trusted diff that touches
    background shells runs the [shell scenario](#native-shell-lifecycle) without
-   a flag.
+   a flag, and one that changes what the next model receives runs the
+   [model switch scenarios](#model-switch-scenarios).
 
 Trusted local edits use `scripts/test-harness.py` (full suite / Docker backend).
 That path is not the untrusted-PR boundary.
@@ -46,12 +48,14 @@ That path is not the untrusted-PR boundary.
 | `scripts/review-ledger.py` | private completion evidence |
 | `scripts/isolated-check.sh` / `isolate-run.sh` | untrusted PR checks |
 | `scripts/live-shell.py` | live completion across a restart, for parallel jobs and during compaction on OpenCode 1.x and 2.x; native job visibility, Stop, daemon handoff, and hard deadline on 2.x |
+| `scripts/live-switch.py` | live sessions switched between Cursor and a scripted strict model, and compacted by either, on both majors |
+| `scripts/live-image.py` | two generated images saved under one name on both majors: the first file is kept, the second is saved beside it, and Cursor is told where |
 | `scripts/review-model-contracts.mjs` | catalog invariants and OpenCode 2.x alias selection against archived source |
 | `scripts/review-model-cache-contract.mjs` | Node localhost Run capture across equal-timestamp cache generations and recovery after corrupt metadata |
 | `scripts/review-retention-contracts.mjs` | expiry, quarantine recovery, provenance, writer temps and inherited test settings against archived source |
 | `scripts/review-supervisor-contracts.mjs` | idle wait cleanup, record finalization and payload shutdown after supervisor or group-leader death on Linux |
-| `scripts/review-compaction-contracts.mjs` | summarize wire shape, history cap, persistence and host hook registration |
-| `scripts/review-compaction-retry.mjs` | history-import replay, shared retry budget, native Stop during backoff, usage settlement, and checkpoint preservation, in Node against the archived build |
+| `scripts/review-compaction-contracts.mjs` | summarize wire shape, history cap, persistence, host hook registration, and Cursor's edit rows in another model's request |
+| `scripts/review-compaction-retry.mjs` | history-import replay, shared retry budget, native Stop during backoff, usage settlement, checkpoint preservation, and model switches in repeated words or after a summary, in Node against the archived build |
 | `scripts/complete-resolutions.py` | finish approved thread resolves after a confirmed review |
 | `scripts/cloud-agent-install.sh` | Cloud Agent bootstrap |
 | `eval/review/` | offline detection fixtures and scorer |
@@ -107,7 +111,8 @@ a finding; an unknown cause keeps the review incomplete. See
 verify the gate, not whether an agent's assessment is correct. Maintainers
 still test reviewer behavior before accepting an instruction change.
 
-Re-review keeps one summary post and publishes current-diff findings as native
+Re-review keeps one current summary post (updated on the same head, superseded
+by a new one on a new head) and publishes current-diff findings as native
 code threads. Existing inline findings bind their comment snapshots so their
 bodies can be updated without duplication. A summary receipt alone does not
 complete publication: every approved inline anchor needs readback, and partial
@@ -232,10 +237,14 @@ wire order, and each major prints a count per result.
 | `inconclusive` | The visible text matched no single wire block, or the wire record was unreadable. |
 | `failed` | The reason says what failed. `hidden-marked` means a marked block was kept as reasoning. `no-explanation` can also be the model asking without explaining, and `question-failed` the host rejecting its question call. |
 
-Use `--live-compaction` with the same trust variables to exercise changes to
-compaction. The harness checks the PR diff before forwarding the key. The
+A trusted diff that touches `CHECK_COMPACTION_PATHS` runs the live compaction
+check with the same trust variables, with or without `--live-compaction`; the
+flag never runs it for a diff that does not. The harness checks the PR diff
+before forwarding the key. The
 boundary mounts this checkout's `src` and `node_modules` beside `scripts`
-so the context helper loads this checkout's catalog. On macOS, the harness
+so the context helper loads this checkout's catalog. Run
+`bun install --frozen-lockfile` in the harness checkout first: without its
+`node_modules` the run is skipped, gets no key, and is named in `live_needed`. On macOS, the harness
 stages these three directories under a private parent so Bun can resolve
 dependencies without access to the rest of the checkout. The
 local equivalent, `scripts/live-compaction.sh`, plants facts, forces two
@@ -295,6 +304,90 @@ without token data in the transcript is `missing`.
 Record the `LIVE_SHELL` results separately from the reply smoke test and
 supervisor contract probes. These checks use the native APIs that back job
 controls. Interactive rendering in a client needs separate evidence.
+
+#### Model switch scenarios
+
+Use these when a diff changes what a model receives after another one answered
+or compacted: edit rows, the identity of the latest answer, summaries, or the
+host's history rewrites.
+
+| Scenario | Evidence |
+|---|---|
+| `rows` | Cursor fails one edit and creates files in parallel. A Chat and a Responses model then accept the history and receive each stored edit row once. Back on Cursor, the conversation is rebuilt once, knows the failed edit, and stays warm. |
+| `same-words`, `same-words-restart` | The other model answers in Cursor's exact words: after an edit, after a new fact, and after the same request. Cursor rebuilds each time and knows what happened. The second name also restarts OpenCode before returning. |
+| `other-compactor` | The other model writes the summary and OpenCode stops at once. After the restart Cursor rebuilds from the host's history. |
+| `cursor-compactor` | Cursor summarizes in place. Its conversation stays warm through the tail OpenCode 1.x replays, the 2.x summary message and a restart. Another model's later turn is still noticed. |
+| `same-request-after-summary` | Cursor summarizes in place. The other model then gives a new fact and repeats the request and words of Cursor's last turn. Cursor rebuilds and knows the fact. |
+| `imported-history` | Cursor compacts a history the other model wrote, and the next turns continue from that import. |
+| `automatic`, `automatic-other` | A low context limit makes OpenCode compact by itself, once. Cursor's own summary keeps the conversation; the other model's replaces it. Cursor then knows the first fact and stays warm. OpenCode 2.x compacts before it sends the question, so after its own summary Cursor has to answer it at once. |
+| `automatic-long-request` | The same with a question too long for the recent turns OpenCode 1.x keeps. There the question goes to a Cursor model with a lower limit, which makes 1.x compact before sending it too. |
+| `overflow`, `overflow-other` | The other model's history is over the measured limit of `cursor/gpt-5.4-mini`, so the provider refuses it and OpenCode compacts inside the turn. The turn is answered with the newest fact, and the next one stays warm. |
+
+Cursor is live. The other model is a server inside the script with an OpenAI
+Chat and a Responses endpoint. It refuses a request whose tool calls and outputs
+do not pair up, as strict backends do, and repeats the words it is told to. It
+needs no account, quota or network, so a failure is not another provider's.
+
+```bash
+bun run build
+python3 -B scripts/live-switch.py
+```
+
+`LIVE_SWITCH_SCENARIOS="rows same-words"` selects scenarios,
+`OPENCODE_LIVE_MODEL` another Cursor model, and `OPENCODE_CONFIG_ROOT` another
+built tree, such as the merge base. A failed scenario does not stop the others.
+All scenarios take about 11 minutes. The overflow ones always use
+`cursor/gpt-5.4-mini`.
+
+`OPENCODE_LIVE_FREE_MODELS="<model> …"` also sends the `rows` history to real
+models of the `opencode` provider. Each prints a `FREE` line. A spent quota or no
+answer is `inconclusive` and does not fail the run; a refused history or a lost
+edit does.
+
+`scripts/isolated-check.sh` prints `LIVE_SWITCH_DIFF` for each changed file in
+`CHECK_SWITCH_PATHS` and runs the scenarios under the same rules as the shell
+one. `--live-switch` runs them for any other diff. Every review also runs the
+offline versions, which need no key: the `switch-*` conditions of
+`COMPACTION_RETRY_CONTRACTS`, its `pending-*` conditions for a request the host
+compacted before sending, and the edit row checks of `COMPACTION_CONTRACTS`.
+
+#### Generated image scenario
+
+`scripts/live-image.py` asks Cursor, in one session per major, for a red circle
+and then a blue square, both under one file name. The first save must keep that
+name. The second must land in the same folder as `<name>-<hash12>[-<n>]<ext>`
+with other bytes, leave the first file unchanged, and reach Cursor: the answer
+names the second file. The host caches, where the images land, are reached
+through a symlink and the workspace is not. Each path the provider reports to
+Cursor must name the saved file in that linked form, not its realpath, and the
+save tool's title must name the same path, absolute or relative to the
+workspace as the host names it. Each save asks for the project assets folder outside the
+workspace and for the edit, so the scenario allows only those.
+
+```bash
+bun run build
+python3 -B scripts/live-image.py
+```
+
+`OPENCODE_LIVE_IMAGE_MODEL`, else `OPENCODE_LIVE_MODEL`, picks another Cursor
+model; the default is `cursor/composer-2.5`. It prints
+`LIVE_IMAGE_<major>_FIRST`, `LIVE_IMAGE_<major>_SAME_NAME`, `MODEL_STATS`, and
+`LIVE_IMAGE`. Four image generations take a few minutes.
+`scripts/isolated-check.sh` prints `LIVE_IMAGE_DIFF` for each changed file in
+`CHECK_IMAGE_PATHS` and runs it under the same rules as the shell scenario;
+`--live-image` runs it for any other diff.
+
+A live run the diff or a flag asked for that did not run (no trust, no
+`CURSOR_API_KEY`, failed checks, or a diff that could not be read) is named in
+`CHECK_SUMMARY`'s `live_needed`; the diff is read even when checks fail. With
+passing checks and nothing failed, a nonempty `live_needed` exits 3, not 0.
+Until each one passes, the review is incomplete. For the private log, each
+live run names the host version and the proven plugin per major:
+`live-test.sh` prints `OPENCODE_MAJOR=`, `OPENCODE_VERSION=` and
+`PLUGIN_LOADED=<marker>`; `live-compaction.sh` prints
+`LIVE_COMPACTION major=<n> version=` and `PLUGIN_LOADED major=<n>`; the shell,
+switch, image and question scripts print `OPENCODE_VERSION major=<n>` and
+`PLUGIN_LOADED major=<n>`.
 
 #### Incorporating a live test into a review
 
@@ -524,14 +617,14 @@ backend. Details of that runner stay in [pr-review.md](pr-review.md#local-checks
 ## What gets posted
 
 Only after `approve` of the exact preview digest does `post` call GitHub. It
-creates an initial **pull-request review**, or updates that review's summary
-on re-review:
+creates a **pull-request review**, updates that review's summary on a
+same-head re-review, or posts a new one that supersedes it on a new head:
 
 | Piece | Content |
 |-------|---------|
 | Author | App bot (default), or the user account for a `--token-env` PAT |
 | Event | `COMMENT` only — never Approve or Request changes |
-| Commit | initial review: the approved `head` SHA; updates keep the original metadata and name the new head in the summary |
+| Commit | a new review: the approved `head` SHA; a same-head update keeps it |
 | Summary body | review summary text, plus a stamp `<!-- cursor-review:<digest> -->` used to find the same review on retry |
 | Inline comments | optional; each has repository-relative `path`, diff `line`, `side` (`LEFT`/`RIGHT`), and `body` |
 
@@ -544,12 +637,12 @@ chat reply. Those are not a submitted review receipt.
 
 On a re-review, the approved payload may list `resolve` actions for earlier
 threads. First use `review-publish.py reviews` to inventory this reviewer's
-existing post and set the result's `update` target as described in
-[re-reviewing](pr-review.md#re-review-and-thread-resolution). Replace its
-summary in place; do not post another top-level review. Updates require a new
-approved preview and put new findings in the summary, preserving old inline
-anchors. Failure to update must not create a replacement post.
-Thread actions run only after the initial review or summary update is confirmed and the thread
+existing post and set the result's `update` (same head) or `supersede` (new
+head) target as described in
+[re-reviewing](pr-review.md#re-review-and-thread-resolution). Either requires a
+new approved preview. A failed update must not create a replacement post; a
+superseding review is confirmed before the earlier summary is marked superseded.
+Thread actions run only after the review or summary update is confirmed and the thread
 still matches the inventoried snapshot. Reply proposals in the payload are not
 sent. Publication never merges the pull request.
 

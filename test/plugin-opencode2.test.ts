@@ -6,6 +6,8 @@ import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { APICallError } from "@ai-sdk/provider"
 import plugin from "../src/plugin-opencode2.js"
+import { earlyRowToolCallId } from "../src/early-tool-rows.js"
+import type { SessionModelResolve } from "../src/opencode2/types.js"
 import { CursorPlugin } from "../src/plugin.js"
 import { sessionActivity } from "../src/activity.js"
 import { notifyHostInterrupt, onHostInterrupt } from "../src/host-interrupt.js"
@@ -1319,7 +1321,8 @@ describe("opencode2 setup", () => {
       })
       expect(asked.map(entry => entry.permission)).toEqual(["external_directory", "edit"])
       expect(readFileSync(target)).toEqual(Buffer.from(png))
-      expect(result.output.path).toContain("asked.png")
+      // Outside the workspace the path is absolute, in the staged form.
+      expect(result.output.path).toBe(target)
     } finally {
       rmSync(workspace, { recursive: true, force: true })
       rmSync(projectDir, { recursive: true, force: true })
@@ -2402,6 +2405,25 @@ describe("opencode2 setup", () => {
       expect((await getPersistedConversation(root, id))?.postCompactionRebase).toBe(true)
     })
 
+    test("shutdown waits for the receipt of a compaction that has just ended", async () => {
+      const host = await start()
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      setConversationPersistenceHookForTests(phase => phase === "before-write" ? gate : undefined)
+      void host.bus.publish({ id: `evt_${id}`, type: "session.compaction.ended", data: {
+        sessionID: id, reason: "manual", model: { providerID: "openai", id: "summary" }, text: "compacted",
+      } })
+      let stopped = false
+      const cleanup = Promise.resolve(setupCleanups.pop()!()).then(() => { stopped = true })
+      await Bun.sleep(50)
+      expect(stopped).toBe(false)
+      release()
+      await cleanup
+      setConversationPersistenceHookForTests()
+      resetConversationPersistenceForTests()
+      expect((await getPersistedConversation(root, id))?.postCompactionRebase).toBe(true)
+    })
+
     test("shutdown must not resurrect a checkpoint invalidated by host compaction", async () => {
       const host = await start()
       const frames = { next: async () => ({ done: true as const, value: undefined }) }
@@ -3321,6 +3343,140 @@ describe("opencode2 setup", () => {
     await hooks.get("session.compaction")!(event)
     expect(isCompactionSession("s-c")).toBe(true)
     expect(event.options.opencodeCompaction).toBe(true)
+  })
+
+  describe("native compaction preference", () => {
+    const setup = async (value?: string, bus?: ReturnType<typeof fakeEventBus>) => {
+      const previous = process.env.CURSOR_OPENCODE2_NATIVE_COMPACTION
+      try {
+        if (value === undefined) delete process.env.CURSOR_OPENCODE2_NATIVE_COMPACTION
+        else process.env.CURSOR_OPENCODE2_NATIVE_COMPACTION = value
+        const { ctx, hooks } = fakeContext()
+        if (bus) ctx.event.subscribe = bus.subscribe
+        await setupPlugin(ctx)
+        const resolve = hooks.get("session.experimental.model.resolve")!
+        return async (sessionID: string, model: SessionModelResolve["model"],
+          kind: SessionModelResolve["kind"] = "compaction", agent = "compaction") => {
+          const event = { sessionID, model, kind, agent }
+          await resolve(event)
+          return event.model
+        }
+      } finally {
+        if (previous === undefined) delete process.env.CURSOR_OPENCODE2_NATIVE_COMPACTION
+        else process.env.CURSOR_OPENCODE2_NATIVE_COMPACTION = previous
+      }
+    }
+
+    const primary = { providerID: "cursor", id: "composer-long", variant: "High" }
+    const foreign = { providerID: "other", id: "summary", variant: "cheap" }
+
+    test.each([undefined, "0", "false", "yes"])("keeps the configured agent by default (%p)", async value => {
+      const resolve = await setup(value)
+      await resolve("a", primary, "primary", "build")
+      expect(await resolve("a", foreign)).toBe(foreign)
+    })
+
+    test("keeps the next turn's selection when the previous turn's end event arrives late", async () => {
+      const bus = fakeEventBus()
+      const resolve = await setup("1", bus)
+      for (const type of ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"]) {
+        await resolve("a", primary, "primary", "build")
+        await bus.publish({ type, data: { sessionID: "a" } })
+        expect(await resolve("a", foreign)).toEqual(primary)
+      }
+    })
+
+    test("forgets the selection of a deleted session", async () => {
+      const bus = fakeEventBus()
+      const resolve = await setup("1", bus)
+      await resolve("a", primary, "primary", "build")
+      await resolve("b", primary, "primary", "build")
+      await bus.publish({ type: "session.deleted", data: { sessionID: "a" } })
+      expect(await resolve("a", foreign)).toBe(foreign)
+      expect(await resolve("b", foreign)).toEqual(primary)
+    })
+
+    test.each(["1", "TRUE"])("uses the current primary only for that session's foreign compaction (%s)", async value => {
+      const resolve = await setup(value)
+      const other = { providerID: "other", id: "main" }
+      const configured = { providerID: "cursor", id: "summary" }
+      expect(await resolve("unknown", foreign)).toBe(foreign)
+      expect(await resolve("a", primary, "primary", "plan")).toBe(primary)
+      await resolve("b", other, "primary", "build")
+      expect(await resolve("a", foreign, "title", "title")).toBe(foreign)
+      expect(await resolve("a", foreign, "generate")).toBe(foreign)
+      // A manual /compact can be the first event after activation.
+      expect(await resolve("manual", primary, "compaction", "plan")).toBe(primary)
+      expect(await resolve("manual", foreign)).toEqual(primary)
+      expect(await resolve("manual", other, "compaction", "build")).toBe(other)
+      expect(await resolve("manual", foreign)).toBe(foreign)
+      expect(await resolve("a", configured)).toBe(configured)
+      expect(await resolve("b", foreign)).toBe(foreign)
+      expect(await resolve("a", foreign)).toEqual(primary)
+      expect(foreign).toEqual({ providerID: "other", id: "summary", variant: "cheap" })
+      await resolve("a", other, "primary", "plan")
+      expect(await resolve("a", foreign)).toBe(foreign)
+      await resolve("a", configured, "primary", "plan")
+      expect(await resolve("a", foreign)).toEqual(configured)
+    })
+  })
+
+  test.each(["context", "compaction", "generate", "title"])("%s preserves Cursor hosted edit outcomes for another provider", async hook => {
+    const { ctx, hooks } = fakeContext()
+    await setupPlugin(ctx)
+    const pair = (key: string, result: unknown) => {
+      const row = { id: earlyRowToolCallId("session", key), name: "edit", providerExecuted: true }
+      return [{ ...row, type: "tool-call", input: {} }, { ...row, type: "tool-result", result }]
+    }
+    const failed = { type: "error", value: { error: { type: "tool.execution", message: "edit refused" }, content: [] } }
+    const success = { type: "text", value: "edited once" }
+    const ordinary = { type: "tool-call", id: "local", name: "read", input: { path: "a" } }
+    const text = { type: "text", text: "between rows" }
+    const messages = [
+      { role: "assistant", id: "answer", content: [...pair("one", failed), text, ...pair("two", success), ordinary] },
+      { role: "tool", content: [{ type: "tool-result", id: "local", name: "read", result: { type: "text", value: "read once" } }] },
+    ]
+    const saved = structuredClone(messages)
+    const send = async (providerID: string) => {
+      const event = { sessionID: "history", agent: "build", model: { providerID, id: "model" }, messages }
+      await hooks.get(`session.${hook}`)!(event)
+      return event.messages
+    }
+    const replay = await send("other")
+    expect(replay[0]).toMatchObject({ role: "assistant", id: "answer" })
+    const parts = replay[0]!.content
+    expect(parts.map(part => part.type)).toEqual(["text", "text", "text", "tool-call"])
+    expect(parts[1]).toEqual(text)
+    expect(parts[3]).toEqual(ordinary)
+    expect(replay[1]!.content[0]).toMatchObject(messages[1]!.content[0]!)
+    for (const [index, key, result] of [[0, "one", failed], [2, "two", success]] as const) {
+      const part = parts[index]
+      if (!part || !("text" in part)) throw new Error("Missing edit history")
+      expect(part.text).toContain(JSON.stringify({ id: earlyRowToolCallId("session", key), name: "edit", input: {}, result }))
+    }
+    // Cursor keeps the native pairs, with the status the host's lowering drops.
+    const own = (await send("cursor"))[0]!.content as Array<Record<string, any>>
+    expect(own.map(({ providerMetadata: _, ...part }) => part)).toEqual(saved[0]!.content)
+    expect(own.flatMap(part => part.providerMetadata?.cursor.opencodeToolResult.status ?? [])).toEqual(["error", "completed"])
+    expect(messages).toEqual(saved)
+  })
+
+  test("leaves unpaired, mismatched, local and unrelated hosted calls intact", async () => {
+    const { ctx, hooks } = fakeContext()
+    await setupPlugin(ctx)
+    const row = { id: earlyRowToolCallId("session", "edit"), name: "edit", providerExecuted: true }
+    const call = { ...row, type: "tool-call", input: {} }
+    const result = { ...row, type: "tool-result", result: { type: "text", value: "kept" } }
+    const messages = [{ role: "assistant", content: [
+      call, { ...result, id: "another" },
+      call, { ...result, name: "write" },
+      { ...call, providerExecuted: false }, result,
+      { ...call, id: "another" }, { ...result, id: "another" },
+      call,
+    ] }]
+    const event = { sessionID: "history", agent: "build", model: { providerID: "other" }, messages }
+    await hooks.get("session.compaction")!(event)
+    expect(event.messages[0]).toBe(messages[0])
   })
 
   describe("session.compaction", () => {

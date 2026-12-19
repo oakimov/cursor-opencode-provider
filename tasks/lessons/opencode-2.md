@@ -268,11 +268,36 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
 
 ## Early steers, Stop and restart
 
+- **The compaction hook sees the summary model.** A global agent can change
+  it before the hook runs (#273). Observe the session selection first. Manual
+  compaction resolves it as `compaction` with the active agent, even without
+  a prior primary request. Test both resolution sequences and the saved model.
+  Do not clear the selection on an execution's end event: it is delivered
+  asynchronously and can land after the next turn resolved its model.
+  On the foreign path, OpenCode replays a hosted edit result inside the
+  assistant message. Preserve the pair as history for destinations that reject
+  that shape (`native compaction preference` and `hosted edit outcomes` in
+  `test/plugin-opencode2.test.ts`). For Cursor itself, stamp the result status
+  on that assistant part too: the host lowers its error to plain text
+  (`test/opencode2-tool-results.test.ts`).
+- **The message that triggers a compaction is sent by nobody.** The host accepts
+  it, compacts, and shows it only in `<recent-context>` of the summary copy the
+  next Run leaves out, so Cursor was told to continue the old task. 1.19.6 loses
+  one too long for its kept tail the same way, when a switch to a model with a
+  lower limit makes it compact first. A live scenario that asked again
+  after a wrong answer hid it. Record the request on the summary's checkpoint
+  and let the next Run send it (`unsentRequest`, `LostRequest.unsent`,
+  `test/native-compaction.test.ts`). The host also keeps a stopped request
+  without an answer; sending that one again repeats work the user stopped. Save
+  which request the last turn began with, so a restart can tell the two apart,
+  and trust it only when a checkpoint exists.
 - **Summary preparation is not a history rewrite.** OpenCode 2.1.4 prepares
   failed summaries and unused background precomputes through the compaction
   hook; applying a cached summary skips that hook. Observe the durable ended
   event instead. Deleting the old snapshot alone lets a held Run's shutdown
-  save resurrect it. Persist the rebase requirement, serialize it with state
+  save resurrect it. The server can stop right after that event: stay
+  subscribed and await the receipt before disposal ends, or the next start
+  resumes the old conversation. Persist the rebase requirement, serialize it with state
   saves across module graphs, and consume it only when replacing the binding
   (`test/plugin-opencode2.test.ts`, committed foreign compaction outcomes;
   `test/host-history-rewrite.test.ts`, `test/run-error-host.test.ts`).

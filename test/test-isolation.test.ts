@@ -189,10 +189,12 @@ describe("a test that breaks isolation", () => {
 
   it("fails when it leaves the credential store redirected, and the next test is isolated again", () => {
     const run = runFixture("credential-store")
-    expect(run.output).toContain("left XDG_DATA_HOME or OPENCODE_AUTH_CONTENT changed")
+    expect(run.output).toContain("left XDG_DATA_HOME, OPENCODE_AUTH_CONTENT or CURSOR_API_KEY changed")
     expect(run.output).toContain("(fail) leaves the native data root unset")
     expect(run.output).toContain("(fail) leaves injected credentials behind")
-    expect({ pass: run.pass, fail: run.fail, exitCode: run.exitCode }).toEqual({ pass: 1, fail: 2, exitCode: 1 })
+    expect(run.output).toContain("(fail) leaves a Cursor API key behind")
+    expect(run.output).not.toContain("example-left-behind")
+    expect({ pass: run.pass, fail: run.fail, exitCode: run.exitCode }).toEqual({ pass: 1, fail: 3, exitCode: 1 })
   }, 30_000)
 
   it("does not pass its temp host cache on when it times out", () => {

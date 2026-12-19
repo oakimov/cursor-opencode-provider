@@ -8,6 +8,8 @@ export type LostRequest = {
   text: string
   /** That attempt's own live text, before anything was prepended. */
   latest: string
+  /** No Run has sent it: the host compacted first, and the next Run sends it. */
+  unsent?: true
 }
 
 const MAX_RECORDS = 1_024
@@ -49,8 +51,11 @@ export function carryLostRequest(input: {
   if (input.text === record.latest) return record.text
   // The host already resends the lost text ahead of this one (OpenCode 1.x
   // merges user messages left without a reply into one live turn).
-  if (input.text === record.text || input.text.startsWith(`${record.text}\n\n`)) return input.text
+  if (input.text === record.text || input.text.startsWith(`${record.text}\n\n`)
+    || input.text.startsWith(`${record.text}\n<system-reminder>`)) return input.text
   map.delete(input.sessionKey)
+  // "." stands for a turn without text of its own, such as a summary copy left out.
+  if (input.text === ".") return record.text
   return `${record.text}\n\n${input.text}`
 }
 
@@ -61,6 +66,7 @@ export function rememberLostRequest(input: {
   checkpoint: Uint8Array | undefined
   text: string
   latest?: string
+  unsent?: boolean
 }): void {
   if (!input.sessionKey || !input.text || input.text === ".") return
   setRecord(input.sessionKey, {
@@ -68,6 +74,7 @@ export function rememberLostRequest(input: {
     checkpointKey: checkpointKey(input.checkpoint),
     text: input.text,
     latest: input.latest ?? input.text,
+    ...(input.unsent ? { unsent: true } : {}),
   })
 }
 
@@ -130,6 +137,7 @@ export function restoreLostRequest(sessionKey: string, raw: string | undefined):
     checkpointKey: parsed.checkpointKey,
     text: parsed.text,
     latest: parsed.latest ?? parsed.text,
+    ...(parsed.unsent === true ? { unsent: true } : {}),
   })
 }
 
