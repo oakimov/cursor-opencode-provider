@@ -381,8 +381,13 @@ A live run the diff or a flag asked for that did not run (no trust, no
 `CURSOR_API_KEY`, failed checks, or a diff that could not be read) is named in
 `CHECK_SUMMARY`'s `live_needed`; the diff is read even when checks fail. With
 passing checks and nothing failed, a nonempty `live_needed` exits 3, not 0.
-Until each one passes, the review is incomplete. Every live script prints
-`PLUGIN_LOADED major=<n>` with the proven plugin path for the private log.
+Until each one passes, the review is incomplete. For the private log, each
+live run names the host version and the proven plugin per major:
+`live-test.sh` prints `OPENCODE_MAJOR=`, `OPENCODE_VERSION=` and
+`PLUGIN_LOADED=<marker>`; `live-compaction.sh` prints
+`LIVE_COMPACTION major=<n> version=` and `PLUGIN_LOADED major=<n>`; the shell,
+switch, image and question scripts print `OPENCODE_VERSION major=<n>` and
+`PLUGIN_LOADED major=<n>`.
 
 #### Incorporating a live test into a review
 

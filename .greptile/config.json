@@ -1,6 +1,7 @@
 {
   "strictness": 2,
   "commentTypes": ["logic", "syntax"],
+  "fixWithAI": false,
   "rules": [
     {
       "id": "no-secrets",

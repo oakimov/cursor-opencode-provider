@@ -959,13 +959,16 @@ with TemporaryDirectory() as scratch:
     logs = [Path(scratch, "out"), Path(scratch, "err")]
     logs[0].write_text(f"CURSOR_REVIEW_PLUGIN={plugin} version=1.0.0\\nCURSOR_REVIEW_PLUGIN_INIT count=1 path={plugin}\\n")
     logs[1].write_text("")
-    server.major, server.stdout, server.stderr = 2, logs[0], logs[1]
+    host = Path(scratch, "opencode"); host.write_text("#!/bin/sh\\necho 'opencode v9.9.9'\\n"); host.chmod(0o755)
+    server.major, server.stdout, server.stderr, server.binary = 2, logs[0], logs[1], str(host)
     server.env = {"CURSOR_REVIEW_PLUGIN_PATH": plugin, "CURSOR_REVIEW_PLUGIN_VERSION": "1.0.0"}
     printed = io.StringIO()
     with contextlib.redirect_stdout(printed):
         server.prove_plugin()
         server.prove_plugin()
-    assert printed.getvalue() == f"PLUGIN_LOADED major=2 CURSOR_REVIEW_PLUGIN={plugin} version=1.0.0 init=1\\n", printed.getvalue()
+    assert printed.getvalue() == (
+        "OPENCODE_VERSION major=2 opencode v9.9.9\\n"
+        f"PLUGIN_LOADED major=2 CURSOR_REVIEW_PLUGIN={plugin} version=1.0.0 init=1\\n"), printed.getvalue()
 `], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status, result.stderr).toBe(0)
   })

@@ -78,6 +78,10 @@ class QuestionTest(unittest.TestCase):
             with self.subTest(stream=stream), tempfile.TemporaryDirectory() as root:
                 host = Host(2, Path(root), NOTE)
                 host.env = {"CURSOR_REVIEW_PLUGIN_PATH": "plugin.js", "CURSOR_REVIEW_PLUGIN_VERSION": "test"}
+                # The proof logs the host's --version once.
+                host.binary = Path(root) / "opencode"
+                host.binary.write_text("#!/bin/sh\necho 'opencode v9.9.9'\n")
+                host.binary.chmod(0o755)
                 host.stdout, host.stderr = Path(root) / "out", Path(root) / "err"
                 host.stdout.write_text("CURSOR_REVIEW_PLUGIN=plugin.js version=test\n"
                                        "CURSOR_REVIEW_PLUGIN_INIT count=1 path=plugin.js\n")
