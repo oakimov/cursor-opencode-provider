@@ -384,6 +384,9 @@ describe("extractTrailingToolResults", () => {
     "PDF read successfully: /work/doc.pdf [image/png]",
     "Image read successfully: /work/doc.pdf [application/pdf]",
     "Audio read successfully: /work/a.mp3 [audio/mpeg]",
+    // OpenCode 2.6.4 keeps media the model cannot take and says so in the text.
+    'PDF read successfully: /work/doc.pdf [application/pdf]ERROR: Cannot read "/work/doc.pdf" (this model does not support pdf input). Inform the user.',
+    'Audio read successfully: /work/a.wav [audio/wav]ERROR: Cannot read "/work/a.wav" (this model does not support audio input). Inform the user.',
     "Image read successfully.\nIt shows a cat",
   ])("leaves trailing media unattributed for read text %j", (value) => {
     expect(extractTrailingToolResults(readStep(value, png))[0]?.media).toBeUndefined()
