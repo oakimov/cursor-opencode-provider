@@ -26,9 +26,32 @@ jobs:
         # Windows names the interpreter python; Linux and macOS images ship python3.
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B test/test_harness_test.py
 
-  # The unit tests run on Linux only. These run natively on Windows: hidden,
-  # shell-free child processes (no console window under a console-less host)
-  # and the released Windows device-id derivation from the real registry.
+  # The whole suite on macOS, where the temp folder sits under a symlinked
+  # /var, paths are case-insensitive and isolation uses sandbox-exec instead of
+  # Linux namespaces (those assertions skip themselves here).
+  macos:
+    name: Test on macOS
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Test
+        run: bun test
+
+  # The full suite does not pass on Windows yet (#299). These run natively
+  # there: hidden, shell-free child processes (no console window under a
+  # console-less host) and the released Windows device-id derivation from the
+  # real registry.
   windows:
     name: Windows child processes
     runs-on: windows-latest

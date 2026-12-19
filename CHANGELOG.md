@@ -9,6 +9,8 @@
 ### Changed
 
 - `scripts/isolated-check.sh` switches live sessions between Cursor and a scripted strict model, and compacts them with either, when a trusted pull request changes what the next model receives. `--live-switch` runs it for any other diff ([#278](https://github.com/oakimov/cursor-opencode-provider/pull/278)).
+- A re-review of a new head posts its summary on that head and marks the earlier summary superseded, so GitHub records the commit that was reviewed. Same-head re-reviews still update the summary in place.
+- `scripts/isolated-check.sh` runs the live compaction check without `--live-compaction` when a trusted pull request changes compaction. It names needed live runs in `live_needed` even when checks fail, and exits 3 instead of 0 while any of them did not run.
 
 ### Fixed
 
@@ -25,6 +27,7 @@
 - Windows no longer flashes a console window at the start of each Cursor turn, or when the device id is read, under OpenCode's background service. The provider's `git`, `reg` and `ioreg` calls now run hidden and without a shell, and the `ps` PID-age check no longer runs on Windows ([#271](https://github.com/oakimov/cursor-opencode-provider/issues/271), [@lazyalex616](https://github.com/lazyalex616)).
 - OpenCode 2.x no longer repeats a background shell completion when a session returns from compaction in another location or after a plugin reload. Pending host notes also survive a failed snapshot transfer within the same process ([#269](https://github.com/oakimov/cursor-opencode-provider/issues/269), [@nkoynov](https://github.com/nkoynov)).
 - Skip automatic copies of input images into cache assets when the host plan agent is active or the session denies edits. Images stay in the conversation, and explicit workspace saves use host permissions. ([#274](https://github.com/oakimov/cursor-opencode-provider/pull/274), [@clouddra](https://github.com/clouddra))
+- Preserve same-named files during image generation, including parallel generations. Ask permission again if the target changes. Saves, refusals, failures and the save tool's path name the file as Cursor staged it, also under a symlinked folder, and only a confirmed save reports success ([#289](https://github.com/oakimov/cursor-opencode-provider/pull/289), [@lazyalex616](https://github.com/lazyalex616)).
 
 ## [0.10.0] - 2026-12-13
 

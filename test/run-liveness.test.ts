@@ -134,19 +134,21 @@ describe("Run liveness", () => {
   })
 
   it("keeps a Run alive while the model composes a tool input", async () => {
+    // The frames together span more than the idle limit, and each gap leaves
+    // that limit enough slack for a timer delayed under a loaded full suite.
     const composing: TimedFrame[] = [
-      { afterMs: 25, frame: serverFrame({ interaction_update: { partial_tool_call: { call_id: "c1", args_text_delta: "{\"path\":" } } }) },
-      { afterMs: 25, frame: tokenDelta() },
-      { afterMs: 25, frame: serverFrame({ interaction_update: { tool_call_delta: { call_id: "c1", tool_call_delta: Uint8Array.of(1) } } }) },
-      { afterMs: 25, frame: tokenDelta() },
-      { afterMs: 25, frame: heartbeat() },
+      { afterMs: 60, frame: serverFrame({ interaction_update: { partial_tool_call: { call_id: "c1", args_text_delta: "{\"path\":" } } }) },
+      { afterMs: 60, frame: tokenDelta() },
+      { afterMs: 60, frame: serverFrame({ interaction_update: { tool_call_delta: { call_id: "c1", tool_call_delta: Uint8Array.of(1) } } }) },
+      { afterMs: 60, frame: tokenDelta() },
+      { afterMs: 60, frame: heartbeat() },
     ]
     const parts: Array<{ type: string; delta?: string }> = []
     const session = livenessSession([
       ...composing,
       { afterMs: 0, frame: serverFrame({ interaction_update: { text_delta: { text: "written" } } }) },
       { afterMs: 0, frame: turnEnded() },
-    ], 60)
+    ], 200)
     live.push(session)
 
     await pump(session, collect(parts), { textId: "t", reasoningId: "r" })

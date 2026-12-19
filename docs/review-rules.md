@@ -17,8 +17,9 @@ publication or an explicit discard instruction; routine cleanup and denial of
 publication do not authorize deletion. See [artifact retention](pr-review.md#artifact-retention).
 
 On re-review, read earlier threads and replies and verify them against the
-current head. Update this reviewer's existing summary post with the current
-verdict and reviewed head; do not add a duplicate summary post. Current-diff
+current head. On the same head, update this reviewer's existing summary post
+with the current verdict; on a new head, post a new summary on that head that
+supersedes it. Only one current summary may remain. Current-diff
 findings must remain native inline code threads, with their anchors verified
 on readback. The exact
 replacement and existing-post target need a new approved preview, as the

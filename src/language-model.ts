@@ -235,7 +235,7 @@ import {
   imageMimeForPath,
   remapCursorImageWritePath,
 } from "./protocol/generate-image.js"
-import { distinctInputImagePath, stageCursorImage } from "./image-staging.js"
+import { distinctImagePath, nextImagePath, stageCursorImage, type ImageDestination } from "./image-staging.js"
 import { IMAGE_PERMISSION_DENIED_PREFIX } from "./image-save.js"
 import { checkpointTokenDetails, clearCheckpoint, getCheckpoint, setCheckpoint } from "./protocol/checkpoint.js"
 import {
@@ -1099,15 +1099,15 @@ function inputImageCopyNote(
       + "The image itself is still in this conversation."
 }
 
-/** The one GenerateImage call Cursor has started and not yet completed, if exactly one. */
-function openGenerateImageCallId(session: CursorSession): string | undefined {
+/** Protect any possible generation; only a unique call can acknowledge its result. */
+function openGeneration(session: CursorSession): { callId?: string } | undefined {
   let found: string | undefined
   for (const [callId, toolCall] of session.displayToolCalls) {
     if (!toolCall.generate_image_tool_call) continue
-    if (found) return undefined
+    if (found !== undefined) return {}
     found = callId
   }
-  return found
+  return found === undefined ? undefined : { callId: found || undefined }
 }
 
 function noteRunImageCheckpoint(session: CursorSession, checkpoint: Uint8Array, frame: Frame): void {
@@ -5461,18 +5461,16 @@ async function deliverContinuationResultsNow(
             }
           }
         }
+        const imageSave = pending.toolName === CURSOR_IMAGE_SAVE_TOOL && pending.resultField === "write_result"
+        const metadata = pending.resultMetadata
+        const attemptedPath = imageSave && metadata?.generated
+          ? (metadata.attempted as ImageDestination | undefined)?.path : undefined
         // A refused image commit is Cursor's own `permission_denied` variant,
         // not a generic write error: its agent branches on that case. The
         // marker is set by this provider's own tool, so matching it is a
         // contract rather than a guess at someone else's message text.
-        if (
-          pending.toolName === CURSOR_IMAGE_SAVE_TOOL
-          && pending.resultField === "write_result"
-          && r.error?.includes(IMAGE_PERMISSION_DENIED_PREFIX)
-        ) {
-          const deniedPath = typeof pending.resultMetadata?.path === "string"
-            ? pending.resultMetadata.path
-            : ""
+        if (imageSave && r.error?.includes(IMAGE_PERMISSION_DENIED_PREFIX)) {
+          const deniedPath = attemptedPath ?? (typeof requestedPath === "string" ? requestedPath : "")
           frames = [encodeMessage("AgentClientMessage", {
             exec_client_message: {
               id: r.execId,
@@ -5488,20 +5486,20 @@ async function deliverContinuationResultsNow(
             },
           })]
         }
-        // A committed image reports the file Cursor asked about, not the tool's
-        // prose. `buildExecClientMessages` would otherwise put the message's
+        // A committed image reports the file the save created, not the tool's
+        // prose: the staged path, or the name a generated image moved to when
+        // another file took that one during the permission wait.
+        // `buildExecClientMessages` would otherwise put the message's
         // character count in `WriteSuccess.file_size`.
-        if (
-          frames.length === 0
-          && !r.error
-          && pending.toolName === CURSOR_IMAGE_SAVE_TOOL
-          && pending.resultField === "write_result"
-        ) {
-          frames = [imageWriteSuccessFrame(
-            r.execId,
-            typeof pending.resultMetadata?.path === "string" ? pending.resultMetadata.path : "",
-            typeof pending.resultMetadata?.imageByteLength === "number" ? pending.resultMetadata.imageByteLength : 0,
-          )]
+        if (frames.length === 0 && imageSave && r.error === undefined) {
+          const destination = metadata?.destination as ImageDestination | undefined
+          const file = metadata?.generated ? destination?.path : metadata?.path
+          if (typeof file === "string" && file) trace(`image save: reported path=${JSON.stringify(file)} execId=${r.execId}`)
+          frames = [typeof file === "string" && file
+            ? imageWriteSuccessFrame(r.execId, file, typeof metadata?.imageByteLength === "number" ? metadata.imageByteLength : 0)
+            : encodeMessage("AgentClientMessage", { exec_client_message: {
+                id: r.execId, write_result: { error: { path: attemptedPath ?? "", error: "The image saver did not confirm a file." } },
+              } })]
         }
         if (frames.length === 0) {
           const directPlanStage = pending.toolName === CURSOR_PLAN_STAGE_TOOL
@@ -5536,7 +5534,8 @@ async function deliverContinuationResultsNow(
             refusal: r.refusal,
             interrupted: r.interrupted,
             toolName: pending.toolName ?? r.toolName,
-            resultMetadata: pending.resultMetadata,
+            // Both native refusals and ordinary write errors read this path.
+            resultMetadata: attemptedPath ? { ...metadata, path: attemptedPath } : metadata,
             shellOutcome: shellResult?.outcome,
             workspaceRoot,
             images,
@@ -8547,8 +8546,11 @@ export async function pump(
             // after reading this write's result; a Run's input images are Cursor's
             // own copies, never completed, and repeat byte-identical on a resume.
             const imageHash = imageContentHash(binaryWrite.data)
-            const generateImageCallId = displayCallId ? undefined : openGenerateImageCallId(session)
-            const inputImage = !displayCallId && !generateImageCallId && !!session.historyImages
+            const generation = displayCallId ? undefined : openGeneration(session)
+            const generateImageCallId = generation?.callId
+            // Shared only with this exec's saver, including across shallow pending copies.
+            const imagePaths = generation && { attempted: {}, destination: {} }
+            const inputImage = !displayCallId && !generation && !!session.historyImages
               && runHasHistoryImage(session.historyImages, imageHash)
             // Suppress passive copies to the default cache assets folder under edit
             // restrictions. Explicit targets still go through native path permissions.
@@ -8581,13 +8583,17 @@ export async function pump(
             if (!refusal) {
               try {
                 ensureOpencodeProjectDir(workspaceRoot)
-                if (inputImage) target = distinctInputImagePath(remapped, binaryWrite.data, imageHash)
+                // A generated image, like an input image's copy, keeps any other file of its name.
+                const names = generation && { original: remapped, hash: imageHash, next: 0 }
+                if (names) target = nextImagePath(names, binaryWrite.data, "stage")
+                else if (inputImage) target = distinctImagePath(remapped, binaryWrite.data, imageHash)
                 imageId = stageCursorImage({
                   path: target,
                   projectDir,
                   mime: imageMimeForPath(target, binaryWrite.data),
                   data: binaryWrite.data,
                   sessionId: session.openCodeSessionId,
+                  ...(imagePaths ? { keepExisting: true, names, ...imagePaths } : {}),
                 })
               } catch (error) {
                 refusal = { reason: (error as Error).message, label: "binary write not staged" }
@@ -8667,6 +8673,7 @@ export async function pump(
                 ...parsed.resultMetadata,
                 path: target,
                 binaryWriteBytes: undefined,
+                ...(imagePaths ? { generated: true, ...imagePaths } : {}),
                 imageByteLength: binaryWrite.data.length,
                 ...(generateImageCallId ? { generateImageCallId } : {}),
                 ...(inputImage ? { inputImage: true } : {}),

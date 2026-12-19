@@ -150,13 +150,15 @@ def identity_of(payload: dict) -> str:
         material["evidence"] = payload["evidence"]
     if "update" in payload:
         material["update"] = payload["update"]
+    if "supersede" in payload:
+        material["supersede"] = payload["supersede"]
     encoded = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 
 RESULT_KEYS = {
     "owner", "repo", "pull", "base", "head", "runtime", "outcome",
-    "checks", "limitations", "diff", "prior", "findings", "mutations", "update", "externalFixes",
+    "checks", "limitations", "diff", "prior", "findings", "mutations", "update", "supersede", "externalFixes",
 }
 FINDING_KEYS = {
     "id", "severity", "rule", "title", "explanation", "trigger",
@@ -225,6 +227,11 @@ def validate_result(result: dict, *, require_commands: bool = False, require_inl
         problems.append("result.keys")
     if "update" in result:
         problems.extend(validate_update(result["update"]))
+    if "supersede" in result:
+        # A new head gets a new summary; the earlier one is marked superseded.
+        # Updating a summary in place stays for a re-review of the same head.
+        if validate_update(result["supersede"]) or "update" in result:
+            problems.append("supersede")
     if not isinstance(result.get("owner"), str) or not NAME.fullmatch(result.get("owner", "")):
         problems.append("owner")
     if not isinstance(result.get("repo"), str) or not NAME.fullmatch(result.get("repo", "")):
@@ -707,6 +714,8 @@ def publication_matches(payload: dict, raw: bytes | None = None) -> list[str]:
             problems.append(field)
     if payload.get("update") != result.get("update"):
         problems.append("update")
+    if payload.get("supersede") != result.get("supersede"):
+        problems.append("supersede")
     body, comments = public_review(result, inline_updates=inline_updates)
     current = payload.get("body")
     if not isinstance(current, str):
@@ -785,6 +794,8 @@ def validate(payload: dict, raw: bytes | None = None) -> list[str]:
         problems.extend(validate_update(payload["update"]))
         if payload.get("comments") and not inline_comments_enabled(payload):
             problems.append("update.comments")
+    if "supersede" in payload and (validate_update(payload["supersede"]) or "update" in payload):
+        problems.append("supersede")
     body = payload.get("body")
     if not isinstance(body, str) or not body.strip():
         problems.append("body")
@@ -1453,9 +1464,67 @@ def checked_update_review(payload: dict, review: dict | None, *, original: bool 
         raise SystemExit("The target is not a stamped harness review. No replacement review was created.")
     if original and hashlib.sha256(body.encode()).hexdigest() != target["bodySha256"]:
         raise SystemExit("The existing review body changed. Refresh its snapshot and approval before updating.")
+    # GitHub keeps a review's original commit_id, so an edited summary would
+    # still read as a review of the old head. A new head gets a new summary.
+    if original and review.get("commit_id") != payload["head"]:
+        raise SystemExit(
+            "The summary was posted on another commit. Review this head in a new summary with "
+            "supersede instead of update. No review was updated."
+        )
     if delivered and body != posted_body(payload):
         raise SystemExit("The review update is not visible with the approved body. No replacement review was created.")
     return review
+
+
+def superseded_body(payload: dict, review_id: int) -> str:
+    """What the earlier summary says once the new head's summary is posted."""
+    owner, repo, pull = payload["owner"], payload["repo"], payload["pull"]
+    return (f"Superseded by the review of {payload['head']}: "
+            f"https://github.com/{owner}/{repo}/pull/{pull}#pullrequestreview-{review_id}")
+
+
+def checked_supersede_target(payload: dict, review: dict | None) -> dict:
+    """The approved earlier summary: this author's stamped COMMENT on another commit, unchanged."""
+    target = payload["supersede"]
+    if (not isinstance(review, dict) or not review_matches(review, payload["owner"], payload["repo"], payload["pull"])
+            or review.get("id") != target["review"] or review.get("state") != "COMMENTED"
+            or not isinstance(review.get("user"), dict) or isinstance(review["user"].get("id"), bool)
+            or review["user"].get("id") != target["author"]):
+        raise SystemExit("The summary to supersede changed or belongs to another author. No review was created.")
+    body = review.get("body")
+    if not isinstance(body, str) or not MARKER.search(body):
+        raise SystemExit("The summary to supersede is not a stamped harness review. No review was created.")
+    if hashlib.sha256(body.encode()).hexdigest() != target["bodySha256"]:
+        raise SystemExit("The summary to supersede changed. Refresh its snapshot and approval. No review was created.")
+    if review.get("commit_id") == payload["head"]:
+        raise SystemExit("The summary to supersede is on this head; update it instead. No review was created.")
+    return review
+
+
+def supersede_previous(payload_path: Path, approval_path: Path, payload: dict, pinned: tuple, review_id: int) -> None:
+    """Point the earlier summary at the posted one. A later `post` finishes an interrupted step."""
+    if "supersede" not in payload:
+        return
+    owner, repo, pull = payload["owner"], payload["repo"], payload["pull"]
+    endpoint = f"repos/{owner}/{repo}/pulls/{pull}/reviews/{payload['supersede']['review']}"
+    wanted = superseded_body(payload, review_id)
+    pending = "The new summary is posted; run post again to mark the earlier one superseded."
+    code, stdout, _stderr = gh_api("GET", endpoint, token=_publication_token)
+    require_same_operation(payload_path, approval_path, pinned)
+    current = json_object(stdout) if code == 0 else None
+    if current is None:
+        raise SystemExit(f"The earlier summary could not be read. {pending}")
+    if current.get("body") != wanted:
+        checked_supersede_target(payload, current)
+        code, _stdout, stderr = gh_api("PUT", endpoint, {"body": wanted}, token=_publication_token)
+        if code != 0:
+            print(redact_secret(stderr.decode("utf-8", errors="replace")), file=sys.stderr)
+            raise SystemExit(f"The earlier summary was not marked superseded. {pending}")
+        code, stdout, _stderr = gh_api("GET", endpoint, token=_publication_token)
+        current = json_object(stdout) if code == 0 else None
+        if current is None or current.get("body") != wanted:
+            raise SystemExit(f"The earlier summary does not read back as superseded. {pending}")
+    print(f"Superseded {current.get('html_url', endpoint)}")
 
 
 def inline_targets(payload: dict) -> list[dict]:
@@ -1525,13 +1594,19 @@ def belongs_to_someone_else(review: dict, identity: dict) -> bool:
     return False
 
 
-def refuse_second_summary(body: str, reviews: list[dict], owner: str, repo: str, pull: int) -> None:
-    """One summary per publishing identity. Another author's summary does not block a first post."""
+def refuse_second_summary(
+    body: str, reviews: list[dict], owner: str, repo: str, pull: int, superseding: int | None = None,
+) -> None:
+    """One current summary per publishing identity. Another author's summary does not block a first post.
+
+    The approved summary being superseded is the one exception: a superseded
+    body carries no stamp, so it never counts afterwards."""
     if not isinstance(body, str) or not body.strip():
         return
     stamped = [
         review for review in reviews
         if isinstance(review.get("body"), str) and MARKER.search(review["body"]) and review_matches(review, owner, repo, pull)
+        and review.get("id") != superseding
     ]
     if not stamped:
         return
@@ -1539,7 +1614,8 @@ def refuse_second_summary(body: str, reviews: list[dict], owner: str, repo: str,
     for review in stamped:
         if not belongs_to_someone_else(review, publisher):
             raise SystemExit(
-                "A summary review already exists. Refusing to create another review with summary text. No review was created."
+                "A summary review already exists. Refusing to create another review with summary text. "
+                "Update it for the same head, or supersede it for a new one. No review was created."
             )
 
 
@@ -2420,6 +2496,7 @@ def post_locked(
         if "update" in payload:
             checked_update_review(payload, existing, delivered=True)
         record_visible_review(owner, repo, pull, existing, digest, checkpoint_path, approved_head, True, payload=payload)
+        supersede_previous(payload_path, approval_path, payload, pinned, existing["id"])
         return
     journal = read_json_object(checkpoint_path)
     if isinstance(journal, dict) and journal.get("state") == "posted":
@@ -2428,6 +2505,7 @@ def post_locked(
             if "update" in payload:
                 checked_update_review(payload, prior)
             record_visible_review(owner, repo, pull, prior, digest, checkpoint_path, approved_head, True, payload=payload)
+            supersede_previous(payload_path, approval_path, payload, pinned, prior["id"])
             return
         label = journal.get("review_id")
         shown = label if isinstance(label, int) and not isinstance(label, bool) else "unknown"
@@ -2460,7 +2538,11 @@ def post_locked(
         reject_moved_revision(fetched_head, fetched_base, readable, approved_head, approved_base)
         require_same_operation(payload_path, approval_path, pinned)
         if not updating:
-            refuse_second_summary(payload["body"], reviews, owner, repo, pull)
+            superseding = None
+            if "supersede" in payload:
+                superseding = payload["supersede"]["review"]
+                checked_supersede_target(payload, review_with_id(reviews, superseding))
+            refuse_second_summary(payload["body"], reviews, owner, repo, pull, superseding)
             require_same_operation(payload_path, approval_path, pinned)
     except SystemExit:
         # The request was not sent. Drop the checkpoint so it is not an unsettled delivery.
@@ -2491,6 +2573,7 @@ def post_locked(
             if updating:
                 checked_update_review(payload, recovered, delivered=True)
             record_visible_review(owner, repo, pull, recovered, digest, checkpoint_path, approved_head, True, payload=payload)
+            supersede_previous(payload_path, approval_path, payload, pinned, recovered["id"])
             return
         detail = stderr.decode("utf-8", errors="replace")
         if PROVEN_REJECTION.search(detail):
@@ -2513,6 +2596,7 @@ def post_locked(
         checked_update_review(payload, visible, delivered=True)
         created = visible
     record_visible_review(owner, repo, pull, created, digest, checkpoint_path, approved_head, False, payload=payload)
+    supersede_previous(payload_path, approval_path, payload, pinned, created["id"])
 
 
 def bind(owner: str, repo: str, pull: int, out: Path | None) -> None:
@@ -2591,6 +2675,8 @@ def render(source: Path, dest: Path, ledger_path: Path | None = None) -> None:
     }
     if "update" in result:
         payload["update"] = result["update"]
+    if "supersede" in result:
+        payload["supersede"] = result["supersede"]
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     refuse_scan(text.encode(), payload)
     dest.parent.mkdir(parents=True, exist_ok=True)

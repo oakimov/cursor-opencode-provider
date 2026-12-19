@@ -125,6 +125,17 @@ class DeadlineProbe:
         )
 
 
+def host_version(binary, env):
+    """The host's own --version line for the private log, or unknown."""
+    try:
+        result = subprocess.run([binary, "--version"], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return lines[0] if result.returncode == 0 and lines else "unknown"
+
+
 class Server:
     def __init__(self, major, binary, tree, root, key, model):
         self.major = major
@@ -243,6 +254,12 @@ class Server:
                 and max(log.count(init) for log in logs) == 1
                 and max(log.count("CURSOR_REVIEW_PLUGIN_INIT ") for log in logs) == 1,
                 "Archived Cursor plugin did not initialize exactly once")
+        # The private log records which plugin was proven, once per major, as
+        # live-test.sh and live-compaction.sh do.
+        if not getattr(self, "plugin_logged", False):
+            self.plugin_logged = True
+            print(f"OPENCODE_VERSION major={self.major} {host_version(self.binary, self.env)}", flush=True)
+            print(f"PLUGIN_LOADED major={self.major} {marker} init=1", flush=True)
 
     def stop(self):
         if self.process is not None and self.process.poll() is None:

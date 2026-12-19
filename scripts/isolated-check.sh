@@ -2,7 +2,7 @@
 # Run a contributor tree's install, build, typecheck, and unit tests where
 # the command cannot see reviewer files. This is not the review.
 #
-#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch]
+#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image]
 #
 # The pull request is fetched and copied with git archive of that commit id,
 # not the moving FETCH_HEAD name. There is no linked worktree and no parent
@@ -36,17 +36,21 @@
 # /src, so the boundary also mounts this checkout's src and node_modules
 # beside the scripts. It does not execute the subject's TypeScript.
 #
-# This checkout's scripts/live-shell.py and scripts/live-switch.py need no
-# flag. Each runs with that same trust decision whenever the diff touches a
-# CHECK_SHELL_PATHS or CHECK_SWITCH_PATHS file, so the trust variables alone
-# pass the key to it. Without them the run reports that the scenario is still
-# needed. --live-shell and --live-switch run them for any other diff.
+# This checkout's scripts/live-shell.py, scripts/live-switch.py and
+# scripts/live-image.py need no flag. Each runs with that same trust decision
+# whenever the diff touches a CHECK_SHELL_PATHS, CHECK_SWITCH_PATHS or
+# CHECK_IMAGE_PATHS file, so the trust variables alone pass the key to it.
+# Without them the run reports that the scenario is still needed.
+# --live-shell, --live-switch and --live-image run them for any other diff.
+# CHECK_SUMMARY's live_needed names each scenario asked for that did not run.
 #
 # Exit 0 when install, build, typecheck, unit tests, and any contract failure
 # the pull request introduces all pass. A contract diagnostic that already
 # fails on the merge base is pre-existing: it is logged and does not withhold
-# the live credential. Exit 1 when a check the pull request introduces fails,
-# 2 when the invocation or the isolation mechanism is unusable, and 128 plus
+# the live credential. Exit 1 when a check the pull request introduces fails
+# or a live run fails, 2 when the invocation or the isolation mechanism is
+# unusable, 3 when the checks pass but live_needed names a live run that did
+# not run (no trust, no key, or no harness dependencies), and 128 plus
 # the signal number when TERM, INT, HUP, or QUIT cancels a check or the live
 # test. A cancelled run waits for the boundary to stop before it removes the
 # archive. SIGKILL cannot be forwarded: killing this script that way can leave
@@ -67,6 +71,7 @@ check_fetched=""
 check_new=0
 check_preexisting=0
 check_blocking=""
+check_live_needed=""
 isolate_home=""
 isolate_tmp=""
 isolate_contracts=""
@@ -124,6 +129,34 @@ CHECK_SWITCH_PATHS=(
   src/protocol/turn-provenance.ts
 )
 
+# Native compaction and the history it rebuilds: a change here needs the live
+# compaction run, which plants facts, forces two summaries and checks recall.
+CHECK_COMPACTION_PATHS=(
+  src/compaction-run.ts
+  src/opencode2/compaction-hook.ts
+  src/language-model.ts
+  src/plugin.ts
+  src/plugin-opencode2.ts
+  src/host-steer.ts
+  src/host-history-rewrite.ts
+  src/lost-request.ts
+  src/protocol/turn-provenance.ts
+)
+
+# Generated and copied image saves: staging, the save itself, the tools that
+# commit it, and every source file that reports a save to Cursor.
+CHECK_IMAGE_PATHS=(
+  src/classic-tools.ts
+  src/image-save.ts
+  src/image-save-tool.ts
+  src/image-staging.ts
+  src/language-model.ts
+  src/opencode2/image-save-tool.ts
+  src/plugin-opencode2.ts
+  src/protocol/generate-image.ts
+  src/protocol/interactions.ts
+)
+
 check_is_contract() {
   local needle="$1" spec
   for spec in "${CHECK_CONTRACTS[@]}"; do
@@ -163,7 +196,7 @@ check_cleanup() {
 }
 
 usage() {
-  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch]" >&2
+  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image]" >&2
   exit 2
 }
 
@@ -246,7 +279,7 @@ check_live_path() {
   printf '%s' "$path"
 }
 
-# Prints skip, skip-failed, skip-untrusted, or run.
+# Prints skip, skip-failed, skip-untrusted, skip-no-key, or run.
 # Arguments: 0|1 --live, then the check exit code.
 # CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA are both required before
 # run. Passing checks is not trust, and trust is one commit, not a boolean.
@@ -266,6 +299,12 @@ check_live_action() {
   fi
   if [[ ! "${CURSOR_REVIEW_TRUST_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
     printf 'skip-untrusted'
+    return 0
+  fi
+  # Every live script skips itself without a key and exits 0, which would
+  # read as a pass.
+  if [[ -z "${CURSOR_API_KEY:-}" ]]; then
+    printf 'skip-no-key'
     return 0
   fi
   printf 'run'
@@ -434,6 +473,21 @@ check_run_live_shell() {
     -- python3 -B /opt/harness/scripts/live-shell.py
 }
 
+# Two images under one name, on both majors. Each save asks for the project
+# assets folder outside the workspace.
+check_run_live_image() {
+  local worktree="$1"
+  TMPDIR=/tmp check_supervise --src "$worktree" \
+    --tool bun --tool node --tool git --tool python3 --tool ps --tool opencode --tool opencode1 \
+    --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
+    --env CURSOR_API_KEY \
+    --set OPENCODE_CONFIG_ROOT=/src \
+    --set OPENCODE_REVIEW_SHELL_TMP=/tmp \
+    --set "OPENCODE_LIVE_MODEL=${OPENCODE_LIVE_MODEL:-}" \
+    --set "OPENCODE_LIVE_IMAGE_MODEL=${OPENCODE_LIVE_IMAGE_MODEL:-}" \
+    -- python3 -B /opt/harness/scripts/live-image.py
+}
+
 # The other model is a scripted server inside the boundary. It needs no key.
 check_run_live_switch() {
   local worktree="$1"
@@ -472,14 +526,15 @@ check_compaction_touching() {
     echo "LIVE_COMPACTION_DIFF=unavailable"
     return 2
   fi
+  local trigger
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
-    case "$path" in
-      src/compaction-run.ts|src/opencode2/compaction-hook.ts|src/language-model.ts|src/plugin.ts|src/plugin-opencode2.ts|src/host-steer.ts|src/host-history-rewrite.ts|src/lost-request.ts|src/protocol/turn-provenance.ts)
+    for trigger in "${CHECK_COMPACTION_PATHS[@]}"; do
+      if [[ "$path" == "$trigger" ]]; then
         echo "LIVE_COMPACTION_DIFF=$path"
         found=1
-        ;;
-    esac
+      fi
+    done
   done <<EOF
 $diff_names
 EOF
@@ -516,6 +571,8 @@ EOF
 
 # Run one live scenario when its flag was given or the diff touches its paths,
 # after passing checks and the trust decision. Returns the scenario's exit code.
+# The diff is read even when checks failed (git diff, no key), so live_needed
+# still names every scenario the next run owes.
 #
 #   check_live_scenario LABEL NAME SUBJECT REQUESTED CHECKS PATH...
 #
@@ -523,20 +580,25 @@ EOF
 check_live_scenario() {
   local label="$1" name="$2" subject="$3" requested="$4" checks="$5" touched=0 action
   shift 5
-  if [[ "$requested" -eq 0 && "$checks" -eq 0 ]]; then
+  if [[ "$requested" -eq 0 ]]; then
     check_live_touching "$label" "$check_fetched" "$@" || touched=$?
     if [[ "$touched" -eq 0 ]]; then requested=1; fi
   fi
+  if [[ "$requested" -eq 0 ]]; then
+    echo "${label}=skipped"
+    if [[ "$touched" -eq 2 ]]; then
+      check_note_live_needed "$label"
+      echo "The diff could not be verified, so the live ${name} test did not run and did not receive CURSOR_API_KEY."
+      return 2
+    fi
+    echo "The diff does not touch ${subject}. Pass --live-${name} to run the live ${name} test anyway."
+    return 0
+  fi
   action="$(check_live_action "$requested" "$checks")"
+  if [[ "$action" != run ]]; then
+    check_note_live_needed "$label"
+  fi
   case "$action" in
-    skip)
-      echo "${label}=skipped"
-      if [[ "$touched" -eq 2 ]]; then
-        echo "The diff could not be verified, so the live ${name} test did not run and did not receive CURSOR_API_KEY."
-        return 2
-      fi
-      echo "The diff does not touch ${subject}. Pass --live-${name} to run the live ${name} test anyway."
-      ;;
     skip-failed)
       echo "${label}=skipped"
       echo "Checks failed, so the live ${name} test did not run and did not receive CURSOR_API_KEY."
@@ -544,6 +606,10 @@ check_live_scenario() {
     skip-untrusted)
       echo "${label}=skipped"
       echo "This revision needs the live ${name} test. Passing checks is not a decision to trust it. Set CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA to the reviewed commit. CURSOR_API_KEY was not passed."
+      ;;
+    skip-no-key)
+      echo "${label}=skipped"
+      echo "CURSOR_API_KEY is unset, so the live ${name} test did not run."
       ;;
     run)
       echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
@@ -556,6 +622,15 @@ check_live_scenario() {
       echo "${label}=failed unknown action" >&2
       exit 2
       ;;
+  esac
+}
+
+# A live scenario the diff or a flag asked for that did not run. The review
+# that relies on this check is incomplete until it passes.
+check_note_live_needed() {
+  case ",${check_live_needed}," in
+    *",$1,"*) ;;
+    *) check_live_needed="${check_live_needed:+$check_live_needed,}$1" ;;
   esac
 }
 
@@ -894,7 +969,7 @@ check_live_pricing() {
 
 check_main() {
   cd "$ROOT"
-  local live=0 live_narration=0 live_compaction=0 live_shell=0 live_switch=0 target="" arg
+  local live=0 live_narration=0 live_compaction=0 live_shell=0 live_switch=0 live_image=0 target="" arg
   for arg in "$@"; do
     case "$arg" in
       --live) live=1 ;;
@@ -902,6 +977,7 @@ check_main() {
       --live-compaction) live_compaction=1 ;;
       --live-shell) live_shell=1 ;;
       --live-switch) live_switch=1 ;;
+      --live-image) live_image=1 ;;
       --help|-h) usage ;;
       -*) usage ;;
       *)
@@ -1002,6 +1078,10 @@ check_main() {
       echo "LIVE_TEST=skipped"
       echo "Passing checks is not a decision to trust this revision. Set CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA to the reviewed commit. CURSOR_API_KEY was not passed."
       ;;
+    skip-no-key)
+      echo "LIVE_TEST=skipped"
+      echo "CURSOR_API_KEY is unset, so the live test did not run."
+      ;;
     run)
       echo "Loading /src/dist/plugin.js with opencode1 and /src/dist/plugin-opencode2.js with opencode."
       echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
@@ -1019,6 +1099,7 @@ check_main() {
       exit 2
       ;;
   esac
+  if [[ "$live" -eq 1 && "$action" != run ]]; then check_note_live_needed LIVE_TEST; fi
 
   if [[ "$live_narration" -eq 1 ]]; then
     action="$(check_live_action "$live_narration" "$checks")"
@@ -1031,16 +1112,36 @@ check_main() {
     else
       echo "NARRATION_EVAL=skipped ($action)"
       echo "NARRATION_QUESTION=skipped ($action)"
+      check_note_live_needed NARRATION_EVAL
     fi
   fi
 
   local compaction_code=0 compaction_action touched=0
-  compaction_action="$(check_live_action "$live_compaction" "$checks")"
+  # Without the flag the diff decides, as for the other scenarios: a change to
+  # compaction needs the live run whether or not the reviewer asked for it.
+  if [[ "$live_compaction" -eq 0 ]]; then
+    check_live_touching LIVE_COMPACTION "$fetched" "${CHECK_COMPACTION_PATHS[@]}" || touched=$?
+    if [[ "$touched" -eq 0 ]]; then live_compaction=1; fi
+  fi
+  if [[ "$live_compaction" -eq 0 ]]; then
+    # Not needed, or not decidable; failed checks do not change either answer.
+    compaction_action=none
+    echo "LIVE_COMPACTION=skipped"
+    if [[ "$touched" -eq 2 ]]; then
+      check_note_live_needed LIVE_COMPACTION
+      echo "The diff could not be verified, so the live compaction test did not run and did not receive CURSOR_API_KEY."
+      compaction_code=2
+    else
+      echo "The diff does not touch compaction, so the live compaction test did not run and did not receive CURSOR_API_KEY."
+    fi
+  else
+    compaction_action="$(check_live_action "$live_compaction" "$checks")"
+    if [[ "$compaction_action" != run ]]; then
+      check_note_live_needed LIVE_COMPACTION
+    fi
+  fi
   case "$compaction_action" in
-    skip)
-      echo "LIVE_COMPACTION=skipped"
-      echo "Pass --live-compaction only when this change touches compaction. Passing checks does not grant CURSOR_API_KEY."
-      ;;
+    none) ;;
     skip-failed)
       echo "LIVE_COMPACTION=skipped"
       echo "Checks failed, so the live compaction test did not run and did not receive CURSOR_API_KEY."
@@ -1049,12 +1150,22 @@ check_main() {
       echo "LIVE_COMPACTION=skipped"
       echo "Passing checks is not a decision to trust this revision. Set CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA to the reviewed commit. CURSOR_API_KEY was not passed."
       ;;
+    skip-no-key)
+      echo "LIVE_COMPACTION=skipped"
+      echo "CURSOR_API_KEY is unset, so the live compaction test did not run."
+      ;;
     run)
       set +e
       check_compaction_touching "$fetched"
       touched=$?
       set -e
-      if [[ "$touched" -eq 0 ]]; then
+      if [[ "$touched" -eq 0 && ! -d "$ROOT/node_modules" ]]; then
+        # The run mounts this checkout's src and node_modules, not the
+        # archive's; without them the boundary refuses to start.
+        echo "LIVE_COMPACTION=skipped"
+        echo "This checkout has no node_modules, so the live compaction test did not run and did not receive CURSOR_API_KEY. Run bun install --frozen-lockfile in the harness checkout and rerun."
+        check_note_live_needed LIVE_COMPACTION
+      elif [[ "$touched" -eq 0 ]]; then
         echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
         git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
         check_refuse_moved_commit "$fetched"
@@ -1068,6 +1179,7 @@ check_main() {
       else
         echo "LIVE_COMPACTION=skipped"
         echo "The diff could not be verified, so the live compaction test did not run and did not receive CURSOR_API_KEY."
+        check_note_live_needed LIVE_COMPACTION
         compaction_code=2
       fi
       ;;
@@ -1086,10 +1198,18 @@ check_main() {
   scenario_code=0
   check_live_scenario LIVE_SWITCH switch "model switching" "$live_switch" "$checks" "${CHECK_SWITCH_PATHS[@]}" || scenario_code=$?
   if [[ "$scenario_code" -gt "$live_code" ]]; then live_code="$scenario_code"; fi
+  scenario_code=0
+  check_live_scenario LIVE_IMAGE image "image saves" "$live_image" "$checks" "${CHECK_IMAGE_PATHS[@]}" || scenario_code=$?
+  if [[ "$scenario_code" -gt "$live_code" ]]; then live_code="$scenario_code"; fi
 
-  echo "CHECK_SUMMARY pr=${pr} checks=${checks} new_contracts=${check_new} preexisting_contracts=${check_preexisting} blocking=${check_blocking:-none} live_exit=${live_code}"
+  echo "CHECK_SUMMARY pr=${pr} checks=${checks} new_contracts=${check_new} preexisting_contracts=${check_preexisting} blocking=${check_blocking:-none} live_exit=${live_code} live_needed=${check_live_needed:-none}"
   if [[ "$checks" -ne 0 || "$live_code" -ne 0 ]]; then
     exit 1
+  fi
+  # Checks passed, but a live scenario the diff or a flag asked for did not
+  # run: not a success for a caller that reads only the exit code.
+  if [[ -n "$check_live_needed" ]]; then
+    exit 3
   fi
   exit 0
 }
