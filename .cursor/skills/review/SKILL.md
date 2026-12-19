@@ -520,6 +520,16 @@ runs the generated image scenario the same way; `--live-image` runs it for any
 other diff. Record `LIVE_IMAGE_<major>_FIRST` and `LIVE_IMAGE_<major>_SAME_NAME`.
 See [the generated image scenario](../../../docs/review-harness.md#generated-image-scenario).
 
+For a diff that touches how read media reaches Cursor, the check prints
+`LIVE_READ_DIFF` and runs the host media read scenario the same way, against a
+local Cursor stand-in and without the key; `--live-read` runs it for any other
+diff. Record each `LIVE_READ_<major>_<EXT>` result. See
+[the host media read scenario](../../../docs/review-harness.md#host-media-read-scenario).
+
+When a `LIVE_HOSTS=changed` line reports an installed OpenCode release other
+than the recorded one, every live run is needed. Record the installed releases
+with the results. See [host releases](../../../docs/review-harness.md#host-releases).
+
 `CHECK_SUMMARY`'s `live_needed` names each live scenario the diff or a flag
 asked for that did not run. Record it as an `unavailable` check, and a failed
 live scenario as a `failed` one, so the outcome is `incomplete`; never list a

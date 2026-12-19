@@ -50,6 +50,9 @@ That path is not the untrusted-PR boundary.
 | `scripts/live-shell.py` | live completion across a restart, for parallel jobs and during compaction on OpenCode 1.x and 2.x; native job visibility, Stop, daemon handoff, and hard deadline on 2.x |
 | `scripts/live-switch.py` | live sessions switched between Cursor and a scripted strict model, and compacted by either, on both majors |
 | `scripts/live-image.py` | two generated images saved under one name on both majors: the first file is kept, the second is saved beside it, and Cursor is told where |
+| `scripts/live-read.py` | a PNG, a PDF and (2.x) a WAV read in one step through each major's native read tool, against a local Cursor stand-in: the image reaches Cursor with its read, the others as text |
+| `scripts/cursor-standin.mjs` | loopback stand-in for Cursor's API and agent host, used by `live-read.py`; it needs no account |
+| `scripts/live-host-versions.txt` | the OpenCode releases every live run last passed on |
 | `scripts/review-model-contracts.mjs` | catalog invariants and OpenCode 2.x alias selection against archived source |
 | `scripts/review-model-cache-contract.mjs` | Node localhost Run capture across equal-timestamp cache generations and recovery after corrupt metadata |
 | `scripts/review-retention-contracts.mjs` | expiry, quarantine recovery, provenance, writer temps and inherited test settings against archived source |
@@ -376,6 +379,38 @@ model; the default is `cursor/composer-2.5`. It prints
 `scripts/isolated-check.sh` prints `LIVE_IMAGE_DIFF` for each changed file in
 `CHECK_IMAGE_PATHS` and runs it under the same rules as the shell scenario;
 `--live-image` runs it for any other diff.
+
+#### Host media read scenario
+
+`scripts/live-read.py` starts `scripts/cursor-standin.mjs`, a stand-in for
+Cursor's API and agent host on loopback, and points each major at it. The
+stand-in asks for a PNG and a PDF read in one step, and on OpenCode 2.x also a
+WAV, and records each `read_result` it receives. The PNG's must carry the
+file's bytes. The others must carry their text and no data: OpenCode 2.x
+detaches only media the model takes and adds an error to the text of any other
+read. The stand-in signs its agent host with its own CA, reaches the provider
+through `HTTPS_PROXY`, and refuses to tunnel any other host, so no request
+leaves the machine and no Cursor account or model is used. It needs `openssl`.
+
+```bash
+bun run build
+python3 -B scripts/live-read.py
+```
+
+It prints `LIVE_READ_<major>_<EXT>` for each file and `LIVE_READ`.
+`scripts/isolated-check.sh` prints `LIVE_READ_DIFF` for each changed file in
+`CHECK_READ_PATHS` and runs it under the same trust gate as the other
+scenarios, without `CURSOR_API_KEY`; `--live-read` runs it for any other diff.
+
+#### Host releases
+
+`scripts/live-host-versions.txt` records the OpenCode releases every live run
+last passed on, one `<binary> <version>` line per major, the version being the
+last word of the first line `--version` prints. Each check prints a
+`LIVE_HOSTS` line per binary. When an installed release differs from the
+record, every live run is needed, whatever the diff touches. Once they pass on
+that release, update its line in the same change. A missing record or a host
+that does not answer leaves the diff to decide.
 
 A live run the diff or a flag asked for that did not run (no trust, no
 `CURSOR_API_KEY`, failed checks, or a diff that could not be read) is named in

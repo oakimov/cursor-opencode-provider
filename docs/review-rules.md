@@ -50,6 +50,7 @@ or outdated anchor is not evidence that a defect is fixed.
 - A user-facing behavior change has no `CHANGELOG.md` line under `## [Unreleased]` (pure docs/test/CI corrections are exempt).
 - A version bump, tag, or publish is present without a successful pricing generation and changelog finalization in the same change.
 - A runtime fix leaves an unmet requirement in OpenCode 1.x or OpenCode 2.x. Verify both majors' consumed representations on base and head; a major that already satisfies the contract may correctly remain unchanged. Missing edits or an ignored shared field alone do not establish an incomplete fix. An inaccurate PR claim is a separate finding from a runtime defect.
+- Code matches text or structure an OpenCode host produces without citing that major's current host source, or misses a form that release delivers, including what the host appends, replaces or drops before the provider sees it. Each delivered form needs a test with the host's exact text; code for a form the host never delivers is not a fix.
 - A bug fix remints a sticky conversation or rewrites frozen RequestContext bytes without a stated reason. Read [docs/cache-log-runbook.md](cache-log-runbook.md) before calling a cache result.
 
 ## Nits

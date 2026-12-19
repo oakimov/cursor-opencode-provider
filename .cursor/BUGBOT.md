@@ -47,6 +47,8 @@ Flag these. The Greptile id is the rule id.
 
 `path-form` (`src/**`, `test/**`). A file path reported to Cursor or the host keeps the form the request or the staged save named. Containment, permission requests and the write itself use the resolved file; results, receipts, tool output, error text and notes must not switch to the realpath. Compare the form across every reporter of the same file, and test under a symlinked root such as macOS /var, which Linux-only CI cannot see.
 
+`host-forms` (`src/**`, `test/**`). Code that matches text or structure an OpenCode host produces, such as tool output, result envelopes, detached attachments or error text, cites the current release's host source for each major and handles every form that release can deliver, including what the host appends, replaces or drops before the provider sees it. Test each delivered form with the host's exact text. A form the host never delivers to the provider is no requirement, and code for it is not a fix.
+
 ## Review rubric
 
 These have no Greptile id. Use `blocker` or `important` as the rule id.

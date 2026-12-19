@@ -690,7 +690,12 @@ smoke test. The [model switch scenarios](review-harness.md#model-switch-scenario
 work the same way, with `--live-switch`, for a diff that changes what the next
 model receives, and so does the
 [generated image scenario](review-harness.md#generated-image-scenario), with
-`--live-image`, for a diff that touches image saves.
+`--live-image`, for a diff that touches image saves, and the
+[host media read scenario](review-harness.md#host-media-read-scenario), with
+`--live-read`, for a diff that touches how read media reaches Cursor. That one
+uses a local Cursor stand-in and receives no key. An installed OpenCode release
+other than the one in `scripts/live-host-versions.txt` asks for every live run;
+see [host releases](review-harness.md#host-releases).
 
 Cancelling a check is safe when the signal reaches only the script's own process, as a tool runner's `kill <pid>` does. `isolated-check.sh` passes TERM, INT, HUP, or QUIT on to `isolate-run.sh` as TERM, for the checks and for the `--live` run that holds `CURSOR_API_KEY` alike. `isolate-run.sh` forwards the signal it receives to the boundary's session and kills that session if it is still running `ISOLATE_TERM_GRACE` seconds later (default 10). Only after the boundary has stopped does the check exit with 128 plus the signal number and remove the archive. Inside the live boundary, `scripts/live-test.sh` stops the OpenCode process it started on the same four signals before it removes its own files. SIGKILL cannot be forwarded; killing either script that way can still leave the boundary running.
 
