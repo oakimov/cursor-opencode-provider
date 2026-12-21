@@ -18,6 +18,10 @@ export function wrappedHostNote(text: string, open: string, close: string): bool
   return text.startsWith(open) && text.endsWith(close)
 }
 
+export function isSystemReminder(text: string): boolean {
+  return wrappedHostNote(text.trim(), SYSTEM_REMINDER_OPEN, SYSTEM_REMINDER_CLOSE)
+}
+
 export function hostTailNote(message: LanguageModelV3CallOptions["prompt"][number]): HostTailNote | undefined {
   if (message.role === "system") return { notes: [message.content] }
   if (message.role !== "user" || !Array.isArray(message.content) || message.content.length === 0) return undefined
@@ -38,7 +42,7 @@ export function hostTailNote(message: LanguageModelV3CallOptions["prompt"][numbe
       append = true
       continue
     }
-    if (wrappedHostNote(text, SYSTEM_REMINDER_OPEN, SYSTEM_REMINDER_CLOSE)) {
+    if (isSystemReminder(text)) {
       reminderOnly = true
       continue
     }

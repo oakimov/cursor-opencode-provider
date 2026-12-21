@@ -116,8 +116,8 @@ function isModelAnswer({ info, parts }: ClassicMessage): boolean {
 }
 
 /** The user messages after the latest answer or finished summary, with the text 1.19.6 gives the model. */
-function pendingUserMessages(messages: readonly unknown[]): Array<{ text: string; attempted: boolean }> {
-  const pending: Array<{ text: string; attempted: boolean }> = []
+function pendingUserMessages(messages: readonly unknown[]) {
+  const pending: Array<{ text: string; attempted: boolean; parts?: string[] }> = []
   const attempted = new Set<unknown>()
   for (const message of [...messages].reverse() as Array<ClassicMessage | undefined>) {
     const info = message?.info
@@ -129,9 +129,13 @@ function pendingUserMessages(messages: readonly unknown[]): Array<{ text: string
       if (isModelAnswer(message!)) break
       attempted.add(info.parentID)
     } else if (info?.role === "user" && Array.isArray(message!.parts)) {
-      const text = message!.parts.flatMap((part) =>
-        part?.type === "text" && !part.ignored && typeof part.text === "string" && part.text ? [part.text as string] : []).join("\n")
-      if (text) pending.unshift({ text, attempted: attempted.has(info.id) })
+      const parts = message!.parts.flatMap((part) =>
+        part?.type === "text" && !part.ignored && typeof part.text === "string" && part.text ? [part.text as string] : [])
+      const asked = attempted.has(info.id)
+      if (parts.length) pending.unshift({
+        text: parts.join("\n"), attempted: asked,
+        ...(asked && parts.length > 1 ? { parts } : {}),
+      })
     }
   }
   return pending

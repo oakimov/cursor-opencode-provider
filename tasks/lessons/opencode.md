@@ -1088,8 +1088,9 @@ These are failure lessons shared by both hosts, not a replacement for
   bind (`runs nested isolation with no capabilities and keeps ancestor binds read-only`).
   In the macOS question tests, a restricted PATH selected the Xcode Python
   launcher. The system Git launcher needed the same blocked library.
-  Resolve both executables before restricting their environment
-  (`questionCli`, `isolate_darwin_launched_file`).
+  Resolve both executables before restricting their environment. A local
+  fetch also invokes `git-upload-pack` by name, so preserve that helper too
+  (`questionCli`, `checkLive`, `isolate_darwin_launched_file`).
 - **`/usr/bin` is not where every Linux keeps its tools.** NixOS has only `env`
   there and `sh` in `/bin`, so the boundary and every test with a fixed
   `/usr/bin:/bin` failed. Detect it by the missing tools, not by `/nix/store`,

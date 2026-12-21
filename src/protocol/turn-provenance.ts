@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { parseEarlyRowToolCallId } from "../early-tool-rows.js"
-import { hostTailNote } from "./host-tail-note.js"
+import { hostTailNote, isSystemReminder } from "./host-tail-note.js"
 
 // A sticky Cursor conversation only knows what Cursor itself produced. When the
 // host answers a turn with another model (another provider or a local model)
@@ -95,14 +95,15 @@ function normalizeText(text: string): string {
   return text.replace(/\s+/g, "")
 }
 
-// A host plugin may add these to the request it sends but not to the history a compaction gets.
-const SYSTEM_REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g
-
 /** A user message the host did not write itself: its notes can land between a request and the answer. */
 function requestText(message: Prompt[number]): string | undefined {
   if (message.role !== "user" || hostTailNote(message)) return undefined
-  const text = message.content.map((part) => part.type === "text" ? part.text : "").join("\n")
-  return text.startsWith(HOST_SUMMARY_OPEN) ? undefined : normalizeText(text.replace(SYSTEM_REMINDER, ""))
+  // OpenCode 1.x session/reminders.ts appends text parts. A plugin can do the same
+  // on the live request only. OpenCode 2.x session/runner/to-llm-message.ts
+  // keeps user text in its own part. Preserve literal tags inside that text.
+  const text = message.content.flatMap((part) =>
+    part.type === "text" && !isSystemReminder(part.text) ? [part.text] : []).join("\n")
+  return text.startsWith(HOST_SUMMARY_OPEN) ? undefined : normalizeText(text)
 }
 
 export function isHostSummary(message: Prompt[number]): boolean {

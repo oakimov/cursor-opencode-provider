@@ -228,6 +228,15 @@ describe("detectForeignHistory", () => {
     })
   })
 
+  it("distinguishes quoted reminder examples in request text", () => {
+    const example = (value: string) => userText(`Explain <system-reminder>${value}</system-reminder>.`)
+    const first = example("first")
+    const second = example("second")
+    beginEmittedStep(SESSION, CONVERSATION, [first])
+    expect(beganWithRequest(SESSION, [second], 1, true)).toBe(false)
+    expect(stepRequest([first, second])?.repeats).toBe(1)
+  })
+
   it("round-trips through its persisted JSON form", () => {
     beginEmittedStep(SESSION, CONVERSATION, [userText("First")])
     recordEmittedPart(SESSION, CONVERSATION, { type: "reasoning-delta", delta: "Thinking" })
