@@ -158,7 +158,7 @@ older checkpoint. See [conversation persistence](../README.md#known-limitations)
 ## Network interruptions
 
 Name-resolution and routing outages wait inside the provider under the
-[shared retry limits](../README.md#programmatic-usage). Native Stop cancels the wait
+[shared retry limits](#interrupted-model-requests). Native Stop cancels the wait
 even before a Run opens or while its replacement cannot connect. Another
 session's Stop does not cancel this turn.
 
@@ -255,8 +255,13 @@ that hook also require the display label.
 
 The plugin supplies its own Cursor SDK even when the host's generic package loader already created one. Each new Run resolves the active integration credential and applies on-demand renewal; a token captured by the generic loader or its options cannot bypass that resolver.
 
-Image copies and generation use `cursor_image_save` with native permission
-assertions; see [how Cursor saves images](../README.md#image-input-and-max-mode).
+The provider saves copies of attached images and generated images through
+`cursor_image_save` with OpenCode's native write permission checks.
+Each image can be up to 50 MiB. Pending images and saves in progress share
+a 400 MiB budget across the provider process. If a new image won't fit, the
+provider refuses it without evicting an unexpired image. Unclaimed save
+handles expire after 10 minutes. Once a save starts, the image still counts
+against the budget while it waits for permission.
 
 ## From a local clone
 
@@ -488,11 +493,16 @@ Generated-image saving uses the same handle-only `cursor_image_save` tool on cla
 
 ## Task attachments
 
+The provider chooses a recipient from the permission-filtered list in
+OpenCode's `subagent` tool. It honors exact custom agent names and falls back
+to `general` for unknown Cursor subtypes. If the complete list has no
+compatible recipient, the request fails. Primary and hidden agents are
+eligible only if OpenCode explicitly lists them as available subagents.
+
 Cursor Task attachments reach the native `subagent` prompt as exact, quoted
 file paths, retaining Cursor's description input. The child opens each file
 through its own permission-checked tools; attachment bytes are not read into
-the parent. Choose an image-capable child model for image inspection. See
-[the Task tool mapping](../README.md#features).
+the parent. Choose an image-capable child model for image inspection.
 
 ## File editing
 
@@ -570,7 +580,6 @@ Set `CURSOR_ENDLESS_RETRIES=1` or `true` before starting the host (or its daemon
 to bypass count limits while retaining replay guards, Stop, final errors, the
 two-resume cutoff and the 180 s consecutive semantic-stall retry window. A step
 the host receives ends that window; the next stall starts a new one.
-See [Programmatic usage](../README.md#programmatic-usage) for the SDK option and retry limits.
 
 ## Mid-turn steers and Stop
 
