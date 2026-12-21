@@ -67,7 +67,9 @@ Operator setup: [OpenCode 1.x](../../docs/opencode-1.md).
   while another accepted it. The same holds on 2.x (`replayCursorRows`). The
   transform hook names no model; read the last user message's
   (`replayClassicCursorRows`, `test/plugin.test.ts`). 1.x compaction already
-  serializes history as text.
+  serializes history as text. Converting a tool to text bypassed the pruning
+  checks in both `message-v2.ts` and `compaction.ts`. Check a completed row with
+  `time.compacted` alongside a recent result in the same hook test.
 - **Plan entry can exist without `plan_enter`.** The primary-agent continuation
   and native `plan_exit` review still work. Resolve `Session.plan`, not a config
   directory, and never inject primary turns into helpers

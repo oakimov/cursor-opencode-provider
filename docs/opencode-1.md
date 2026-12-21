@@ -295,7 +295,8 @@ stored messages are preserved.
 
 After a switch to another provider, the same projection renders Cursor's edit
 status rows as labeled text with their outcome. The AI SDK's OpenAI converters
-otherwise send those rows as calls without a result.
+otherwise send those rows as calls without a result. For completed rows that
+OpenCode has pruned, the new provider sees `[Old tool result content cleared]`.
 
 ## Interrupted model requests
 
