@@ -134,8 +134,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   requests with `CURSOR_SESSION_GENERATE_OPTION`, warm-resume from a read-only
   snapshot of the sticky checkpoint, blobs, held-image hashes and frozen
   `RequestContext` (`peekOrMaterializeRequestContext`, `readOnlyConversation`),
-  refuse tool execution (`allowTools = false`), and fall back to an isolated
-  ephemeral Run when no matching checkpoint is usable or a held Run is open
+  refuse tool execution (`allowTools = false`), report Cursor's TurnEnded cache
+  counters directly on generate finishes so OpenCode's warming miss check
+  (`cache.read < cache.write`) fires across all pricing tiers, and fall back to
+  an isolated ephemeral Run (retaining completed tool results in seeded history)
+  when no matching checkpoint is usable or a held Run is open
   (`test/session-generate.test.ts`, `test/plugin-opencode2.test.ts`).
 
 ## Catalog and permissions

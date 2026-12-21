@@ -73,6 +73,7 @@ type CapturedRun = {
   requestContextBytes: Uint8Array
   images: number
   userText: string
+  prependedHistory: string[]
   clientMessages: Array<Record<string, unknown>>
 }
 
@@ -165,10 +166,12 @@ beforeAll(async () => {
           const rr = message.run_request as Record<string, unknown>
           const state = rr.conversation_state as Uint8Array | undefined
           const action = rr.action as Record<string, unknown> | undefined
-          const userMsg = (action?.user_message_action as Record<string, unknown> | undefined)
-            ?.user_message as Record<string, unknown> | undefined
-          const rc = ((action?.user_message_action as Record<string, unknown> | undefined)
-            ?.request_context ?? {}) as Record<string, unknown>
+          const userAction = action?.user_message_action as Record<string, unknown> | undefined
+          const userMsg = userAction?.user_message as Record<string, unknown> | undefined
+          const rc = (userAction?.request_context ?? {}) as Record<string, unknown>
+          const prepended = Array.isArray(userAction?.prepend_user_messages)
+            ? (userAction.prepend_user_messages as Array<Record<string, unknown>>).map((m) => String(m?.text ?? ""))
+            : []
           const selected = (userMsg?.selected_context as Record<string, unknown> | undefined)
           const selectedImages = Array.isArray(selected?.selected_images) ? selected.selected_images : []
           captured = {
@@ -178,6 +181,7 @@ beforeAll(async () => {
             requestContextBytes: encodeMessage("RequestContext", rc),
             images: selectedImages.length,
             userText: String(userMsg?.text ?? ""),
+            prependedHistory: prepended,
             clientMessages: [],
           }
           runs.push(captured)
@@ -533,15 +537,37 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
       text: "queued request",
     })
 
-    // Run `/btw`-style generate with the full tool list while Turn 1 is held.
+    // Run `/btw`-style generate with the full tool list while Turn 1 is held,
+    // including a completed earlier tool result in the session history.
     const btw = await runModel(
       sessionID,
-      [userMsg("Run sleep"), userMsg("Quick side question?")],
+      [
+        userMsg("Read secret"),
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "call-read-1", toolName: "read", input: { path: "secret.txt" } }],
+        },
+        {
+          role: "tool",
+          content: [{
+            type: "tool-result",
+            toolCallId: "call-read-1",
+            toolName: "read",
+            output: { type: "text", value: "SECRET_FROM_HELD_SESSION=42" },
+          }],
+        },
+        assistantMsg("Read the file."),
+        userMsg("Run sleep"),
+        userMsg("Quick side question?"),
+      ],
       { generate: true },
     )
     expect(btw.text).toBe("side answer")
     expect(runs[1]!.conversationId).not.toBe(runs[0]!.conversationId)
     expect(runs[1]!.checkpoint).toBeUndefined()
+    // Isolated generate seed retains completed tool results so `/btw` sees them.
+    expect(runs[1]!.prependedHistory.join("\n")).toContain("SECRET_FROM_HELD_SESSION=42")
+    expect(runs[1]!.userText).toBe("Quick side question?")
     // Held Run received zero cancels/writes and is still open with its pending exec.
     expect(runs[0]!.clientMessages.filter((m) => !m.client_heartbeat)).toEqual([])
     expect(sessionManager.findOpenByOpenCodeSessionId(sessionID)).toBe(heldSession)
@@ -608,15 +634,36 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     const stickyId = boundConversationId(foreignSession)!
     expect(Buffer.compare(getCheckpoint(stickyId)!, p1)).toBe(0)
 
-    // Foreign assistant message in prompt → generate runs isolated without deleting C1/P1.
+    // Foreign assistant message (with a completed tool result) in prompt →
+    // generate runs isolated, retains the tool result in seeded history, and
+    // leaves C1/P1 untouched.
     const ping = await runModel(
       foreignSession,
-      [userMsg("hi"), assistantMsg("other-provider-answer"), userMsg(WARMING_PROMPT)],
+      [
+        userMsg("hi"),
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "call-foreign-1", toolName: "read", input: { path: "foreign.txt" } }],
+        },
+        {
+          role: "tool",
+          content: [{
+            type: "tool-result",
+            toolCallId: "call-foreign-1",
+            toolName: "read",
+            output: { type: "text", value: "FOREIGN_TOOL_OUTPUT=99" },
+          }],
+        },
+        assistantMsg("other-provider-answer"),
+        userMsg("What did the tool return?"),
+      ],
       { generate: true },
     )
     expect(ping.text).toBe("OK")
     expect(runs[2]!.conversationId).not.toBe(stickyId)
     expect(runs[2]!.checkpoint).toBeUndefined()
+    expect(runs[2]!.prependedHistory.join("\n")).toContain("FOREIGN_TOOL_OUTPUT=99")
+    expect(runs[2]!.userText).toBe("What did the tool return?")
     // Sticky conversation binding, checkpoint, and provenance were NOT reset or mutated.
     expect(boundConversationId(foreignSession)).toBe(stickyId)
     expect(Buffer.compare(getCheckpoint(stickyId)!, p1)).toBe(0)
@@ -791,44 +838,100 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     expect(runs[3]!.checkpoint).toBeUndefined()
     expect(boundConversationId(sessionID)).toBe(convId)
     expect(Buffer.compare(getCheckpoint(convId)!, p1)).toBe(0)
-    // Cache miss usage reporting (`warming.ts:125`): cacheRead < cacheWrite on a miss.
-    expect(fallbackPing.finish?.usage.inputTokens.cacheRead ?? 0).toBeLessThanOrEqual(
+    // Cache miss usage reporting (`warming.ts:125`): report TurnEnded counters directly
+    // even when no checkpoint arrived on the isolated fallback Run.
+    expect(fallbackPing.finish?.usage.inputTokens).toEqual({
+      total: 12_200,
+      noCache: 0,
+      cacheRead: 0,
+      cacheWrite: 12_200,
+    })
+    expect(fallbackPing.finish?.usage.inputTokens.cacheRead).toBeLessThan(
       fallbackPing.finish?.usage.inputTokens.cacheWrite ?? 0,
     )
   })
 
-  it("reports cacheWrite > cacheRead on a real warming cache miss so OpenCode stops warming", async () => {
-    const sessionID = "ses_warm_miss"
-    const p1 = makeCheckpoint(20_000, 1_000_000, "miss-p1")
-    const pMiss = makeCheckpoint(20_200, 1_000_000, "miss-p2")
+  it("reports Cursor's cache read and write on generate finishes across models so OpenCode stops warming on a real miss", async () => {
+    const cases: Array<{
+      modelId: string
+      label: string
+      turnEnded: { input_tokens: number; output_tokens: number; cache_read: number; cache_write: number; reasoning_tokens?: number }
+      expectStopWarming: boolean
+    }> = [
+      // Unpriced cache_write (`composer-2.5`): occupancy shaping put all input in `noCache` (`cacheWrite = 0`).
+      {
+        modelId: "composer-2.5",
+        label: "composer-miss",
+        turnEnded: { input_tokens: 20_200, output_tokens: 4, cache_read: 0, cache_write: 20_200 },
+        expectStopWarming: true,
+      },
+      {
+        modelId: "composer-2.5",
+        label: "composer-hit",
+        turnEnded: { input_tokens: 20_200, output_tokens: 4, cache_read: 20_000, cache_write: 200 },
+        expectStopWarming: false,
+      },
+      // Unpriced model (`default`): occupancy shaping put `prefixTokens` into `cacheRead` and `0` into `cacheWrite`.
+      {
+        modelId: "default",
+        label: "default-miss",
+        turnEnded: { input_tokens: 20_200, output_tokens: 4, cache_read: 0, cache_write: 20_200 },
+        expectStopWarming: true,
+      },
+      // Priced cache_write (`claude-fable-5-2`) partial miss: cost fell between `cacheRead` and `noCache`,
+      // so occupancy shaping previously dropped `cacheWrite` to `0`.
+      {
+        modelId: "claude-fable-5-2",
+        label: "fable-partial-miss",
+        turnEnded: { input_tokens: 20_200, output_tokens: 6, cache_read: 5_000, cache_write: 15_200, reasoning_tokens: 2 },
+        expectStopWarming: true,
+      },
+    ]
 
-    handler = (run, stream) => {
-      if (run.index === 1) {
-        stream.write(serverFrame({ conversation_checkpoint_update: p1 }))
-        stream.write(serverFrame({ interaction_update: { text_delta: { text: "4" } } }))
-        stream.write(serverFrame({
-          interaction_update: { turn_ended: { input_tokens: 20_000, output_tokens: 4, cache_read: 0, cache_write: 20_000 } },
-        }))
-      } else {
-        stream.write(serverFrame({ conversation_checkpoint_update: pMiss }))
-        stream.write(serverFrame({ interaction_update: { text_delta: { text: "OK" } } }))
-        stream.write(serverFrame({
-          interaction_update: { turn_ended: { input_tokens: 20_200, output_tokens: 4, cache_read: 0, cache_write: 20_200 } },
-        }))
+    for (const tc of cases) {
+      const sessionID = `ses_warm_${tc.label}`
+      const p1 = makeCheckpoint(20_000, 1_000_000, `${tc.label}-p1`)
+      const pPing = makeCheckpoint(20_200, 1_000_000, `${tc.label}-p2`)
+      let call = 0
+
+      handler = (_run, stream) => {
+        call++
+        if (call === 1) {
+          stream.write(serverFrame({ conversation_checkpoint_update: p1 }))
+          stream.write(serverFrame({ interaction_update: { text_delta: { text: "4" } } }))
+          stream.write(serverFrame({
+            interaction_update: { turn_ended: { input_tokens: 20_000, output_tokens: 4, cache_read: 0, cache_write: 20_000 } },
+          }))
+        } else {
+          stream.write(serverFrame({ conversation_checkpoint_update: pPing }))
+          stream.write(serverFrame({ interaction_update: { text_delta: { text: "OK" } } }))
+          stream.write(serverFrame({ interaction_update: { turn_ended: tc.turnEnded } }))
+        }
+        stream.end()
       }
-      stream.end()
-    }
 
-    await runModel(sessionID, [userMsg("Count")])
-    const missPing = await runModel(
-      sessionID,
-      [userMsg("Count"), assistantMsg("4"), userMsg(WARMING_PROMPT)],
-      { generate: true },
-    )
-    expect(missPing.text).toBe("OK")
-    expect(missPing.finish?.usage.inputTokens.cacheRead).toBeLessThan(
-      missPing.finish?.usage.inputTokens.cacheWrite ?? 0,
-    )
+      await runModel(sessionID, [userMsg("Count")], { modelId: tc.modelId })
+      const ping = await runModel(
+        sessionID,
+        [userMsg("Count"), assistantMsg("4"), userMsg(WARMING_PROMPT)],
+        { generate: true, modelId: tc.modelId },
+      )
+      expect(ping.text).toBe("OK")
+      expect(ping.finish?.usage.inputTokens).toEqual({
+        total: tc.turnEnded.input_tokens,
+        noCache: tc.turnEnded.input_tokens - tc.turnEnded.cache_read - tc.turnEnded.cache_write,
+        cacheRead: tc.turnEnded.cache_read,
+        cacheWrite: tc.turnEnded.cache_write,
+      })
+      expect(ping.finish?.usage.outputTokens).toEqual({
+        total: tc.turnEnded.output_tokens,
+        text: tc.turnEnded.output_tokens - (tc.turnEnded.reasoning_tokens ?? 0),
+        reasoning: tc.turnEnded.reasoning_tokens ?? 0,
+      })
+      const read = ping.finish?.usage.inputTokens.cacheRead ?? 0
+      const write = ping.finish?.usage.inputTokens.cacheWrite ?? 0
+      expect(read < write).toBe(tc.expectStopWarming)
+    }
   })
 
   it("carries local blobs across an in-turn resume and keeps sticky checkpoint intact on mid-generation cancel", async () => {

@@ -472,6 +472,7 @@ import {
 } from "./replay-safety.js"
 import { readAllFieldsStrict } from "./protocol/struct.js"
 import {
+  buildLanguageModelV3UsageFromCounters,
   cursorUsageCountersFromTurnEnded,
   emptyLanguageModelV3Usage,
   formatCursorCacheDiagnostics,
@@ -487,6 +488,7 @@ import {
   billingLedger,
   cursorRunCost,
   hostStepPrices,
+  hostUsageCostUsd,
   maxOutputWithinUsd,
   nanoAiuForUsd,
   shapeStepUsage,
@@ -3631,7 +3633,10 @@ async function startSession(
     liveTurnStart: liveTurn?.start,
     preserveTrailingUser: continueInterruptedTurn,
     // A foreign-history rebase replays the other model's tool results too.
-    toolResults: resetState.reset || foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase
+    // An isolated `session.generate` Run (e.g. `/btw` while a Run is held or
+    // after another provider answered) has no checkpoint and must retain
+    // completed tool results so the side answer sees what earlier tools returned.
+    toolResults: resetState.reset || foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase || (sessionGenerate && !conversationState)
       ? "all" : (recovery?.kind === "rebase" ? "trailing" : "omit"),
     seeds,
   })
@@ -7463,7 +7468,11 @@ export async function pump(
           ...(targetUsd !== undefined ? { targetUsd } : {}),
         })
       : undefined
-    const stepCostUsd = shaped?.costUsd ?? 0
+    const settledPrices = settledUsage
+      ? hostStepPrices(billing.cost, settledUsage.inputTokens.total ?? 0)
+      : undefined
+    const stepCostUsd = shaped?.costUsd
+      ?? (settledUsage && settledPrices ? hostUsageCostUsd(settledPrices, settledUsage) : 0)
     const usage = settledUsage ?? shaped?.usage ?? emptyLanguageModelV3Usage()
     const counters = te ? cursorUsageCountersFromTurnEnded(te) : undefined
     const ledger = billingLedger.totals(billing.key)
@@ -7520,7 +7529,7 @@ export async function pump(
     // TurnEnded/stop) use prior-prefix cacheRead — never compare that against
     // aggregate TurnEnded request cache ratios (false mismatch). Raw request
     // counters stay on `finish:` and cache diagnosis only.
-    if (occupancyDetails) {
+    if (occupancyDetails && !settledUsage) {
       // The shaped split is the intended partition; validate totals against it.
       const cached = (usage.inputTokens.cacheRead ?? 0) + (usage.inputTokens.cacheWrite ?? 0)
       trace(formatTurnUsageValidation(
@@ -7535,7 +7544,7 @@ export async function pump(
         "occupancy",
       ))
     } else if (counters) {
-      trace(formatTurnUsageValidation(counters, usage, tokenDetails, contextSource))
+      trace(formatTurnUsageValidation(counters, usage, settledUsage ? undefined : tokenDetails, contextSource))
     }
     if (counters) {
       trace(formatCursorCacheDiagnostics(
@@ -7555,12 +7564,12 @@ export async function pump(
       finishEmittedStep(session.openCodeSessionId, session.conversationId)
       if (reason.unified === "tool-calls") scheduleHeldRunSave(session)
     }
-    if (delivered && shaped && occupancyDetails) {
-      billingLedger.recordBilled(billing.key, shaped.costUsd, te ? undefined : billing, {
-        output: shaped.usage.outputTokens.total ?? 0,
-        reasoning: shaped.usage.outputTokens.reasoning ?? 0,
+    if (delivered && ((shaped && occupancyDetails) || settledUsage)) {
+      billingLedger.recordBilled(billing.key, stepCostUsd, te ? undefined : billing, {
+        output: usage.outputTokens.total ?? 0,
+        reasoning: usage.outputTokens.reasoning ?? 0,
       })
-      billing.prefixTokens = occupancyDetails.usedTokens
+      if (occupancyDetails) billing.prefixTokens = occupancyDetails.usedTokens
     }
     const booked = billingLedger.totals(billing.key)
     const bookedOutput = billingLedger.outputTotals(billing.key)
@@ -7569,7 +7578,7 @@ export async function pump(
         `delivered=${delivered} stepUsd=${(delivered ? stepCostUsd : 0).toFixed(6)} ` +
         `sessionRealUsd=${booked.realUsd.toFixed(6)} sessionBilledUsd=${booked.billedUsd.toFixed(6)} ` +
         `sessionEstimatedUsd=${billingLedger.estimated(billing.key).toFixed(6)} ` +
-        `stepOutput=${delivered && shaped ? shaped.usage.outputTokens.total ?? 0 : 0} ` +
+        `stepOutput=${delivered && (shaped || settledUsage) ? usage.outputTokens.total ?? 0 : 0} ` +
         `sessionRealOutput=${bookedOutput.real.output} sessionReportedOutput=${bookedOutput.reported.output} ` +
         `key=${billing.key}`,
     )
@@ -8108,9 +8117,19 @@ export async function pump(
           trace(`progress-only: continuation failed, finishing original turn: ${(error as Error).message}`)
         }
       }
+      // `session.generate` is one-shot (never updates session context occupancy),
+      // and OpenCode 2's warming check compares `cache.read < cache.write` directly
+      // (`packages/core/src/plugin/warming.ts:125`). Report Cursor's TurnEnded
+      // counters instead of occupancy-shaped tokens so cache misses stop warming
+      // even when `cache_write` is unpriced or not the dearest category.
+      const generateUsage = session.readOnlyConversation
+        ? buildLanguageModelV3UsageFromCounters(cursorUsageCountersFromTurnEnded(turnEnded))
+        : undefined
       emitFinish(
         turnEnded,
         { unified: "stop", raw: undefined },
+        generateUsage,
+        generateUsage ? "turn-ended-generate" : undefined,
       )
       sessionManager.close(session)
       return
