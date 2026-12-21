@@ -1362,9 +1362,15 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(sentText(before)).not.toContain(COMPACTION_CONTINUE_TEXT)
     })
 
+    // A host plugin can add a `<system-reminder>` part to the request it sends, which the compaction's history lacks.
+    const reminded = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [
+      { type: "text", text }, { type: "text", text: "<system-reminder>\nThe user's environment.\n</system-reminder>" },
+    ] })
+
     it.each([
-      ["OpenCode 2", false, false], ["OpenCode 2", false, true], ["OpenCode 1.x", true, false], ["OpenCode 1.x", true, true],
-    ])("is not one Cursor already took before the host stopped the turn (%s, classic: %p, restart: %p)", async (_host, classic, restarted) => {
+      ["OpenCode 2", false, false, false], ["OpenCode 2", false, true, false], ["OpenCode 1.x", true, false, false], ["OpenCode 1.x", true, true, false],
+      ["OpenCode 2", false, false, true], ["OpenCode 1.x", true, false, true],
+    ])("is not one Cursor already took before the host stopped the turn (%s, classic: %p, restart: %p, reminder: %p)", async (_host, classic, restarted, reminder) => {
       script = (run, message) => {
         if (runs.indexOf(run) === 1 && message.run_request) {
           run.send({ conversation_checkpoint_update: checkpoint(55) })
@@ -1374,7 +1380,8 @@ describe("compaction when the checkpoint is missing host history", () => {
         answer(run, message)
       }
       await read({ prompt: [user("Hello")], tools })
-      await read({ prompt: [...turn, user("Delete it")], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+      await read({ prompt: [...turn, (reminder ? reminded : user)("Delete it")], tools }, SESSION, model({ maxAttempts: 1 }))
+        .catch(() => undefined)
       if (restarted) {
         await restart()
         resetTurnProvenanceForTests()
@@ -1391,6 +1398,25 @@ describe("compaction when the checkpoint is missing host history", () => {
       const before = runs.length
       const compacted = classic ? [user("What did we do so far?"), assistant("CURSOR SUMMARY")] : [summaryCopy()]
       await read({ prompt: [...compacted, user("Next")], tools, ...(classic ? { providerOptions: await classicTurn("cursor") } : {}) })
+      expect(sentText(before)).toStartWith("Next")
+      expect(sentText(before)).not.toContain("Delete it")
+    })
+
+    it("is not one Cursor already took when the next message is inside the compaction too", async () => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 1 && message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(55) })
+          run.send({ interaction_update: { turn_ended: {} } })
+          return run.end()
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await read({ prompt: [...turn, reminded("Delete it")], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+      await compaction([...turn, user("Delete it"), user("Next")], HOOK)
+      expect(runs[2]!.request.action.summarize_action).toEqual({})
+      const before = runs.length
+      await read({ prompt: [summaryCopy()], tools })
       expect(sentText(before)).toStartWith("Next")
       expect(sentText(before)).not.toContain("Delete it")
     })

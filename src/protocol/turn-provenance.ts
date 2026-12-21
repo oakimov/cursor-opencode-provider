@@ -95,11 +95,14 @@ function normalizeText(text: string): string {
   return text.replace(/\s+/g, "")
 }
 
+// A host plugin may add these to the request it sends but not to the history a compaction gets.
+const SYSTEM_REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g
+
 /** A user message the host did not write itself: its notes can land between a request and the answer. */
 function requestText(message: Prompt[number]): string | undefined {
   if (message.role !== "user" || hostTailNote(message)) return undefined
   const text = message.content.map((part) => part.type === "text" ? part.text : "").join("\n")
-  return text.startsWith(HOST_SUMMARY_OPEN) ? undefined : normalizeText(text)
+  return text.startsWith(HOST_SUMMARY_OPEN) ? undefined : normalizeText(text.replace(SYSTEM_REMINDER, ""))
 }
 
 export function isHostSummary(message: Prompt[number]): boolean {
