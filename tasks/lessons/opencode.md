@@ -624,6 +624,10 @@ These are failure lessons shared by both hosts, not a replacement for
   the question waited. An early setup check also missed a second plugin
   initialization after the answer. Check visibility and plugin setup at both
   points and reject ambiguous wire markers (`test/live_question_test.py`, `test/review-scripts.test.ts`).
+  A live `NARRATION_EVAL` of `inconclusive` means that host order matched and
+  the wire source was missing or ambiguous. Promotion stays unverified and the
+  isolated check continues; a wrong host order or a negative marker still fails
+  it (`scripts/narration-eval.mjs`).
 - **Tool-less narration can pollute the answer.** Give explicit context-only
   guidance and suppress narration before a refused call; otherwise it becomes
   the session title (`test/prompt-history.test.ts`).

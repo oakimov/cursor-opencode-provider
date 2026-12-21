@@ -188,8 +188,8 @@ printing the note or answer.
 | `marked` | A thinking block with a positive marker became the visible note. |
 | `fallback` | An unmarked thinking block became the visible note. |
 | `text-control` | Cursor sent ordinary text. The display worked but promotion was untested. |
-| `inconclusive` | The host output matched but the source was missing or ambiguous. |
-| `failed` | Check model compliance, read status, event order and wire evidence before attributing a defect. |
+| `inconclusive` | The host output matched but the source was missing or ambiguous. The live run continues, and promotion stays unverified. |
+| `failed` | Check model compliance, read status, event order and wire evidence before attributing a defect. The live run fails. |
 
 Use the independent bytes in `test/narration.test.ts` to challenge the negative
 and missing flags even when a live model produces only text controls.
