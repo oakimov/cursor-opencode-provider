@@ -666,6 +666,9 @@ describe("checkpoint eligibility across host results", () => {
           expect(APICallError.isInstance(error)).toBe(true)
           expect(error).toMatchObject({ statusCode: 413, isRetryable: false })
           expect((error as APICallError).message).toMatch(/^prompt is too long/)
+          expect((error as APICallError).responseBody).toBe(
+            JSON.stringify({ error: { message: (error as APICallError).message } }),
+          )
           expect(requests).toHaveLength(1)
         } else {
           expect(await read().catch((error: unknown) => error)).toMatchObject({ isRetryable: false,
@@ -855,6 +858,9 @@ describe("checkpoint eligibility across host results", () => {
       expect(APICallError.isInstance(error)).toBe(true)
       expect(error).toMatchObject({ statusCode: 413, isRetryable: false })
       expect((error as APICallError).message).toMatch(/^prompt is too long/)
+      expect((error as APICallError).responseBody).toBe(
+        JSON.stringify({ error: { message: (error as APICallError).message } }),
+      )
       expect(requests).toBe(1)
       // Like Cursor CLI, an unmeasured route gets the whole history; Cursor's harness summarizes what does not fit.
       const other = { "x-opencode-session-id": "ses_rebase_whole" }
@@ -1101,6 +1107,9 @@ describe("Run errors as the host sees them", () => {
             isRetryable: false,
             responseHeaders: { "x-should-retry": "false" },
           })
+          expect((caught as APICallError).responseBody).toBe(
+            JSON.stringify({ error: { message: (caught as APICallError).message } }),
+          )
           expect((caught as APICallError).cause).toBeInstanceOf(CursorAuthError)
           if (failure === "rejected login") expect((caught as APICallError).cause).toBe(authError)
           expect(requests).toBe(1)
@@ -1155,6 +1164,9 @@ describe("Run errors as the host sees them", () => {
       expect(error).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
       // OpenCode 2 classifies this provider code as `provider.content-filter`.
       expect((error as APICallError).data).toEqual({ error: { code: "content_filter" } })
+      expect((error as APICallError).responseBody).toBe(
+        JSON.stringify({ error: { message: (error as Error).message, code: "content_filter" } }),
+      )
       expect((error as Error).message).toBe("Cursor refused the request: The provider refused to serve this request based on the content")
     } finally {
       fs.rmSync(root, { recursive: true, force: true })

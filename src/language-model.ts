@@ -10207,12 +10207,14 @@ export function assertMeasuredContextFits(input: {
   if (tokens <= budget) return
   trace(`seed over measured context: model=${input.cursorModelId} estimatedTokens=${tokens} budget=${budget} ` +
     "→ requesting host compaction")
+  const message = `prompt is too long: rebuilding this session on ${input.cursorModelId} needs ~${tokens} tokens, ` +
+    `over the ${budget} its route reliably keeps`
   throw new APICallError({
-    message: `prompt is too long: rebuilding this session on ${input.cursorModelId} needs ~${tokens} tokens, ` +
-      `over the ${budget} its route reliably keeps`,
+    message,
     url: "cursor://agent.v1.AgentService/Run",
     requestBodyValues: {},
     statusCode: 413,
+    responseBody: JSON.stringify({ error: { message } }),
     isRetryable: false,
   })
 }

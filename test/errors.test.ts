@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test"
 import { APICallError } from "@ai-sdk/provider"
 import {
   CursorAuthError,
+  CursorContentRefusalError,
   CursorProtocolError,
   CursorRetryExhaustedError,
   CursorServerError,
@@ -145,6 +146,10 @@ describe("Cursor provider errors", () => {
     expect(host).toMatchObject({ statusCode: 429, isRetryable: false })
     expect(opencode1Retries(host.message)).toBe(false)
     expect(host.message.toLowerCase()).not.toMatch(/exhausted|unavailable/)
+    // OpenCode 1.19 SessionRetry also checks responseBody with matchesRetryableMessage.
+    expect(host.responseBody).toBe(JSON.stringify({ error: { message: host.message } }))
+    expect(opencode1Retries(host.responseBody!)).toBe(false)
+    expect(host.responseBody!.toLowerCase()).not.toMatch(/exhausted|unavailable/)
     expect(host.message.replaceAll("\u2060", "")).toBe(
       "Cursor API error (code=capacity_limit): You've hit your usage limit " +
         "Saved $1500 on the 500k tier. Rate limit: try again later.",
@@ -370,5 +375,61 @@ describe("Cursor provider errors", () => {
     expect(APICallError.isInstance(host)).toBe(true)
     expect(host).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
     expect(host.message).toContain("2 resume attempts made no progress")
+    expect((host as APICallError).responseBody).toBe(JSON.stringify({ error: { message: host.message } }))
+  })
+
+  it("populates JSON responseBody on terminal APICallError values for OpenCode 2.6 without changing host-retryable errors", () => {
+    const auth401 = hostFacingError(new CursorAuthError("Cursor authentication failed (HTTP 401); reauthenticate with Cursor", { statusCode: 401 })) as APICallError
+    expect(auth401.statusCode).toBe(401)
+    expect(JSON.parse(auth401.responseBody!)).toEqual({ error: { message: auth401.message } })
+
+    const auth403 = hostFacingError(new CursorAuthError("Cursor authentication failed (HTTP 403); reauthenticate with Cursor", { statusCode: 403 })) as APICallError
+    expect(auth403.statusCode).toBe(403)
+    expect(JSON.parse(auth403.responseBody!)).toEqual({ error: { message: auth403.message } })
+
+    const server400 = hostFacingError(new CursorServerError("Cursor API error (code=invalid_argument): bad input", {
+      transient: false,
+      replaySafe: true,
+      retryable: false,
+      code: "invalid_argument",
+    })) as APICallError
+    expect(server400.statusCode).toBe(400)
+    expect(JSON.parse(server400.responseBody!)).toEqual({ error: { message: server400.message } })
+
+    const limit429 = hostFacingError(new CursorServerError("Cursor API error (code=resource_exhausted): usage limit", {
+      transient: false,
+      replaySafe: true,
+      retryable: false,
+      code: "resource_exhausted",
+    })) as APICallError
+    expect(limit429.statusCode).toBe(429)
+    expect(JSON.parse(limit429.responseBody!)).toEqual({ error: { message: limit429.message } })
+
+    const refusal = hostFacingError(
+      new CursorContentRefusalError("The provider refused to serve this request based on the content", "unauthenticated"),
+    ) as APICallError
+    expect(refusal.statusCode).toBe(400)
+    expect(refusal.data).toEqual({ error: { code: "content_filter" } })
+    expect(JSON.parse(refusal.responseBody!)).toEqual({
+      error: { message: refusal.message, code: "content_filter" },
+    })
+
+    const last = cursorHttpError("Cursor request failed:", 503)
+    for (const terminal of [
+      new CursorRetryExhaustedError(3, last),
+      retrySuppressedError(last, "after visible output", 1, 3),
+    ]) {
+      const host = hostFacingError(terminal) as APICallError
+      expect(host.statusCode).toBe(400)
+      expect(JSON.parse(host.responseBody!)).toEqual({ error: { message: host.message } })
+      expect(host.responseBody!).not.toContain("503")
+    }
+
+    const retryable = hostFacingError(hostRetryError(new CursorTransportError("Cursor Run transport interrupted", {
+      transient: true,
+      replaySafe: false,
+    }))) as APICallError
+    expect(retryable.statusCode).toBeUndefined()
+    expect(retryable.responseBody).toBeUndefined()
   })
 })
