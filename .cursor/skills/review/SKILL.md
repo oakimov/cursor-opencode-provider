@@ -138,6 +138,19 @@ outside `src/`.
    the stored records after the bad response. If that run also clears the
    due or pending mark, the next ordinary run has nothing left to retry.
    Neither the omission pass nor candidate validation establishes this one.
+8. Check every Markdown change against the text it sends the reader to. For
+   each added or re-pointed link, read the target section's body on the head,
+   not only its heading, and check that it supports the sentence that links
+   it; a resolving anchor proves only that a heading exists. When a link
+   changes target, read what the old target said on the base (`git show
+   <base>:<file>`, or the commit that removed it) and find that behavior on the
+   head in `README.md` or a host guide. For a removed or rewritten section,
+   list the operator behavior it described and find each item on the head.
+   A link to removed content is repaired by restoring the content or dropping
+   the link, not by pointing it at the nearest remaining heading. A
+   pull-request claim that links now reach the sections covering their topic
+   is a claim to verify here. `test/doc-links.test.ts` covers anchors only.
+   A docs-only diff is exempt from the live run, not from this step.
 
 A counterexample becomes an actionable finding only after you establish the
 expected behavior and its source, a reachable trigger, the actual causal path
@@ -299,9 +312,9 @@ the findings are true or complete.
 Record a concise account in the result check named `adversarial`, separate
 from build and tests. Use `passed` when all three passes finished, even if
 they produced findings. If required analysis is blocked, use `unavailable`
-and an incomplete outcome. `skipped` is only for a justified docs or
-comment-only diff, with a reason. That status attests that the passes were
-done. It is not machine proof of semantic correctness.
+and an incomplete outcome. `skipped` is only for a justified comment-only
+diff, with a reason. That status attests that the passes were done. A docs
+diff runs the passes, with the documentation check in step 8. It is not machine proof of semantic correctness.
 
 ## Re-review earlier threads
 

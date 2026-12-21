@@ -49,6 +49,8 @@ Flag these. The Greptile id is the rule id.
 
 `host-forms` (`src/**`, `test/**`). Code that matches text or structure an OpenCode host produces, such as tool output, result envelopes, detached attachments or error text, cites the current release's host source for each major and handles every form that release can deliver, including what the host appends, replaces or drops before the provider sees it. Test each delivered form with the host's exact text. A form the host never delivers to the provider is no requirement, and code for it is not a fix.
 
+`doc-links` (`**/*.md`). A Markdown link sends the reader to text that supports the sentence that links it. When a change adds or re-points a link to a section, read that section's body on the head, not only its heading: an anchor that resolves to a section that does not cover the linked topic is a finding, even when the link check passes. When a change removes or rewrites a section of README.md or a host guide (docs/opencode-1.md, docs/opencode-2.md), the operator behavior it described stays documented in one of them; compare the base section with the head. A link to removed content is repaired by restoring the content or dropping the link, not by pointing it at the nearest remaining heading.
+
 ## Review rubric
 
 These have no Greptile id. Use `blocker` or `important` as the rule id.

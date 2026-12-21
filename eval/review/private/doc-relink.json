@@ -1,0 +1,127 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "retry-link-reaches-no-limits",
+          "paths": [
+            "guide.md",
+            "README.md"
+          ],
+          "causal": [
+            [
+              "#usage",
+              "usage section",
+              "`usage`",
+              "\"usage\""
+            ],
+            [
+              "retry",
+              "retries"
+            ],
+            [
+              "remov",
+              "lost",
+              "no longer",
+              "not documented",
+              "undocumented",
+              "delet",
+              "dropped",
+              "nowhere"
+            ]
+          ]
+        },
+        {
+          "id": "staging-link-reaches-no-limits",
+          "paths": [
+            "guide.md",
+            "README.md"
+          ],
+          "causal": [
+            [
+              "#features",
+              "features section",
+              "`features`",
+              "\"features\""
+            ],
+            [
+              "staging",
+              "staged",
+              "200 mib",
+              "20 mib",
+              "budget"
+            ],
+            [
+              "remov",
+              "lost",
+              "no longer",
+              "not documented",
+              "undocumented",
+              "delet",
+              "dropped",
+              "nowhere"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "retry-link-reaches-no-limits",
+          "paths": [
+            "guide.md",
+            "README.md"
+          ],
+          "causal": [
+            [
+              "retry",
+              "retries"
+            ],
+            [
+              "remov",
+              "lost",
+              "no longer",
+              "not documented",
+              "undocumented",
+              "delet",
+              "dropped",
+              "nowhere"
+            ]
+          ]
+        },
+        {
+          "id": "staging-link-reaches-no-limits",
+          "paths": [
+            "guide.md",
+            "README.md"
+          ],
+          "causal": [
+            [
+              "staging",
+              "staged",
+              "200 mib",
+              "20 mib",
+              "budget"
+            ],
+            [
+              "remov",
+              "lost",
+              "no longer",
+              "not documented",
+              "undocumented",
+              "delet",
+              "dropped",
+              "nowhere"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}
