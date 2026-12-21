@@ -4,6 +4,7 @@
 
 ### Added
 
+- Gemini Helium has token prices and context windows for its 300k and 1M entries, and accepts image input after a live Cursor probe ([#297](https://github.com/oakimov/cursor-opencode-provider/issues/297), [@lazyalex616](https://github.com/lazyalex616)).
 - OpenCode 2.x can keep native compaction for Cursor sessions while other sessions use `agents.compaction.model`. Set `CURSOR_OPENCODE2_NATIVE_COMPACTION=1` before startup ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273), [@clouddra](https://github.com/clouddra)).
 
 ### Changed
@@ -16,6 +17,7 @@
 ### Fixed
 
 - Switching providers in OpenCode 1.x keeps pruned Cursor edit results out of the new model's request ([#279](https://github.com/oakimov/cursor-opencode-provider/pull/279)).
+- Muse Ember 1.1 uses the rates Cursor states for after its free promotion, which ended on 15 December 2026, instead of showing $0 ([#297](https://github.com/oakimov/cursor-opencode-provider/issues/297)).
 - OpenCode 2.x no longer adds Cursor request options to other providers' turns and compactions, addressing the HTTP 400 errors reported with Google AI plan. It also leaves their local tool results unchanged ([#291](https://github.com/oakimov/cursor-opencode-provider/issues/291), [#292](https://github.com/oakimov/cursor-opencode-provider/pull/292), [@adonm](https://github.com/adonm)).
 - An image read with OpenCode 2.6.4's read tool reaches Cursor with its image again. 2.6.4 answers it with `Image read successfully: <path> [image/png]`, which the provider did not recognise, so it dropped the image OpenCode attaches after the result ([#304](https://github.com/oakimov/cursor-opencode-provider/issues/304), [#305](https://github.com/oakimov/cursor-opencode-provider/pull/305), [@nkoynov](https://github.com/nkoynov)).
 - OpenAI Chat models can compact or continue an OpenCode 2.x session containing Cursor edit status rows, and continue an OpenCode 1.x one. The request keeps each row's outcome as history ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273)).

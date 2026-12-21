@@ -47,7 +47,10 @@ export function markdownLinks(root: string, skipped: ReadonlySet<string> = new S
     const found: string[] = []
     for (const entry of fs.readdirSync(path.join(root, directory), { withFileTypes: true })) {
       const relative = directory ? `${directory}/${entry.name}` : entry.name
-      if (skipped.has(relative)) continue
+      // Installed packages and other checkouts (a worktree's `.git` is a file)
+      // can sit at any depth and are not this tree's documentation.
+      if (entry.name === "node_modules" || skipped.has(relative)) continue
+      if (entry.isDirectory() && fs.existsSync(path.join(root, relative, ".git"))) continue
       if (entry.isDirectory()) found.push(...files(relative))
       else if (entry.isFile() && entry.name.endsWith(".md")) found.push(relative)
     }

@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test"
+import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 
 import { headingSlug, markdownLinks, proseLines } from "./markdown-links.js"
@@ -28,6 +30,23 @@ describe("documentation links", () => {
   it("reads headings and links outside code only", () => {
     const lines = proseLines("# Kept\n```bash\n# not a heading\n[x](gone.md)\n```\n`[y](gone.md)` [z](kept.md)\n").map(line => line.text)
     expect(lines).toEqual(["# Kept", " [z](kept.md)", ""])
+  })
+
+  it("reports broken links but reads no installed package or other checkout at any depth", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "doc-links-"))
+    try {
+      for (const directory of ["guide", "node_modules/a", "local/config/node_modules/b", "local/worktrees/c", "skipped"]) {
+        fs.mkdirSync(path.join(root, directory), { recursive: true })
+        fs.writeFileSync(path.join(root, directory, "README.md"), "[x](gone.md)\n")
+      }
+      fs.writeFileSync(path.join(root, ".git"), "gitdir: main\n")
+      fs.writeFileSync(path.join(root, "local/worktrees/c/.git"), "gitdir: elsewhere\n")
+      const links = markdownLinks(root, new Set(["skipped"]))
+      expect(links.files()).toEqual(["guide/README.md"])
+      expect(links.broken()).toEqual(["guide/README.md:1 gone.md (missing file)"])
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it("opens an existing section for every in-repository Markdown link", () => {
