@@ -126,6 +126,16 @@ describe("checkpoint-unusable recovery", () => {
     expect(error.replaySafe).toBe(true)
   })
 
+  it("still reseeds past an exec abort, but not past another exec control", async () => {
+    const abort: Frame = { flags: 0, payload: Uint8Array.of(0x2a, 2, 0x0a, 0) }
+    const reseeded = await pumpError(fakeSession("exec-abort", [missingBlobRequest(0), abort, internalEndStream()]))
+    expect(reseeded.checkpointUnusable).toBe(true)
+    const unknown: Frame = { flags: 0, payload: Uint8Array.of(0x2a, 2, 0x12, 0) }
+    const refused = await pumpError(fakeSession("exec-control", [missingBlobRequest(0), unknown, internalEndStream()]))
+    expect(refused.checkpointUnusable).toBeUndefined()
+    expect(refused.replaySafe).toBe(false)
+  })
+
   it("does not reseed once visible output was produced", async () => {
     const error = await pumpError(fakeSession("visible", [
       missingBlobRequest(0),

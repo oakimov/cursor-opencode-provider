@@ -271,6 +271,17 @@ These are failure lessons shared by both hosts, not a replacement for
   the result must belong to the requested task (`cursorWaitArgs`;
   `test/replay-safety.test.ts`, `soft-denied-*` and `await-*` in
   `test/run-error-host.test.ts`).
+  Every exec control frame counted as unknown, which was harmless while Cursor
+  aborted execs only as a Run ended. Once it began aborting each Grep and Glob
+  exec it had the result of, one search made the whole Run unrecoverable
+  ([#286](https://github.com/oakimov/cursor-opencode-provider/issues/286)).
+  Classify the exact wire shape (`isExecAbort`), and judge what an abort
+  withdraws where it is applied: the held reader bypassed the classifier, so
+  the same withdrawal of a running exec barred a rebuild from the pump but not
+  from there (`aborted-after-result` and `running call Cursor withdrew` in
+  `test/run-error-host.test.ts`). The first version of that test was refused as
+  `pending-execs`, because it gave a parallel step's results in separate
+  messages; check the refusal reason, not only that a rebuild was refused.
   A failed replacement open moves a Run's injected notes into the deferred
   store before retrying. The rebuild guard must recognize that retained copy
   too: recomputing recovery from the emptied injection registry otherwise

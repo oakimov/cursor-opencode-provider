@@ -149,6 +149,12 @@ export function announcedCallsClaimed(state: ReplaySafetyState | undefined): boo
     || state?.waitCalls?.[callId]?.completed === true)
 }
 
+/** Host history no longer shows what the model saw, so this Run is never rebuilt from it. */
+export function markHistoryUnsafe(state: ReplaySafetyState, sessionId: string, cause: string): void {
+  state.historyRebaseUnsafe = true
+  trace(`recovery: history-unsafe cause=${cause} sessionId=${sessionId}`)
+}
+
 export class AttemptReplaySafety {
   private barrierReason: ReplayBarrierReason | undefined
   private stateful = false
@@ -249,8 +255,7 @@ export class AttemptReplaySafety {
   }
 
   private markHistoryUnsafe(cause: string): void {
-    this.state.historyRebaseUnsafe = true
-    trace(`recovery: history-unsafe cause=${cause} sessionId=${this.sessionId}`)
+    markHistoryUnsafe(this.state, this.sessionId, cause)
   }
 
   private mark(reason: ReplayBarrierReason, historyRepresentable: boolean, detail?: string, injectionEcho = false): void {
@@ -559,6 +564,18 @@ function validInteractionQueryWire(
     && INTERACTION_QUERY_FIELDS.has(variants[0]!.fn)
 }
 
+/**
+ * `AgentServerMessage.exec_server_control_message` #5 holding only `abort` #1 with at most its
+ * uint32 `id` #1; Cursor leaves id 0 off the wire. It carries no output or state of its own: Cursor
+ * CLI ignores one for an exec that has finished, and Cursor sends one for each Grep and Glob exec
+ * right after its result (#286). `applyExecControl` judges one that withdraws a running exec.
+ */
+export function isExecAbort(topLevel: StrictRawField | undefined): boolean {
+  if (topLevel?.fn !== 5 || topLevel.wt !== 2) return false
+  const abort = onlyFields(soleField(topLevel.bytes, 1), { 1: 0 })
+  return !!abort && (abort[0]?.varint ?? 0n) <= 0xffff_ffffn
+}
+
 function decodedMatchesWire(topLevel: StrictRawField | undefined, decoded: DecodedReplayFrame): boolean {
   return !(
     (topLevel?.fn === 1 && !decoded.interactionUpdate)
@@ -603,7 +620,7 @@ export function analyzeReplayFrame(
     || !validInteractionUpdateWire(topLevel, decoded.interactionUpdate)
     || !validInteractionQueryWire(topLevel, decoded.interactionQuery)
     || !decodedMatchesWire(topLevel, decoded)
-    || !!decoded.execControl
+    || (!!decoded.execControl && !isExecAbort(topLevel))
 
   const started = decoded.interactionUpdate?.tool_call_started as Record<string, unknown> | undefined
   const completed = decoded.interactionUpdate?.tool_call_completed as Record<string, unknown> | undefined

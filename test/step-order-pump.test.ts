@@ -15,6 +15,7 @@ import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
 import { OPENCODE_1_TOOL_DIALECT, OPENCODE_2_TOOL_DIALECT, toolsToDescriptors } from "../src/protocol/tools.js"
+import { historyCoverage } from "../src/replay-safety.js"
 import { HELD_CALL_CANCELLED_REASON } from "../src/step-order.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
@@ -432,6 +433,10 @@ describe("model order in a step that changes a file", () => {
     await f.run()
     expect(toolCalls(f.parts).map((call) => call.toolName)).toEqual(["read"])
     expect(replyOrder(f.writes)).toEqual([1])
+    // The withdrawn call alone keeps host history from standing in for the Run.
+    const result = (id: number) => `${f.session.sessionId}:${id}`
+    expect(historyCoverage(f.session.replaySafety, new Set([result(1)])).complete).toBe(false)
+    expect(historyCoverage(f.session.replaySafety, new Set([result(1), result(2)])).complete).toBe(true)
     expect(finishes(f.parts).at(-1)!.finishReason.unified).toBe("stop")
   })
 

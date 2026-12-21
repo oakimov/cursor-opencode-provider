@@ -425,7 +425,7 @@ describe("checkpoint eligibility across host results", () => {
     "soft-denied-background", "soft-denied-background-after-result", "soft-denied-fetch",
     "await-sleep", "await-timed-out", "await-named-poll", "await-finished", "await-woken", "await-short-sleep",
     "await-mismatched-task", "await-mismatched-duration",
-    "web-fetch", "summarized",
+    "web-fetch", "summarized", "aborted-after-result", "unknown-exec-control",
   ] as const) {
     it(`recovers a post-result drop only from represented completed work (${scenario})`, async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-result-history-"))
@@ -502,6 +502,10 @@ describe("checkpoint eligibility across host results", () => {
           const hostReply = message.exec_client_message as { shell_stream?: { exit?: unknown }; shell_result?: unknown; write_result?: unknown }
           if ((!hostReply.shell_stream?.exit && !hostReply.shell_result && !hostReply.write_result) || delivered.includes(id)) return
           delivered.push(id)
+          // Since 2026-12-14 Cursor aborts an exec whose result it has just received (#286):
+          // AgentServerMessage exec_server_control_message #5 {abort #1 {id #1}}.
+          if (scenario === "aborted-after-result") stream.write(frame(Uint8Array.from(bytes(5, bytes(1, number(1, id))))))
+          if (scenario === "unknown-exec-control") stream.write(frame(Uint8Array.from(bytes(5, bytes(2, number(1, id))))))
           if (id === 1) {
             completed("first", "echo first")
             // AwaitShell: Cursor polls the terminal record of a background shell; the provider answers each read.
@@ -649,7 +653,7 @@ describe("checkpoint eligibility across host results", () => {
           || scenario === "missing-read" || scenario === "new-file-edit" || scenario === "soft-denied-background"
           // A wait that timed out, or a sleep that ran its whole length, told the model nothing history lacks.
           || scenario === "await-sleep" || scenario === "await-timed-out" || scenario === "await-named-poll"
-          || scenario === "summarized") {
+          || scenario === "summarized" || scenario === "aborted-after-result") {
           const parts = await read()
           expect(parts.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
           expect(parts.some(part => part.type === "tool-call")).toBe(false)
@@ -678,6 +682,68 @@ describe("checkpoint eligibility across host results", () => {
         if (scenario !== "soft-denied-background-after-result") {
           expect(softDenied).toEqual(scenario === "soft-denied-background" || scenario === "soft-denied-fetch" ? [70] : [])
         }
+      } finally {
+        sessionManager.dispose()
+        await settleRunSavesForTests()
+        setHostCacheDirOverride(undefined)
+        fs.rmSync(root, { recursive: true, force: true })
+      }
+    }, 30_000)
+  }
+
+  // Cursor withdraws a call the host still runs: its result reaches host history, never Cursor.
+  for (const reader of ["pump", "held reader"] as const) {
+    it(`does not rebuild a Run whose running call Cursor withdrew (${reader})`, async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-withdrawn-call-"))
+      const key = `ses_withdrawn_call_${reader.replace(" ", "_")}`
+      const delivered: number[] = []
+      let requests = 0
+      let runStream: http2.ServerHttp2Stream | undefined
+      const abortFirst = () => runStream!.write(frame(Uint8Array.of(0x2a, 4, 0x0a, 2, 0x08, 1)))
+      scripted = (stream, message) => {
+        const send = (value: Record<string, unknown>) => stream.write(frame(encodeMessage("AgentServerMessage", value)))
+        const exec = (id: number) => send({ exec_server_message: { id, shell_stream_args: { command: `echo ${id}`, tool_call_id: `call-${id}` } } })
+        if (message.run_request) {
+          requests++
+          if (requests > 1) { send({ interaction_update: { turn_ended: {} } }); stream.end(); return }
+          runStream = stream
+          send({ interaction_update: { tool_requests_listed: { call_count: 2 } } })
+          exec(1)
+          if (reader === "pump") abortFirst()
+          exec(2)
+          return
+        }
+        const reply = message.exec_client_message as { id: number; shell_stream?: { exit?: unknown } } | undefined
+        if (!reply?.shell_stream?.exit || delivered.includes(reply.id)) return
+        delivered.push(reply.id)
+        stream.end()
+      }
+      cacheHttp2SessionForTests(ORIGIN, client)
+      try {
+        const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN,
+          workspaceRoot: root, cacheDir: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
+        const prompt: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text: "Run both commands" }] }]
+        const options: LanguageModelV3CallOptions = { prompt, headers: { "x-opencode-session-id": key },
+          tools: [{ type: "function", name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }] }
+        const calls = (await readParts(model, options)).flatMap(part => part.type === "tool-call" ? [part] : [])
+        expect(calls).toHaveLength(2)
+        const held = sessionManager.findOpenByOpenCodeSessionId(key)!
+        if (reader === "held reader") {
+          expect(held.pending.get(1)?.aborted).toBeUndefined()
+          abortFirst()
+        }
+        for (let i = 0; i < 500 && !held.pending.get(1)?.aborted; i++) await new Promise(resolve => setTimeout(resolve, 1))
+        expect(held.pending.get(1)?.aborted).toBe(true)
+        // One parallel step, so both results reach the Run before it is cut.
+        prompt.push({ role: "assistant", content: calls.map(({ toolCallId, toolName, input }) =>
+          ({ type: "tool-call" as const, toolCallId, toolName, input: JSON.parse(input) })) })
+        prompt.push({ role: "tool", content: calls.map(({ toolCallId, toolName }) =>
+          ({ type: "tool-result" as const, toolCallId, toolName, output: { type: "text" as const, value: "done" } })) })
+        expect(await readParts(model, options).catch((error: unknown) => error)).toMatchObject({ isRetryable: false,
+          responseHeaders: { "x-should-retry": "false" } })
+        expect(held.pending.size).toBe(0)
+        expect(requests).toBe(1)
+        expect(delivered).toEqual([2])
       } finally {
         sessionManager.dispose()
         await settleRunSavesForTests()

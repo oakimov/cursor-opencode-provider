@@ -268,6 +268,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   a lease. Shared cross-copy state must be versioned plain data.
 - While tools run, `readHeldRun` answers KV/exec control and queues other frames
   in order for the pump. Recheck queued aborts after registering their exec.
+  Only an exact exec abort (`isExecAbort`) is a control frame. One for a
+  finished exec changes nothing (Cursor sends it after Grep and Glob results);
+  one for an exec the host still runs bars a history rebuild, whichever reader
+  applies it. Any other exec control stays an unknown frame for the pump.
   Preserve iterator ownership across timeouts and handoffs.
 - Respect `tool_requests_listed` when emitting parallel calls. Early edit rows
   predict the remapped host tool, open none when the edit's private read goes

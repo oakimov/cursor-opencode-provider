@@ -267,6 +267,39 @@ describe("replay frame analysis", () => {
   })
 })
 
+describe("exec control analysis", () => {
+  // Independent bytes: AgentServerMessage exec_server_control_message #5, abort #1, id #1.
+  const analyze = (frame: Uint8Array) => {
+    const decoded = decodeMessage<Record<string, any>>("AgentServerMessage", frame)
+    return { barrier: analyzeReplayFrame(frame, { execControl: decoded.exec_server_control_message }).barrier,
+      id: decoded.exec_server_control_message?.abort?.id }
+  }
+
+  it("treats an exec abort as a control frame", () => {
+    expect(analyze(Uint8Array.of(0x2a, 4, 0x0a, 2, 0x08, 2))).toEqual({ barrier: undefined, id: 2 })
+    // Exec 0: protobuf leaves the id off the wire (`5:2{1:2}`, 4 bytes, as Cursor sends it).
+    expect(analyze(Uint8Array.of(0x2a, 2, 0x0a, 0))).toEqual({ barrier: undefined, id: 0 })
+    // ttft_breakdown #8 is timing metadata beside any member.
+    expect(analyze(Uint8Array.of(0x2a, 2, 0x0a, 0, 0x42, 0)).barrier).toBeUndefined()
+  })
+
+  it("keeps the barrier for any other exec control", () => {
+    for (const frame of [
+      [0x2a, 0], // no member
+      [0x2a, 2, 0x12, 0], // unknown member #2
+      [0x2a, 4, 0x0a, 0, 0x12, 0], // a second member
+      [0x2a, 4, 0x0a, 0, 0x0a, 0], // repeated abort
+      [0x2a, 6, 0x0a, 4, 0x08, 2, 0x10, 0], // unknown abort field #2
+      [0x2a, 6, 0x0a, 4, 0x08, 2, 0x08, 3], // repeated id
+      [0x2a, 8, 0x0a, 6, 0x08, 0x80, 0x80, 0x80, 0x80, 0x10], // id over uint32; decoding truncates it to 0
+      [0x2a, 2, 0x0a, 0, 0x22, 0], // another top-level member
+    ]) expect(analyze(Uint8Array.from(frame)).barrier).toBe("unknown-or-malformed-frame")
+    // The id as a length-delimited field does not decode.
+    expect(analyzeReplayFrame(Uint8Array.of(0x2a, 4, 0x0a, 2, 0x0a, 0), { execControl: { abort: { id: 0 } } }).barrier)
+      .toBe("unknown-or-malformed-frame")
+  })
+})
+
 function updateFrame(field: number, body: number[]): Uint8Array {
   return Uint8Array.from(lengthDelimited(1, Uint8Array.from(lengthDelimited(field, Uint8Array.from(body)))))
 }

@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- A turn cut after a Grep or Glob result continues from the session history again instead of stopping until you send "continue". Cursor now cancels each such call once it has the result, and the provider took that for unknown activity ([#286](https://github.com/oakimov/cursor-opencode-provider/issues/286), [@nkoynov](https://github.com/nkoynov)).
 - Switching providers in OpenCode 1.x keeps pruned Cursor edit results out of the new model's request ([#279](https://github.com/oakimov/cursor-opencode-provider/pull/279)).
 - OpenCode 2.x no longer adds Cursor request options to other providers' turns and compactions, addressing the HTTP 400 errors reported with Google AI plan. It also leaves their local tool results unchanged ([#291](https://github.com/oakimov/cursor-opencode-provider/issues/291), [#292](https://github.com/oakimov/cursor-opencode-provider/pull/292), [@adonm](https://github.com/adonm)).
 - An image read with OpenCode 2.6.4's read tool reaches Cursor with its image again. 2.6.4 answers it with `Image read successfully: <path> [image/png]`, which the provider did not recognise, so it dropped the image OpenCode attaches after the result ([#304](https://github.com/oakimov/cursor-opencode-provider/issues/304), [#305](https://github.com/oakimov/cursor-opencode-provider/pull/305), [@nkoynov](https://github.com/nkoynov)).

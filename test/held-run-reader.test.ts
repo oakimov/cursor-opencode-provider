@@ -147,6 +147,32 @@ describe("held Run reader", () => {
     expect(second.exec_server_control_message?.abort?.id).toBe(1)
   })
 
+  it("marks only a running exec's abort as history the model never saw", async () => {
+    const { session, send } = heldRun()
+    sessionManager.registerPending(2, session, "shell_result", "bash", false)
+    readHeldRun(session)
+    // Exec 1 is done: Cursor aborts an exec once it has the result (#286).
+    send({ exec_server_control_message: { abort: { id: 1 } } })
+    await settle()
+    expect(session.heldFrames).toHaveLength(1)
+    expect(session.replaySafety?.historyRebaseUnsafe).toBeUndefined()
+    send({ exec_server_control_message: { abort: { id: 2 } } })
+    await settle()
+    expect(session.pending.get(2)?.aborted).toBe(true)
+    expect(session.replaySafety?.historyRebaseUnsafe).toBe(true)
+  })
+
+  it("leaves an exec control it does not fully recognize to the pump", async () => {
+    const { session, sendRaw } = heldRun()
+    sessionManager.registerPending(2, session, "shell_result", "bash", false)
+    readHeldRun(session)
+    // abort{id: 2, unknown #2: 0}; decoding drops the unknown field.
+    sendRaw({ flags: 0, payload: Uint8Array.of(0x2a, 6, 0x0a, 4, 0x08, 2, 0x10, 0) })
+    await settle()
+    expect(session.heldFrames).toHaveLength(1)
+    expect(session.pending.get(2)?.aborted).toBeUndefined()
+  })
+
   it("leaves a frame to a pump that started while the reader waited", async () => {
     const { session, send, written } = heldRun()
     sessionManager.registerPending(1, session, "read_result", "read", false)

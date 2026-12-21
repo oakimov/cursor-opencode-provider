@@ -461,6 +461,8 @@ import {
   AttemptReplaySafety,
   describeFrameLayout,
   historyCoverage,
+  isExecAbort,
+  markHistoryUnsafe,
   markRunInjectionDelivered,
   takeAppendedInjection,
   trackRunInjection,
@@ -632,9 +634,9 @@ const INTERACTION_UPDATE_HEARTBEAT_FIELD = 13
 
 /**
  * True when the raw frame holds exactly one control message: a KV request, a
- * checkpoint update, or an interaction update that is only a heartbeat. Extra
- * fields inside a KV request are tolerated (Cursor has sent them live); extra
- * top-level fields are not.
+ * checkpoint update, an exec abort, or an interaction update that is only a
+ * heartbeat. Extra fields inside a KV request are tolerated (Cursor has sent
+ * them live); extra top-level fields are not.
  */
 export function isSoleControlFrame(payload: Uint8Array): boolean {
   const fields = readAllFieldsStrict(payload)
@@ -642,6 +644,7 @@ export function isSoleControlFrame(payload: Uint8Array): boolean {
   const [field] = fields
   if (field!.wt !== 2) return false
   if (field!.fn === ASM_KV_SERVER_MESSAGE_FIELD || field!.fn === ASM_CHECKPOINT_UPDATE_FIELD) return true
+  if (isExecAbort(field)) return true
   if (field!.fn !== ASM_INTERACTION_UPDATE_FIELD || !field!.bytes) return false
   const update = readAllFieldsStrict(field!.bytes)
   return update?.length === 1
@@ -4325,14 +4328,19 @@ export async function cancelPendingExecsForFreshTurn(
   return Math.max(0, before - session.pending.size)
 }
 
-/** `ExecServerControlMessage`: Cursor withdrew an exec, e.g. when it stops the Run. */
+/**
+ * `ExecServerControlMessage`: Cursor withdrew an exec, e.g. when it stops the Run. It also aborts
+ * execs whose result it already has, which changes nothing. Withdrawing one the host still runs
+ * does: its result reaches host history but never the model, so history can no longer rebuild the Run.
+ */
 function applyExecControl(session: CursorSession, control: Record<string, unknown>, where: string): void {
   const id = (control.abort as Record<string, unknown> | undefined)?.id
   if (typeof id !== "number") {
     trace(`exec control: unknown message ${JSON.stringify(Object.keys(control))} (${where}) sessionId=${session.sessionId}`)
     return
   }
-  // A held exec never reached the host, so no late result will settle it.
+  // A held exec never reached the host, so no late result will settle it. It stays
+  // recorded without one, which keeps `historyCoverage` from allowing a rebuild.
   if (dropHeldExec(session.stepOrder, id)) {
     sessionManager.resolve(session.sessionId, id)
     trace(`exec control: Cursor aborted held execId=${id} (${where}) sessionId=${session.sessionId} — it will not run`)
@@ -4341,13 +4349,12 @@ function applyExecControl(session: CursorSession, control: Record<string, unknow
   const pending = session.pending.get(id)
   // Interaction answers share the pending map under their own ids, never an exec's.
   const marked = pending !== undefined && isOwedCursorExec(pending) && sessionManager.markExecAborted(session, id)
+  if (marked) markHistoryUnsafe(session.replaySafety ??= {}, session.sessionId, `aborted-running-exec id=${id}`)
   trace(
     `exec control: Cursor aborted execId=${id} (${where}) sessionId=${session.sessionId} ` +
       `${marked ? "— no result will be written for it" : "— not an exec the host still owes"}`,
   )
 }
-
-const ASM_EXEC_SERVER_CONTROL_FIELD = 5
 
 const observedHeldShellWaits = new WeakSet<Frame>()
 
@@ -4387,7 +4394,7 @@ function heldControlFrame(frame: Frame, observeToolLifecycle = false): HeldContr
       && update[0]!.wt === 2
     if (heartbeat) return { kind: "heartbeat" }
     if (!observeToolLifecycle || !update?.some(({ fn }) => fn === 2 || fn === 3)) return undefined
-  } else if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD && field.fn !== ASM_EXEC_SERVER_CONTROL_FIELD) return undefined
+  } else if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD && !isExecAbort(field)) return undefined
   let asm: Record<string, unknown>
   try {
     asm = decodeMessage<Record<string, unknown>>("AgentServerMessage", payload)
