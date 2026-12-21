@@ -2,5 +2,5 @@
 # version being the last word of the first line its --version prints. While an
 # installed host reports another, scripts/isolated-check.sh asks for every live
 # run. Update a line only after they pass on that release.
-opencode v2.6.4
+opencode v2.6.6
 opencode1 1.19.6

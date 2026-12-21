@@ -9,6 +9,8 @@ const script = path.join(root, "scripts/lib/model-stats.py")
 // Sanitized sample events for each supported OpenCode major.
 const fixture1 = path.join(root, "test/fixtures/model-stats/opencode-1.x.jsonl")
 const fixture2 = path.join(root, "test/fixtures/model-stats/opencode-2.x.jsonl")
+// The row OpenCode 2.6.6 stored for a summary Cursor wrote (session_message.data), sanitized.
+const compactionRow = path.join(root, "test/fixtures/model-stats/opencode-2.x-compaction.json")
 
 type ModelStatsRecord = {
   call: string
@@ -399,6 +401,49 @@ con.commit()`,
     record(kept, fixture2, sessionUsage(db))
     expect(readRecords(kept)[0].source).toBe("stdout")
     expect(readRecords(kept)[0].categories.input).toBe(2754)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("a completed 2.x summary stored without tokens is unreported, neither missing nor zero", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "model-stats-"))
+  try {
+    const stored = JSON.parse(fs.readFileSync(compactionRow, "utf8")) as Record<string, unknown>
+    expect(stored).not.toHaveProperty("tokens")
+    const empty = path.join(dir, "empty.out")
+    fs.writeFileSync(empty, "")
+    const jsonl = path.join(dir, "calls.jsonl")
+    const compact = (row: Record<string, unknown>, call: string, into = jsonl) => {
+      const db = path.join(dir, `${call}.db`)
+      const created = spawnSync("python3", ["-c", `import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("create table session_message (session_id text, type text, data text, seq integer)")
+con.execute("insert into session_message values ('s','compaction',?,1)", (sys.argv[2],))
+con.commit()`, db, JSON.stringify(row)], { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } })
+      expect(created.status, created.stderr).toBe(0)
+      record(into, empty, ["--script", "live-compaction", "--role", "compact", "--call", call, "--label", "major=2",
+        "--session-db", db, "--host-major", "2", "--session-marker", JSON.stringify(["s", null])])
+      return readRecords(into).at(-1)!
+    }
+    expect(compact(stored, "filler")).toMatchObject({
+      usage: "unreported", session_usage: "unreported", source: "session", steps: 0, steps_missing: 0, categories: {},
+    })
+    record(jsonl, fixture2, ["--script", "live-compaction", "--role", "recall", "--call", "recall", "--label", "major=2"])
+    const total = line(run(["report", "--jsonl", jsonl]).stdout, "total")
+    expect(total).toContain("calls=2 missing_calls=0 partial_calls=0 unreported_calls=1 steps_missing=0")
+    // Only the counted call is in the sums, and it lacks no category.
+    expect(total).toContain("input=2754 input_missing=0")
+    expect(categorySum(total)).toBe(2754 + 3 + 14 + 3584)
+
+    // Anything less than a completed row without a token object is still a missing call.
+    const others = path.join(dir, "others.jsonl")
+    for (const [call, row] of Object.entries({
+      running: { ...stored, status: "running" },
+      failed: { ...stored, status: "failed" },
+      unreadable: { ...stored, tokens: {} },
+    })) expect(compact(row, call, others)).toMatchObject({ usage: "missing", session_usage: "no-tokens" })
+    expect(line(run(["report", "--jsonl", others]).stdout, "total")).toContain("missing_calls=3 partial_calls=0 unreported_calls=0")
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

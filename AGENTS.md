@@ -12,6 +12,8 @@ agent protocol. TypeScript ESM; Bun installs/tests; `tsc` builds `dist/`.
 - Support only the latest OpenCode 1.x and 2.x releases. Add no code, tests or
   backlog scope for earlier ones; when a host contract changes, replace the old
   form instead of accepting both.
+- Re-run the full test suite only when material code changes were made since its
+  last full run. Otherwise run only the test files the change affects.
 - Before changing behavior, read the [lessons index](tasks/lessons.md), the general
   lessons, and the relevant host lessons. Merge incident lessons by cause; keep
   current requirements here and dated validation in private run reports.

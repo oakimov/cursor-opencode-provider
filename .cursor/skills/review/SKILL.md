@@ -493,7 +493,7 @@ Run a live OpenCode test when the diff changes plugin behavior: the provider, pr
 
 Skip it when the diff is docs, rules, or a refactor the unit tests already cover. Say why you skipped it.
 
-Passing the checks is not permission to pass `CURSOR_API_KEY`. Set `CURSOR_REVIEW_TRUST=1` and `CURSOR_REVIEW_TRUST_SHA` to the commit you decided to trust, then pass `--live`. The fetched head must be that commit, and the archive is that commit id. A new check failure does not receive the key. A contract failure classified `pre-existing` does not close that gate. The revision's shell is not run. The harness writes private configs that load the archived copy's plugins, `/src/dist/plugin.js` on OpenCode 1.x and `/src/dist/plugin-opencode2.js` on 2.x, the latter through one `plugins/cursor` directory. The run must log `CURSOR_REVIEW_PLUGIN=<that copy's plugin> version=` once and `CURSOR_REVIEW_PLUGIN_INIT count=1 path=<that plugin>` once per major. A second init, or a path that is not the copy's plugin, fails the run. A live script run from your own worktree proves that worktree's `dist/` instead. Keep the copy path, the plugin path, the version, and the init count in the private log. On a cloud agent, `opencode` is the current OpenCode release from the environment install.
+Passing the checks is not permission to pass `CURSOR_API_KEY`. Set `CURSOR_REVIEW_TRUST=1` and `CURSOR_REVIEW_TRUST_SHA` to the commit you decided to trust, then pass `--live`. The fetched head must be that commit, and the archive is that commit id. A new check failure does not receive the key. A contract failure classified `pre-existing` does not close that gate. The revision's shell is not run. The harness writes private configs that load the archived copy's plugins, `/src/dist/plugin.js` on OpenCode 1.x and `/src/dist/plugin-opencode2.js` on 2.x, the latter through one `plugins/cursor` directory. The run must log `CURSOR_REVIEW_PLUGIN=<that copy's plugin> version=` once and `CURSOR_REVIEW_PLUGIN_INIT count=1 path=<that plugin>` once per major. A second init, or a path that is not the copy's plugin, fails the run. That is the required proof. A live script run from your own worktree is optional and proves only that worktree's `dist/`; a generated config that no run loaded proves nothing. See [which run proves the plugin](../../../docs/review-harness.md#which-run-proves-the-plugin). Keep the copy path, the plugin path, the version, and the init count in the private log. On a cloud agent, `opencode` is the current OpenCode release from the environment install.
 
 ```bash
 CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<commit> scripts/isolated-check.sh <pr-number-or-url> --live
@@ -563,9 +563,10 @@ not cover a Stop during a held turn, a lost request, or an unanswered steer.
 See `docs/review-harness.md` for local runs and result retention.
 
 Record the `MODEL_STATS` lines from `live-test`, `live-compaction`,
-`live-shell`, `live-switch`, `live-image`, and `compaction-eval` (per call, by category, plus the computed total and
-`missing_calls`). A script exit of 0 does not mean every call had usage.
-Say when `usage` is `missing` or `partial`. Do not print token values from
+`live-shell`, `live-switch`, `live-image`, `live-question`, and `compaction-eval` (per call, by category, plus the computed total,
+`missing_calls` and `unreported_calls`). A script exit of 0 does not mean every call had usage.
+Say when `usage` is `missing`, `partial` or `unreported`; see
+[model usage](../../../docs/review-harness.md#model-usage). Do not print token values from
 prompts, and do not print credentials.
 
 `CURSOR_API_KEY` is a Cursor user API key. See the [API key setup guide](https://docs.grok.com/build/agents-window/security/api-keys#create-a-key). It is the only secret the live test reads.

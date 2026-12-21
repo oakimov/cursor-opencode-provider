@@ -1177,6 +1177,7 @@ check_main() {
       ;;
     run)
       echo "Loading /src/dist/plugin.js with opencode1 and /src/dist/plugin-opencode2.js with opencode."
+      echo "The PLUGIN_LOADED lines of these runs are the review's plugin proof. A config generated for a worktree is not."
       echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
       # Classifying the merge base fetches that commit and moves FETCH_HEAD.
       # Fetch the reviewed head again so a concurrent push is still refused.

@@ -291,6 +291,12 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `test/plugin-opencode2.test.ts`). For Cursor itself, stamp the result status
   on that assistant part too: the host lowers its error to plain text
   (`test/opencode2-tool-results.test.ts`).
+- **A summary a plugin wrote has no tokens in the host.** OpenCode 2.6.6 stores
+  `tokens` on a compaction only when the hook returned them
+  (`packages/core/src/session/compaction.ts`, `fromHook`), and Cursor sends no
+  counters for its own summaries. The live scripts read that completed row as
+  lost usage. It is `unreported`; a row that did not finish is still `missing`
+  (`test/model-stats.test.ts`).
 - **The message that triggers a compaction is sent by nobody.** The host accepts
   it, compacts, and shows it only in `<recent-context>` of the summary copy the
   next Run leaves out, so Cursor was told to continue the old task. 1.19.6 loses
