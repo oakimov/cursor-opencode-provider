@@ -832,6 +832,7 @@ describe("CursorPlugin shell result hooks", () => {
     const stored = { info: { role: "assistant", providerID: "cursor" }, parts: [
       row("failed", { status: "error", error: "Cursor's edit of a.ts failed" }), text,
       row("done", { status: "completed", output: "Cursor finished" }),
+      row("pruned", { status: "completed", output: "Old edit detail", time: { start: 1, end: 2, compacted: 3 } }),
       row("cut", { status: "running" }), bound, hosted,
     ] }
     const saved = structuredClone(stored)
@@ -848,6 +849,7 @@ describe("CursorPlugin shell result hooks", () => {
     expect(parts).toEqual([
       history("failed", { type: "error", value: "Cursor's edit of a.ts failed" }), text,
       history("done", { type: "text", value: "Cursor finished" }),
+      history("pruned", { type: "text", value: "[Old tool result content cleared]" }),
       history("cut", { type: "error", value: "[Tool execution was interrupted]" }), bound, hosted,
     ])
     expect(await send("cursor")).toEqual(saved.parts)
