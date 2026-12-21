@@ -126,6 +126,17 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `providerOptions`. Only stamp result status for Cursor. Compare the entire
   tool result on a provider switch, since a partial match missed the extra
   metadata (`test/plugin-opencode2.test.ts`).
+- **Keep `session.generate` read-only.** OpenCode 2's `warming` pings and `/btw`
+  send the session's full history and tools through `session.generate` without
+  appending to history or running a tool loop (#290). Recording their answer as
+  the session's latest step caused `foreign-history` resets on the next request
+  and left input-image writes pending (`unfinished-prior-run`). Mark `generate`
+  requests with `CURSOR_SESSION_GENERATE_OPTION`, warm-resume from a read-only
+  snapshot of the sticky checkpoint, blobs, held-image hashes and frozen
+  `RequestContext` (`peekOrMaterializeRequestContext`, `readOnlyConversation`),
+  refuse tool execution (`allowTools = false`), and fall back to an isolated
+  ephemeral Run when no matching checkpoint is usable or a held Run is open
+  (`test/session-generate.test.ts`, `test/plugin-opencode2.test.ts`).
 
 ## Catalog and permissions
 

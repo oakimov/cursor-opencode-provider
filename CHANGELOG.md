@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- OpenCode 2.x `session.generate` calls (`warming` keep-alive pings and `/btw`) no longer overwrite the session's Cursor checkpoint, blobs, or turn provenance, so subsequent pings and real turns resume warmly without `foreign-history` / `unfinished-prior-run` resets or repeated `cursor_image_save` calls. When no matching checkpoint is usable or a Run is held open, `generate` runs isolated without touching session state ([#290](https://github.com/oakimov/cursor-opencode-provider/issues/290), [@adonm](https://github.com/adonm)).
 - Switching providers in OpenCode 1.x keeps pruned Cursor edit results out of the new model's request ([#279](https://github.com/oakimov/cursor-opencode-provider/pull/279)).
 - OpenCode 2.x no longer adds Cursor request options to other providers' turns and compactions, addressing the HTTP 400 errors reported with Google AI plan. It also leaves their local tool results unchanged ([#291](https://github.com/oakimov/cursor-opencode-provider/issues/291), [#292](https://github.com/oakimov/cursor-opencode-provider/pull/292), [@adonm](https://github.com/adonm)).
 - An image read with OpenCode 2.6.4's read tool reaches Cursor with its image again. 2.6.4 answers it with `Image read successfully: <path> [image/png]`, which the provider did not recognise, so it dropped the image OpenCode attaches after the result ([#304](https://github.com/oakimov/cursor-opencode-provider/issues/304), [#305](https://github.com/oakimov/cursor-opencode-provider/pull/305), [@nkoynov](https://github.com/nkoynov)).
