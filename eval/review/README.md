@@ -111,6 +111,13 @@ answer. Its two defective variants identify the latest answer by its text, or
 by its request and text, and both pass the bundled tests. The control compares
 the whole history.
 
+The `doc-relink` pair checks a documentation change. Both variants remove two
+README sections, and every link in both resolves. The defective variant points
+the guide's links at the nearest remaining headings, which do not hold the
+removed limits; the fixed one moves the limits into the guide and links there.
+A link check passes on both, so it cannot tell them apart. These are fixture
+and scoring controls, not fresh reviewer results.
+
 Run the baseline and revised skills in fresh reviewer contexts. A reviewer
 that already knows the answer key is not a blind run. If those reviews were
 not run, detection is unverified.

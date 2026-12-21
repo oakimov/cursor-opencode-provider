@@ -1,0 +1,11 @@
+---
+description: Medium. A doc link lands on text that supports it, and removed operator behavior stays documented.
+globs: **/*.md
+alwaysApply: false
+---
+
+Greptile id: doc-links
+Severity: medium
+Scope: **/*.md
+
+A Markdown link sends the reader to text that supports the sentence that links it. When a change adds or re-points a link to a section, read that section's body on the head, not only its heading: an anchor that resolves to a section that does not cover the linked topic is a finding, even when the link check passes. When a change removes or rewrites a section of README.md or a host guide (docs/opencode-1.md, docs/opencode-2.md), the operator behavior it described stays documented in one of them; compare the base section with the head. A link to removed content is repaired by restoring the content or dropping the link, not by pointing it at the nearest remaining heading.

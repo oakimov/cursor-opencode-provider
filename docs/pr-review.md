@@ -75,7 +75,7 @@ Review https://github.com/oakimov/cursor-opencode-provider/pull/N.
 Follow .cursor/skills/review/SKILL.md and docs/pr-review.md.
 Read the diff, the files it changes, their callers, docs/review-rules.md, and the existing review threads.
 Run scripts/isolated-check.sh on that pull request.
-Perform the review procedure in `.cursor/skills/review/SKILL.md`: inventory behaviors, trace consumers, falsify candidates, then run the omission pass as a separate check, and run the failed-work retry check (the two-invocation sequence) for each relevant stateful operation. Keep the private ledger out of the payload.
+Perform the review procedure in `.cursor/skills/review/SKILL.md`: inventory behaviors, trace consumers, falsify candidates, then run the omission pass as a separate check, run the failed-work retry check (the two-invocation sequence) for each relevant stateful operation, and check each changed Markdown link and removed section against the text it reaches. Keep the private ledger out of the payload.
 Record that revision, render one structured COMMENT review with scripts/review-publish.py, and show the payload.
 Use review-publish.py start for a persistent workspace. Keep the review files until confirmed publication or an explicit instruction to discard; never remove them during temporary cleanup.
 Stop. Do not post, approve, or merge. An incomplete result is not a finished review.
@@ -210,8 +210,8 @@ error or unclear response, the persisted state and the retry the failing run
 promises, then the ordinary entrypoint again without force flags, measuring
 whether it actually retries, what the consumer receives, and its exit status.
 No pass establishes another. `passed` means all three finished; findings still
-belong in `findings`. Only a docs or comment-only diff may mark it `skipped`,
-with a reason. The attestation is not proof that defects were found.
+belong in `findings`. Only a comment-only diff may mark it `skipped`, with a
+reason. A docs diff runs the passes, including the skill's documentation check. The attestation is not proof that defects were found.
 
 An actionable finding states the contract and where it comes from, a reachable
 trigger, the causal path, and the downstream consequence that violates the

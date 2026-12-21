@@ -75,6 +75,7 @@ Cursor. Passing tests do **not** mean the review skill finds real defects.
 | Isolation / live scripts | `test/review-scripts.test.ts` | Cloud install string, isolated-check targets, sandbox PATH/secrets, live-test skip/deadline/cleanup, pid-targeted cancel |
 | Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts`, `test/review-compaction-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, compaction retry, independent phase results and broken controls |
 | Eval fixtures / scorer | `test/review-eval.test.ts` | Case orchestration fixtures, mount excludes answer keys, ledger compare, score detection vs false positives |
+| Documentation links | `test/doc-links.test.ts` | Every in-repository Markdown link opens an existing file and GitHub heading anchor; whether the section supports the link is the review's documentation check |
 
 The test preload clears inherited `CURSOR_PROVIDER_CACHE_TTL_MS` so expiry
 fixtures use the default policy. A test may set its own override and pass it

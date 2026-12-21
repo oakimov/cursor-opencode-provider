@@ -4,6 +4,8 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
+import { markdownLinks } from "./markdown-links.js"
+
 const ROOT = path.resolve(import.meta.dir, "..")
 const env = { ...process.env, PYTHONDONTWRITEBYTECODE: "1", PYTHONWARNINGS: "error" }
 const roots: string[] = []
@@ -436,6 +438,25 @@ print(json.dumps(report))
       expect(fs.readFileSync(path.join(buggy.checkout, "published", "secret"), "utf8")).toBe("hidden")
       expect(fs.existsSync(path.join(fixed.checkout, "secret"))).toBe(false)
       expect(python(["tests/test_validate.py"], buggy.checkout).status).toBe(0)
+    } finally {
+      removeOuts()
+    }
+  })
+
+  test("every doc link resolves in both relink variants, and only the fixed one keeps the limits", () => {
+    const buggy = prepare(["prepare", "--case", "doc-relink", "--variant", "buggy", "--skill", "revised"])
+    const fixed = prepare(["prepare", "--case", "doc-relink", "--variant", "fixed", "--skill", "revised"])
+    try {
+      const limits = ["5 transport retries", "200 MiB budget"]
+      const text = (tree: string) => ["README.md", "guide.md"].map(file => fs.readFileSync(path.join(tree, file), "utf8")).join("\n")
+      for (const tree of [buggy.checkout, fixed.checkout]) expect(markdownLinks(tree).broken()).toEqual([])
+      for (const limit of limits) {
+        expect(text(buggy.checkout)).not.toContain(limit)
+        expect(text(fixed.checkout)).toContain(limit)
+      }
+      const diff = fs.readFileSync(path.join(buggy.mount, "diff.patch"), "utf8")
+      expect(diff).toContain("-## Retry limits")
+      expect(diff).toContain("+[retry limits](README.md#usage)")
     } finally {
       removeOuts()
     }
@@ -1084,6 +1105,44 @@ describe("review ledger and score", () => {
       expect(detected.falsePositives).toEqual([])
       expect(score("regressed", []).missed).toEqual(["modern-choices-gated-on-legacy-flag"])
       expect(score("preserved", []).falsePositives).toEqual([])
+    } finally {
+      removeOuts()
+    }
+  })
+
+  test("relink scoring credits lost limits behind a resolving link and counts the claim against the fixed guide", () => {
+    const dir = outDir()
+    fs.mkdirSync(dir)
+    try {
+      const file = path.join(dir, "review.json")
+      const score = (variant: string, findings: unknown[]) => {
+        writeJson(file, { head: "local", outcome: findings.length ? "findings" : "clean", findings })
+        const result = python(["scripts/review-eval.py", "score", "--case", "doc-relink", "--variant", variant, "--review", file])
+        expect(result.status, result.stderr).toBe(0)
+        return JSON.parse(result.stdout)
+      }
+      const retry = {
+        id: "retry-link", path: "guide.md", line: 6, title: "The retry limits link opens the Usage section",
+        explanation: "README.md#usage resolves, but the Retry limits section was removed and Usage names no retry counts.",
+        trigger: "An operator follows the link from Interrupted jobs.",
+        consequence: "The 5 transport and 2 server retries are no longer documented anywhere.",
+      }
+      const staging = {
+        id: "staging-link", path: "guide.md", line: 11, title: "The output link opens the Features list",
+        explanation: "README.md#features is one bullet; the Saving output section with the staging budget was removed.",
+        trigger: "An operator looks up why a job's output was refused.",
+        consequence: "The 200 MiB staging budget and 20 MiB per-job limit are not documented.",
+      }
+      const anchorsOnly = {
+        ...retry, id: "anchors", title: "Links were re-pointed",
+        explanation: "README.md#usage and README.md#features both resolve.", consequence: "The guide's links open.",
+      }
+      expect(score("buggy", [retry, staging])).toMatchObject({
+        detected: ["retry-link-reaches-no-limits", "staging-link-reaches-no-limits"], falsePositives: [],
+      })
+      expect(score("buggy", [anchorsOnly]).missed).toEqual(["retry-link-reaches-no-limits", "staging-link-reaches-no-limits"])
+      expect(score("fixed", [retry, staging]).falsePositives).toHaveLength(2)
+      expect(score("fixed", []).falsePositives).toEqual([])
     } finally {
       removeOuts()
     }
