@@ -19,6 +19,7 @@ import { resetRetryBudgetsForTests } from "../src/retry-budget.js"
 import { sessionManager } from "../src/session.js"
 import { MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { hostReader } from "./host-reader.js"
 
 // Opening a turn while offline: OpenCode ends the turn once doStream throws,
 // so a setup failure caused by a dropped network is waited out inside it.
@@ -141,7 +142,7 @@ const call = (signal?: AbortSignal) => ({
 
 async function drain(stream: ReadableStream<{ type: string }>): Promise<string[]> {
   const types: string[] = []
-  const reader = stream.getReader()
+  const reader = hostReader(stream)
   for (;;) {
     const { done, value } = await reader.read()
     if (done) return types

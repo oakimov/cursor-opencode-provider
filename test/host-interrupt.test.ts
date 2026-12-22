@@ -25,6 +25,7 @@ import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { resetCursorShellCalls } from "../src/shell-timeout.js"
 import { sessionFixture } from "./session-fixture.js"
+import { hostReader } from "./host-reader.js"
 
 const frame = (message: Record<string, unknown>, flags = 0): Frame => ({
   flags,
@@ -470,7 +471,7 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
         headers: { "x-opencode-session-id": "ses_pull" },
         tools: [{ type: "function", name: "bash", description: "Shell", inputSchema: { type: "object", properties: {} } }],
       } as LanguageModelV3CallOptions)
-      const reader = result.stream.getReader()
+      const reader = hostReader(result.stream)
       const consumed = (async () => { while (!(await reader.read()).done) { /* drain */ } })()
       consumed.catch(() => {})
       await until(() => execResults(session.writes).length > 0 && session.pumpOwner != null)

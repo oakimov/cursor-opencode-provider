@@ -195,7 +195,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   sockets the unref-idle model deliberately drops.
 - Decode Cursor's error title/detail and retry verdict like Cursor CLI: required
   actions, final error codes, `isRetryable: false` and bare `permission_denied`
-  end the turn. Final and auth failures reach both hosts as `APICallError` with
+  end the turn. A failure after the stream opened is an `error` stream part,
+  never a rejected stream: 2.x classifies and stops retrying only from the part.
+  Final and auth failures reach both hosts as `APICallError` with a JSON
+  `responseBody` holding the same sanitized message,
   `x-should-retry: false`, a status below 500 and a message without OpenCode 1.x
   retry triggers (`src/errors.ts`); the Connect code stays on `cause`. A content
   refusal sent as `unauthenticated` is a 400 and never renews the token. A

@@ -193,7 +193,13 @@ for (const [kind, stop] of [["initial", "abort"], ["initial", "host-stop"], ["re
         const session = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
         session.blobs.set("b10b", new Uint8Array(3_000_000))
         const reader = result.stream.getReader()
-        opening = (async () => { while (!(await reader.read()).done) { /* consume */ } })()
+        opening = (async () => {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) return
+            if (value.type === "error") throw value.error
+          }
+        })()
         void opening.catch(() => {})
         await waitUntil(() => fake.received.length === 1)
         fake.send(0, { kv_server_message: { id: 4, get_blob_args: { blob_id: Uint8Array.of(0xb1, 0x0b) } } })

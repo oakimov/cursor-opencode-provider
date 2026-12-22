@@ -1291,6 +1291,7 @@ export function createCursorLanguageModel(
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
+        if (value.type === "error") throw value.error
         parts.push(value)
       }
       return foldStreamParts(parts)
@@ -2593,7 +2594,11 @@ async function doStreamImpl(
             sessionManager.close(activeSession)
           }
           try {
-            controller.error(hostFacingError(e))
+            // An error part, not controller.error(): OpenCode 2.6 classifies a
+            // mid-stream failure (status, `x-should-retry`, body) only from the
+            // part and retries a stream that rejects as an unknown failure.
+            controller.enqueue({ type: "error", error: hostFacingError(e) })
+            controller.close()
           } catch {
             /* controller already errored/closed */
           }

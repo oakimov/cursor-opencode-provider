@@ -63,6 +63,7 @@ import {
 } from "../src/host-agent-mode.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
+import { hostReader } from "./host-reader.js"
 import { restoreConversationBinding } from "../src/protocol/conversation-bind.js"
 import { setConversationPersistenceHookForTests, waitForConversationMaintenanceForTests } from "../src/protocol/conversation-persistence.js"
 import {
@@ -1070,7 +1071,7 @@ describe("CreatePlan full-pump host write and patch matrix", () => {
       }
       const { stream } = await model.doStream(callOptions)
       const replay: LanguageModelV3StreamPart[] = []
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
@@ -1142,7 +1143,7 @@ describe("CreatePlan full-pump host write and patch matrix", () => {
         ],
       })
       const output: LanguageModelV3StreamPart[] = []
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
