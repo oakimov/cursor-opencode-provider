@@ -172,6 +172,7 @@ CHECK_READ_PATHS=(
   src/image-input.ts
   src/image-save.ts
   src/language-model.ts
+  src/plugin.ts
   src/protocol/host-tail-note.ts
   src/protocol/request.ts
   src/protocol/tools.ts

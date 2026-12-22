@@ -2047,12 +2047,19 @@ function unsentRequest(
     const pending = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
       ?.[CURSOR_COMPACTION_PENDING_OPTION]
     if (!Array.isArray(pending)) return undefined
-    for (const entry of pending as ReadonlyArray<{ text?: unknown; attempted?: unknown } | null>) {
+    for (const entry of pending as ReadonlyArray<{ text?: unknown; attempted?: unknown; parts?: unknown } | null>) {
       const text = entry?.text
       if (typeof text !== "string" || !text || isCompactionHostNoteText(text)) continue
-      const request: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text }] }]
-      if (opts.checkpointed && entry?.attempted === true && beganWithRequest(sessionKey, request, 1, true)) texts = []
-      else texts.push(text)
+      if (opts.checkpointed && entry?.attempted === true) {
+        const parts = Array.isArray(entry.parts) && entry.parts.every((part) => typeof part === "string")
+          && entry.parts.join("\n") === text ? entry.parts : [text]
+        const content = parts.map((part) => ({ type: "text" as const, text: part }))
+        if (beganWithRequest(sessionKey, [{ role: "user", content }], 1, true)) {
+          texts = []
+          continue
+        }
+      }
+      texts.push(text)
     }
     if (opts.omitted) texts.unshift(opts.omitted)
     return texts.join("\n\n") || undefined

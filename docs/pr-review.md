@@ -594,8 +594,11 @@ through the subject's built provider in Node and checks the retried request,
 native Stop, reported usage and the checkpoint consumed by the next turn. Its
 `switch-*` conditions check that another model's turn rebuilds the history, also
 in Cursor's own words or after a summary, and that Cursor's own turns do not.
-`pending-*` check that a request the host took before a compaction is sent after it. Use
-each head outcome in the verdict, including a failed condition already present
+`pending-*` check that a request the host took before a compaction is sent
+after it, including a different attempted 1.x request that quotes a reminder.
+`stopped-*` check that the next Run omits a checkpointed request after Stop
+even when a literal opening tag precedes a plugin reminder missing from
+history. Use each head outcome in the verdict, including a failed condition already present
 on base when the diff reaches it.
 
 ## Isolated checks
