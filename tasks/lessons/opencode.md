@@ -1306,10 +1306,13 @@ These are failure lessons shared by both hosts, not a replacement for
   Parse the `--paginate` JSON stream locally, including later-page receipts,
   and reject partial or malformed output before inferring no prior review
   (`publishes and recovers later-page receipts with gh that has no slurp flag`).
-  A re-review can change the verdict without changing the PR head. Keep the
-  reviewer's existing summary current instead of leaving an earlier clean
-  post beside a newer contradictory one. Bind the replacement to the existing
-  review id, author and body digest, then verify its body at that same id;
+  A re-review can change the verdict without changing the PR head, and a new
+  head is still the same pull request. Keep the reviewer's one summary current
+  by updating it in place, including when its commit is an earlier head.
+  Posting a second summary and marking the earlier one superseded left two
+  review comments. Bind the replacement to the existing
+  review id, author and body digest, then verify its body at that same id
+  (`updates a summary of another commit in place`).
   Summary-only edits then flattened anchored findings into prose: the updated
   #183/#184 payloads had empty inline arrays. Keep current-diff findings as
   native code comments, bind existing comment snapshots, and track/read back

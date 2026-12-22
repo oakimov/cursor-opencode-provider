@@ -228,10 +228,8 @@ def validate_result(result: dict, *, require_commands: bool = False, require_inl
     if "update" in result:
         problems.extend(validate_update(result["update"]))
     if "supersede" in result:
-        # A new head gets a new summary; the earlier one is marked superseded.
-        # Updating a summary in place stays for a re-review of the same head.
-        if validate_update(result["supersede"]) or "update" in result:
-            problems.append("supersede")
+        # Every re-review updates the one summary. A new head does not get a second one.
+        problems.append("supersede")
     if not isinstance(result.get("owner"), str) or not NAME.fullmatch(result.get("owner", "")):
         problems.append("owner")
     if not isinstance(result.get("repo"), str) or not NAME.fullmatch(result.get("repo", "")):
@@ -1464,13 +1462,7 @@ def checked_update_review(payload: dict, review: dict | None, *, original: bool 
         raise SystemExit("The target is not a stamped harness review. No replacement review was created.")
     if original and hashlib.sha256(body.encode()).hexdigest() != target["bodySha256"]:
         raise SystemExit("The existing review body changed. Refresh its snapshot and approval before updating.")
-    # GitHub keeps a review's original commit_id, so an edited summary would
-    # still read as a review of the old head. A new head gets a new summary.
-    if original and review.get("commit_id") != payload["head"]:
-        raise SystemExit(
-            "The summary was posted on another commit. Review this head in a new summary with "
-            "supersede instead of update. No review was updated."
-        )
+    # GitHub keeps the review's original commit_id. The updated summary names the head under review.
     if delivered and body != posted_body(payload):
         raise SystemExit("The review update is not visible with the approved body. No replacement review was created.")
     return review
@@ -1597,10 +1589,11 @@ def belongs_to_someone_else(review: dict, identity: dict) -> bool:
 def refuse_second_summary(
     body: str, reviews: list[dict], owner: str, repo: str, pull: int, superseding: int | None = None,
 ) -> None:
-    """One current summary per publishing identity. Another author's summary does not block a first post.
+    """One summary per publishing identity. Another author's summary does not block a first post.
 
-    The approved summary being superseded is the one exception: a superseded
-    body carries no stamp, so it never counts afterwards."""
+    A re-review updates that summary in place, including when the head changed.
+    The superseding exception remains only so an interrupted older publication
+    can finish marking the earlier summary."""
     if not isinstance(body, str) or not body.strip():
         return
     stamped = [
@@ -1615,7 +1608,7 @@ def refuse_second_summary(
         if not belongs_to_someone_else(review, publisher):
             raise SystemExit(
                 "A summary review already exists. Refusing to create another review with summary text. "
-                "Update it for the same head, or supersede it for a new one. No review was created."
+                "Update it in place. No review was created."
             )
 
 
@@ -2421,6 +2414,12 @@ def post(payload_path: Path, approval_path: Path, token_env: str | None = None) 
             print("The approval record was replaced. GitHub was not called.", file=sys.stderr)
             raise SystemExit(5)
         pinned = operation_key(payload, approval, digest)
+        if "supersede" in payload and checkpoint_state(checkpoint_path) not in {"posted", "posting"}:
+            print(
+                "A re-review updates the existing summary. Render it with update. No review was created.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
         begin_publication(str(owner), str(repo), token_env)
         if isinstance(payload.get("result"), dict):
             inventory = thread_inventory(owner, repo, pull)
