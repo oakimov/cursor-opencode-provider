@@ -1019,4 +1019,62 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     expect(Buffer.compare(getCheckpoint(convId)!, p1)).toBe(0)
     expect(getTurnProvenance(sessionID)?.text).toBe("v1")
   })
+
+  it("isolates generate when the sticky checkpoint is incomplete or owes tool results", async () => {
+    const sessionID = "ses_incomplete_generate"
+    const p1 = makeCheckpoint(6_000, 1_000_000, "inc-p1")
+
+    handler = (run, stream) => {
+      if (run.index === 1) {
+        stream.write(serverFrame({ conversation_checkpoint_update: p1 }))
+        stream.write(serverFrame({
+          exec_server_message: { id: 1, shell_args: { command: "echo hi", tool_call_id: "call-inc-1" } },
+        }))
+        // End stream abruptly after emitting the tool call (simulates restart/interruption before tool delivery).
+        stream.end()
+      } else {
+        stream.write(serverFrame({ interaction_update: { text_delta: { text: "saw-result" } } }))
+        stream.write(serverFrame({
+          interaction_update: { turn_ended: { input_tokens: 1_500, output_tokens: 4, cache_read: 0, cache_write: 1_500 } },
+        }))
+        stream.end()
+      }
+    }
+
+    const step1 = await runModel(sessionID, [userMsg("Run echo")])
+    const toolCall = step1.parts.find(
+      (p): p is Extract<LanguageModelV3StreamPart, { type: "tool-call" }> => p.type === "tool-call",
+    )!
+    expect(toolCall).toBeDefined()
+    const stickyId = runs[0]!.conversationId
+    // Simulate process restart so no held Run is open, leaving provenance with toolCallIds not in p1.
+    sessionManager.dispose()
+
+    const btw = await runModel(
+      sessionID,
+      [
+        userMsg("Run echo"),
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: toolCall.toolCallId, toolName: toolCall.toolName, input: {} }],
+        },
+        {
+          role: "tool",
+          content: [{
+            type: "tool-result",
+            toolCallId: toolCall.toolCallId,
+            toolName: toolCall.toolName,
+            output: { type: "text", value: "ECHO_RESULT_AFTER_RESTART=77" },
+          }],
+        },
+        userMsg("What did echo print?"),
+      ],
+      { generate: true },
+    )
+    expect(btw.text).toBe("saw-result")
+    expect(runs[1]!.conversationId).not.toBe(stickyId)
+    expect(runs[1]!.checkpoint).toBeUndefined()
+    expect(runs[1]!.prependedHistory.join("\n")).toContain("ECHO_RESULT_AFTER_RESTART=77")
+    expect(Buffer.compare(getCheckpoint(stickyId)!, p1)).toBe(0)
+  })
 })

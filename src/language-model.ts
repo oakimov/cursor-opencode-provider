@@ -3410,28 +3410,12 @@ async function startSession(
   // the host's history.
   const ephemeralRun = lifecycle || isolateHelper || sessionGenerate
   const warmGenerateCandidate = sessionGenerate && !resuming && !isolateHelper && recovery?.kind !== "rebase"
-    && sessionKey
-    && !sessionManager.findOpenByOpenCodeSessionId(sessionKey)
-    && sessionManager.openSessionsStoppedWith(sessionKey).length === 0
-    && !sessionManager.hasOpenRunElsewhere(sessionKey)
-    && !postCompactionRebaseBySession.has(sessionKey)
-    && providerOptions?.[CURSOR_HISTORY_REWRITE_OPTION] !== true
-    && pendingHostHistoryRewrite(cacheDir, sessionKey) === undefined
-    && !needsHostHistory(sessionKey, undefined)
-    && !hasUnsavedResults(sessionKey)
-    && !hasLostRequest(sessionKey)
-    ? (() => {
-        const candidateId = boundConversationId(sessionKey) ?? sessionIdToUuid(sessionKey)
-        const checkpoint = getCheckpoint(candidateId)
-        if (!checkpoint?.length) return undefined
-        if (detectForeignHistory({
-          sessionKey,
-          conversationId: candidateId,
-          prompt,
-          latestAnswer: providerOptions?.[CURSOR_LATEST_ANSWER_OPTION],
-        })) return undefined
-        return { conversationId: candidateId, checkpoint }
-      })()
+    ? resolveWarmGenerateCandidate({
+        sessionKey,
+        cacheDir,
+        prompt,
+        providerOptions,
+      })
     : undefined
   const warmGenerate = !!warmGenerateCandidate
   // v1 sets `options.workspaceRoot` correctly per invocation (`input.directory`,
@@ -10547,6 +10531,53 @@ function isCompactionCall(callOptions: LanguageModelV3CallOptions, sessionKey: s
 function isSessionGenerateCall(callOptions: LanguageModelV3CallOptions): boolean {
   const providerOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
   return providerOptions?.[CURSOR_SESSION_GENERATE_OPTION] === true
+}
+
+/**
+ * Return the sticky conversation + checkpoint a read-only `session.generate`
+ * Run can safely warm-resume from, or `undefined` when it must run isolated
+ * from seeded host history (e.g. held Run open, foreign history, incomplete
+ * checkpoint, or pending host tool results absent from the checkpoint).
+ */
+function resolveWarmGenerateCandidate(input: {
+  sessionKey: string | undefined
+  cacheDir: string
+  prompt: LanguageModelV3CallOptions["prompt"]
+  providerOptions: Record<string, unknown> | undefined
+}): { conversationId: string; checkpoint: Uint8Array } | undefined {
+  const { sessionKey, cacheDir, prompt, providerOptions } = input
+  if (!sessionKey) return undefined
+  if (
+    sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+    || sessionManager.openSessionsStoppedWith(sessionKey).length > 0
+    || sessionManager.hasOpenRunElsewhere(sessionKey)
+    || postCompactionRebaseBySession.has(sessionKey)
+    || providerOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
+    || pendingHostHistoryRewrite(cacheDir, sessionKey) !== undefined
+    || needsHostHistory(sessionKey, undefined)
+    || hasLostRequest(sessionKey)
+  ) {
+    return undefined
+  }
+  const conversationId = boundConversationId(sessionKey) ?? sessionIdToUuid(sessionKey)
+  const checkpoint = getCheckpoint(conversationId)
+  if (!checkpoint?.length) return undefined
+  const step = getTurnProvenance(sessionKey)
+  if (
+    step?.conversationId === conversationId
+    && (step.checkpointIncomplete || step.unsavedResults || (step.toolCallIds.length > 0 && !step.imported))
+  ) {
+    return undefined
+  }
+  if (detectForeignHistory({
+    sessionKey,
+    conversationId,
+    prompt,
+    latestAnswer: providerOptions?.[CURSOR_LATEST_ANSWER_OPTION],
+  })) {
+    return undefined
+  }
+  return { conversationId, checkpoint }
 }
 
 export function computeAllowTools(

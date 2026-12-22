@@ -189,6 +189,18 @@ function rememberMaterialized(
   return { context: frozen, reused: false }
 }
 
+async function materializeFromBase(
+  base: Record<string, unknown>,
+  input: BuildRequestContextInput,
+): Promise<Record<string, unknown>> {
+  const dynamic = await buildDynamicRequestContext(input)
+  const skillLocations = await resolveSkillLocations(input, input.workspaceRoot)
+  return materializeRequestContext(base, dynamic, {
+    tools: input.tools,
+    ...skillLocations,
+  })
+}
+
 /**
  * Read-only RequestContext for a non-mutating `session.generate` Run: reuses
  * the exact materialized context already sent for `conversationId` when
@@ -211,13 +223,8 @@ export async function peekOrMaterializeRequestContext(
     const base = byConversationId.get(conversationId)
     if (base) {
       const instructed = withSystemInstructions(base, input.systemInstructions)
-      const dynamic = await buildDynamicRequestContext({ ...input, conversationId: undefined })
-      const skillLocations = await resolveSkillLocations(input, input.workspaceRoot)
       const context = freezeSnapshot(structuredClone(
-        materializeRequestContext(instructed, dynamic, {
-          tools: input.tools,
-          ...skillLocations,
-        }),
+        await materializeFromBase(instructed, { ...input, conversationId: undefined }),
       ))
       trace(
         `request_context: materialized (read-only) conversationId=${conversationId} ` +
@@ -264,14 +271,9 @@ export async function getOrBuildRequestContext(
             `authoritative=${input.systemInstructions?.authoritative ?? false}`,
         )
       }
-      const dynamic = await buildDynamicRequestContext(scoped)
-      const skillLocations = await resolveSkillLocations(scoped, scoped.workspaceRoot)
       const materialized = rememberMaterialized(
         conversationId,
-        materializeRequestContext(base, dynamic, {
-          tools: scoped.tools,
-          ...skillLocations,
-        }),
+        await materializeFromBase(base, scoped),
       )
       trace(
         `request_context: materialized conversationId=${conversationId} ` +
