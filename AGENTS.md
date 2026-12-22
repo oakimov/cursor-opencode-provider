@@ -445,9 +445,10 @@ An empty RPC billing cycle is no cycle. One account-keyed snapshot (hash of the 
 shared failure backoff, watched files re-read periodically. Refresh only while a
 client watches. The `./tui` entry imports only host-provided `@opentui/solid`
 and `solid-js`, the RPC definition and transport-free modules. The desktop
-`./gui-experimental` entry is one CommonJS file `bun build` bundles from those
-modules, requiring only the app's `solid-js`; it names the app's registries by
-id and exports a plain definition, never the host SDK.
+`./gui-experimental` entry is a Psychoscript manifest (`dist/gui-experimental/plugin.toml`,
+contract `1.22`, capability `server-rpc`) and one CommonJS bundle (`init.js`)
+built from those transport-free modules, requiring only Desktop's virtual
+`@opencode/plugin` and `@opencode/ui` modules (with no npm dependency on them).
 
 ## HARD STOP — release / version bump / tag gate (non-optional)
 

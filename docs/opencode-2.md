@@ -201,11 +201,12 @@ EOF
 cat > "$OPENCODE_CONFIG_DIR/plugins/cursor/tui.js" <<EOF
 export { default } from "/absolute/path/to/cursor-opencode-provider/dist/tui/index.js"
 EOF
-ln -sf /absolute/path/to/cursor-opencode-provider/dist/gui-experimental.cjs \
-  "$OPENCODE_CONFIG_DIR/plugins/cursor/gui-experimental.cjs"
+cp /absolute/path/to/cursor-opencode-provider/dist/gui-experimental/plugin.toml \
+   /absolute/path/to/cursor-opencode-provider/dist/gui-experimental/init.js \
+   "$OPENCODE_CONFIG_DIR/plugins/cursor/"
 ```
 
-`index.js` is the server half (provider, tools, the usage RPC); `tui.js` is the TUI half and `gui-experimental.cjs` the desktop app half that draw [usage limits](#usage-limits). A directory without `exports` in its `package.json` loads them by these file names. If you give it `exports`, map all three: `".": "./index.js"`, `"./tui": "./tui.js"` and `"./gui-experimental": "./gui-experimental.cjs"`. The desktop app evaluates that file's own text and lets it require only the modules the app provides, so link the built bundle rather than re-exporting it. Without a display half the provider works, but that client shows no Cursor usage.
+`index.js` is the server half (provider, tools, the usage RPC); `tui.js` is the TUI half and `plugin.toml` + `init.js` the desktop app half (Psychoscript contract `1.22`) that draw [usage limits](#usage-limits). A directory without `exports` in its `package.json` loads them by these file names. If you give it `exports`, map all three: `".": "./index.js"`, `"./tui": "./tui.js"` and `"./gui-experimental": "./plugin.toml"`. OpenCode 2.6+ rejects a `plugin.toml` whose resolved real path escapes the plugin directory, so copy `plugin.toml` and `init.js` into the wrapper directory (rather than symlinking outside it) after rebuilding. Without a display half the provider works, but that client shows no Cursor usage.
 
 ## Authenticate
 
@@ -277,7 +278,7 @@ export OPENCODE_CONFIG_DIR=~/.config/opencode2
 ```
 
 Example config for the plugin directory created above (with its own
-`package.json`, `index.js`, `tui.js` and `gui-experimental.cjs`):
+`package.json`, `index.js`, `tui.js`, `plugin.toml` and `init.js`):
 
 ```json
 {
@@ -353,7 +354,7 @@ const state = await usage.get({})            // { snapshot, error?, retryAt? }
 usage.events.on("changed", (event) => event.data)
 ```
 
-The npm package exports `./tui` and `./gui-experimental`. A local wrapper directory needs its own `tui.js` and a linked `gui-experimental.cjs` next to `index.js`, mapped in `exports` when its `package.json` has them; see [Config isolation](#config-isolation).
+The npm package exports `./tui` and `./gui-experimental` (`plugin.toml`). A local wrapper directory needs its own `tui.js` plus copied `plugin.toml` and `init.js` next to `index.js`, mapped in `exports` when its `package.json` has them; see [Config isolation](#config-isolation).
 
 ## Workspace directory
 
@@ -731,7 +732,7 @@ Then `/connect` → **Cursor** if credentials are missing. Filter the picker by 
 | No Cursor models in the picker | `/connect` → **Cursor** (or shared `auth.json`). Dedicated `OPENCODE_CONFIG_DIR`. npm: the `plugins` entry is the package name without a subpath. Local build: it is a **directory** re-exporting `dist/plugin-opencode2.js`, not a bare `.js`. Filter by provider **Cursor** (`time.released` is `0`). Remove leftover `providers.cursor` (see [Safe transition](#safe-transition)). |
 | Local daemon publishes the npm package | `opencode2 api provider.list` shows `"package": "aisdk:cursor-opencode-provider"` for `cursor`. Rebuild (`bun run build`) so `dist/index.js` exists, load the plugin from that build rather than a copy under `node_modules`, unset `CURSOR_OPENCODE2_USE_LOCAL_DIST`, and restart the daemon. To name the entry yourself, set `CURSOR_OPENCODE2_DEV_ENTRY` before start; see [From a local clone](#from-a-local-clone). |
 | No *Cursor Usage* sidebar section or footer | **No `/cursor-usage` command in the palette:** the TUI half did not load. A local wrapper needs `tui.js`, or a `"./tui"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); restart OpenCode after adding it. **The command is there:** check that it reads *Hide Cursor usage*; *Show Cursor usage* means the display is off. The footer shows only in a session on a Cursor model, and so does the section until a first snapshot exists. **Still nothing:** the TUI waits for the server plugin's `cursor.usage` RPC, retrying up to every 30 s, so the server half (`index.js`) must load too. With `CURSOR_PROVIDER_DEBUG=1`, a host that refuses the RPC logs `opencode2 usage: rpc registration failed`. `Usage unavailable: …` in the section is the fetch's error; every process retries it 30 min later. |
-| No Cursor usage pill in OpenCode Desktop | The pill shows only on a session whose composer uses a Cursor model, once the server answered. Check that the plugin is listed in `opencode.json(c)` (the desktop app ignores `cli.json`) and that **Settings › Extensions › Plugins** lists it as loaded and switched on. A local wrapper needs the linked `gui-experimental.cjs`, or a `"./gui-experimental"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); rebuilding the clone (`bun run build`) reloads it. |
+| No Cursor usage pill in OpenCode Desktop | The pill shows only on a session whose composer uses a Cursor model, once the server answered. Check that the plugin is listed in `opencode.json(c)` (the desktop app ignores `cli.json`) and that **Settings › Extensions › Plugins** lists it as loaded, approved (`server-rpc` capability) and switched on. A local wrapper needs `plugin.toml` and `init.js` inside the wrapper directory (not symlinked outside it), or a `"./gui-experimental"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); re-copy after `bun run build`. |
 | Usage cards but no cost grid | The grid needs every usage event of the last 7 days. A page that fails, a count that changes while paging, or a malformed event drops the grid until the next refresh; the cards stay. |
 | The model cannot find an MCP tool and searches files for it instead | The server set `"codemode": true`, so its tools stay inside `execute`. Remove that field to put them on the direct catalog; see [MCP tools](#mcp-tools). |
 | A prompt immediately after startup does not see MCP tools | Expected. OpenCode connects MCP servers asynchronously and does not block startup on a slow server. The next turn in the same session includes tools that have connected. Do not treat this as a catalog bug or delay startup to wait for MCP. |

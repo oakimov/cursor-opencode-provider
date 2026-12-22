@@ -117,10 +117,14 @@ describe("provider / compatibility-layer architecture", () => {
     expect(found).toEqual([])
   })
 
-  test("OpenCode 2.0 plugin does not depend on the host SDK package", () => {
+  test("OpenCode 2.0 server and TUI plugins do not depend on the host SDK package", () => {
+    const nonDesktop = (file: string) => {
+      const rel = relative(file).split(path.sep).join("/")
+      return !rel.startsWith("src/gui/") && !rel.startsWith("dist/gui/") && !rel.startsWith("dist/gui-experimental/")
+    }
     const found = importViolations(
-      [...SOURCE_FILES, ...DIST_FILES],
-      /^@opencode\/plugin(?:\/|$)/,
+      [...SOURCE_FILES, ...DIST_FILES].filter(nonDesktop),
+      /^@opencode\/(?:plugin|ui)(?:\/|$)/,
     )
     expect(found).toEqual([])
     const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as {
@@ -137,16 +141,19 @@ describe("provider / compatibility-layer architecture", () => {
       ...pkg.optionalDependencies,
     }
     expect(deps["@opencode/plugin"]).toBeUndefined()
+    expect(deps["@opencode/ui"]).toBeUndefined()
     expect(pkg.scripts?.typecheck).toContain("tsconfig.test.json")
   })
 
-  test("the desktop entry needs only the app's own solid-js", () => {
+  test("the desktop entry needs only OpenCode Desktop's virtual @opencode/plugin and @opencode/ui modules", () => {
     const entry = path.join(ROOT, "src/gui/index.ts")
-    expect(staticImports(source(entry), /^[^.]/, true)).toEqual(["solid-js"])
-    const bundle = path.join(ROOT, "dist/gui-experimental.cjs")
+    expect(staticImports(source(entry), /^[^.]/, true).sort()).toEqual(["@opencode/plugin", "@opencode/ui"])
+    const manifest = path.join(ROOT, "dist/gui-experimental/plugin.toml")
+    const bundle = path.join(ROOT, "dist/gui-experimental/init.js")
     if (!existsSync(bundle)) return
+    expect(existsSync(manifest)).toBe(true)
     const required = [...source(bundle).matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g)].map(match => match[1])
-    expect([...new Set(required)]).toEqual(["solid-js"])
+    expect([...new Set(required)].sort()).toEqual(["@opencode/plugin", "@opencode/ui"])
   })
 
   test("built output preserves the boundary after build", () => {
