@@ -106,6 +106,75 @@ function reply(stdout: string, code: string | number = 0): { status: number; out
   }
 }
 
+describe("live error scenario", () => {
+  it("distinguishes a host retry after output from a provider reopening its Run", () => {
+    const result = run("python3", ["-B", "-c", `
+import runpy
+scenario = runpy.run_path("scripts/live-error.py")
+check = scenario["check_host_retry"]
+failed = "recovery: interrupted hostSessionId=test sessionId=first attempt=0 barrier=output-only checkpoint=false"
+done = "recovery: pump-complete hostSessionId=test sessionId=second attempt=0 closed=true"
+reopen = "recovery: reopened hostSessionId=test previousSessionId=first"
+check("\\n".join([failed, reopen.replace("=test ", "=other "), done]), "test")
+for events in ([done, failed], [failed, reopen, done], [failed, done.replace("attempt=0", "attempt=1")],
+               [failed.replace("output-only", "none"), done], [failed, done.replace("=test ", "=other ")]):
+    try:
+        check("\\n".join(events), "test")
+    except scenario["Failure"]:
+        continue
+    raise AssertionError(events)
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it.each(["invalid", "exit", "interrupt"])("stops stand-in helpers during startup (%s)", (mode) => {
+    const result = run("python3", ["-B", "-c", `
+import json, os, runpy, signal, sys, tempfile
+from pathlib import Path
+mode = sys.argv[1]
+group_alive = runpy.run_path("scripts/test-harness.py")["group_alive"]
+scenario = runpy.run_path("scripts/live-error.py")
+Standin = scenario["Standin"]
+expected = {"invalid": json.JSONDecodeError, "exit": scenario["Failure"], "interrupt": KeyboardInterrupt}
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    node = root / "node"
+    # Force escalation in the interrupted case. The others can exit on TERM.
+    trap = "trap '' TERM" if mode == "interrupt" else ""
+    node.write_text(f"""#!/bin/sh
+{trap}
+sleep 15 &
+echo $$ > "$HOME/pid"
+""" + {"invalid": "echo 'CURSOR_STANDIN_READY {'\\nwait", "exit": "exit 1", "interrupt": "wait"}[mode])
+    node.chmod(0o755)
+    os.environ["PATH"] = directory + os.pathsep + os.environ["PATH"]
+    if mode == "interrupt":
+        # Signal only the owner once the helper exists and Popen has returned.
+        signal.signal(signal.SIGTERM, scenario["SHELL"]["interrupted"])
+        def interrupt(*args):
+            scenario["wait_for"]((root / "pid").exists, 5, "Helper did not start")
+            os.kill(os.getpid(), signal.SIGTERM)
+        Standin.__init__.__globals__["wait_for"] = interrupt
+    server = Standin.__new__(Standin)
+    try:
+        server.__init__(root, root)
+        raise AssertionError("Startup should have failed")
+    except expected[mode]:
+        assert not group_alive(int((root / "pid").read_text())), "Startup helper still alive"
+        assert server.log.closed
+    finally:
+        if (root / "pid").exists():
+            group = int((root / "pid").read_text())
+            if group_alive(group):
+                os.killpg(group, signal.SIGKILL)
+        if server.process is not None:
+            server.process.wait(timeout=5)
+            server.log.close()
+`, mode])
+    expect(result.status, result.stderr).toBe(0)
+  })
+})
+
 describe("live narration eval", () => {
   it("observes original completion bytes without changing what the host decodes", () => {
     const result = run("bun", ["--no-env-file", "-e", `
@@ -1996,6 +2065,7 @@ exit 0
       "--live-switch": "check_run_live_switch",
       "--live-image": "check_run_live_image",
       "--live-read": "check_run_live_read",
+      "--live-error": "check_run_live_error",
     } as const
     const flags = Object.keys(runners) as Array<keyof typeof runners>
 
@@ -2179,6 +2249,7 @@ exit 0
         "host-history-rewrite", "compaction-run", "compaction-hook", "host-tail-note"], []],
       ["CHECK_IMAGE_PATHS", ["image-save", "image-save-tool", "image-staging", "generate-image"], []],
       ["CHECK_READ_PATHS", ["image-input", "host-tail-note"], []],
+      ["CHECK_ERROR_PATHS", ["errors"], []],
     ])("%s lists its modules and every file that imports one", (variable, modules, extra) => {
       const listed = bashHere(`source scripts/isolated-check.sh; printf '%s\\n' "\${${variable}[@]}"`, {})
       expect(listed.status, listed.stderr).toBe(0)
@@ -2272,15 +2343,18 @@ exit 0
       })
     })
 
-    describe("automatic live read", () => {
-      const changed = "src/image-input.ts"
+    describe.each([
+      { name: "read", changed: "src/image-input.ts" },
+      { name: "error", changed: "src/errors.ts" },
+    ])("automatic live $name against the local stand-in", ({ name, changed }) => {
+      const label = `LIVE_${name.toUpperCase()}`
 
-      it("runs on trust alone when the diff touches host media reads, with or without a key", () => {
+      it("runs on trust alone when the diff touches its paths, with or without a key", () => {
         for (const key of ["harmless", ""]) {
           const result = checkLive([], { changed, key })
           expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
-          expect(result.stdout).toContain(`LIVE_READ_DIFF=${changed}`)
-          expect(result.stdout).toContain(`check_run_live_read tree=reviewed key=${key ? "present" : ""}\n`)
+          expect(result.stdout).toContain(`${label}_DIFF=${changed}`)
+          expect(result.stdout).toContain(`check_run_live_${name} tree=reviewed key=${key ? "present" : ""}\n`)
           expect(result.stdout).toContain("live_needed=none")
         }
       })
@@ -2288,22 +2362,22 @@ exit 0
       it("is reported as needed without trust", () => {
         const result = checkLive([], { changed, trust: false })
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
-        expect(result.stdout).toContain("LIVE_READ=skipped\nThis revision needs the live read test.")
-        expect(result.stdout).toContain("live_needed=LIVE_READ\n")
-        expect(result.stdout).not.toContain("check_run_live_read")
+        expect(result.stdout).toContain(`${label}=skipped\nThis revision needs the live ${name} test.`)
+        expect(result.stdout).toContain(`live_needed=${label}\n`)
+        expect(result.stdout).not.toContain(`check_run_live_${name}`)
       })
 
       it("passes no key into the boundary", () => {
         const result = bashHere(`
           source scripts/isolated-check.sh
           check_supervise() { printf '%s\\n' "$@"; }
-          check_run_live_read /archive
+          check_run_live_${name} /archive
         `, { PATH: SYSTEM_PATH })
         expect(result.status, result.stderr).toBe(0)
         const args = result.stdout.trim().split("\n")
         expect(args).not.toContain("CURSOR_API_KEY")
         expect(args.filter((_arg, index) => args[index - 1] === "--tool")).toContain("openssl")
-        expect(args.slice(-3)).toEqual(["python3", "-B", "/opt/harness/scripts/live-read.py"])
+        expect(args.slice(-3)).toEqual(["python3", "-B", `/opt/harness/scripts/live-${name}.py`])
       })
     })
 
@@ -2334,7 +2408,7 @@ exit 0
         const result = checkLive([], { changed: "README.md", trust: false, hosts: { recorded, installed: { opencode: "opencode v2.6.4", opencode1: "1.20.0" } } })
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
         expect(result.stdout).toContain(
-          "live_needed=LIVE_TEST,NARRATION_EVAL,LIVE_COMPACTION,LIVE_SHELL,LIVE_SWITCH,LIVE_IMAGE,LIVE_READ\n")
+          "live_needed=LIVE_TEST,NARRATION_EVAL,LIVE_COMPACTION,LIVE_SHELL,LIVE_SWITCH,LIVE_IMAGE,LIVE_READ,LIVE_ERROR\n")
         expect(result.stdout).not.toContain("key=")
       })
 

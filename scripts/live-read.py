@@ -30,6 +30,7 @@ import zlib
 
 
 SCRIPTS = Path(__file__).resolve().parent
+settle = runpy.run_path(str(SCRIPTS / "test-harness.py"))["settle"]
 SWITCH = runpy.run_path(str(SCRIPTS / "live-switch.py"))
 SHELL = SWITCH["SHELL"]
 Failure, require, wait_for = SHELL["Failure"], SHELL["require"], SHELL["wait_for"]
@@ -84,10 +85,7 @@ class Standin:
         node = shutil.which("node")
         require(node, "node is unavailable")
         self.log = (self.root / "stdout").open("w+", encoding="utf-8")
-        self.process = subprocess.Popen(
-            [node, str(SCRIPTS / "cursor-standin.mjs"), str(tree), str(self.root)],
-            stdin=subprocess.PIPE, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
-            env={"PATH": os.environ["PATH"], "HOME": str(root), "LANG": "C"})
+        self.process = None
 
         def ready():
             require(self.process.poll() is None, "The Cursor stand-in exited during startup")
@@ -96,7 +94,16 @@ class Standin:
                     return json.loads(line.split(" ", 1)[1])
             return None
 
-        self.endpoints = wait_for(ready, 20, "The Cursor stand-in did not start")
+        # The caller cannot enter its finally block until construction succeeds.
+        try:
+            self.process = subprocess.Popen(
+                [node, str(SCRIPTS / "cursor-standin.mjs"), str(tree), str(self.root)],
+                stdin=subprocess.PIPE, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
+                env={"PATH": os.environ["PATH"], "HOME": str(root), "LANG": "C"})
+            self.endpoints = wait_for(ready, 20, "The Cursor stand-in did not start")
+        except BaseException:
+            self.stop()
+            raise
 
     def env(self):
         return {
@@ -123,14 +130,16 @@ class Standin:
         return [line for line in lines if line.startswith("proxy refused")]
 
     def stop(self):
-        if self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
+        process, self.process = self.process, None
         self.log.close()
+        if process is None:
+            return
+        # The stand-in owns a separate session. Its openssl child can outlive
+        # Node when startup is interrupted, even if Node has already exited.
+        try:
+            process.stdin.close()
+        finally:
+            settle(process)
 
 
 class Server(SHELL["Server"]):

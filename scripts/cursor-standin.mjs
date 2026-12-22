@@ -12,8 +12,12 @@
 //
 // <state>/plan.json lists the reads Cursor asks for in one step:
 // {"marker": "...", "reads": ["/abs/a.png", ...]}. A Run whose request holds
-// the marker gets those read execs at once. When every result is back, one
-// JSON line per read goes to <state>/reads.jsonl and the turn ends. Any other
+// the marker gets those read execs after any "text". When every result is back, one
+// JSON line per read goes to <state>/reads.jsonl and the turn ends. With
+// "error": {"code": ..., "message": ..., "details": [...]} such a Run ends in
+// that Connect error instead, after "text" when given, and only for the first
+// "times" Runs when given; later ones answer "ok". "refuseServerConfig": true
+// answers GetServerConfig with HTTP 401. Any other
 // Run, such as a title, answers "ok". Messages are encoded with the subject's
 // own dist/protocol, as the review contracts do.
 //
@@ -22,7 +26,7 @@
 
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import http2 from "node:http2"
 import net from "node:net"
@@ -39,11 +43,21 @@ const load = (name) => import(pathToFileURL(join(subject, "dist", `${name}.js`))
 const { encodeMessage, decodeMessage } = await load("protocol/messages")
 const { encodeFrame, decodeFramePayload } = await load("protocol/framing")
 
+// Absent until the scenario writes its first plan.
+function readPlan() {
+  const file = join(state, "plan.json")
+  return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}
+}
+
 const log = (line) => appendFileSync(join(state, "standin.log"), `${line}\n`)
 
 function certificates() {
   const file = (name) => join(state, name)
-  const openssl = (...args) => execFileSync("openssl", args, { stdio: ["ignore", "ignore", "pipe"] })
+  // Its own config: the default one of an OpenSSL installed outside /usr can
+  // lie outside the review boundary, where it cannot be read.
+  writeFileSync(file("openssl.cnf"), "[req]\ndistinguished_name = name\n[name]\n")
+  const env = { ...process.env, OPENSSL_CONF: file("openssl.cnf") }
+  const openssl = (...args) => execFileSync("openssl", args, { env, stdio: ["ignore", "ignore", "pipe"] })
   openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Cursor stand-in CA",
     "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign",
     "-keyout", file("ca.key"), "-out", file("ca.pem"))
@@ -82,10 +96,13 @@ function api(agentOrigin) {
   return http.createServer((request, response) => {
     request.resume()
     request.on("end", () => {
-      const body = answer(request.url?.split("?", 1)[0] ?? "")
-      log(`api ${request.method} ${request.url} ${body ? 200 : 404}`)
-      response.writeHead(body ? 200 : 404, { "content-type": "application/json" })
-      response.end(JSON.stringify(body ?? { error: { code: "not_found" } }))
+      const path = request.url?.split("?", 1)[0] ?? ""
+      const refused = path.endsWith("/GetServerConfig") && readPlan().refuseServerConfig === true
+      const body = refused ? undefined : answer(path)
+      const status = body ? 200 : refused ? 401 : 404
+      log(`api ${request.method} ${request.url} ${status}`)
+      response.writeHead(status, { "content-type": "application/json" })
+      response.end(JSON.stringify(body ?? { error: { code: refused ? "unauthenticated" : "not_found" } }))
     })
   })
 }
@@ -139,6 +156,8 @@ function summary(path, result) {
   }
 }
 
+let failing = { plan: undefined, runs: 0 }
+
 function run(stream) {
   const send = (message) => stream.write(encodeFrame(0, encodeMessage("AgentServerMessage", message)))
   const finish = (text) => {
@@ -158,13 +177,28 @@ function run(stream) {
       buffer = buffer.subarray(5 + length)
       const message = decodeMessage("AgentClientMessage", decodeFramePayload(frame))
       if (message.run_request) {
-        const plan = JSON.parse(readFileSync(join(state, "plan.json"), "utf8"))
+        const plan = readPlan()
         if (!strings(message.run_request).some((text) => text.includes(plan.marker))) {
           log("run other")
           finish("ok")
           continue
         }
+        if (plan.error) {
+          // The count restarts with each plan the scenario writes.
+          const text = JSON.stringify(plan)
+          if (failing.plan !== text) failing = { plan: text, runs: 0 }
+          if (failing.runs++ >= (plan.times ?? Infinity)) {
+            log("run answered")
+            finish("ok")
+            continue
+          }
+          log("run error")
+          if (plan.text) send({ interaction_update: { text_delta: { text: plan.text } } })
+          stream.end(encodeFrame(2, Buffer.from(JSON.stringify({ error: plan.error }))))
+          continue
+        }
         log(`run reads ${plan.reads.length}`)
+        if (plan.text) send({ interaction_update: { text_delta: { text: plan.text } } })
         pending = new Map(plan.reads.map((path, index) => [index + 1, path]))
         const results = new Map()
         pending.results = results

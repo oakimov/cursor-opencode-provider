@@ -19,6 +19,11 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Measure behavior, not presence.** A truncation flag reached the wire but was
   ignored. Use an A/B fixture that cannot reveal the answer independently;
   model claims about its prompt are not evidence.
+  The live error check accepted a provider retry as a host retry because
+  both sent two Runs. Match the interrupted and completed pump attempts to
+  the session (`live error scenario` in `test/review-scripts.test.ts`).
+  An interrupted certificate setup also left the stand-in's helper running
+  before the caller could own it. Startup owns cleanup until it returns.
 - **Inspect the encoded payload.** A pre-encoder counter included a dropped
   history entry. Matching limits on two layers also misattributed truncation;
   follow the data before blaming a boundary.

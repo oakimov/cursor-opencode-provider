@@ -51,7 +51,8 @@ That path is not the untrusted-PR boundary.
 | `scripts/live-switch.py` | live sessions switched between Cursor and a scripted strict model, and compacted by either, on both majors |
 | `scripts/live-image.py` | two generated images saved under one name on both majors: the first file is kept, the second is saved beside it, and Cursor is told where |
 | `scripts/live-read.py` | a PNG, a PDF and (2.x) a WAV read in one step through each major's native read tool, against a local Cursor stand-in: the image reaches Cursor with its read, the others as text |
-| `scripts/cursor-standin.mjs` | loopback stand-in for Cursor's API and agent host, used by `live-read.py`; it needs no account |
+| `scripts/live-error.py` | Cursor errors before the stream opens and inside it, on both majors, against the same stand-in: a final one ends the turn after its one Run with Cursor's message and class, a transient one is sent again |
+| `scripts/cursor-standin.mjs` | loopback stand-in for Cursor's API and agent host, used by `live-read.py` and `live-error.py`; it needs no account |
 | `scripts/live-host-versions.txt` | the OpenCode releases every live run last passed on |
 | `scripts/review-model-contracts.mjs` | catalog invariants and OpenCode 2.x alias selection against archived source |
 | `scripts/review-model-cache-contract.mjs` | Node localhost Run capture across equal-timestamp cache generations and recovery after corrupt metadata |
@@ -438,6 +439,43 @@ It prints `LIVE_READ_<major>_<EXT>` for each file and `LIVE_READ`.
 `scripts/isolated-check.sh` prints `LIVE_READ_DIFF` for each changed file in
 `CHECK_READ_PATHS` and runs it under the same trust gate as the other
 scenarios, without `CURSOR_API_KEY`; `--live-read` runs it for any other diff.
+
+#### Cursor error scenario
+
+`scripts/live-error.py` uses the same stand-in to fail turns, and checks what
+each host shows and how many Runs Cursor receives. A provider error reaches a
+host by more than one path, and a host can read it on one and lose it on
+another, so the cases cover both sides of the stream's opening:
+
+| Case | Failure or control | The host must |
+| --- | --- | --- |
+| `SETUP` | HTTP 401 on `GetServerConfig`, before any Run | show the sign-in message, with no Run |
+| `LIMIT` | a usage limit as the Run's only answer | show it after one Run |
+| `POLICY` | a policy block as the Run's only answer | show it after one Run |
+| `ESCAPED_STATUS`, `ESCAPED_NETWORK`, `ESCAPED_RATE`, `ESCAPED_REQUESTS` | policy text whose JSON escapes create a retry or rate-limit match | preserve the decoded detail and policy classification after one Run |
+| `REFUSAL` | a content refusal sent as `unauthenticated` | show it after one Run |
+| `LIMIT_AFTER_TEXT` | a usage limit after some text | keep the text and show it after one Run |
+| `REPLY_WRITE`, `REPLY_DRAIN` | a missing-file reply throws or fails to drain after some text | keep the text and report the specific failure after one Run |
+| `TRANSIENT` | `unavailable` after some text, once | send the turn again and finish it |
+
+OpenCode 1.x must record `APIError`. OpenCode 2.x must preserve the specific
+class, such as `provider.quota`. For the two reply cases, the temporary
+plugin wrapper loads `scripts/live-error-reply.mjs` to fail just the matching
+session's missing-file reply. The subject's build stays unchanged.
+
+For `TRANSIENT`, the provider trace must show an output-only interruption
+and a fresh host call for that session. An internal reopen alone also sends
+two Runs, so counting them cannot establish a host retry.
+
+```bash
+bun run build
+python3 -B scripts/live-error.py
+```
+
+It prints `LIVE_ERROR_<major>_<CASE>` for each case and `LIVE_ERROR`.
+`scripts/isolated-check.sh` prints `LIVE_ERROR_DIFF` for each changed file in
+`CHECK_ERROR_PATHS` and runs it like the media read scenario, without
+`CURSOR_API_KEY`; `--live-error` runs it for any other diff.
 
 #### Model usage
 
