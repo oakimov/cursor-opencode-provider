@@ -313,6 +313,15 @@ opencode2 api provider.list
 [Progress notes](../README.md#progress-notes) appear as assistant text in the
 timeline. Hiding reasoning leaves these notes visible.
 
+## Side questions and warming
+
+OpenCode's `/btw` questions and cache-warming requests do not change the session's
+Cursor conversation. They resume its saved state read-only, with tools refused, so
+the next turn continues as if they had not run. While a turn is running or waiting
+for a tool, after another provider answered, or when the saved state lacks tool
+results, they run in a temporary conversation with the session's history instead,
+which sends the whole history again.
+
 ## Usage and cost
 
 Tool steps report estimates of streamed output and reasoning; the final step

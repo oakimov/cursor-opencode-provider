@@ -40,6 +40,7 @@ import {
 } from "../src/protocol/sent-history-images.js"
 import { getTurnProvenance, resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import { sessionManager } from "../src/session.js"
+import { earlySteerRecords, recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
 import {
   CURSOR_COMPACTION_OPTION,
   CURSOR_SESSION_GENERATE_OPTION,
@@ -236,6 +237,7 @@ afterEach(async () => {
   resetTurnProvenanceForTests()
   resetHeldHistoryImagesForTests()
   resetLostRequestsForTests()
+  resetHostSteersForTests()
 })
 
 const STANDARD_TOOLS: LanguageModelV3FunctionTool[] = [
@@ -1007,13 +1009,13 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     expect(Buffer.compare(getCheckpoint(convId)!, p1)).toBe(0)
 
     // Mid-generation cancel drains `pCancel` without overwriting `p1`.
-    await expect(
-      runModel(
-        sessionID,
-        [userMsg("start"), assistantMsg("v1"), userMsg(WARMING_PROMPT)],
-        { generate: true, abortSignal: abort.signal },
-      ),
-    ).rejects.toThrow()
+    const cancelled = await runModel(
+      sessionID,
+      [userMsg("start"), assistantMsg("v1"), userMsg(WARMING_PROMPT)],
+      { generate: true, abortSignal: abort.signal },
+    )
+    expect(cancelled.parts.some((part) => part.type === "error")).toBe(true)
+    expect(cancelled.finish).toBeUndefined()
     await cancelDrainDone
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(Buffer.compare(getCheckpoint(convId)!, p1)).toBe(0)
@@ -1076,5 +1078,128 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     expect(runs[1]!.checkpoint).toBeUndefined()
     expect(runs[1]!.prependedHistory.join("\n")).toContain("ECHO_RESULT_AFTER_RESTART=77")
     expect(Buffer.compare(getCheckpoint(stickyId)!, p1)).toBe(0)
+  })
+
+  describe("delivers the whole answer", () => {
+    const refusedShell = (after: string): RunHandler => async (_run, stream, waitClient) => {
+      stream.write(serverFrame({ interaction_update: { text_delta: { text: "Port 8080." } } }))
+      stream.write(serverFrame({
+        exec_server_message: { id: 1, shell_args: { command: "grep port", tool_call_id: "call-1" } },
+      }))
+      await waitClient()
+      stream.write(serverFrame({ interaction_update: { text_delta: { text: after } } }))
+      stream.write(serverFrame({
+        interaction_update: { turn_ended: { input_tokens: 100, output_tokens: 2, cache_read: 0, cache_write: 100 } },
+      }))
+      stream.end()
+    }
+
+    it("keeps text from before a refused tool call, which a title still drops", async () => {
+      handler = refusedShell(" Could not verify.")
+      const side = await runModel("ses_generate_narration", [userMsg("Which port?")], { generate: true })
+      expect(side.text).toStartWith("Port 8080.")
+      expect(side.text).toEndWith("Could not verify.")
+      const title = await runModel("ses_title_narration", [userMsg("Which port?")], { tools: [] })
+      expect(title.text.trim()).toBe("Could not verify.")
+    })
+
+    it("keeps an answer that says a tool cannot run", async () => {
+      const refusal = "I can't run the tests in this text-only request."
+      handler = async (run, stream, waitClient) => {
+        stream.write(serverFrame({
+          exec_server_message: { id: 1, shell_args: { command: "bun test", tool_call_id: "call-1" } },
+        }))
+        await waitClient()
+        stream.write(serverFrame({ interaction_update: { text_delta: { text: refusal } } }))
+        stream.write(serverFrame({
+          interaction_update: { turn_ended: { input_tokens: 100, output_tokens: 2, cache_read: 0, cache_write: 100 } },
+        }))
+        stream.end()
+      }
+      const side = await runModel("ses_generate_refusal", [userMsg("Do the tests pass?")], { generate: true })
+      expect(side.text).toBe(refusal)
+      const title = await runModel("ses_title_refusal", [userMsg("Do the tests pass?")], { tools: [] })
+      expect(title.text).toBe("")
+    })
+  })
+
+  it("keeps the conversation's frozen instructions on a resume after a restart", async () => {
+    const sessionID = "ses_generate_resume_rules"
+    let reply: Record<string, unknown> | undefined
+    handler = async (run, stream, waitClient) => {
+      if (run.index === 2) {
+        stream.write(serverFrame({ conversation_checkpoint_update: makeCheckpoint(4_100, 1_000_000, "mid") }))
+        stream.write(endStreamError("unavailable", "drop"))
+        stream.end()
+        return
+      }
+      if (run.index === 1) {
+        stream.write(serverFrame({ conversation_checkpoint_update: makeCheckpoint(4_000, 1_000_000, "rules") }))
+      } else {
+        stream.write(serverFrame({ exec_server_message: { id: 5, request_context_args: {} } }))
+        reply = await waitClient()
+      }
+      stream.write(serverFrame({ interaction_update: { text_delta: { text: "v1" } } }))
+      stream.write(serverFrame({
+        interaction_update: { turn_ended: { input_tokens: 100, output_tokens: 2, cache_read: 0, cache_write: 100 } },
+      }))
+      stream.end()
+    }
+    const system = (content: string): LanguageModelV3Prompt[number] => ({ role: "system", content })
+    await runModel(sessionID, [system("Original instructions"), userMsg("start")])
+    await settleRunSavesForTests()
+    // Restart: only the saved snapshot remains.
+    resetTurnStateForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetConversationBlobsForTests()
+    resetFrozenRequestContextsForTests()
+    resetContextEpochsForTests()
+    resetTurnProvenanceForTests()
+
+    const side = await runModel(
+      sessionID,
+      [system("Changed instructions"), userMsg("start"), assistantMsg("v1"), userMsg("Why?")],
+      { generate: true },
+    )
+    expect(side.text).toBe("v1")
+    expect(runs).toHaveLength(3)
+    expect(runs[2]!.conversationId).toBe(runs[0]!.conversationId)
+    const answered = JSON.stringify(reply)
+    expect(answered).toContain("Original instructions")
+    expect(answered).not.toContain("Changed instructions")
+  })
+
+  it("sends every message the resumed checkpoint lacks, without an answered steer's copy", async () => {
+    const sessionID = "ses_generate_pending_user"
+    handler = (run, stream) => {
+      if (run.index === 1) {
+        stream.write(serverFrame({ conversation_checkpoint_update: makeCheckpoint(4_000, 1_000_000, "pending") }))
+      }
+      stream.write(serverFrame({ interaction_update: { text_delta: { text: "v1" } } }))
+      stream.write(serverFrame({
+        interaction_update: { turn_ended: { input_tokens: 100, output_tokens: 2, cache_read: 0, cache_write: 100 } },
+      }))
+      stream.end()
+    }
+    await runModel(sessionID, [userMsg("start")])
+    const steer = {
+      sessionID, inboxID: "msg_steer", text: "Use tabs", injectionId: "inj_steer", run: "run_1",
+      delivered: true, checkpointed: true, answered: true,
+    }
+    expect(recordEarlySteer({ ...steer })).toBe(true)
+    const pending = [
+      userMsg("start"), assistantMsg("v1"),
+      userMsg("Use tabs"), userMsg("Edit config.ts"), userMsg("Use tabs"),
+    ]
+    await runModel(sessionID, [...pending, userMsg("Which file did I name?")], { generate: true })
+    expect(runs[1]!.checkpoint).toBeDefined()
+    expect(runs[1]!.userText).toBe("Edit config.ts\n\nUse tabs\n\nWhich file did I name?")
+    // The receipt is unchanged: the ordinary turn still leaves out its own copy.
+    expect(earlySteerRecords(sessionID)).toEqual([steer])
+    // The side question itself is never taken for a steer's copy.
+    const same = [userMsg("start"), assistantMsg("v1"), userMsg("Edit config.ts"), userMsg("Use tabs")]
+    await runModel(sessionID, same, { generate: true })
+    expect(runs[2]!.userText).toBe("Edit config.ts\n\nUse tabs")
   })
 })

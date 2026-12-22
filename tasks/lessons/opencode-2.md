@@ -153,6 +153,15 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   an isolated ephemeral Run (retaining completed tool results in seeded history)
   when no matching checkpoint is usable or a held Run is open
   (`test/session-generate.test.ts`, `test/plugin-opencode2.test.ts`).
+- **A new caller of the text-only Run needs its own answer contract.** The
+  narration and refusal drops were written for titles, which use one line. A
+  `/btw` caller shows the whole answer, so they lost text there. Cursor's
+  input-image copy is no tool call of the model's, so it drops nothing on any
+  text-only Run. A warm `generate` must also send every user message the
+  checkpoint lacks, like an ordinary turn, but omit answered steer copies without
+  changing their receipts. A resumed Run stays on the frozen instructions: base
+  that on having a checkpoint, not on the first attempt being warm
+  (`test/session-generate.test.ts`, `test/input-image-write.test.ts`).
 
 ## Catalog and permissions
 

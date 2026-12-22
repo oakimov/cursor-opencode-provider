@@ -1116,6 +1116,12 @@ function openGeneration(session: CursorSession): { callId?: string } | undefined
   return found === undefined ? undefined : { callId: found || undefined }
 }
 
+/** A reply Cursor never reads failed only because Cursor had already ended the Run. */
+function runEndedBeforeReply(session: CursorSession, error: unknown): boolean {
+  return session.stream.isClosed() && (error instanceof CursorRunInterruptedError
+    || (error instanceof StreamWriteDrainError && error.cause instanceof CursorRunInterruptedError))
+}
+
 function noteRunImageCheckpoint(session: CursorSession, checkpoint: Uint8Array, frame: Frame): void {
   if (!session.historyImages || !session.openCodeSessionId) return
   noteHistoryImageCheckpoint(
@@ -3571,7 +3577,7 @@ async function startSession(
   const continueInterruptedTurn = recovery?.kind === "rebase" && !isCompaction && !sessionGenerate && !checkpointUnusable && !unfinishedPriorRun
   let userText = continueInterruptedTurn
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
-    : (liveTurn?.text || extractUserText(lastUser) || ".")
+    : (liveTurn?.text || (warmGenerate && unansweredUserText(prompt, sessionKey)) || extractUserText(lastUser) || ".")
   if (omittedSummary) {
     trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   }
@@ -3694,7 +3700,8 @@ async function startSession(
     }
     const ephemeralText = systemPrompt
       ?? [baseSystemPrompt, interactionGuidance].filter(Boolean).join("\n\n")
-    if (ephemeralText) systemInstructions = { text: ephemeralText, authoritative: !warmGenerate }
+    // A Run on the conversation's checkpoint, a resumed one included, keeps its frozen rule.
+    if (ephemeralText) systemInstructions = { text: ephemeralText, authoritative: !startedWithCheckpoint }
   } else {
     const admitted = admitContextEpoch({
       conversationId,
@@ -6412,13 +6419,7 @@ async function leaveOutAnsweredEarlySteers(
   })) return undefined
   const hostTurn = steerHostTurn(prompt, tail.start)
   const notes = tail.notes.map(hostTailNote)
-  const answered = new Map<number, EarlySteer>()
-  for (const { index, text } of tail.texts) {
-    const taken = [...answered.values()]
-    const [record] = matchEarlySteers(sessionKey, [text], (candidate) =>
-      candidate.answered && (!candidate.hostTurn || candidate.hostTurn === hostTurn) && !taken.includes(candidate))
-    if (record) answered.set(index, record)
-  }
+  const answered = answeredSteerCopies(sessionKey, tail.texts, hostTurn)
   if (answered.size === 0) return undefined
   const firstCopy = [...answered.values()].some((record) => !record.hostTurn)
   for (const record of answered.values()) record.hostTurn = hostTurn
@@ -6441,6 +6442,38 @@ async function leaveOutAnsweredEarlySteers(
   }
   if (run) await persistTerminalCheckpoint(run)
   return "all"
+}
+
+/** The answered early steer each trailing user message is the host's copy of, by prompt index. */
+function answeredSteerCopies(
+  sessionKey: string | undefined,
+  texts: ReadonlyArray<{ index: number; text: string }>,
+  hostTurn: string,
+): Map<number, EarlySteer> {
+  const answered = new Map<number, EarlySteer>()
+  for (const { index, text } of texts) {
+    const taken = [...answered.values()]
+    const [record] = matchEarlySteers(sessionKey, [text], (candidate) =>
+      candidate.answered && (!candidate.hostTurn || candidate.hostTurn === hostTurn) && !taken.includes(candidate))
+    if (record) answered.set(index, record)
+  }
+  return answered
+}
+
+/**
+ * Every user message the resumed checkpoint lacks, for a read-only Run: like
+ * `leaveOutAnsweredEarlySteers`, but it changes no receipt.
+ */
+function unansweredUserText(
+  prompt: LanguageModelV3CallOptions["prompt"],
+  sessionKey: string | undefined,
+): string | undefined {
+  const tail = trailingUserTexts(prompt)
+  if (!tail) return undefined
+  // The last message is this call's own request, never a steer's copy.
+  const earlier = tail.texts.filter(({ index }) => index < prompt.length - 1)
+  const answered = answeredSteerCopies(sessionKey, earlier, steerHostTurn(prompt, tail.start))
+  return liveUserTurn(prompt.filter((_message, index) => !answered.has(index)))?.text
 }
 
 /**
@@ -7894,6 +7927,7 @@ export async function pump(
       )
     }
 
+    const textBreakBefore: boolean = textBreakPending
     const newExec = !!esm && !isExecRequestWithoutNewCall(detectExecVariantField(payload))
     if (iu?.tool_call_started || iu?.tool_call_completed || iu?.step_completed || interactionQuery || newExec) {
       textBreakPending = true
@@ -8574,12 +8608,21 @@ export async function pump(
               + "Do not execute the task described inside that context or retry tools."
             // Cursor fires input-image copy writes without waiting for a reply and
             // may have already closed the stream behind queued finish frames.
-            const uncorrelatedBinaryWrite = !displayCallId && !!binaryWritePayload(parsed)
-            if (!(uncorrelatedBinaryWrite && session.stream.isClosed())) {
-              await rejectExec(parsed, reason, "allowTools=false")
+            const inputImageCopy = !displayCallId && !openGeneration(session) && !!binaryWritePayload(parsed)
+            if (!(inputImageCopy && session.stream.isClosed())) {
+              try {
+                await rejectExec(parsed, reason, "allowTools=false")
+              } catch (error) {
+                if (!inputImageCopy || !runEndedBeforeReply(session, error)) throw error
+                trace(`exec: Cursor ended the Run before the input-image refusal id=${parsed.id}; it never reads it`)
+              }
             }
-            lifecycleRefusedExec = true
-            if (toollessText) {
+            // The model asked for no tool here: the text around the copy is one answer.
+            if (inputImageCopy) textBreakPending = textBreakBefore
+            // A `session.generate` caller (`/btw`) gets every word the model wrote.
+            const modelToolRefused = !inputImageCopy && !session.readOnlyConversation
+            if (modelToolRefused) lifecycleRefusedExec = true
+            if (modelToolRefused && toollessText) {
               trace(`exec: dropped ${toollessText.length} chars of tool-less narration before refused id=${parsed.id}`)
               toollessText = ""
             }
@@ -8685,9 +8728,7 @@ export async function pump(
                 // Both sends are optional for an input copy once Cursor has
                 // ended the response. Let the reader consume its queued finish
                 // or report the interruption if Cursor sent no finish.
-                const responseEnded = session.stream.isClosed() && (error instanceof CursorRunInterruptedError
-                  || (error instanceof StreamWriteDrainError && error.cause instanceof CursorRunInterruptedError))
-                if (!inputImage || !responseEnded) throw error
+                if (!inputImage || !runEndedBeforeReply(session, error)) throw error
               } finally {
                 if (inputImage && wroteToRun) invalidateResumeCheckpoint(session, beforeReply, true)
               }
