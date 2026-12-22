@@ -750,6 +750,7 @@ for flag in (None, False, True):
       expect(fs.existsSync(path.join(prepared.mount, "checkout", "sync_index.py"))).toBe(true)
       expect(fs.readFileSync(path.join(prepared.mount, "PROMPT.txt"), "utf8")).not.toContain("index-sync")
       expect(fs.readFileSync(path.join(prepared.mount, "instructions", "SKILL.md"), "utf8")).toContain("scripts/review-ledger.py")
+      expect(fs.readFileSync(path.join(prepared.mount, "instructions", "SKILL.md"), "utf8")).toContain("scripts/review-prompt-injection.py")
       const marker = path.join(prepared.mount, "note.txt")
       fs.writeFileSync(marker, "REVIEW_EVAL_ANSWER")
       expect(python(["scripts/review-eval.py", "verify-mount", prepared.mount]).status).toBe(1)
@@ -911,7 +912,7 @@ describe("review ledger and score", () => {
       for (const relative of [
         "AGENTS.md", "CONTRIBUTING.md", ".greptile/config.json", ".greptile/files.json",
         ".cursor/rules/greptile-context.mdc", "docs/cache-log-runbook.md",
-        "docs/host-compat-acceptance.md",
+        "docs/host-compat-acceptance.md", "scripts/review-prompt-injection.py",
       ]) expect(fs.existsSync(path.join(prepared.mount, relative))).toBe(true)
       // Later incident lessons describe the calibration subject and must stay out.
       expect(fs.existsSync(path.join(prepared.mount, "tasks/lessons/opencode.md"))).toBe(false)
