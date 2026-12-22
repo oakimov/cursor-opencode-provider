@@ -383,8 +383,13 @@ edit does.
 `CHECK_SWITCH_PATHS` and runs the scenarios under the same rules as the shell
 one. `--live-switch` runs them for any other diff. Every review also runs the
 offline versions, which need no key: the `switch-*` conditions of
-`COMPACTION_RETRY_CONTRACTS`, its `pending-*` conditions for a request the host
-compacted before sending, and the edit row checks of `COMPACTION_CONTRACTS`.
+`COMPACTION_RETRY_CONTRACTS` and the edit row checks of `COMPACTION_CONTRACTS`.
+The same Node probe checks what the first Run after compaction receives.
+`pending-modern` and `pending-classic` require one copy of a request compacted
+before delivery. `stopped-modern` and `stopped-classic` require zero copies of
+a checkpointed request after Stop, even when it quotes an opening tag and
+the host drops the following reminder part. `pending-quoted-classic` keeps a
+different attempted request whose quoted reminder is the only change.
 
 #### Generated image scenario
 

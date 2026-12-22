@@ -51,7 +51,8 @@ function certificates() {
     "-keyout", file("agent.key"), "-out", file("agent.csr"))
   writeFileSync(file("agent.ext"), `subjectAltName=DNS:${AGENT_HOST}\nextendedKeyUsage=serverAuth\n`)
   openssl("x509", "-req", "-in", file("agent.csr"), "-CA", file("ca.pem"), "-CAkey", file("ca.key"),
-    "-CAcreateserial", "-days", "1", "-extfile", file("agent.ext"), "-out", file("agent.pem"))
+    // LibreSSL can truncate the CA path at a dot in a parent directory.
+    "-CAserial", file("ca.srl"), "-CAcreateserial", "-days", "1", "-extfile", file("agent.ext"), "-out", file("agent.pem"))
   return { key: readFileSync(file("agent.key")), cert: readFileSync(file("agent.pem")), ca: file("ca.pem") }
 }
 

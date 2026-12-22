@@ -307,7 +307,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `test/native-compaction.test.ts`). The host also keeps a stopped request
   without an answer; sending that one again repeats work the user stopped. Save
   which request the last turn began with, so a restart can tell the two apart,
-  and trust it only when a checkpoint exists.
+  and trust it only when a checkpoint exists. A plugin can append a reminder
+  absent from that history. Matching across joined parts let a literal opening
+  tag in the request consume the reminder and replay the stopped request.
+  Compare whole parts, including those from 1.x pending messages
+  (`keeps literal tags separate` in `test/native-compaction.test.ts`).
 - **Summary preparation is not a history rewrite.** OpenCode 2.1.4 prepares
   failed summaries and unused background precomputes through the compaction
   hook; applying a cached summary skips that hook. Observe the durable ended

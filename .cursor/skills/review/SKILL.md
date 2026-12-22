@@ -77,6 +77,11 @@ outside `src/`.
    entrypoint with a supported setting inherited from its caller. A clean
    environment and tests that set their own overrides do not establish that
    default-policy fixtures remain isolated from operator configuration.
+   For request matching, test both directions. The same request should still
+   match when a host adds or drops a reminder part. Different requests must remain
+   distinct when the user quotes the host's markup. Put an unmatched opener
+   beside a complete host part and check what the next Run actually receives
+   after Stop, restart and compaction. Vary user text as well as host text.
    When a policy changes which persisted records are eligible, restart with
    multiple generations left by interrupted work. Compare the record the next
    consumer gets with the most recent eligible record. Include an already
@@ -434,7 +439,10 @@ these failure paths unverified on that run.
 against a synthetic Cursor peer. It checks the classic transcript and 2.x hook
 projections, the reopened action and seed, the shared setup and stream retry
 budget, native Stop between Runs, usage on the next visible finish, and
-preservation of the prior checkpoint when a reply fails. Read each scenario's
+preservation of the prior checkpoint when a reply fails. The `stopped-*`
+scenarios stop after a checkpoint and check for replay across a missing
+reminder part. `pending-quoted-classic` checks for the opposite loss when
+two requests quote different reminders. Read each scenario's
 head result. An ordinary live compaction does not exercise these injected
 failures.
 

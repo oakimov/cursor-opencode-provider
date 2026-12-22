@@ -247,7 +247,7 @@ test("compaction contracts flag independent import failures even when ordinary r
       "switch-own-repeat", "switch-same-words", "switch-same-request", "switch-classic-kept-tail",
       "switch-classic-after-summary", "switch-modern-summary", "switch-modern-after-summary",
       "switch-classic-other-summary", "switch-classic-same-request", "switch-modern-same-request",
-      "pending-modern", "pending-classic",
+      "pending-modern", "pending-classic", "stopped-classic", "stopped-modern", "pending-quoted-classic",
     ]) {
       expect(baseline.stdout).toContain(`COMPACTION_RETRY_CONTRACT=${scenario}:passed`)
     }
@@ -268,9 +268,24 @@ test("compaction contracts flag independent import failures even when ordinary r
     }
     fs.writeFileSync(file, subject)
 
+    // Reintroduce #319's joined-text matcher in the disposable build. It
+    // crosses part boundaries and also erases examples in the user's text.
+    const provenance = path.join(directory, "dist/protocol/turn-provenance.js")
+    const original = fs.readFileSync(provenance, "utf8")
+    const joined = original.replace(" && !isSystemReminder(part.text)", "")
+      .replace("normalizeText(text);", String.raw`normalizeText(text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, ""));`)
+    expect(joined).not.toBe(original)
+    fs.writeFileSync(provenance, joined)
     const result = runRetryContract()
+    fs.writeFileSync(provenance, original)
     expect(result.status, result.stderr).toBe(1)
     expect(result.stdout).toContain("COMPACTION_RETRY_CONTRACT=import-replay-hook:passed")
+    expect(result.stdout).toContain("COMPACTION_RETRY_CONTRACT=pending-modern:passed")
+    expect(result.stdout).toContain("COMPACTION_RETRY_CONTRACT=pending-classic:passed")
+    for (const host of ["classic", "modern"]) {
+      expect(result.stderr).toContain(`COMPACTION_RETRY_CONTRACT=stopped-${host}:failed compaction replayed the stopped request`)
+    }
+    expect(result.stderr).toContain("COMPACTION_RETRY_CONTRACT=pending-quoted-classic:failed compaction dropped a different request")
     for (const scenario of [
       "import-setup-retry", "import-setup-shared-budget", "import-stop-during-backoff", "import-discarded-finish", "import-failed-refusal",
     ]) {

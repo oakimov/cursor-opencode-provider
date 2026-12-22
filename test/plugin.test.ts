@@ -1886,6 +1886,24 @@ describe("chat.params on a compaction turn", () => {
       .toEqual([{ text: "Open", attempted: false }])
   })
 
+  it("does not take a host reminder for a request with no text of its own", async () => {
+    // 1.19.6 session/reminders.ts stores these on the latest user message.
+    const reminder = { type: "text", synthetic: true,
+      text: "<system-reminder>\nYour operational mode has changed from plan to build.\n</system-reminder>\n\nA plan file exists at /plans/a.md." }
+    const image = { type: "file", mime: "image/png", url: "data:image/png;base64,AQID" }
+    const pending = async (...parts: unknown[]) => (await compactionParams(async () =>
+      ({ data: [{ info: { id: "msg_1", role: "user" }, parts }] }))).opencodeCompactionPending
+
+    expect(await pending(image, reminder)).toBeUndefined()
+    expect(await pending({ type: "text", text: "Build it" }, reminder))
+      .toEqual([{ text: `Build it\n${reminder.text}`, attempted: false }])
+    // Other text the host or the user put there is still sent.
+    expect(await pending({ type: "text", synthetic: true, text: "FILE TEXT" }, reminder))
+      .toEqual([{ text: `FILE TEXT\n${reminder.text}`, attempted: false }])
+    const typed = "<system-reminder>mine</system-reminder>"
+    expect(await pending({ type: "text", text: typed })).toEqual([{ text: typed, attempted: false }])
+  })
+
   it("passes the latest Cursor step's tool results, as OpenCode 1.x gives them to the model", async () => {
     const tool = (callID: string, state: Record<string, unknown>) => ({ type: "tool", callID, tool: "bash", state })
     const step = assistant("cursor")

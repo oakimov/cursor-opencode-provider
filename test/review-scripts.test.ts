@@ -937,12 +937,12 @@ with TemporaryDirectory() as root:
     const skipped = run("python3", ["-B", "scripts/live-image.py"], { env: without(["CURSOR_API_KEY"]) })
     expect(skipped.status, skipped.stderr).toBe(0)
     expect(skipped.stdout).toContain("LIVE_IMAGE=skipped")
-    const refused = run("python3", ["-B", "scripts/live-image.py"], {
+    const refused = run(selectedPython(), ["-B", "scripts/live-image.py"], {
       // No host is on this PATH, so a missed refusal cannot start one.
       env: { ...process.env, OPENCODE_LIVE_IMAGE_MODEL: "other/model", CURSOR_API_KEY: "harmless", PATH: SYSTEM_PATH },
     })
     expect(refused.status).toBe(1)
-    expect(refused.stdout).toContain("LIVE_IMAGE=failed (select a Cursor model)")
+    expect(refused.stdout, refused.stderr).toContain("LIVE_IMAGE=failed (select a Cursor model)")
   })
 
   it("matches the image receipt to either form of the write trace, and logs the proven plugin once", () => {
@@ -1994,6 +1994,14 @@ exit 0
         // with a stub on PATH and print the variables they were given.
         const bin = path.join(directory, "bin")
         fs.mkdirSync(bin)
+        // Keep the sandbox's Git (including the local fetch helper) and Python
+        // when narrowing PATH. The system launchers need blocked Xcode libraries.
+        if (process.platform === "darwin" && process.env.CURSOR_ISOLATE_SANDBOX === "1") {
+          const selectedGit = bash(["-c", "command -v git"]).stdout.trim()
+          fs.symlinkSync(selectedGit, path.join(bin, "git"))
+          fs.symlinkSync(selectedGit, path.join(bin, "git-upload-pack"))
+          fs.symlinkSync(selectedPython(), path.join(bin, "python3"))
+        }
         if (hosts) {
           if (hosts.recorded !== undefined) {
             fs.mkdirSync(path.join(checkout, "scripts"), { recursive: true })
