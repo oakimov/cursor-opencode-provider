@@ -237,7 +237,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   `skill` and a usable location; never send their content or freeze the list.
 - Prefer `x-opencode-session-id` over affinity fallbacks. A daemon's session
   workspace comes from host request context, not its process cwd. Persisted
-  host-agent/prompt markers must not remint a conversation. Title/summary helpers
+  host-agent/prompt markers must not remint a conversation. OpenCode 2's
+  `session.generate` (`/btw`, warming) reads the sticky conversation and never
+  writes its checkpoint, blobs, provenance, epoch or receipts; its answer keeps
+  all text, unlike a title's. Title/summary helpers
   cannot supersede a held tool Run.
 - Compaction/rebase discards old checkpoints/blobs, transfers stable workspace
   context/comparison state and admits a new baseline. Direct Cursor model

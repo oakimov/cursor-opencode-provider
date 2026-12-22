@@ -17,6 +17,13 @@ export const CURSOR_PROVIDER_ID = "cursor"
 export const CURSOR_DROPPED_VARIANT_OPTION = "cursorDroppedVariant"
 /** Private provider option injected by the OpenCode plugin for summary turns. */
 export const CURSOR_COMPACTION_OPTION = "opencodeCompaction"
+/**
+ * OpenCode 2.x `session.generate` (`packages/core/src/session/generate.ts`,
+ * `packages/core/src/session.ts:236`): one-shot text generation from current
+ * session context (e.g. `warming` pings and `/btw`) without mutating session
+ * history or running a tool loop.
+ */
+export const CURSOR_SESSION_GENERATE_OPTION = "opencodeSessionGenerate"
 /** OpenCode host rebuilt its history without a provider compaction turn. */
 export const CURSOR_HISTORY_REWRITE_OPTION = "opencodeHistoryRewrite"
 /**
