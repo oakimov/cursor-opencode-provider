@@ -5,6 +5,7 @@
 ### Added
 
 - OpenCode 2.x can keep native compaction for Cursor sessions while other sessions use `agents.compaction.model`. Set `CURSOR_OPENCODE2_NATIVE_COMPACTION=1` before startup ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273), [@clouddra](https://github.com/clouddra)).
+- OpenCode 2.x can preserve original screenshots and send PDFs and short videos directly to configured Cursor models. Video turns check the returned checkpoint and warn when delivery cannot be confirmed ([#324](https://github.com/oakimov/cursor-opencode-provider/pull/324), [@lazyalex616](https://github.com/lazyalex616)).
 
 ### Changed
 

@@ -353,7 +353,16 @@ export type SessionModelResolve = {
   model: SessionModelRequest["model"]
 }
 
+export type SessionPrompt = {
+  readonly sessionID: string
+  readonly messageID: string
+  prompt: { text: string; files?: { uri: string; name?: string; mention?: unknown }[] }
+  metadata?: Record<string, unknown>
+  delivery: "steer" | "queue"
+}
+
 export type SessionHooks = {
+  readonly prompt: SessionPrompt
   readonly context: SessionContext
   readonly compaction: SessionCompaction
   readonly generate: SessionGenerate
@@ -364,6 +373,7 @@ export type SessionHooks = {
 
 /** Fields this plugin reads from `session.get`. */
 export type SessionInfo = {
+  readonly agent?: string
   readonly id: string
   readonly location: { readonly directory: string }
   /** The session's selected model; absent until one is chosen. */
@@ -504,6 +514,7 @@ export type RpcDomain = {
 }
 
 export type PluginContext = {
+  readonly options?: Record<string, unknown>
   readonly aisdk: AISDKDomain
   readonly event: EventDomain
   readonly integration: IntegrationDomain

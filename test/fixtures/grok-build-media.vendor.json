@@ -1,0 +1,11 @@
+{
+  "source": "Grok Build agent host 2.0.21, xai-grok-agent-host.cjs, SHA-256 6fefd9dd7386cd88e5cb817828d9c468e4a610c32fc3992b2d80475b6c558d19",
+  "note": "Structural MP4 boxes and synthetic blob references only. No playable track or online traffic.",
+  "mp4Shape": "000000106674797069736f6d000000010000000c6d6f6f76303030300000000c6d64617441424344",
+  "videoBlobAndDocumentBlob": "1a0eba01030a0176ca01054a030a0164",
+  "definitions": [
+    "SelectedContext|1 selected_images #0*|23 selected_videos #21*|25 selected_documents #23*",
+    "SelectedDocument|1 blob_id 12 data_or_blob_id|8 data 12 data_or_blob_id|9 blob_id_with_data #0 data_or_blob_id|2 uuid 9|3 filename 9|4 mime_type 9|7 path 9",
+    "SelectedVideo|1 blob_id 12 data_or_blob_id|8 data 12 data_or_blob_id|9 blob_id_with_data #0 data_or_blob_id|2 uuid 9|3 path 9|4 fps 2?|7 mime_type 9|10 filename 9|12 materialize_to_filesystem 8"
+  ]
+}

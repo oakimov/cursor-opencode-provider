@@ -1,4 +1,12 @@
 import protobuf from "protobufjs"
+import { readAllFieldsStrict } from "./struct.js"
+function hex(bytes: Uint8Array): string {
+  let result = ""
+  for (let index = 0; index < bytes.length; index++) {
+    result += bytes[index]!.toString(16).padStart(2, "0")
+  }
+  return result
+}
 
 type BytesField = {
   number: number
@@ -8,14 +16,6 @@ type BytesField = {
 type ResolveBlob = (id: Uint8Array) => Uint8Array | undefined
 
 const MAX_NESTED_STATE_DEPTH = 64
-
-function hex(bytes: Uint8Array): string {
-  let result = ""
-  for (let index = 0; index < bytes.length; index++) {
-    result += bytes[index]!.toString(16).padStart(2, "0")
-  }
-  return result
-}
 
 /** Read only length-delimited fields while still validating the complete protobuf. */
 function bytesFields(data: Uint8Array): BytesField[] {
@@ -51,6 +51,7 @@ function mapValue(entry: Uint8Array): Uint8Array | undefined {
 export function collectReachableConversationBlobIds(
   checkpoint: Uint8Array,
   resolveBlob: ResolveBlob,
+  onInlineVideo?: () => void,
 ): Set<string> {
   const reachable = new Set<string>()
 
@@ -62,29 +63,37 @@ export function collectReachableConversationBlobIds(
     return value
   }
 
-  const walkUserMessage = (data: Uint8Array): void => {
+  const walkUserMessage = (data: Uint8Array, rootTurn: boolean): void => {
     const selectedContext = bytesFields(data).find((field) => field.number === 3)?.bytes
     if (!selectedContext) return
-    for (const imageField of bytesFields(selectedContext)) {
-      if (imageField.number !== 1) continue
-      for (const imagePart of bytesFields(imageField.bytes)) {
-        if (imagePart.number === 1) {
-          reference(imagePart.bytes)
-        } else if (imagePart.number === 9) {
-          const blobId = bytesFields(imagePart.bytes).find((field) => field.number === 1)?.bytes
+    for (const selection of bytesFields(selectedContext)) {
+      // Images, videos and documents share blob_id #1 and blob_id_with_data #9.
+      if (![1, 23, 25].includes(selection.number)) continue
+      // A materialized path is a file reference. Only inline video on a
+      // top-level user turn prevents an incompatible model resuming the state.
+      if (rootTurn && onInlineVideo && selection.number === 23) {
+        const video = readAllFieldsStrict(selection.bytes)
+        if (video?.some(p => [1, 8, 9].includes(p.fn) && p.bytes?.length)
+          && !video.some(p => p.fn === 12 && p.varint !== 0n)) onInlineVideo()
+      }
+      for (const part of bytesFields(selection.bytes)) {
+        if (part.number === 1) {
+          reference(part.bytes)
+        } else if (part.number === 9) {
+          const blobId = bytesFields(part.bytes).find((field) => field.number === 1)?.bytes
           if (blobId) reference(blobId)
         }
       }
     }
   }
 
-  const walkTurn = (data: Uint8Array): void => {
+  const walkTurn = (data: Uint8Array, rootTurn: boolean): void => {
     for (const turnField of bytesFields(data)) {
       if (turnField.number === 1) {
         for (const agentField of bytesFields(turnField.bytes)) {
           if (agentField.number === 1) {
             const userMessage = reference(agentField.bytes)
-            if (userMessage) walkUserMessage(userMessage)
+            if (userMessage) walkUserMessage(userMessage, rootTurn)
           } else if (agentField.number === 2) {
             reference(agentField.bytes)
           }
@@ -113,7 +122,7 @@ export function collectReachableConversationBlobIds(
       switch (field.number) {
         case 8: {
           const turn = reference(field.bytes)
-          if (turn) walkTurn(turn)
+          if (turn) walkTurn(turn, depth === 0)
           break
         }
         case 1: // root_prompt_messages_json

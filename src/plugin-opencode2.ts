@@ -1,3 +1,7 @@
+import { attachmentLimits } from "./attachment-limits.js"
+import { nativeAccess, parseNativeMedia } from "./native-media.js"
+import { admitAttachments, includeAttachments } from "./opencode2/attachment-input.js"
+import { selectTurnVideos } from "./opencode2/native-video.js"
 import {
   CURSOR_PROVIDER_ID,
   CURSOR_COMPACTION_FAILURE_OPTION,
@@ -293,6 +297,12 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     }
 
     let models: ModelInfo[] = []
+    const nativeMedia = parseNativeMedia(ctx.options?.nativeMedia)
+    let wireModels: ReadonlyMap<string, string> = new Map()
+    const attachmentTarget = (id: string) => {
+      const wire = wireModels.get(id)
+      if (wire) return { wire, limits: attachmentLimits() }
+    }
     let sourceConnection: ConnectionInfo | undefined
     let disposed = false
     let inventoryPublished = false
@@ -353,7 +363,8 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       ctx.provider.transform((editor) => {
         if (disposed) return
         const candidate = candidateInventory?.current() ? candidateInventory : undefined
-        applyCursorProviderInventory(editor, candidate?.models ?? models, candidate ? candidate.connection : sourceConnection)
+        wireModels = applyCursorProviderInventory(editor, candidate?.models ?? models,
+          candidate ? candidate.connection : sourceConnection, nativeMedia)
       }),
     )
 
@@ -400,6 +411,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       workspaceRoot,
       cacheDir,
       ...hostOptions,
+      nativeMedia: providerID === CURSOR_PROVIDER_ID ? nativeMedia : undefined,
       // Resolve the current login for every Run, including during compaction.
       getAccessToken: (request) => requireCursorAccessToken(ctx.integration, request),
       defaultDialect: OPENCODE_2_TOOL_DIALECT,
@@ -641,6 +653,9 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       }
     }
 
+    if (nativeMedia) {
+      await track(ctx.session.hook("prompt", event => admitAttachments(ctx, event, nativeMedia, attachmentTarget)))
+    }
     let refreshModelsOnContext: (() => void) | undefined
     await track(
       ctx.session.hook("context", async (event) => {
@@ -650,6 +665,14 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         // Cursor's provider options are request-level; other providers'
         // protocols validate or forward them as unknown parameters.
         if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
+        if (nativeMedia && event.agent !== "compaction") {
+          const target = attachmentTarget(event.model.id)
+          if (target) {
+            await includeAttachments(ctx, event, nativeMedia, target.wire, target.limits)
+            const access = nativeAccess(nativeMedia, target.wire)
+            selectTurnVideos(event, target.wire, target.limits, access.video, access.pdf)
+          }
+        }
         markCompactionAndOptions(event, event.agent === "compaction")
         event.options ??= {}
         event.options[CURSOR_HOST_AGENT_OPTION] = event.agent

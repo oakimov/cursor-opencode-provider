@@ -20,3 +20,10 @@ export function getDocumentedCursorModelContext(
 export function cursorModelReadsImages(modelId: string): boolean {
   return (CURSOR_IMAGE_INPUT as Record<string, boolean>)[modelId] === true
 }
+
+// Catalog claims require positive evidence. Explicit user images may travel
+// to a newly discovered wire id unless a probe ruled image input out.
+export function canForwardCursorImages(modelId: string): boolean {
+  if (!modelId.trim() || Object.hasOwn(Object.prototype, modelId)) return false
+  return (CURSOR_IMAGE_INPUT as Record<string, boolean>)[modelId] !== false
+}

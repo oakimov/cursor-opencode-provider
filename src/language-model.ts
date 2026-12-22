@@ -1,3 +1,6 @@
+import { encodedVideoHashes, videoReceipt } from "./protocol/video-receipt.js"
+import { attachmentLimits } from "./attachment-limits.js"
+import { isPdfPart, nativeAccess, nativeSelection, rejectMedia, restoreSelectedVideos } from "./native-media.js"
 import { acknowledgeHostHistoryRewrite, awaitHostHistoryRewrite, pendingHostHistoryRewrite } from "./host-history-rewrite.js"
 import { processShared } from "./process-shared.js"
 import fs from "node:fs"
@@ -269,6 +272,7 @@ import {
 } from "./protocol/token-details.js"
 import {
   clearConversationBlobs,
+  getConversationBlob,
   conversationBlobCount,
   inspectConversationBlobGraph,
   type ConversationBlobGraphStats,
@@ -1226,6 +1230,10 @@ export function createCursorLanguageModel(
   // Credential resolution and session setup can fail before a stream exists.
   // Both public entrypoints must project those failures just like pump errors.
   const doStream = async (callOptions: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> => {
+    if (options.nativeMedia) {
+      callOptions = restoreSelectedVideos(callOptions,
+        resolveCursorWireModelId(callOptions.providerOptions?.cursor, modelId), options.nativeMedia)
+    }
     const retryPolicy = resolveRetryPolicy(options.retry)
     const retryBudget = turnRetryBudget(opencodeSessionKey(callOptions), retryTurnKey(callOptions.prompt))
     const requestedAt = Date.now()
@@ -3339,6 +3347,13 @@ async function startSession(
   // the provider's own history-import turn takes these branches.
   const historyImport = startOptions?.importHistory
   const isCompaction = historyImport !== undefined
+  const cursorModelId = resolveCursorWireModelId(providerOptions, modelId)
+  const mediaAccess = nativeAccess(options.nativeMedia, cursorModelId)
+  const limits = attachmentLimits()
+  const selection = options.nativeMedia && !isCompaction && startOptions?.recovery?.kind !== "resume"
+    ? nativeSelection(prompt, mediaAccess, limits, options.nativeMedia.videoFps)
+    : undefined
+  const nativeVideoTurn = !!selection?.videos.length
   const toolState = await resolveTurnToolState({
     sessionKey,
     incomingTools,
@@ -3346,7 +3361,7 @@ async function startSession(
     isCompaction,
     abortSignal: callOptions.abortSignal,
   })
-  const tools = toolState.advertisedTools
+  const tools = nativeVideoTurn ? [] : toolState.advertisedTools
   const webToolAliases = buildCustomWebToolAliases(tools)
   const cursorTools = webToolAliases.advertisedTools
   for (const [alias, candidates] of webToolAliases.ambiguous) {
@@ -3355,13 +3370,13 @@ async function startSession(
   for (const [alias, original] of webToolAliases.aliases) {
     trace(`web tool alias: ${alias} -> ${original}`)
   }
-  const allowTools = toolState.allowTools
+  const allowTools = !nativeVideoTurn && toolState.allowTools
   const discoveredSubagentCatalog = extractHostSubagentCatalog(cursorTools)
   let recovery = startOptions?.recovery
   const unfinishedPriorRun = recovery?.kind === "rebase" && recovery.reason === "unfinished-prior-run"
   let resumeRecovery = recovery?.kind === "resume" ? recovery : undefined
   let resuming = !!resumeRecovery
-  const lifecycle = !allowTools && !isCompaction && (!recovery || unfinishedPriorRun)
+  const lifecycle = !nativeVideoTurn && !allowTools && !isCompaction && (!recovery || unfinishedPriorRun)
   // Isolated helpers must not share the parent's openCodeSessionId or sticky
   // conversation: registerSession would otherwise supersede the held parent Run.
   const ephemeralRun = lifecycle || isolateHelper
@@ -3445,6 +3460,18 @@ async function startSession(
   let checkpointGraph: ConversationBlobGraphStats = conversationState
     ? inspectConversationBlobGraph(bound.conversationId, conversationState)
     : { count: 0, bytes: 0, complete: true }
+  // A Gemini checkpoint still sends its video on a later text-only request.
+  // Keep the session and conversation IDs, seed from the host on this fresh
+  // turn only, and leave the last good checkpoint intact until Cursor replaces it.
+  const videoHandoff = !!(options.nativeMedia?.videoModels?.length && !mediaAccess.video
+    && !isCompaction && !ephemeralRun && !recovery && !resuming && checkpointGraph.inlineVideo
+    && prompt.some(message => message.role === "assistant"))
+  const staleVideoCheckpoint = videoHandoff ? conversationState : undefined
+  if (videoHandoff) {
+    conversationState = undefined
+    checkpointGraph = { count: 0, bytes: 0, complete: true }
+    trace("native media: using host history for an inline-video checkpoint on a model without video")
+  }
   const forcedResetReason: string | undefined = foreignHistory
     ? `foreign-history:${foreignHistory}`
     : checkpointUnusable ? "checkpoint-unusable"
@@ -3598,6 +3625,7 @@ async function startSession(
         server: resolveToolServerIdentity("plan_exit", "opencode", knownMcpServers).server,
       })
   const oneShotReminders = [
+    videoHandoff ? "Only the earlier text is available. Do not claim a fresh reading of the earlier video." : undefined,
     hostPlanAgentNote,
     ...userTurnHostNotes.reminders,
     // Deferred notes can contain an older permission reminder. The current
@@ -3666,7 +3694,6 @@ async function startSession(
   // them under providerOptions.cursor. Read only the plugin's dedicated nested
   // payload so unrelated options never become requested_model.parameters.
   const picked = extractCursorVariantParameters(providerOptions)
-  const cursorModelId = resolveCursorWireModelId(providerOptions, modelId)
   const reasoningEffort = typeof providerOptions?.reasoningEffort === "string"
     ? providerOptions.reasoningEffort
     : undefined
@@ -3677,12 +3704,17 @@ async function startSession(
   const heldImages = sessionKey && !ephemeralRun && conversationState
     ? heldHistoryImageHashes(sessionKey, conversationId, conversationState)
     : undefined
+  const imageUser = selection?.bytes && lastUser
+    ? { ...lastUser, content: lastUser.content.filter(part =>
+        part.type !== "file" || (!isPdfPart(part) && !part.mediaType.startsWith("video/"))) }
+    : lastUser
   const imageExtraction = resuming
     ? { images: [], hashes: [], duplicateCount: 0, omittedCount: 0 }
     : await extractCursorPromptImages(
         prompt as readonly unknown[],
-        lastUser as unknown as Record<string, unknown> | undefined,
+        imageUser as unknown as Record<string, unknown> | undefined,
         {
+          maxBytes: limits.maxAttachmentBytes - (selection?.bytes ?? 0),
           seenHistoryHashes: heldImages,
           signal: callOptions.abortSignal,
         },
@@ -3783,6 +3815,7 @@ async function startSession(
     messageId: runId,
     text: userText,
     images,
+    selection,
     modelId: cursorModelId,
     conversationId,
     conversationGroupId,
@@ -3796,6 +3829,11 @@ async function startSession(
     action: resuming ? "resume" : "user",
     mode: cursorAgentModeWireValue(cursorMode),
   })
+  if (options.nativeMedia && (selection?.bytes || images.length) && reqBytes.length > limits.maxRequestBytes) {
+    rejectMedia("The encoded request exceeds the attachment budget.")
+  }
+  const videoHashes = selection?.videos.length ? encodedVideoHashes(reqBytes, selection.videos) : undefined
+  if (videoHashes && !videoHashes.length) rejectMedia("The original video or sampling setting changed before delivery.")
   // Content hashes — Cursor content-addresses large payloads; logging these lets
   // us match a server get_blob_args.blob_id to what it wants served.
   const sha = (b: string | Uint8Array) => createHash("sha256").update(b).digest("hex")
@@ -3892,6 +3930,7 @@ async function startSession(
     },
     sessionId: crypto.randomUUID(),
     runId,
+    ...(videoHashes ? { videoHashes } : {}),
     conversationId,
     cacheDir,
     resumeCheckpoint: undefined,
@@ -4014,7 +4053,12 @@ async function startSession(
     abortIfNeeded(signal)
     const freshToken = await resolveRunBearerToken(options)
     abortIfNeeded(signal)
-    const conversationState = session.resumeCheckpoint ?? getCheckpoint(session.conversationId)
+    const stored = getCheckpoint(session.conversationId)
+    const conversationState = session.resumeCheckpoint ?? (videoHandoff
+      ? (stored && !(staleVideoCheckpoint && Buffer.from(stored).equals(Buffer.from(staleVideoCheckpoint))) ? stored : undefined)
+      : stored)
+    const reseed = videoHandoff && !conversationState
+    if (reseed) trace("native media: reopening a video-history rebuild from host history")
     const nextRunId = crypto.randomUUID()
     const reqBytes = buildRunRequest({
       messageId: nextRunId,
@@ -4023,6 +4067,7 @@ async function startSession(
       conversationId: session.conversationId,
       conversationGroupId: session.cacheDiagnostics?.conversationGroupId ?? session.conversationId,
       conversationState,
+      ...(reseed ? { history: [...history, { role: "user" as const, content: userText }] } : {}),
       parameterValues,
       maxMode,
       toolDescriptors: session.toolDescriptors,
@@ -7942,6 +7987,15 @@ export async function pump(
         session.pushbackFrame = frame
         finishToolStep()
         return
+      }
+      if (session.videoHashes && !session.hostInterrupted) {
+        const verified = videoReceipt(session.resumeCheckpoint ?? getCheckpoint(session.conversationId),
+          session.runId ?? "", session.videoHashes, id => getConversationBlob(session.conversationId, id))
+        trace(`native video: checkpoint matched=${verified} originals=${session.videoHashes.length}`)
+        if (!verified) {
+          flushToollessText()
+          emitVisibleText("\n\nCursor did not confirm the original video in this turn. Treat this analysis as unverified.", false)
+        }
       }
       trace(`turn_ended raw wire fields: ${debugWalkTurnEnded(payload)}`)
       endingTurns.add(session)

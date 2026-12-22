@@ -14,6 +14,8 @@ export type CursorRetryOptions = {
 }
 
 export type CreateCursorOptions = {
+  /** Explicit inline media support for the OpenCode 2 server plugin. */
+  nativeMedia?: import("./native-media.js").NativeMediaOptions
   name: string
   /**
    * Current Cursor access token, asked for every time a Run opens. Takes
