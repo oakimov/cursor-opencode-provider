@@ -240,6 +240,33 @@ describe("native attachments", () => {
       expect(readAllFields(selection).filter(f => f.fn === 1).map(f => Buffer.from(field(f.bytes!, 8)))).toEqual(images)
     }))
 
+  it("leaves a queued turn untouched when external access is revoked before delivery", () =>
+    withTempHostCache(async cache => {
+      const directory = realpathSync.native(cache)
+      const file = path.join(directory, "external.png")
+      writeFileSync(file, Buffer.from("89504e470d0a1a0a", "hex"))
+      const actions: string[] = []
+      let revoked = false
+      const host = { location: { directory: path.join(directory, "workspace") },
+        permission: { assert: async ({ action }: { action: string }) => {
+          actions.push(action)
+          if (revoked) throw new Error("External access revoked")
+        } },
+        session: { get: async () => ({ id: "s", model: { providerID: "cursor", id: videoModel } }) },
+      } as unknown as PluginContext
+      const prompt: SessionPrompt = { sessionID: "s", messageID: "m", delivery: "steer",
+        prompt: { text: "inspect", files: [{ uri: pathToFileURL(file).href }] } }
+      const limits = attachmentLimits()
+      await admitAttachments(host, prompt, config, () => ({ wire: videoModel, limits }))
+      expect(prompt.delivery).toBe("queue")
+      revoked = true
+      const turn = event([{ role: "user", id: "m", metadata: prompt.metadata, content: [{ type: "text", text: "inspect" }] }])
+      await expect(includeAttachments(host, turn, config, videoModel, limits)).rejects.toThrow("External access revoked")
+      expect(actions).toEqual(["external_directory", "read", "external_directory"])
+      expect(turn.messages[0]?.content).toEqual([{ type: "text", text: "inspect" }])
+      expect(turn.options).toBeUndefined()
+    }))
+
   it.each([true, false])("authorizes the desktop clip twice and forwards it once (explicit model: %p)", explicit =>
     withTempHostCache(async cache => {
       const directory = realpathSync.native(cache)
