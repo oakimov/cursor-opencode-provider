@@ -306,6 +306,74 @@ describe("native attachments", () => {
     expect(audio.metadata?.[USER_ATTACHMENTS]).toMatchObject({ rejection: expect.stringContaining("audio") })
   })
 
+  it("preserves data URL order around a host-managed image without reading a path", async () => {
+    const host = { session: { get: async () => ({ id: "s", model: { providerID: "cursor", id: videoModel } }) } } as unknown as PluginContext
+    const opts = { ...config, originalImages: false }
+    const image = { uri: "data:image/jpeg;base64,/9j/" }
+    const prompt: SessionPrompt = { sessionID: "s", messageID: "m", delivery: "steer",
+      prompt: { text: "compare", files: [
+        { uri: "data:application/pdf;base64," + pdf.toString("base64"), name: "doc.pdf" },
+        image,
+        { uri: "data:video/mp4;base64," + mp4.toString("base64"), name: "movie.mp4" },
+      ] } }
+    await admitAttachments(host, prompt, opts, () => ({ wire: videoModel, limits: attachmentLimits() }))
+    expect(prompt.prompt.files).toEqual([image])
+    expect(prompt.delivery).toBe("queue")
+    const original = { type: "media", filename: "photo.jpg", media: { mediaType: "image/jpeg",
+      source: { type: "base64", data: "/9j/" } } }
+    const turn = event([{ role: "user", id: "m", metadata: prompt.metadata, content: [original] }])
+    await includeAttachments(host, turn, opts, videoModel, attachmentLimits())
+    expect(turn.messages[0]?.content).toEqual([
+      expect.objectContaining({ filename: "doc.pdf", media: { mediaType: "application/pdf", source: { type: "bytes", data: pdf } } }),
+      original,
+      expect.objectContaining({ filename: "movie.mp4", media: { mediaType: "video/mp4", source: { type: "bytes", data: mp4 } } }),
+    ])
+  })
+
+  it("checks the declared image format, encoding and budget before sending inline bytes", async () => {
+    const host = { session: { get: async () => ({ id: "s", model: { providerID: "cursor", id: videoModel } }) } } as unknown as PluginContext
+    const send = async (mime: string, data: string, maxAttachmentBytes = 100) => {
+      const prompt: SessionPrompt = { sessionID: "s", messageID: "m", delivery: "steer",
+        prompt: { text: "identify", files: [{ uri: "data:image/" + mime + ";base64," + data }] } }
+      const limits = { ...attachmentLimits(), maxAttachmentBytes }
+      await admitAttachments(host, prompt, config, () => ({ wire: videoModel, limits }))
+      const turn = event([{ role: "user", id: "m", metadata: prompt.metadata, content: [] }])
+      await includeAttachments(host, turn, config, videoModel, limits)
+      return turn.messages[0]?.content
+    }
+    for (const [mime, hex] of [["jpeg", "ffd8ff"], ["gif", "474946383961"], ["webp", "524946460000000057454250"]] as const) {
+      const data = Buffer.from(hex, "hex")
+      expect(await send(mime, data.toString("base64"))).toMatchObject([
+        { media: { mediaType: "image/" + mime, source: { type: "bytes", data } } },
+      ])
+    }
+    await expect(send("png", "AQID")).rejects.toThrow("format")
+    await expect(send("jpeg", "/9j/", 2)).rejects.toThrow("available")
+    await expect(send("jpeg", "/9j/!")).rejects.toThrow("encoding")
+  })
+
+  it("leaves non-media files to the host and rejects relative Desktop references", async () => {
+    const host = { session: { get: async () => ({ id: "s", model: { providerID: "cursor", id: videoModel } }) } } as unknown as PluginContext
+    const resolve = () => ({ wire: videoModel, limits: attachmentLimits() })
+    const files = [{ uri: "data:text/plain;base64,YQ==" }, { uri: pathToFileURL(path.resolve("notes.txt")).href }]
+    const prompt: SessionPrompt = { sessionID: "s", messageID: "m", delivery: "steer",
+      prompt: { text: "Attached file: `a.mp4`", files: [...files] } }
+    await admitAttachments(host, prompt, config, resolve)
+    expect(prompt.delivery).toBe("steer")
+    expect(prompt.metadata).toBeUndefined()
+    prompt.metadata = { attachments: [{ path: "a.mp4", name: "a.mp4" }] }
+    await admitAttachments(host, prompt, config, resolve)
+    expect(prompt.prompt.files).toEqual(files)
+    expect(prompt.metadata[USER_ATTACHMENTS]).toMatchObject({ rejection: expect.stringContaining("regular local file") })
+  })
+
+  it("checks extended MP4 box sizes without rewriting them", () => {
+    const extended = Buffer.concat([mp4.subarray(0, 28), Buffer.from("000000016d646174000000000000001441424344", "hex")])
+    expect(readVideoPart({ ...video, data: extended }, 100).data).toEqual(extended)
+    extended.writeBigUInt64BE(21n, 36)
+    expect(() => readVideoPart({ ...video, data: extended }, 100)).toThrow("container")
+  })
+
   it("restores ordered original files after metadata-free ai-sdk lowering, scoped to the same request", () => {
     const part = { type: "media", filename: "a.mp4", media: { mediaType: video.mediaType,
       source: { type: "base64", data: mp4.toString("base64") } } }
@@ -322,6 +390,11 @@ describe("native attachments", () => {
     expect(() => restoreSelectedVideos(input, pdfModel, config)).toThrow()
     expect(() => restoreSelectedVideos({ prompt: e.messages }, videoModel, config)).toThrow("dropped")
     expect(() => restoreSelectedVideos({ ...input, prompt: [] }, videoModel, config)).toThrow()
+    const changed = structuredClone(input)
+    changed.providerOptions.cursor[VIDEO_OPTION].files[0].slot = "unrelated"
+    expect(() => restoreSelectedVideos(changed, videoModel, config)).toThrow("changed")
+    expect(() => selectTurnVideos(event(original), videoModel,
+      { ...attachmentLimits(), maxAttachmentBytes: mp4.length - 1 })).toThrow("shared limit")
     const other = event(original)
     other.model.providerID = "elsewhere"
     selectTurnVideos(other, videoModel)
