@@ -173,6 +173,37 @@ under the boundary temp). Passing unit tests never sets the trust variables. A
 failed check never receives the key. The PR's own `scripts/live-test.sh` is not
 executed.
 
+#### Which run proves the plugin
+
+For a review, the required proof is the `--live` run of `isolated-check.sh`. It
+loads the archived copy of the trusted commit, `/src/dist/plugin.js` on OpenCode
+1.x and `/src/dist/plugin-opencode2.js` on 2.x (on macOS the same files under
+the private directory that stands in for `/src`), and every live script must log
+that path once with its version and init count 1, per major. The key reaches
+that run only, after the trust decision for that exact commit.
+
+A live script run from a linked worktree is optional and proves only that
+worktree's `dist/`. It passes the key to that tree's code without the boundary,
+so run it only on code you trust as your own. `configure-opencode.sh` alone
+proves nothing: a config that no OpenCode process loaded is not evidence, and a
+`PLUGIN_LOADED` line has to come from the run it is recorded for.
+
+#### Where a review checkout goes
+
+`isolated-check.sh` needs no worktree. It archives the commit into a new
+directory under `TMPDIR` (else `/tmp`) and removes it on exit. For a checkout to
+read or build, use a new directory in the same place, not a fixed path such as
+one under `/agent`, which can belong to root on a cloud agent:
+
+```bash
+review_tree="$(mktemp -d "${TMPDIR:-/tmp}/pr-review.XXXXXX")/tree"
+git fetch origin pull/<n>/head
+git worktree add --detach "$review_tree" FETCH_HEAD
+# when the review ends, also after a failure:
+git worktree remove --force "$review_tree" && rmdir "$(dirname "$review_tree")"
+git worktree list   # the review tree must be gone
+```
+
 For narration changes, add `--live-narration` with the same trust variables.
 On a trusted local build, run
 `OPENCODE_LIVE_MODEL=cursor/default bash scripts/live-test.sh --narration`.
@@ -231,7 +262,8 @@ Set `OPENCODE_LIVE_MODEL` (with `OPENCODE_LIVE_VARIANT`, if needed),
 new or empty directory that keeps each run's transcript, wire record and
 edited file, failed runs included. The isolated check does not keep them.
 Each run prints `NARRATION_QUESTION_RUN` with its result and the host and
-wire order, and each major prints a count per result.
+wire order, and each major prints a count per result. The eval ends with
+[`MODEL_STATS`](#model-usage) lines for both majors, failed runs included.
 
 | Result | Evidence |
 |---|---|
@@ -301,9 +333,8 @@ Without them, the check says that the revision needs the scenario and withholds
 the key. Pass `--live-shell` to run it for a diff that touches none of those
 files. A diff that cannot be read fails the check.
 
-The run ends with `MODEL_STATS` lines, one record for each model call in the
-session transcripts plus subtotals, also after a failed scenario. A call
-without token data in the transcript is `missing`.
+The run ends with [`MODEL_STATS`](#model-usage) lines, one record for each model
+call in the session transcripts plus subtotals, also after a failed scenario.
 
 Record the `LIVE_SHELL` results separately from the reply smoke test and
 supervisor contract probes. These checks use the native APIs that back job
@@ -408,6 +439,24 @@ It prints `LIVE_READ_<major>_<EXT>` for each file and `LIVE_READ`.
 `CHECK_READ_PATHS` and runs it under the same trust gate as the other
 scenarios, without `CURSOR_API_KEY`; `--live-read` runs it for any other diff.
 
+#### Model usage
+
+Every live script that calls Cursor ends with `MODEL_STATS` lines from
+`scripts/lib/model-stats.py`: one record per call, then subtotals and a total by
+category. Read the counts even when the script exits 0.
+
+| `usage` | Meaning | Counted in |
+|---|---|---|
+| `present` | The host reported every step's tokens. A reported zero stays zero. | the sums |
+| `partial` | Some of the call's usage is missing. | the sums and `partial_calls` |
+| `unreported` | OpenCode 2.x completed the compaction and stored no token object. | `unreported_calls` |
+| `missing` | Usage was expected and is not there, or the call did not finish. | `missing_calls` |
+
+Cursor sends no token counters for its own summaries. OpenCode 2.x then stores a
+completed summary without tokens, and OpenCode 1.x stores zeros, so the same
+compaction is `unreported` on 2.x and `present` with a zero total on 1.x. Neither
+says that the summary was free.
+
 #### Host releases
 
 `scripts/live-host-versions.txt` records the OpenCode releases every live run
@@ -422,7 +471,10 @@ A live run the diff or a flag asked for that did not run (no trust, no
 `CURSOR_API_KEY`, failed checks, or a diff that could not be read) is named in
 `CHECK_SUMMARY`'s `live_needed`; the diff is read even when checks fail. With
 passing checks and nothing failed, a nonempty `live_needed` exits 3, not 0.
-Until each one passes, the review is incomplete. For the private log, each
+Until each one passes, the review is incomplete. The same goes for a GitHub job
+that ended `cancelled`: it did not pass. One that never got a runner has no log,
+so read its annotations (`gh api repos/<owner>/<repo>/check-runs/<job id>/annotations`)
+and rerun it. For the private log, each
 live run names the host version and the proven plugin per major:
 `live-test.sh` prints `OPENCODE_MAJOR=`, `OPENCODE_VERSION=` and
 `PLUGIN_LOADED=<marker>`; `live-compaction.sh` prints

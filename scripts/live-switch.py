@@ -480,8 +480,8 @@ def same_words(server, restart):
     server.configure()
     for words, requests, question, fact in checks:
         session = server.new_session("same-words")
-        require(server.say(session, server.model, f"Reply with exactly: {words}").strip() == words,
-                "Cursor did not give the exact words, so the switch was not exercised")
+        said = server.say(session, server.model, f"Reply with exactly: {words}").strip()
+        require(said == words, f"Cursor answered {said[:80]!r}, not the exact words, so the switch was not exercised")
         for request in requests:
             require(server.say(session, CHAT, request).strip() == words,
                     "The scripted model did not give the exact words")

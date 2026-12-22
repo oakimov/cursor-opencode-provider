@@ -153,22 +153,6 @@ def same_name(server):
     print(f"LIVE_IMAGE_{server.major}_SAME_NAME=passed", flush=True)
 
 
-def cursor_records(server):
-    records = []
-    scratch = server.root / "model-call.jsonl"
-    for scenario, session in server.sessions:
-        try:
-            calls = SHELL["model_calls"](server.major, server.messages(session))
-        except (Failure, OSError, ValueError, KeyError, TypeError, AttributeError):
-            calls = [("launch", [{"type": "step_start"}])]
-        for index, (role, events) in enumerate(calls, 1):
-            scratch.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
-            records.append(MODEL_STATS["build_record"](
-                scratch, "live-image", scenario, 1, "turn", server.model, f"turn-{index}",
-                {"major": str(server.major)}, "", str(server.major), ""))
-    return records
-
-
 def main():
     key = os.environ.get("CURSOR_API_KEY")
     if not key:
@@ -195,7 +179,7 @@ def main():
                     same_name(server)
                 finally:
                     try:
-                        records.extend(cursor_records(server))
+                        records.extend(SHELL["model_records"](server, "live-image", only_role="turn"))
                     finally:
                         server.cleanup()
         except Failure as error:

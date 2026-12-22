@@ -842,12 +842,34 @@ def shape(found):
     return [(record["role"], record["usage"], record["categories"].get("total")) for record in found]
 
 found = records(2, lambda session: native)
-assert shape(found) == [("launch", "present", 18), ("compact", "missing", None), ("followup", "present", 18)], found
+# The host stores no tokens for a summary Cursor wrote. A call it did not finish stays missing.
+assert shape(found) == [("launch", "present", 18), ("compact", "unreported", None), ("followup", "present", 18)], found
+assert found[1]["steps_missing"] == 0
+rows = [{"type": "compaction", "status": "completed", "tokens": tokens}, {"type": "compaction", "status": "running"},
+        {"type": "compaction", "status": "failed"}]
+assert shape(records(2, lambda session: rows)) == [("compact", "present", 18), ("compact", "missing", None), ("compact", "missing", None)]
 assert all(record["labels"] == {"major": "2"} and record["script"] == "live-shell" for record in found)
 assert "ses_secret" not in str(found)
 found = records(1, lambda session: classic)
 assert shape(found) == [("launch", "present", 18), ("compact", "present", 18), ("followup", "missing", None)], found
 assert shape(records(1, unreadable)) == [("launch", "missing", None)]
+
+# The image scenario uses the same reader under its own names.
+with TemporaryDirectory() as root:
+    found = harness["model_records"](SimpleNamespace(
+        major=2, root=Path(root), model="cursor/test", sessions=[("same-name", "ses_secret")],
+        messages=lambda session: native), "live-image", only_role="turn")
+assert [(record["script"], record["scenario"], record["role"], record["call"]) for record in found] == [
+    ("live-image", "same-name", "turn", f"turn-{index}") for index in (1, 2, 3)], found
+
+# The switch scenario counts Cursor's calls only, its token-less summary included.
+cursor, peer = ({"providerID": name, "id": "test"} for name in ("cursor", "peer"))
+switched = [{**native[1], "model": cursor}, {**native[1], "model": peer}, {**native[3], "model": cursor}, {**native[3], "model": peer}]
+switch = run_path("scripts/live-switch.py")
+with TemporaryDirectory() as root:
+    found = switch["cursor_records"](SimpleNamespace(
+        major=2, root=Path(root), model="cursor/test", sessions=[("rows", "ses_secret")], messages=lambda session: switched))
+assert shape(found) == [("turn", "present", 18), ("compact", "unreported", None)], found
 `], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status, result.stderr).toBe(0)
   })
