@@ -75,7 +75,7 @@ Review https://github.com/oakimov/cursor-opencode-provider/pull/N.
 Follow .cursor/skills/review/SKILL.md and docs/pr-review.md.
 Read the diff, the files it changes, their callers, docs/review-rules.md, and the existing review threads.
 Run scripts/isolated-check.sh on that pull request.
-Perform the review procedure in `.cursor/skills/review/SKILL.md`: inventory behaviors, trace consumers, falsify candidates, then run the omission pass as a separate check, run the failed-work retry check (the two-invocation sequence) for each relevant stateful operation, and check each changed Markdown link and removed section against the text it reaches. Keep the private ledger out of the payload.
+Perform the review procedure in `.cursor/skills/review/SKILL.md`: inventory behaviors, trace consumers, check what a reused mode does to its new caller, falsify candidates, then run the omission pass as a separate check, run the failed-work retry check (the two-invocation sequence) for each relevant stateful operation, and check each changed Markdown link and removed section against the text it reaches. Keep the private ledger out of the payload.
 Record that revision, render one structured COMMENT review with scripts/review-publish.py, and show the payload.
 Use review-publish.py start for a persistent workspace. Keep the review files until confirmed publication or an explicit instruction to discard; never remove them during temporary cleanup.
 Stop. Do not post, approve, or merge. An incomplete result is not a finished review.

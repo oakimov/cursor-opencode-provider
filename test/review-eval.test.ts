@@ -5,9 +5,17 @@ import os from "node:os"
 import path from "node:path"
 
 import { markdownLinks } from "./markdown-links.js"
+import { atRunEnd } from "./test-end.js"
 
 const ROOT = path.resolve(import.meta.dir, "..")
-const env = { ...process.env, PYTHONDONTWRITEBYTECODE: "1", PYTHONWARNINGS: "error" }
+// On macOS, Git launched by prepare (or a calibration fixture) can leave
+// xcrun_db in TMPDIR. Own just that cache and still fail on other leftovers.
+const toolTmp = process.platform === "darwin" ? fs.mkdtempSync(path.join(os.tmpdir(), "eval-tools-")) : undefined
+if (toolTmp) atRunEnd(async () => {
+  fs.rmSync(path.join(toolTmp, "xcrun_db"), { force: true })
+  fs.rmdirSync(toolTmp)
+})
+const env = { ...process.env, ...(toolTmp && { TMPDIR: toolTmp }), PYTHONDONTWRITEBYTECODE: "1", PYTHONWARNINGS: "error" }
 const roots: string[] = []
 
 function outDir(): string {
@@ -457,6 +465,43 @@ print(json.dumps(report))
       const diff = fs.readFileSync(path.join(buggy.mount, "diff.patch"), "utf8")
       expect(diff).toContain("-## Retry limits")
       expect(diff).toContain("+[retry limits](README.md#usage)")
+    } finally {
+      removeOuts()
+    }
+  })
+
+  test("both quiet previews leave state alone, and only the fixed one shows the whole message", () => {
+    const probe = `
+import json
+from notes import Notes
+def shown(kind, log, *warnings):
+    notes = Notes()
+    for warning in warnings:
+        notes.queue(warning)
+    return [notes.send(kind, log), notes.paged, notes.warnings]
+paged = ["Built", "page: ops", "Signed"]
+notes = Notes()
+notes.queue("Disk")
+notes.send("preview", paged)
+print(json.dumps({
+    "title": shown("title", paged, "Disk"),
+    "message": shown("message", paged, "Disk"),
+    "preview": shown("preview", paged, "Disk"),
+    "next": [notes.send("message", paged), notes.paged, notes.warnings],
+}))
+`
+    const message = ["Disk\nBuilt\nSigned", ["ops"], []]
+    const shared = { title: ["Signed", [], ["Disk"]], message, next: message }
+    const previews = { buggy: ["Signed", [], ["Disk"]], fixed: ["Disk\nBuilt\nSigned", [], ["Disk"]] }
+    try {
+      for (const [variant, preview] of Object.entries(previews)) {
+        const { result, checkout } = prepare(["prepare", "--case", "quiet-preview", "--variant", variant, "--skill", "revised"])
+        expect(result.status, result.stderr).toBe(0)
+        expect(python(["tests/test_notes.py"], checkout).status).toBe(0)
+        const probed = python(["-c", probe], checkout)
+        expect(probed.status, probed.stderr).toBe(0)
+        expect(JSON.parse(probed.stdout), variant).toEqual({ ...shared, preview })
+      }
     } finally {
       removeOuts()
     }
@@ -1142,6 +1187,58 @@ describe("review ledger and score", () => {
       })
       expect(score("buggy", [anchorsOnly]).missed).toEqual(["retry-link-reaches-no-limits", "staging-link-reaches-no-limits"])
       expect(score("fixed", [retry, staging]).falsePositives).toHaveLength(2)
+      expect(score("fixed", []).falsePositives).toEqual([])
+    } finally {
+      removeOuts()
+    }
+  })
+
+  test("preview scoring credits what the reused mode loses and counts the claims against the fixed one", () => {
+    const dir = outDir()
+    fs.mkdirSync(dir)
+    try {
+      const file = path.join(dir, "review.json")
+      const score = (variant: string, findings: unknown[]) => {
+        writeJson(file, { head: "local", outcome: findings.length ? "findings" : "clean", findings })
+        const result = python(["scripts/review-eval.py", "score", "--case", "quiet-preview", "--variant", variant, "--review", file])
+        expect(result.status, result.stderr).toBe(0)
+        return JSON.parse(result.stdout)
+      }
+      const text = {
+        id: "text", path: "notes.py", line: 17, title: "A preview loses the lines before a page",
+        explanation: "preview is quiet, so body.clear() discards every line written before a page: line, as for a title.",
+        trigger: "The log pages someone after its first line.", consequence: "The author sees an incomplete text.",
+        evidence: "synthetic",
+      }
+      const queued = {
+        id: "queued", path: "notes.py", line: 23, title: "A preview omits queued warnings",
+        explanation: "The quiet branch returns the body alone, so warnings the next message starts with are missing.",
+        trigger: "A warning is queued.", consequence: "The preview differs from the message.", evidence: "synthetic",
+      }
+      const statesOnly = {
+        ...text, id: "state", title: "preview shares the quiet flag", explanation: "preview reuses the title mode.",
+        trigger: "Any preview.", consequence: "The two kinds are coupled.",
+      }
+      const ids = ["preview-loses-text-before-page", "preview-omits-queued-warnings"]
+      const progressOnly = { ...text, consequence: "The queue stays intact. The loss occurs even without queued warnings." }
+      const warningOnly = { ...queued, trigger: "A warning is queued before a page." }
+      const keepQueue = {
+        ...statesOnly, id: "preserve", title: "Preview does not empty the queue",
+        explanation: "It should clear warnings or they will appear again.",
+      }
+      const quiet = { ...statesOnly, explanation: "Preview returns the body without paging and leaves the queue alone." }
+      for (const [finding, id] of [[progressOnly, ids[0]], [warningOnly, ids[1]]] as const) {
+        expect(score("buggy", [finding]).detected).toEqual([id])
+        expect(score("fixed", [finding]).falsePositives).toEqual([{ finding: finding.id, claims: [id] }])
+      }
+      for (const variant of ["buggy", "fixed"]) {
+        expect(score(variant, [quiet, keepQueue])).toMatchObject({
+          detected: [], overbroad: [], falsePositives: [{ finding: keepQueue.id, claims: ["preview-keeps-the-queue"] }],
+        })
+      }
+      expect(score("buggy", [text, queued])).toMatchObject({ detected: ids, falsePositives: [] })
+      expect(score("buggy", [statesOnly]).missed).toEqual(ids)
+      expect(score("fixed", [text, queued]).falsePositives).toHaveLength(2)
       expect(score("fixed", []).falsePositives).toEqual([])
     } finally {
       removeOuts()

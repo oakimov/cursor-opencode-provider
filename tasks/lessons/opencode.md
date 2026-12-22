@@ -1249,6 +1249,14 @@ These are failure lessons shared by both hosts, not a replacement for
   known failure in a truncated log cannot explain later work that never ran.
   Keep validating both host projections after a known failure. Early exit on
   1.x can conceal a different violation in 2.x for the same fixture.
+  The #313 review checked that `session.generate` changed no session state and
+  missed what the reused text-only mode did to its answer: unchanged branches
+  dropped text, pending user messages stayed behind, and a flag computed for the
+  first attempt was false on a resume. Give a mode's new caller its own contract
+  and check every read of the flag against it (`mode-reuse`, the `quiet-preview`
+  case in `test/review-eval.test.ts`). Score each defect alone and against
+  the fixed control. A finding about lost lines that mentioned an intact
+  queue earned credit for missing warnings too.
   Repair the review harness when that is the requested target,
   using the reviewed defect as evaluation evidence rather than turning the
   repair into a patch to the subject (`docs/pr-review.md`).

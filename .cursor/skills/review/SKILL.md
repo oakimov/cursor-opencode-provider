@@ -41,6 +41,17 @@ outside `src/`.
    inside the stream, a stream that rejects, the non-streaming result. Read
    the installed release's code for each path. A host can read the value on one
    path and lose it on another, so a proof from one does not cover the rest.
+   Where the change sends a new caller or request kind through an existing
+   mode, flag or branch, write down the new caller's contract first: what it
+   must send, what it shows, and what it may change. Then search the head for
+   every read of that flag, and of the values derived from it, and record what
+   each one drops, rewrites, refuses or leaves out. The diff does not show the
+   unchanged ones. Check each against the new contract. Run the same input
+   through the ordinary path and compare what is sent and what is returned.
+   Repeat for a retry, a resume and a restart: a flag computed for the first
+   attempt can be false on the next. "The new caller changes no state" and
+   "its result is complete" are separate claims, each needing its own
+   experiment.
    Where the change acquires, starts, delegates, or cleans up a resource (a
    process and the work it starts, a worker, a lock, a file or directory, a
    connection, a listener), state its ownership postconditions: the owner, all
