@@ -28,6 +28,25 @@ describe("selectable catalog pricing", () => {
   const config = modelsToConfig(catalog)
   const catalog2 = modelsToCatalogModelMap(catalog)
 
+  it("prices both Amazon Ergo windows without a cache-write charge", () => {
+    const id = "aws-bedrock-ergo-1-0"
+    const models: ModelInfo[] = [{
+      id, displayName: "Amazon Ergo", supportsMaxMode: true, supportsNonMaxMode: true,
+      maxContext: 300000, maxContextForMaxMode: 1000000,
+      variants: ["300k", "1m"].map(context => ({
+        key: context, displayName: context, isMaxMode: context === "1m",
+        isDefaultNonMax: context === "300k", isDefaultMax: context === "1m",
+        parameterValues: [{ id: "context", value: context }],
+      })),
+    }]
+    const config = modelsToConfig(models)
+    const entries = modelsToCatalogModelMap(models)
+    for (const key of [id, id + "-1m"]) {
+      expect(config[key].cost).toEqual({ input: 1.1, output: 3.3, cache_read: 0.033 })
+      expect(entries[key]?.cost).toEqual([{ input: 1.1, output: 3.3, cache: { read: 0.033, write: 0 } }])
+    }
+  })
+
   it("prices every selectable entry", () => {
     expect(CURSOR_UNPRICED_MODEL_IDS).toEqual(["default"])
     expect(CURSOR_UNPRICED_MODEL_REASONS).toHaveProperty("default")

@@ -114,6 +114,7 @@ const GPT_6_IDS = Object.values(GPT_6_DISPLAY_NAMES)
  * Fast-mode-only rows and models we do not expose are omitted (see SKIP_DISPLAY_NAMES).
  */
 const DISPLAY_NAME_TO_MODEL_ID: Record<string, string> = {
+  "Amazon Ergo": "aws-bedrock-ergo-1-0",
   "Auto Cost": "default",
   "Claude 4 Sonnet": "claude-sonnet-4",
   "Claude 4 Sonnet 1M": "claude-sonnet-4",
@@ -179,8 +180,6 @@ const DISPLAY_NAME_TO_MODEL_ID: Record<string, string> = {
 
 /** Rows we intentionally ignore (variant-only pricing, unused models, duplicates). */
 const SKIP_DISPLAY_NAMES = new Set([
-  // No matching selectable wire ID in the live catalog.
-  "Amazon Ergo",
   "Composer 1",
   "Claude Opus 4.7 (fast mode)",
   "Gemini 3 Pro",
@@ -205,6 +204,7 @@ const GEMINI_PRO_ID = "gemini-3.1-pro"
  * pages use a different order (`claude-4-sonnet`, `cursor-composer-2-5`).
  */
 const MODEL_PAGE_SLUG: Record<string, string> = {
+  "aws-bedrock-ergo-1-0": "aws-bedrock-ergo-1-0",
   "claude-fable-5": "claude-fable-5",
   "claude-fable-5-1": "claude-fable-5-1",
   "claude-fable-5-2": "claude-fable-5-2",

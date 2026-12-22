@@ -14,6 +14,11 @@ export const CURSOR_PRICING_SOURCE = "https://docs.grok.com/build/agents-window/
 export const CURSOR_CONTEXT_SOURCE = "https://docs.grok.com/sitemap.xml" as const
 
 export const CURSOR_MODEL_COSTS = {
+  "aws-bedrock-ergo-1-0": {
+    "input": 1.1,
+    "output": 3.3,
+    "cache_read": 0.033
+  },
   "claude-fable-5": {
     "input": 10,
     "output": 50,
@@ -823,6 +828,10 @@ export const CURSOR_UNPRICED_MODEL_REASONS = {
 } as const
 
 export const CURSOR_MODEL_CONTEXTS = {
+  "aws-bedrock-ergo-1-0": {
+    "maxContext": 300000,
+    "maxContextForMaxMode": 1000000
+  },
   "claude-fable-5": {
     "maxContext": 300000,
     "maxContextForMaxMode": 1000000
