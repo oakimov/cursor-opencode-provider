@@ -154,7 +154,7 @@ Keep that finding and add `externalFixes` to the result, with one
 publisher renders these under "Fixes on other revisions (outside the reviewed
 head)". The detail is public; use repository-relative evidence and state what
 the separate commit fixes. Another tree's successful tests are not the head's
-test results. A new head containing the repair needs a new review and preview.
+test results. A new head containing the repair needs the existing summary updated and a new preview.
 
 Rendering requires the version 3 ledger and binds evidence version 4 to the
 payload. Preview, approval and publication recheck it. Already-retained legacy
@@ -367,30 +367,27 @@ handoff while waiting; a successful `show` is not publication.
 
 ## Re-review and thread resolution
 
-Re-review of the same head updates this reviewer's existing summary post in
-place, including a clean-to-findings verdict change. Re-review of a new head
-posts a new summary review on that head, so GitHub records the commit that was
-reviewed, and marks the earlier summary superseded. Neither leaves an old
-verdict as the apparent current result or two current summaries. Inventory the
-posts using the same publishing identity:
+Every re-review updates this reviewer's existing summary post in place,
+including a clean-to-findings verdict change and a re-review of a new head.
+GitHub keeps that review's original `commit_id`; the summary names the head
+that was reviewed. A pull request keeps one summary review from this
+publisher. Inventory the posts using the same publishing identity:
 
 ```bash
 python3 scripts/review-publish.py reviews owner repo 156 > "$review_dir/reviews.json"
 ```
 
 Choose the latest stamped COMMENT review by that reviewer, never another
-author's review. Add one optional field to the structured result, using the
-inventory's review `id`, `user.id`, and exact UTF-8 body digest: `update` when
-that review's `commit_id` is the head under review, `supersede` when it is
-another commit.
+author's review. Add `update` to the structured result, using the inventory's
+review `id`, `user.id`, and exact UTF-8 body digest, whether that review's
+`commit_id` is the head under review or an earlier commit.
 
 ```json
 "update": { "review": 123, "author": 456, "bodySha256": "<64-character-inventory-digest>" }
-"supersede": { "review": 123, "author": 456, "bodySha256": "<64-character-inventory-digest>" }
 ```
 
-A result carries at most one of them. `post` refuses, before any write, an
-`update` whose target was posted on another commit.
+`render` refuses `supersede`. `post` updates the existing summary even when it
+was posted on another commit.
 
 Use the normal render → stamp → show → approve → post flow. The approval binds
 the replacement summary, inline findings and target snapshots; old approval
@@ -410,16 +407,7 @@ on readback. A changed/missing target, rejected request or ambiguous delivery
 never falls back to a new review or discussion comment. A lost response is
 recovered from the existing post; an unsettled update is not blindly resent.
 
-With `supersede`, `post` checks the earlier summary's id, author, COMMENT
-state, stamp, body digest, and that its `commit_id` is not the head, before it
-creates the new review on the approved head. After the new summary is
-confirmed, it replaces the earlier body with one unstamped line,
-`Superseded by the review of <head>: <link>`, and reads it back; that review no
-longer counts as a summary. If this edit fails, the new summary stays posted
-and `post` reports it; running `post` again finishes the edit without posting
-again. The earlier review's inline threads stay where they are.
-
-An update keeps the review URL, `commit_id` and inline anchors, so the updated
+An update keeps the review URL, `commit_id` and inline anchors. The updated
 summary names the reviewed head and verdict. A finding that is posted inline is omitted from that summary;
 the summary keeps the finding count, the checks, and any finding outside the
 diff. A submitted review cannot accept new threads through the summary update.
@@ -427,7 +415,7 @@ New anchored findings from one re-review go out together as one COMMENT review
 whose body is empty, using the approved head, path, line and side. That review
 is not a second summary. `post` refuses to create another review when its body
 contains summary text and this publishing identity already has a stamped
-summary other than the one it supersedes.
+summary.
 The App identity is the `<slug>[bot]` login from `GET /app` with the App JWT.
 A `--token-env` personal access token still uses `GET /user`. Another author's
 summary does not block the first post. An owned comment

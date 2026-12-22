@@ -509,6 +509,46 @@ with TemporaryDirectory() as root:
     `])
     expect(result.status, result.stderr).toBe(0)
   })
+
+  it("continues a matching host sequence when the wire source is missing or ambiguous", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "narration-score-"))
+    const stdoutPath = path.join(directory, "stdout")
+    const evidencePath = path.join(directory, "wire")
+    const samplePath = path.join(directory, "sample.txt")
+    const read = JSON.stringify({ type: "tool_use", part: { type: "tool", tool: "read", state: { status: "completed" } } })
+    const matched = [textEvent("Checking the sample."), read, textEvent("sample-value")].join("\n") + "\n"
+    fs.writeFileSync(samplePath, "sample-value\n")
+    const score = (wire: string, stdout = matched, status = "0") => {
+      fs.writeFileSync(stdoutPath, stdout)
+      fs.writeFileSync(evidencePath, wire)
+      return run("node", [path.join(root, "scripts/narration-eval.mjs"), "score", stdoutPath, evidencePath, samplePath, status])
+    }
+    try {
+      const empty = score("")
+      expect(empty.status, empty.stderr).toBe(0)
+      expect(empty.stdout).toContain("NARRATION_EVAL=inconclusive wire= host=note,read-ok,answer exit=0")
+      const unclassified = score("other-unmarked\nother-unmarked\n")
+      expect(unclassified.status, unclassified.stderr).toBe(0)
+      expect(unclassified.stdout).toContain("NARRATION_EVAL=inconclusive wire=other-unmarked,other-unmarked host=note,read-ok,answer")
+      const ambiguous = score("marked\ntext\n")
+      expect(ambiguous.status, ambiguous.stderr).toBe(0)
+      expect(ambiguous.stdout).toContain("NARRATION_EVAL=inconclusive wire=marked,text host=note,read-ok,answer")
+      const marked = score("marked\n")
+      expect(marked.status, marked.stderr).toBe(0)
+      expect(marked.stdout).toContain("NARRATION_EVAL=marked wire=marked host=note,read-ok,answer")
+      const negative = score("negative\n")
+      expect(negative.status, negative.stderr).toBe(1)
+      expect(negative.stdout).toContain("NARRATION_EVAL=failed wire=negative host=note,read-ok,answer")
+      const short = score("marked\n", [read, textEvent("sample-value")].join("\n") + "\n")
+      expect(short.status, short.stderr).toBe(1)
+      expect(short.stdout).toContain("NARRATION_EVAL=failed")
+      const crashed = score("marked\n", matched, "1")
+      expect(crashed.status, crashed.stderr).toBe(1)
+      expect(crashed.stdout).toContain("NARRATION_EVAL=failed")
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
 })
 
 describe("live reply", () => {

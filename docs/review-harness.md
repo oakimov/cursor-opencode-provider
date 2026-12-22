@@ -115,8 +115,8 @@ a finding; an unknown cause keeps the review incomplete. See
 verify the gate, not whether an agent's assessment is correct. Maintainers
 still test reviewer behavior before accepting an instruction change.
 
-Re-review keeps one current summary post (updated on the same head, superseded
-by a new one on a new head) and publishes current-diff findings as native
+Re-review keeps one summary post, updated in place on the same head and on a
+new head, and publishes current-diff findings as native
 code threads. Existing inline findings bind their comment snapshots so their
 bodies can be updated without duplication. A summary receipt alone does not
 complete publication: every approved inline anchor needs readback, and partial
@@ -219,8 +219,8 @@ printing the note or answer.
 | `marked` | A thinking block with a positive marker became the visible note. |
 | `fallback` | An unmarked thinking block became the visible note. |
 | `text-control` | Cursor sent ordinary text. The display worked but promotion was untested. |
-| `inconclusive` | The host output matched but the source was missing or ambiguous. |
-| `failed` | Check model compliance, read status, event order and wire evidence before attributing a defect. |
+| `inconclusive` | The host output matched but the source was missing or ambiguous. The live run continues, and promotion stays unverified. |
+| `failed` | Check model compliance, read status, event order and wire evidence before attributing a defect. The live run fails. |
 
 Use the independent bytes in `test/narration.test.ts` to challenge the negative
 and missing flags even when a live model produces only text controls.
@@ -710,14 +710,14 @@ backend. Details of that runner stay in [pr-review.md](pr-review.md#local-checks
 ## What gets posted
 
 Only after `approve` of the exact preview digest does `post` call GitHub. It
-creates a **pull-request review**, updates that review's summary on a
-same-head re-review, or posts a new one that supersedes it on a new head:
+creates a **pull-request review**, or updates that review's summary on every
+re-review, including a new head:
 
 | Piece | Content |
 |-------|---------|
 | Author | App bot (default), or the user account for a `--token-env` PAT |
 | Event | `COMMENT` only — never Approve or Request changes |
-| Commit | a new review: the approved `head` SHA; a same-head update keeps it |
+| Commit | a new review: the approved `head` SHA; an update keeps the review's original commit, and the summary names the head that was reviewed |
 | Summary body | review summary text, plus a stamp `<!-- cursor-review:<digest> -->` used to find the same review on retry |
 | Inline comments | optional; each has repository-relative `path`, diff `line`, `side` (`LEFT`/`RIGHT`), and `body` |
 
@@ -730,11 +730,9 @@ chat reply. Those are not a submitted review receipt.
 
 On a re-review, the approved payload may list `resolve` actions for earlier
 threads. First use `review-publish.py reviews` to inventory this reviewer's
-existing post and set the result's `update` (same head) or `supersede` (new
-head) target as described in
-[re-reviewing](pr-review.md#re-review-and-thread-resolution). Either requires a
-new approved preview. A failed update must not create a replacement post; a
-superseding review is confirmed before the earlier summary is marked superseded.
+existing post and set the result's `update` target as described in
+[re-reviewing](pr-review.md#re-review-and-thread-resolution). That requires a
+new approved preview. A failed update must not create a replacement post.
 Thread actions run only after the review or summary update is confirmed and the thread
 still matches the inventoried snapshot. Reply proposals in the payload are not
 sent. Publication never merges the pull request.

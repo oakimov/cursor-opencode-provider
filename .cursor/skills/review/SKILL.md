@@ -326,13 +326,12 @@ diff runs the passes, with the documentation check in step 8. It is not machine 
 First inventory submitted reviews with
 `python3 scripts/review-publish.py reviews <owner> <repo> <pull>` (use the same
 publisher identity as before). When this reviewer already has a stamped
-COMMENT review on the PR, check its `commit_id`. On the head under review,
-update that summary in place with `update: { review, author, bodySha256 }`. On
-another commit, post a new summary on the current head with
-`supersede: { review, author, bodySha256 }`; the publisher then replaces the
-earlier body with a "Superseded by" link, so one current summary remains. Use
-the existing review's `id`, `user.id`, and inventory digest; never set both
-fields. If multiple own posts exist,
+COMMENT review on the PR, update that summary in place with
+`update: { review, author, bodySha256 }`, including when its `commit_id` is an
+earlier commit. GitHub keeps the review's original commit; the summary names
+the head under review. Do not post a second summary and do not mark the
+earlier one superseded. Use the existing review's `id`, `user.id`, and
+inventory digest. If multiple own posts exist,
 use the latest stamped COMMENT review; leave other authors' reviews alone.
 The revised summary states the current verdict, checks, reviewed head, and
 findings that are not posted inline. An inlined finding stays in its comment;
@@ -341,13 +340,10 @@ approval of the exact updated payload before `post`; an earlier publication
 approval does not approve a new verdict. Put new findings at verified
 current-diff locations in `diff` so they render as inline comments. `post`
 reads the pull diff and refuses the update, before any write, when a located
-finding sits in a hunk but not in those comments. On the same head the
-publisher updates the one summary in place, and new comments from that
-re-review go in one new review with an empty body; on a new head they go in
-the new summary review. A second review whose body contains summary text is
-refused when this publishing identity already has a stamped summary it does
-not supersede. If marking the earlier summary superseded fails, run `post`
-again; it finishes that edit without posting again. The App
+finding sits in a hunk but not in those comments. The publisher updates the
+one summary in place, and new comments from that re-review go in one new
+review with an empty body. A second review whose body contains summary text is
+refused when this publishing identity already has a stamped summary. The App
 uses its `<slug>[bot]` login from `GET /app`; a personal access token uses
 `GET /user`. Another author's summary does not block the first post. The publisher checks the new anchors on readback. GitHub does not move the
 original review's commit or inline anchors when its summary is edited.
@@ -383,7 +379,7 @@ Apply the same standard to Greptile and Cursor findings.
 For each fixed or refuted inline finding, add a `resolve` action with the prior
 finding id, thread id and discussion `snapshot` from that inventory, plus the
 reason and source/test evidence. Include those actions in the exact preview.
-After approval, `post` updates or supersedes the existing summary and resolves those threads through
+After approval, `post` updates the existing summary and resolves those threads through
 the App. Confirm every `THREAD_RESOLVED` receipt. Do not claim resolution from
 a posted summary, a reply, or a proposed action. If any action fails, report
 the submitted review and remaining thread actions separately, then finish the
@@ -512,7 +508,7 @@ On your own checkout, `bun run live-test` does the same against the current buil
 For narration changes, add `--live-narration` and compare both hosts on the
 affected model and a different family using `OPENCODE_LIVE_MODEL`. Record
 the wire source and the visible note, read and answer order by category.
-A `text-control` or `pong` leaves promotion unverified. The same flag runs
+A `text-control` or `pong` leaves promotion unverified. `NARRATION_EVAL=inconclusive` does too, and the live run continues: the host showed the note, the read and the answer, and the wire source was missing or ambiguous. The same flag runs
 the question case (`NARRATION_QUESTION`), which answers a native question;
 record `marked`, `fallback` and `text-control` separately, and count only
 `marked` as live marker coverage. Check explicit true,
