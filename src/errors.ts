@@ -237,7 +237,7 @@ export class CursorContentRefusalError extends CursorServerError {
 }
 
 export class CursorProtocolError extends CursorProviderError {
-  constructor(message: string, options: Partial<CursorErrorDiagnostics> & { cause?: unknown } = {}) {
+  constructor(message: string, options: Partial<CursorErrorDiagnostics> & { cause?: unknown; retryable?: boolean } = {}) {
     super(message, {
       ...options,
       origin: "protocol",
@@ -329,6 +329,13 @@ export function sanitizeHostTerminalMessage(message: string): string {
       })
     }
     if (!changed) break
+  }
+  // The host also scans the raw JSON. An escape can complete a new
+  // trigger with the next word (e.g. a carriage return followed by "ate
+  // limit"). Split only affected messages, keeping ordinary line breaks.
+  const encoded = JSON.stringify(text)
+  if (HOST_RETRY_MESSAGE_PATTERNS.some(pattern => encoded.search(pattern) !== -1)) {
+    text = text.replace(/[\u0000-\u001f\ud800-\udfff](?=\w)/gu, "$&" + WORD_JOINER)
   }
   return text
 }

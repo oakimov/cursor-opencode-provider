@@ -23,6 +23,7 @@ import { resetConversationPersistenceForTests } from "../src/protocol/conversati
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { CURSOR_COMPACTION_OPTION } from "../src/shared.js"
 import { seedText } from "./seed-text.js"
+import { withTempHostCache } from "./host-cache.js"
 import { hostReader } from "./host-reader.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 
@@ -1210,6 +1211,52 @@ describe("Run errors as the host sees them", () => {
       fs.rmSync(root, { recursive: true, force: true })
     }
   }, 30_000)
+
+  it.each(["throw", "drain"])("ends a failed missing-file reply (%s) with one terminal error part", async (mode) => {
+    await withTempHostCache(async (root) => {
+      const key = `ses_failed_reply_${mode}`
+      let peer: http2.ServerHttp2Stream | undefined
+      scripted = (run, message) => {
+        if (!message.run_request) return
+        runs++
+        peer = run
+        run.write(frame(encodeMessage("AgentServerMessage", {
+          interaction_update: { text_delta: { text: "Checking" } },
+        })))
+      }
+      cacheHttp2SessionForTests(ORIGIN, client)
+      const model = createCursor({
+        name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+      }).languageModel("composer-2.5")
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }],
+        tools: [{ type: "function", name: "read", inputSchema: { type: "object", properties: { filePath: { type: "string" } } } }],
+        headers: { "x-opencode-session-id": key },
+      })
+      const parts: LanguageModelV3StreamPart[] = []
+      const reader = stream.getReader()
+      for (let step = await reader.read(); !step.done; step = await reader.read()) {
+        parts.push(step.value)
+        if (step.value.type !== "text-delta") continue
+        const session = sessionManager.findOpenByOpenCodeSessionId(key)!
+        session.stream.write = () => {
+          if (mode === "throw") throw new Error("reply write failed")
+          return false
+        }
+        session.stream.waitForDrain = async () => { throw new Error("drain failed") }
+        peer!.write(frame(encodeMessage("AgentServerMessage", {
+          exec_server_message: { id: 21, read_args: { path: path.join(root, "absent.txt") } },
+        })))
+      }
+      expect(parts.filter(part => part.type === "error" || part.type === "finish")).toHaveLength(1)
+      const last = parts.at(-1)
+      if (last?.type !== "error" || !APICallError.isInstance(last.error)) throw new Error("Expected terminal APICallError")
+      expect(last.error).toMatchObject({ statusCode: 400, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+      expect(JSON.parse(last.error.responseBody!).error.message).toBe(last.error.message)
+      expect(runs).toBe(1)
+      expect(sessionManager.findOpenByOpenCodeSessionId(key)).toBeUndefined()
+    })
+  })
 
   it("keeps an error without a Cursor verdict as the provider error", async () => {
     trailer = { error: { code: "invalid_argument" } }

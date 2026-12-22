@@ -15,6 +15,8 @@
 
 ### Fixed
 
+- Escaped control characters in a terminal error can no longer trigger a retry on OpenCode 1.x or a false rate limit on 2.x.
+- A failed Cursor exec reply or an interrupted buffered reply now ends the step with a non-retryable error on both OpenCode majors.
 - OpenCode 2.6 now shows the provider's sanitized error message instead of `Provider request failed with HTTP <status> (POST null/Run)` for terminal Cursor errors (auth, refusal, limit, server, and retry exhaustion), and classifies measured 413 context-overflow rejections as context overflow rather than payload too large ([#295](https://github.com/oakimov/cursor-opencode-provider/issues/295), [#312](https://github.com/oakimov/cursor-opencode-provider/pull/312), [@adonm](https://github.com/adonm)).
 - OpenCode 2.6 no longer sends a turn again after a final Cursor error, such as a usage limit, a policy block or a refused request, that arrives after the request was accepted ([#312](https://github.com/oakimov/cursor-opencode-provider/pull/312)).
 - Switching providers in OpenCode 1.x keeps pruned Cursor edit results out of the new model's request ([#279](https://github.com/oakimov/cursor-opencode-provider/pull/279)).

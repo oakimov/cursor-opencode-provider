@@ -12,6 +12,7 @@ export class StreamWriteDrainError extends CursorTransportError {
   constructor(message: string, cause?: unknown) {
     super(message, {
       transient: false,
+      retryable: false,
       replaySafe: false,
       code: "CURSOR_WRITE_BACKPRESSURE",
       cause,

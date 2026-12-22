@@ -157,6 +157,22 @@ describe("Cursor provider errors", () => {
     expect(sanitizeHostTerminalMessage("Request blocked by Anthropic")).toBe("Request blocked by Anthropic")
   })
 
+  it("keeps JSON escapes from completing retry triggers in the raw response body", () => {
+    for (const detail of ["\u000500", "\rate limit", "\nETWORK ERROR", "\tOO MANY REQUESTS", "\udc500"]) {
+      const message = "Blocked by policy." + detail
+      const host = hostFacingError(new CursorServerError(message, {
+        code: "invalid_argument", retryable: false, transient: false, replaySafe: false,
+      })) as APICallError
+      const triggers = /500|rate limit|network error|too many requests/i
+      expect(JSON.stringify(message)).toMatch(triggers)
+      expect(host.responseBody!).not.toMatch(triggers)
+      expect(JSON.parse(host.responseBody!).error.message).toBe(host.message)
+      expect(host.message.replaceAll("\u2060", "")).toBe(message)
+    }
+    const ordinary = "First line\nSecond line 🙌"
+    expect(sanitizeHostTerminalMessage(ordinary)).toBe(ordinary)
+  })
+
   it("reports a resource_exhausted reason other than a limit as a final server error, not a 429", () => {
     // ErrorDetails{error #1, details #2{title #1, is_retryable #4}}
     const exhausted = (error: number, retryable?: boolean) => {
