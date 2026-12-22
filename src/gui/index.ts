@@ -225,6 +225,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
   let now = currentTime()
   let loading = false
   let loadedAt = Number.NEGATIVE_INFINITY
+  let requestGen = 0
   let retryDelay = FIRST_RETRY_MS
   let retryHandle: DesktopTaskHandle | undefined
   let retryTimeout: ReturnType<typeof setTimeout> | undefined
@@ -268,13 +269,14 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
   }
 
   const load = (refresh = false) => {
-    if (loading || disposed || !Server.IsLive()) return
+    if (disposed || !Server.IsLive() || (loading && !refresh)) return
     loading = true
     loadedAt = currentTime()
+    const gen = ++requestGen
     spawnAsync(async () => {
       try {
         const res = await Server.RpcAsync(CURSOR_USAGE_RPC_ID, "get", refresh ? { refresh: true } : {})
-        if (disposed) return
+        if (disposed || gen !== requestGen) return
         if (res && res.ok) {
           if (apply(unwrapRpcUsageState(res.json))) return
           if (reached) {
@@ -286,15 +288,17 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
           changed.Fire()
         }
       } catch (error: unknown) {
-        if (disposed) return
+        if (disposed || gen !== requestGen) return
         if (reached) {
           const message = error instanceof Error ? error.message : String(error)
           state = { ...state, error: message }
           changed.Fire()
         }
       } finally {
-        loading = false
-        if (!disposed && !reached) scheduleRetry()
+        if (gen === requestGen) {
+          loading = false
+          if (!disposed && !reached) scheduleRetry()
+        }
       }
     })
   }
@@ -341,7 +345,12 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
 
   Server.OnEvent(CURSOR_USAGE_CHANGED_EVENT).Connect((event) => {
     if (disposed) return
-    apply(unwrapEventUsageState(event?.data))
+    const next = unwrapEventUsageState(event?.data)
+    if (!next) return
+    // Supersede any in-flight poll so an older response cannot overwrite this push.
+    requestGen++
+    loading = false
+    apply(next)
   })
 
   Server.Connected?.Connect((up) => {

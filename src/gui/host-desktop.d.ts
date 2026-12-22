@@ -6,21 +6,13 @@
  */
 
 declare module "@opencode/plugin" {
-  export interface DesktopSignalConnection {
-    Disconnect(): void
-  }
-
   export interface DesktopSignal<TArgs extends readonly unknown[] = readonly []> {
-    Connect(handler: (...args: TArgs) => void): DesktopSignalConnection
+    Connect(handler: (...args: TArgs) => void): unknown
   }
 
   export interface DesktopScriptSignal extends DesktopSignal<readonly []> {
     Fire(): void
     Version(): number
-  }
-
-  export interface DesktopContribution {
-    Withdraw(): void
   }
 
   export interface DesktopView {
@@ -35,13 +27,6 @@ declare module "@opencode/plugin" {
     readonly error?: string
   }
 
-  export interface DesktopServerEvent<T = unknown> {
-    readonly type: string
-    readonly data: T
-    readonly serverId?: string
-    readonly directory?: string
-  }
-
   export interface DesktopServerService {
     IsLive(): boolean
     RpcAsync<T = unknown, TInput = unknown>(
@@ -49,30 +34,24 @@ declare module "@opencode/plugin" {
       method: string,
       input?: TInput,
     ): Promise<DesktopServerResponse<T>>
-    OnEvent<T = unknown>(prefix: string): DesktopSignal<[DesktopServerEvent<T>]>
+    OnEvent<T = unknown>(prefix: string): DesktopSignal<[{ readonly data: T }]>
     readonly Connected?: DesktopSignal<[boolean]>
   }
 
-  export interface DesktopComposerModel {
-    readonly providerId: string
-    readonly modelId: string
-    readonly name: string
-    readonly variant?: string
-  }
-
   export interface DesktopComposerService {
-    Model(): DesktopComposerModel | null | undefined
-  }
-
-  export interface DesktopNumberFormat {
-    readonly style?: "decimal" | "currency" | "percent"
-    readonly notation?: "standard" | "compact"
-    readonly currency?: string
-    readonly maxFraction?: number
+    Model(): { readonly providerId: string } | null | undefined
   }
 
   export interface DesktopI18nService {
-    Number(value: number, format?: DesktopNumberFormat): string
+    Number(
+      value: number,
+      format?: {
+        readonly style?: "decimal" | "currency" | "percent"
+        readonly notation?: "standard" | "compact"
+        readonly currency?: string
+        readonly maxFraction?: number
+      },
+    ): string
     Direction(): "ltr" | "rtl"
     Locale(): { readonly id: string }
     readonly Changed?: DesktopSignal<readonly []>
@@ -87,33 +66,11 @@ declare module "@opencode/plugin" {
     Now(): number
   }
 
-  export interface DesktopComposerPillProps {
-    readonly sessionId: string
-    readonly directory: string
-  }
-
   export interface DesktopComposerPillView {
     readonly label: string
     readonly icon?: string
     readonly tone?: "success" | "warning" | "danger" | "accent"
     readonly title?: string
-  }
-
-  export interface DesktopComposerPillSpec {
-    readonly id: string
-    readonly order?: number
-    readonly show: (props: DesktopComposerPillProps) => DesktopComposerPillView | null | undefined
-    readonly renderMenu?: (view: DesktopView, props: DesktopComposerPillProps) => unknown
-  }
-
-  export interface DesktopCommandSpec {
-    readonly id: string
-    readonly title: string
-    readonly description?: string
-    readonly keywords?: string
-    readonly group?: string
-    readonly enabled?: boolean | (() => boolean)
-    readonly run: (input?: string) => unknown
   }
 
   export interface DesktopWindowContext {
@@ -123,19 +80,24 @@ declare module "@opencode/plugin" {
     GetService(name: "Theme"): DesktopThemeService
     GetService(name: "System"): DesktopSystemService
     CreateSignal(): DesktopScriptSignal
-    AddComposerPill(spec: DesktopComposerPillSpec): DesktopContribution
-    AddCommand(spec: DesktopCommandSpec): DesktopContribution
+    AddComposerPill(spec: {
+      readonly id: string
+      readonly show: (props: { readonly sessionId: string; readonly directory: string }) => DesktopComposerPillView | null | undefined
+      readonly renderMenu?: (view: DesktopView, props: { readonly sessionId: string; readonly directory: string }) => unknown
+    }): unknown
+    AddCommand(spec: {
+      readonly id: string
+      readonly title: string
+      readonly keywords?: string
+      readonly group?: string
+      readonly enabled?: boolean | (() => boolean)
+      readonly run: (input?: string) => unknown
+    }): unknown
     readonly Disposing: DesktopSignal<[string?]>
   }
 
-  export interface DesktopPluginHalf {
-    readonly __half?: "window" | "app"
-    readonly __setup?: (ctx: DesktopWindowContext) => void
-  }
-
   const plugin: {
-    readonly contract?: string
-    defineWindow(setup: (ctx: DesktopWindowContext) => void): DesktopPluginHalf
+    defineWindow(setup: (ctx: DesktopWindowContext) => void): { readonly __half?: "window" | "app"; readonly __setup?: (ctx: DesktopWindowContext) => void }
   }
 
   export default plugin
@@ -158,10 +120,10 @@ declare module "@opencode/ui" {
 
 interface DesktopTaskHandle {}
 
-interface DesktopTaskLibrary {
-  spawn<A extends unknown[], R = unknown>(callback: (...args: A) => R, ...args: A): DesktopTaskHandle
-  delay(seconds: number, callback: () => void): DesktopTaskHandle
-  cancel(handle: DesktopTaskHandle): void
-}
-
-declare const task: DesktopTaskLibrary | undefined
+declare const task:
+  | {
+      spawn<A extends unknown[], R = unknown>(callback: (...args: A) => R, ...args: A): DesktopTaskHandle
+      delay(seconds: number, callback: () => void): DesktopTaskHandle
+      cancel(handle: DesktopTaskHandle): void
+    }
+  | undefined

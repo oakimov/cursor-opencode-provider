@@ -585,6 +585,48 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
     expect(h.rpcCalls).toHaveLength(1)
   })
 
+  it("lets explicit refresh preempt an in-flight poll and ignores stale out-of-order RPC replies", async () => {
+    const resolvers: Array<(res: { ok: boolean; status: number; json?: unknown; text: string }) => void> = []
+    const h = createHost({
+      rpc: () => new Promise((resolve) => { resolvers.push(resolve) }),
+    })
+    cleanups.push(() => h.dispose())
+    setupDesktopUsage(h.ctx as never)
+    expect(h.rpcCalls).toHaveLength(1)
+
+    // Explicit refresh runs even while the initial background poll is still in flight.
+    h.command().run()
+    expect(h.rpcCalls).toHaveLength(2)
+    expect(h.rpcCalls[1]!.input).toEqual({ refresh: true })
+
+    // Newer refresh settles with 80% left; stale first poll settles afterwards with 10% left and is ignored.
+    const freshState: UsageState = {
+      snapshot: { ...baseState.snapshot!, lanes: [{ id: "cursor", label: "Cursor", usedPercent: 20 }] },
+    }
+    const staleState: UsageState = {
+      snapshot: { ...baseState.snapshot!, lanes: [{ id: "cursor", label: "Cursor", usedPercent: 90 }] },
+    }
+    resolvers[1]!({ ok: true, status: 200, json: { output: freshState }, text: "" })
+    await settle()
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 80% left")
+
+    resolvers[0]!({ ok: true, status: 200, json: { output: staleState }, text: "" })
+    await settle()
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 80% left")
+
+    // A pushed `changed` event also supersedes an in-flight poll.
+    h.command().run()
+    expect(h.rpcCalls).toHaveLength(3)
+    const pushedState: UsageState = {
+      snapshot: { ...baseState.snapshot!, lanes: [{ id: "cursor", label: "Cursor", usedPercent: 35 }] },
+    }
+    h.emitChanged(pushedState)
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 65% left")
+    resolvers[2]!({ ok: true, status: 200, json: { output: staleState }, text: "" })
+    await settle()
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 65% left")
+  })
+
   it("formats numbers without Intl (Psychoscript VM fallback)", () => {
     const savedIntl = globalThis.Intl
     ;(globalThis as { Intl?: unknown }).Intl = undefined
