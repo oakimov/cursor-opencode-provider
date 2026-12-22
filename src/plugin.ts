@@ -47,6 +47,7 @@ import { dispatchHostEventBridge } from "./host-event-bridge.js"
 import { noteHostHistoryRewrite, settleHostHistoryRewrites } from "./host-history-rewrite.js"
 import { createPromptHostAgentModeSwitch, setHostAgentModeSwitch } from "./host-agent-mode.js"
 import { isHostPlanFileResolved, resolveHostPlanFile } from "./host-plan-file.js"
+import { SYSTEM_REMINDER_OPEN } from "./protocol/host-tail-note.js"
 import { loadSessionForPermissions, permissionsFromSession, sessionRulesDenyEdits } from "./protocol/session-edits.js"
 import { forgetShellCompletions, restoreClassicShellWatches, setShellCompletionIdleDeliver } from "./shell-completion.js"
 
@@ -129,10 +130,14 @@ function pendingUserMessages(messages: readonly unknown[]) {
       if (isModelAnswer(message!)) break
       attempted.add(info.parentID)
     } else if (info?.role === "user" && Array.isArray(message!.parts)) {
-      const parts = message!.parts.flatMap((part) =>
-        part?.type === "text" && !part.ignored && typeof part.text === "string" && part.text ? [part.text as string] : [])
+      const texts = message!.parts.filter((part) =>
+        part?.type === "text" && !part.ignored && typeof part.text === "string" && part.text)
+      // 1.19.6 `session/reminders.ts` stores its reminder on the latest user message. On one with
+      // no other text (an image) that is no request. Its build switch can go on after the closing tag.
+      if (texts.every((part) => part.synthetic && part.text.startsWith(SYSTEM_REMINDER_OPEN))) continue
+      const parts = texts.map((part) => part.text as string)
       const asked = attempted.has(info.id)
-      if (parts.length) pending.unshift({
+      pending.unshift({
         text: parts.join("\n"), attempted: asked,
         ...(asked && parts.length > 1 ? { parts } : {}),
       })

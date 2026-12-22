@@ -5,7 +5,7 @@ import { isBackgroundResultHostNote } from "./host-notes.js"
 // reminders, and detached tool media with a synthetic caption.
 export const SYSTEM_UPDATE_OPEN = "<system-update>"
 export const SYSTEM_UPDATE_CLOSE = "</system-update>"
-const SYSTEM_REMINDER_OPEN = "<system-reminder>"
+export const SYSTEM_REMINDER_OPEN = "<system-reminder>"
 const SYSTEM_REMINDER_CLOSE = "</system-reminder>"
 const TOOL_MEDIA_CAPTION = "Attached media from tool result:"
 // OpenCode 2 loads a nested AGENTS.md during a step as a synthetic user message

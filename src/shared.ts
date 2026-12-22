@@ -53,7 +53,8 @@ export const CURSOR_COMPACTION_TOOL_RESULTS_OPTION = "opencodeCompactionToolResu
  * answer, as `{ text, attempted, parts? }`. `attempted` means the host already
  * asked a model to answer it. Keep the parts of those requests for matching
  * and the full text for delivery. A request too large for the tail the host
- * keeps is in no later prompt.
+ * keeps is in no later prompt. A message whose only text is a reminder the
+ * host stored on it is not listed.
  */
 export const CURSOR_COMPACTION_PENDING_OPTION = "opencodeCompactionPending"
 /** Current OpenCode primary agent; used to invalidate incompatible checkpoints. */

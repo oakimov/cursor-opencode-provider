@@ -1463,6 +1463,39 @@ You are permitted to make file changes, run shell commands, and utilize your ars
       expect(sentText(3)).not.toContain(request)
     })
 
+    it.each([
+      { host: "the build switch", reminder: buildSwitch },
+      { host: "the build switch with a plan file", reminder: `${buildSwitch}\n\nA plan file exists at /plans/a.md.` },
+    ])("sends no stored reminder for an image-only 1.x request Cursor took ($host)", async ({ reminder }) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 1 && message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(55) })
+          run.send({ interaction_update: { turn_ended: {} } })
+          return run.end()
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      const live: LanguageModelV3Prompt[number] = { role: "user",
+        content: [{ type: "file", mediaType: "image/png", data: "AQID" }, { type: "text", text: reminder }] }
+      await read({ prompt: [...turn, live], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+      const messages = async () => [
+        { info: { role: "user", id: "msg_stop" }, parts: [
+          { type: "file", mime: "image/png", url: "data:image/png;base64,AQID" },
+          { type: "text", text: reminder, synthetic: true },
+        ] },
+        { info: { role: "assistant", providerID: "cursor", parentID: "msg_stop", error: { name: "MessageAbortedError" } }, parts: [] },
+      ]
+      const hooks = await CursorPlugin({ directory: root, client: { session: { messages } } } as never)
+      const output = { options: {} as Record<string, JSONValue> }
+      await hooks["chat.params"]?.({ sessionID: SESSION, agent: "compaction", model: { providerID: "cursor" } } as never, output as never)
+      await compaction([user("<conversation>\n[User]: [Attached image/png: shot.png]\n</conversation>\n\nSummarize.")], output.options)
+      await read({ prompt: [user("What did we do so far?"), assistant("CURSOR SUMMARY"), user("Next")], tools,
+        providerOptions: await classicTurn("cursor") })
+      expect(sentText(3)).toStartWith("Next")
+      expect(sentText(3)).not.toContain("operational mode")
+    })
+
     it("keeps a different attempted 1.x request intact when the first delivery fails", async () => {
       const request = "Explain <system-reminder>second</system-reminder>."
       const parts = [request, pluginReminder.text]
