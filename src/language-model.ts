@@ -382,6 +382,7 @@ import {
 import {
   admitContextEpoch,
   appendMidConversationMessage,
+  previewHostUpdates,
   reopenContextAdmissionAfterSummary,
   resetContextEpochsForTests,
 } from "./context/epoch.js"
@@ -3559,25 +3560,22 @@ async function startSession(
     && (!recovery || checkpointUnusable || unfinishedPriorRun)
   // A turn on a checkpoint this provider summarized for the host: the host's
   // copy of that summary is a user message here, and Cursor holds it.
-  const answeredSummary = computesLiveTurn && sessionKey && !recovery && conversationState?.length
+  const answeredSummary = (computesLiveTurn || warmGenerate) && sessionKey && !recovery && conversationState?.length
     ? checkpointedSummary(sessionKey, conversationState) : undefined
   let omittedSummary = false
-  const liveTurn = computesLiveTurn
-    ? liveUserTurn(prompt, answeredSummary ? {
-      omit: (text) => {
-        if (omittedSummary) return false
-        omittedSummary = text.startsWith("<conversation-checkpoint>\n")
-          && text.includes(`\n<summary>\n${answeredSummary}\n</summary>\n`)
-          && text.endsWith("\n</conversation-checkpoint>")
-        return omittedSummary
-      },
-    } : undefined)
-    : undefined
+  const omitSummary = (text: string) => {
+    if (!answeredSummary || omittedSummary) return false
+    omittedSummary = text.startsWith("<conversation-checkpoint>\n")
+      && text.includes(`\n<summary>\n${answeredSummary}\n</summary>\n`)
+      && text.endsWith("\n</conversation-checkpoint>")
+    return omittedSummary
+  }
+  const liveTurn = computesLiveTurn ? liveUserTurn(prompt, { omit: omitSummary }) : undefined
   // An import retry seeds the same transcript and keeps the acknowledgment as its action.
   const continueInterruptedTurn = recovery?.kind === "rebase" && !isCompaction && !sessionGenerate && !checkpointUnusable && !unfinishedPriorRun
   let userText = continueInterruptedTurn
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
-    : (liveTurn?.text || (warmGenerate && unansweredUserText(prompt, sessionKey)) || extractUserText(lastUser) || ".")
+    : (liveTurn?.text || (warmGenerate && unansweredUserText(prompt, sessionKey, omitSummary)) || extractUserText(lastUser) || ".")
   if (omittedSummary) {
     trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   }
@@ -3608,7 +3606,7 @@ async function startSession(
   }
   // The turn held nothing but the summary copy. This text is the provider's
   // own, never a request to carry over or to import as the user's.
-  if (omittedSummary && userText === ".") userText = COMPACTION_CONTINUE_TEXT
+  if (omittedSummary && !sessionGenerate && userText === ".") userText = COMPACTION_CONTINUE_TEXT
   // After an approved SwitchMode, inject the Cursor CLI-shaped mode reminder
   // (same <system_reminder> contract the CLI uses after flipping unifiedMode).
   const startedWithCheckpoint = !!conversationState
@@ -3632,7 +3630,9 @@ async function startSession(
   // checkpoint Turns — never folded into the frozen system baseline.
   const seeds = historyImport ? new Map<number, SeedHistoryMessage>() : undefined
   let history = extractPromptHistory(prompt, {
-    liveTurnStart: liveTurn?.start,
+    // Generate appends exactly one request. A file-only request has no seed
+    // text to pop, so split by position before converting the earlier messages.
+    liveTurnStart: sessionGenerate && prompt.at(-1)?.role === "user" ? prompt.length - 1 : liveTurn?.start,
     preserveTrailingUser: continueInterruptedTurn,
     // A foreign-history rebase replays the other model's tool results too.
     // An isolated `session.generate` Run (e.g. `/btw` while a Run is held or
@@ -3676,6 +3676,7 @@ async function startSession(
         server: resolveToolServerIdentity("plan_exit", "opencode", knownMcpServers).server,
       })
   const oneShotReminders = [
+    ...(warmGenerate ? previewHostUpdates({ conversationId, hostSystem: baseSystemPrompt, hostAgent, workspaceRoot }) : []),
     hostPlanAgentNote,
     ...userTurnHostNotes.reminders,
     // Deferred notes can contain an older permission reminder. The current
@@ -6467,13 +6468,25 @@ function answeredSteerCopies(
 function unansweredUserText(
   prompt: LanguageModelV3CallOptions["prompt"],
   sessionKey: string | undefined,
+  omitSummary: (text: string) => boolean,
 ): string | undefined {
   const tail = trailingUserTexts(prompt)
   if (!tail) return undefined
   // The last message is this call's own request, never a steer's copy.
   const earlier = tail.texts.filter(({ index }) => index < prompt.length - 1)
   const answered = answeredSteerCopies(sessionKey, earlier, steerHostTurn(prompt, tail.start))
-  return liveUserTurn(prompt.filter((_message, index) => !answered.has(index)))?.text
+  // OpenCode 2 session/generate.ts puts an optional instruction update before
+  // the question. Keep it in order without consuming the ordinary turn's notes.
+  // Only the history can contain host notes. The final request is literal.
+  return prompt.slice(tail.start).flatMap((message, offset) => {
+    const index = tail.start + offset
+    if (message.role !== "user" || answered.has(index)) return []
+    const text = extractUserText(message)
+    if (index === prompt.length - 1) return [text]
+    if (omitSummary(text)) return []
+    const note = hostTailNote(message)
+    return note ? wrapHostNotesForCursor(note.notes ?? []) : [text]
+  }).join("\n\n")
 }
 
 /**
@@ -7229,7 +7242,9 @@ export async function pump(
     // but Cursor still narrates and tries tools first; those calls are refused.
     // Hold its text so the narration before a refused call can be dropped and
     // only the answer reaches the host (a title is the first line of it).
-    if (!session.allowTools && controller) {
+    // A side answer keeps all text. Deliver it before a checkpoint resume
+    // replaces this pump and its title buffer.
+    if (!session.allowTools && !session.readOnlyConversation && controller) {
       toollessText += withParagraphBreak(toollessText, text)
       return
     }

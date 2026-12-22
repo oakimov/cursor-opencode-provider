@@ -146,6 +146,11 @@ When Cursor is the compaction model, OpenCode uses Cursor's own `summarize_actio
 
 A history import follows the provider's Run retry policy. Its reply is discarded.
 
+#### Side questions and warming
+
+OpenCode 2.x [side questions and warming](docs/opencode-2.md#side-questions-and-warming)
+can read the session's context without running tools or replacing its checkpoint.
+
 ### Progress notes
 
 On OpenCode 1.x and 2.x, a progress note appears as ordinary assistant text

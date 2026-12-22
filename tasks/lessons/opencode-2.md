@@ -160,8 +160,12 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   text-only Run. A warm `generate` must also send every user message the
   checkpoint lacks, like an ordinary turn, but omit answered steer copies without
   changing their receipts. A resumed Run stays on the frozen instructions: base
-  that on having a checkpoint, not on the first attempt being warm
-  (`test/session-generate.test.ts`, `test/input-image-write.test.ts`).
+  that on having a checkpoint, not on the first attempt being warm. A resume
+  replaces the pump and loses any text buffered for title filtering. Send side
+  text as it arrives. Preview live instructions without admitting them, keep
+  the last request literal, and split it from history before text extraction.
+  Otherwise a file-only request can cost the preceding tool result
+  (`test/session-generate.test.ts`, `test/native-compaction.test.ts`, `test/input-image-write.test.ts`).
 
 ## Catalog and permissions
 

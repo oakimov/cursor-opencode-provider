@@ -61,6 +61,7 @@ import {
   CURSOR_HISTORY_REWRITE_OPTION,
   CURSOR_HOST_AGENT_OPTION,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
+  CURSOR_SESSION_GENERATE_OPTION,
 } from "../src/shared.js"
 import { getActiveCursorMode, resetActiveCursorModesForTests, SESSION_EDITS_DENIED_REMINDER } from "../src/protocol/switch-mode.js"
 import { resetHostAgentModeSwitchForTests, setHostAgentModeSwitch } from "../src/host-agent-mode.js"
@@ -698,6 +699,23 @@ describe("native compaction", () => {
     const text = runs[2]!.request.action.user_message_action.user_message.text as string
     expect(text).toContain("Next")
     expect(text).not.toContain("CURSOR SUMMARY")
+  })
+
+  it("omits a checkpointed summary for a side question without consuming it for the next turn", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({
+      prompt: [summaryCopy(), user("Why?")], tools,
+      providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: false, [CURSOR_SESSION_GENERATE_OPTION]: true } },
+    })
+    await read({ prompt: [summaryCopy(), user("Next")], tools })
+    for (const [index, question] of [[2, "Why?"], [3, "Next"]] as const) {
+      const request = runs[index]!.request
+      expect(Array.from(request.conversation_state)).toEqual(Array.from(checkpoint(92)))
+      expect(request.action.user_message_action.user_message.text).toContain(question)
+      expect(request.action.user_message_action.user_message.text).not.toContain("CURSOR SUMMARY")
+    }
   })
 
   it("still leaves out OpenCode 2's summary copy when the first turn after it failed before a Run took it", async () => {

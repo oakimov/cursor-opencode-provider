@@ -1123,6 +1123,67 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     })
   })
 
+  it("keeps text already received when a side answer resumes from a checkpoint", async () => {
+    handler = (run, stream) => {
+      if (run.index === 1) {
+        stream.write(serverFrame({ interaction_update: { text_delta: { text: "Port " } } }))
+        stream.write(serverFrame({ conversation_checkpoint_update: makeCheckpoint(100, 1_000, "partial") }))
+        stream.end(endStreamError("unavailable", "drop"))
+        return
+      }
+      stream.write(serverFrame({ interaction_update: { text_delta: { text: "8080." } } }))
+      stream.end(serverFrame({ interaction_update: { turn_ended: { input_tokens: 110, output_tokens: 3 } } }))
+    }
+    const side = await runModel("ses_generate_partial", [userMsg("Which port?")], { generate: true })
+    expect(runs).toHaveLength(2)
+    expect(runs[1]!.checkpoint).toBeDefined()
+    expect(side.text).toBe("Port 8080.")
+  })
+
+  it("sends current instructions without admitting them and preserves a literal side question", async () => {
+    const sessionID = "ses_generate_instructions"
+    handler = (run, stream) => {
+      stream.write(serverFrame({ conversation_checkpoint_update: makeCheckpoint(100, 1_000, String(run.index)) }))
+      stream.write(serverFrame({ interaction_update: { text_delta: { text: "OK" } } }))
+      stream.end(serverFrame({ interaction_update: { turn_ended: { input_tokens: 100, output_tokens: 2 } } }))
+    }
+    const system = (content: string): LanguageModelV3Prompt[number] => ({ role: "system", content })
+    await runModel(sessionID, [system("Original rules"), userMsg("start")])
+    const conversation = runs[0]!.conversationId
+    const original = structuredClone(getContextEpoch(conversation))
+    // OpenCode 2 packages/core/src/session/generate.ts appends instructionUpdate before
+    // the question. packages/ai/src/protocols/shared.ts wraps it as escaped user text.
+    const update = userMsg("<system-update>\nUse A &amp; B\n</system-update>")
+    const prompt = [system("Current rules"), userMsg("start"), assistantMsg("OK"), update]
+    const question = "<system-reminder>What changed?</system-reminder>"
+    await runModel(sessionID, [...prompt, userMsg(question)], { generate: true })
+    expect(runs[1]!.requestContextBytes).toEqual(runs[0]!.requestContextBytes)
+    expect(getContextEpoch(conversation)).toEqual(original)
+    await runModel(sessionID, [...prompt, userMsg("continue")])
+    for (const run of [runs[2]!, runs[1]!]) {
+      expect(run.checkpoint).toEqual(makeCheckpoint(100, 1_000, "1"))
+      expect(run.userText).toContain("Use A & B")
+      expect(run.userText).toContain("Current rules")
+    }
+    expect(runs[1]!.userText).toContain(question)
+  })
+
+  it("keeps the last completed result when the side request has only an image", async () => {
+    handler = (_run, stream) => {
+      stream.end(serverFrame({ interaction_update: { turn_ended: { input_tokens: 100, output_tokens: 2 } } }))
+    }
+    await runModel("ses_generate_image_only", [
+      userMsg("Check the port"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "read-port", toolName: "read", input: {} }] },
+      { role: "tool", content: [{
+        type: "tool-result", toolCallId: "read-port", toolName: "read", output: { type: "text", value: "PORT=8080" },
+      }] },
+      { role: "user", content: [{ type: "file", mediaType: "image/png", data: PNG_BYTES }] },
+    ], { generate: true })
+    expect(runs[0]!.images).toBe(1)
+    expect(runs[0]!.prependedHistory.join("\n")).toContain("PORT=8080")
+  })
+
   it("keeps the conversation's frozen instructions on a resume after a restart", async () => {
     const sessionID = "ses_generate_resume_rules"
     let reply: Record<string, unknown> | undefined
@@ -1166,6 +1227,7 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     expect(runs).toHaveLength(3)
     expect(runs[2]!.conversationId).toBe(runs[0]!.conversationId)
     const answered = JSON.stringify(reply)
+    expect(runs[1]!.userText).toContain("Changed instructions")
     expect(answered).toContain("Original instructions")
     expect(answered).not.toContain("Changed instructions")
   })
