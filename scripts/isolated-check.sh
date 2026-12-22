@@ -129,7 +129,9 @@ CHECK_SWITCH_PATHS=(
   src/early-tool-rows.ts
   src/host-history-rewrite.ts
   src/language-model.ts
+  src/native-media.ts
   src/opencode2/compaction-hook.ts
+  src/opencode2/native-video.ts
   src/opencode2/tool-results.ts
   src/plugin-opencode2.ts
   src/plugin.ts
@@ -169,13 +171,17 @@ CHECK_IMAGE_PATHS=(
 # Media a host read returns: the trailing message OpenCode moves it to, the
 # decode that turns it into Cursor's read data, and every file that imports one.
 CHECK_READ_PATHS=(
+  src/attachment-limits.ts
   src/image-input.ts
   src/image-save.ts
   src/language-model.ts
+  src/native-media.ts
+  src/opencode2/native-video.ts
   src/protocol/host-tail-note.ts
   src/protocol/request.ts
   src/protocol/tools.ts
   src/protocol/turn-provenance.ts
+  src/protocol/video-receipt.ts
 )
 
 # Live scenarios whose Cursor is a local stand-in: they run on trust alone and
