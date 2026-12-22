@@ -3715,6 +3715,7 @@ async function startSession(
         imageUser as unknown as Record<string, unknown> | undefined,
         {
           maxBytes: limits.maxAttachmentBytes - (selection?.bytes ?? 0),
+          liveBatchStart: options.nativeMedia ? liveTurn?.start : undefined,
           seenHistoryHashes: heldImages,
           signal: callOptions.abortSignal,
         },

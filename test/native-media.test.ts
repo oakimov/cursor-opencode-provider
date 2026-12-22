@@ -191,6 +191,15 @@ describe("native attachments", () => {
       expect(calls).toEqual(["read", "read"])
     }))
 
+  it("preserves queued images in user order, including intentional repeats", async () => {
+    const user = (n: number) => ({ role: "user", content: [
+      { type: "file", mediaType: "image/png", data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, n]) },
+    ] })
+    const last = user(2)
+    const sent = await extractCursorPromptImages([user(1), user(1), last], last, { liveBatchStart: 0 })
+    expect(sent.images.map(image => image.data.at(-1))).toEqual([1, 1, 2])
+  })
+
   it.each(["claude-opus-5-6", "future-provider-model"])("forwards three Desktop PNGs for %s", wire =>
     withTempHostCache(async cache => {
       const directory = realpathSync.native(cache)
