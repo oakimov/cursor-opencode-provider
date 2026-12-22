@@ -1,0 +1,11 @@
+---
+description: Medium. A new caller of an existing mode is checked against everything the mode gates.
+globs: src/**
+alwaysApply: false
+---
+
+Greptile id: mode-reuse
+Severity: medium
+Scope: src/**
+
+When a change sends a new caller or request kind through an existing mode, flag or branch, such as a text-only Run, a lifecycle or isolated call, or a compaction, list every behavior gated on that mode, unchanged code included, and check each against the new caller's contract: what the mode drops, rewrites, refuses or leaves out, and which of the requests it refuses came from the model. Compare what the new path sends with the ordinary path: every pending user message, instruction and attachment. Follow a flag decided on the first attempt into a retry, a resume and a restart. A drop or omission that suits the mode's first caller and loses something the new one needs is a finding. A test that the new caller leaves state unchanged does not show that its answer is complete.
