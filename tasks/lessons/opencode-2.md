@@ -106,7 +106,9 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   with a terminal verdict (`ends a failed missing-file reply`).
   Both hosts also read the raw JSON. An escape and the next word can
   form a retry or rate-limit phrase absent from the decoded text
-  (`keeps JSON escapes` in `test/errors.test.ts`).
+  (`keeps JSON escapes` in `test/errors.test.ts`). Ordinary policy and
+  usage errors passed even with these defects. The `ESCAPED_*` and `REPLY_*`
+  cases in `scripts/live-error.py` exercise both hosts directly.
 - **A final 429 reads as the user's limit.** 2.x classifies it as
   `provider.rate-limit`, and clients title it "Usage limit reached". Cursor
   sends its provider errors and High Load with `resource_exhausted`, like usage

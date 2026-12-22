@@ -36,6 +36,11 @@ outside `src/`.
    adjacent unchanged code where the path depends on it. Follow a durable
    effect into the next use, invocation, or restart, not only the immediate
    return.
+   Where the change shapes a value for a host, such as an error's status,
+   headers or body, list every path that delivers it: a rejected call, a part
+   inside the stream, a stream that rejects, the non-streaming result. Read
+   the installed release's code for each path. A host can read the value on one
+   path and lose it on another, so a proof from one does not cover the rest.
    Where the change acquires, starts, delegates, or cleans up a resource (a
    process and the work it starts, a worker, a lock, a file or directory, a
    connection, a listener), state its ownership postconditions: the owner, all
@@ -542,6 +547,17 @@ For a diff that touches how read media reaches Cursor, the check prints
 local Cursor stand-in and without the key; `--live-read` runs it for any other
 diff. Record each `LIVE_READ_<major>_<EXT>` result. See
 [the host media read scenario](../../../docs/review-harness.md#host-media-read-scenario).
+
+For a diff that touches the errors a host receives, the check prints
+`LIVE_ERROR_DIFF` and runs the Cursor error scenario the same way, against the
+same stand-in and without the key; `--live-error` runs it for any other diff.
+Record each `LIVE_ERROR_<major>_<CASE>` result. Check the raw serialized body
+as well as the decoded message for retry triggers. Trace local reply failures
+after visible output through both a thrown write and a failed drain. Verify
+the host's recorded class and whether a second Run came from the host or
+from provider recovery. A failed case names the Runs
+Cursor received, or the text or class the host showed. See
+[the Cursor error scenario](../../../docs/review-harness.md#cursor-error-scenario).
 
 When a `LIVE_HOSTS=changed` line reports an installed OpenCode release other
 than the recorded one, every live run is needed. Record the installed releases

@@ -683,8 +683,10 @@ model receives, and so does the
 [generated image scenario](review-harness.md#generated-image-scenario), with
 `--live-image`, for a diff that touches image saves, and the
 [host media read scenario](review-harness.md#host-media-read-scenario), with
-`--live-read`, for a diff that touches how read media reaches Cursor. That one
-uses a local Cursor stand-in and receives no key. An installed OpenCode release
+`--live-read`, for a diff that touches how read media reaches Cursor, and the
+[Cursor error scenario](review-harness.md#cursor-error-scenario), with
+`--live-error`, for a diff that touches the errors a host receives. Those two
+use a local Cursor stand-in and receive no key. An installed OpenCode release
 other than the one in `scripts/live-host-versions.txt` asks for every live run;
 see [host releases](review-harness.md#host-releases).
 
