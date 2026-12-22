@@ -24,7 +24,14 @@ A provider-reported total is stored as `reported_total` and is not the sum.
 A compaction call stopped after the summary is written can pass --session-db
 and --session-marker captured before the call. When stdout has no step_finish
 usage, the latest new compaction row for that session is read. An assistant
-row is never substituted. A compaction row with no token object stays missing.
+row is never substituted.
+
+OpenCode 2.x lets a plugin write the summary, and stores no token object when
+the plugin returned none. Cursor reports no counters for its own summaries, so
+those completed rows are usage "unreported": the host finished the call and has
+nothing to add up. They are counted in unreported_calls, never as zero tokens
+and never in missing_calls. A row that is running, failed, or has a token object
+without numbers stays missing.
 """
 
 from __future__ import annotations
@@ -213,8 +220,15 @@ def take_reported_total(categories):
     return categories.pop("total", None)
 
 
+def unreported_compaction(row):
+    """True for a completed 2.x compaction the host stored without any token object."""
+    return (isinstance(row, dict) and row.get("status") == "completed"
+            and row.get("tokens") is None and row.get("usage") is None)
+
+
 def parse_stdout(stdout: Path):
     starts = 0
+    unreported = 0
     finishes = []
     reported = []
     for event in iter_events(stdout):
@@ -223,6 +237,9 @@ def parse_stdout(stdout: Path):
             reported.append(named)
         if is_kind(event, {"step_start", "step-start"}):
             starts += 1
+        # Only the transcript readers write this row. OpenCode's own JSON stream has no such event.
+        if event.get("type") == "compaction" and unreported_compaction(event):
+            unreported += 1
         if not is_kind(event, STEP_FINISH):
             continue
         categories = flatten(usage_dict(event) or {})
@@ -256,6 +273,8 @@ def parse_stdout(stdout: Path):
         usage = "partial"
     elif token_steps:
         usage = "present"
+    elif unreported and not steps_missing:
+        usage = "unreported"
     else:
         usage = "missing"
     return {
@@ -298,6 +317,8 @@ def compaction_tokens(db: Path, host_major: str, session_marker: str):
         data = json.loads(raw) if isinstance(raw, str) else {}
     except json.JSONDecodeError:
         return None, "no-tokens", None
+    if unreported_compaction(data):
+        return None, "unreported", None
     tokens = data.get("tokens") if isinstance(data, dict) else None
     if not isinstance(tokens, dict):
         usage = data.get("usage") if isinstance(data, dict) else None
@@ -319,6 +340,11 @@ def apply_session(parsed, db_text, host_major, session_marker):
         return parsed
     categories, note, reported = compaction_tokens(Path(db_text), host_major, session_marker)
     parsed["session_usage"] = note
+    if note == "unreported":
+        parsed["source"] = "session"
+        parsed["steps_missing"] = 0
+        parsed["usage"] = "unreported"
+        return parsed
     if not categories:
         return parsed
     parsed["categories"] = categories
@@ -363,7 +389,7 @@ def number_text(value):
 
 
 def summarize(records):
-    present = [record for record in records if record.get("usage") != "missing"]
+    present = [record for record in records if record.get("usage") not in ("missing", "unreported")]
     names = set(STANDARD)
     for record in present:
         names.update((record.get("categories") or {}).keys())
@@ -387,6 +413,7 @@ def summarize(records):
         "calls": len(records),
         "missing_calls": sum(1 for record in records if record.get("usage") == "missing"),
         "partial_calls": sum(1 for record in records if record.get("usage") == "partial"),
+        "unreported_calls": sum(1 for record in records if record.get("usage") == "unreported"),
         "steps_missing": sum(int(record.get("steps_missing") or 0) for record in records),
         "models": models,
         "names": names,
@@ -402,6 +429,7 @@ def render(scope, fields, records):
     parts.append(f"calls={summary['calls']}")
     parts.append(f"missing_calls={summary['missing_calls']}")
     parts.append(f"partial_calls={summary['partial_calls']}")
+    parts.append(f"unreported_calls={summary['unreported_calls']}")
     parts.append(f"steps_missing={summary['steps_missing']}")
     parts.append("models=" + (",".join(summary["models"]) if summary["models"] else "missing"))
     ordered = list(STANDARD) + sorted(

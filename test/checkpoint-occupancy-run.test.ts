@@ -17,6 +17,7 @@ import { sessionManager } from "../src/session.js"
 import { MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
 import { withTempHostCache } from "./host-cache.js"
+import { hostReader } from "./host-reader.js"
 
 // The checkpoint that ends a Run cancelled for a plan handoff carries
 // `used_tokens=0`. The next Run sends it; its prior occupancy (the cached
@@ -125,7 +126,7 @@ async function finishOf(
     tools: [{ type: "function", name: "read", inputSchema: { type: "object", properties: {} } }],
     headers: { "x-opencode-session-id": "ses_checkpoint_occupancy" },
   })
-  const reader = stream.getReader()
+  const reader = hostReader(stream)
   let finish: any
   for (;;) {
     const { done, value } = await reader.read()

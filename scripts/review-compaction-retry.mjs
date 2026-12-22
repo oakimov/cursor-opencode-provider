@@ -161,7 +161,11 @@ async function checkCompactionRetries() {
           } },
         })
         const parts = []
-        for await (const part of stream) parts.push(part)
+        for await (const part of stream) {
+          // Both OpenCode majors fail the step on an error part.
+          if (part.type === "error") throw part.error
+          parts.push(part)
+        }
         return parts
       }
       let timer, running
@@ -169,6 +173,9 @@ async function checkCompactionRetries() {
         if (process.platform === "darwin") {
           const bin = join(root, "bin")
           await mkdir(bin)
+          // The synthetic workspace has no repository. Apple's Git launcher
+          // otherwise leaves its developer-tool cache in the guarded TMPDIR.
+          await writeFile(join(bin, "git"), "#!/bin/sh\nexit 1\n", { mode: 0o755 })
           await writeFile(join(bin, "ioreg"), '#!/bin/sh\nprintf \'IOPlatformUUID = "review-fixture"\\n\'\n', { mode: 0o755 })
           process.env.PATH = bin + delimiter + (env.PATH ?? "")
         }
@@ -486,21 +493,90 @@ async function checkCompactionRetries() {
     await read([user(`<conversation-checkpoint>\n<summary>\n${SUMMARY}\n</summary>\n\n${recent}\n</conversation-checkpoint>`)], { compact: false })
     sentOnce(runs, 3)
   })
-  await scenario("pending-classic", async ({ runs, read, receive, sessionKey }) => {
-    receive(sayOk)
-    await read([user(OK)], { compact: false })
+  async function classicPending(sessionKey, request, attempted, previous = OK) {
     const message = (info, text) => ({ info: { sessionID: sessionKey, ...info }, parts: [{ type: "text", text }] })
     const data = [
-      message({ id: "msg_1", role: "user" }, OK),
+      message({ id: "msg_1", role: "user" }, previous),
       message({ id: "msg_2", role: "assistant", providerID: "cursor", parentID: "msg_1", finish: "stop" }, "ok"),
-      message({ id: "msg_3", role: "user" }, QUESTION),
+      message({ id: "msg_3", role: "user" }, request),
     ]
+    if (attempted) data.push({
+      info: { sessionID: sessionKey, role: "assistant", providerID: "cursor", parentID: "msg_3", error: { name: "MessageAbortedError" } },
+      parts: [],
+    })
     const hooks = await plugin.CursorPlugin({ directory: subject, client: { session: { messages: async () => ({ data }) } } })
     const output = { options: {} }
     await hooks["chat.params"]({ sessionID: sessionKey, agent: "compaction", model: { providerID: "cursor" } }, output)
-    await read(transcript, { classic: true, host: output.options })
+    return output.options
+  }
+  await scenario("pending-classic", async ({ runs, read, receive, sessionKey }) => {
+    receive(sayOk)
+    await read([user(OK)], { compact: false })
+    await read(transcript, { classic: true, host: await classicPending(sessionKey, QUESTION, false) })
     await read([...classicSummary, user("Continue if you have next steps.")], { compact: false, host: { [shared.CURSOR_LATEST_ANSWER_OPTION]: "cursor" } })
     sentOnce(runs, 3)
+  })
+
+  // A plugin adds a separate part only on the live turn. The user's opening
+  // tag has no closing tag of its own. Never pair it with the plugin's close.
+  for (const classic of [true, false]) {
+    await scenario(classic ? "stopped-classic" : "stopped-modern", async ({ runs, read, receive, sessionKey }) => {
+      const request = "Remove the literal <system-reminder> prefix."
+      const reminder = "<system-reminder>\nCheck the build.\n</system-reminder>"
+      const live = user(request)
+      live.content.push({ type: "text", text: reminder })
+      let ready, cancelled = false
+      const pumping = new Promise((resolve) => { ready = resolve })
+      receive((run, message) => {
+        if (run.index !== 1) return sayOk(run, message)
+        if (message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(2) })
+          run.send({ exec_server_message: { id: 1, request_context_args: {} } })
+        } else if (message.exec_client_message?.request_context_result) {
+          ready("checkpoint read")
+        } else if (message.conversation_action?.cancel_action) {
+          cancelled = true
+          run.send({ interaction_update: { turn_ended: {} } })
+        }
+      })
+      await read([user(OK)], { compact: false })
+      const stopped = read([...asked, live], { compact: false }).then(() => "finished", (error) => error.name)
+      assert.equal(await Promise.race([pumping, stopped]), "checkpoint read")
+      // Stop must be later than the request and no later than the next Run.
+      const readAt = Date.now()
+      while (Date.now() <= readAt) await new Promise((resolve) => setTimeout(resolve, 1))
+      await interrupts.notifyHostInterrupt(sessionKey, "user")
+      assert.equal(await stopped, "CursorLocalCancellationError")
+      assert.ok(cancelled, "the peer never received Stop")
+      const original = runs[1].request.action.user_message_action.user_message.text
+      assert.ok(original.includes(request) && original.includes(reminder), "the live request lost a part")
+      if (classic) {
+        await read(transcript, { classic, host: await classicPending(sessionKey, request, true) })
+        await read([...classicSummary, user(QUESTION)], { compact: false, host: { [shared.CURSOR_LATEST_ANSWER_OPTION]: "cursor" } })
+      } else {
+        await read([...asked, user(request), user(QUESTION)])
+        await read(modernSummary, { compact: false })
+      }
+      assert.deepEqual(runs[2].request.action.summarize_action, {})
+      assert.deepEqual(Array.from(runs[2].request.conversation_state), Array.from(checkpoint(2)))
+      sentOnce(runs, 4)
+      assert.ok(!runs[3].request.action.user_message_action.user_message.text.includes(request),
+        "compaction replayed the stopped request after the plugin reminder disappeared")
+    })
+  }
+
+  // Classic has only the attempted request's text to compare. Quoted examples
+  // in two different requests must not collapse to the same identity.
+  await scenario("pending-quoted-classic", async ({ runs, read, receive, sessionKey }) => {
+    const example = (value) => `Explain <system-reminder>${value}</system-reminder>.`
+    receive(sayOk)
+    await read([user(example("one"))], { compact: false })
+    const prior = [user(`<conversation>\n[User]: ${example("one")}\n[Assistant]: ok\n</conversation>\n\nSummarize.`)]
+    await read(prior, { classic: true, host: await classicPending(sessionKey, example("two"), true, example("one")) })
+    await read([...classicSummary, user(QUESTION)], { compact: false, host: { [shared.CURSOR_LATEST_ANSWER_OPTION]: "cursor" } })
+    sentOnce(runs, 3)
+    assert.ok(runs[2].request.action.user_message_action.user_message.text.startsWith(`${example("two")}\n\n${QUESTION}`),
+      "compaction dropped a different request that quoted a reminder")
   })
 }
 

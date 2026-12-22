@@ -51,11 +51,12 @@ describe("selectable catalog pricing", () => {
     expect(uncovered).toEqual([])
   })
 
-  it("publishes probed image input and flat Gemini 4 and Kimi K3 rates on both hosts", () => {
+  it("publishes probed image input and flat Gemini and Kimi K3 rates on both hosts", () => {
     const models = [
       { id: "gemini-4-carbon", input: 4, output: 20, cacheRead: 0.2, hasLongEntry: true },
       { id: "gemini-4-hydrogen", input: 1.5, output: 7.5, cacheRead: 0.075, hasLongEntry: true },
       { id: "gemini-4-neon", input: 3, output: 15, cacheRead: 0.15, hasLongEntry: true },
+      { id: "gemini-helium", input: 1.5, output: 7.5, cacheRead: 0.075, hasLongEntry: true },
       { id: "kimi-k3", input: 3, output: 15, cacheRead: 0.3, hasLongEntry: false },
     ]
     for (const { id, input, output, cacheRead, hasLongEntry } of models) {

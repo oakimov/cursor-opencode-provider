@@ -22,6 +22,7 @@ import {
   resetRunCompressionForTests,
 } from "../src/transport/connect.js"
 import { sessionFixture } from "./session-fixture.js"
+import { hostReader } from "./host-reader.js"
 
 // Adapted from the throttling-relay tests in #77 (by @nkoynov).
 
@@ -266,7 +267,7 @@ describe("provider upload cancellation", () => {
       } as LanguageModelV3CallOptions)
       const session = sessionManager.findOpenByOpenCodeSessionId("ses_kv_upload")!
       session.blobs.set("b10b", new Uint8Array(3_000_000))
-      const reader = result.stream.getReader()
+      const reader = hostReader(result.stream)
       consumed = (async () => { while (!(await reader.read()).done) { /* consume */ } })()
       const outcome = failureOf(consumed)
       await waitUntil(() => fake!.received.length === 1)
@@ -305,7 +306,7 @@ describe("provider upload cancellation", () => {
       await fs.writeFile(path.join(cacheDir, "example.txt"), "example content")
       await waitUntil(() => fake!.received.length === 1)
       fake.send(0, { exec_server_message: { id: 4, read_args: { path: path.join(cacheDir, "example.txt") } } })
-      const reader = result.stream.getReader()
+      const reader = hostReader(result.stream)
       const parts = []
       for (;;) {
         const next = await reader.read()

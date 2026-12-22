@@ -1299,6 +1299,7 @@ export function createCursorLanguageModel(
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
+        if (value.type === "error") throw value.error
         parts.push(value)
       }
       return foldStreamParts(parts)
@@ -2055,12 +2056,19 @@ function unsentRequest(
     const pending = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
       ?.[CURSOR_COMPACTION_PENDING_OPTION]
     if (!Array.isArray(pending)) return undefined
-    for (const entry of pending as ReadonlyArray<{ text?: unknown; attempted?: unknown } | null>) {
+    for (const entry of pending as ReadonlyArray<{ text?: unknown; attempted?: unknown; parts?: unknown } | null>) {
       const text = entry?.text
       if (typeof text !== "string" || !text || isCompactionHostNoteText(text)) continue
-      const request: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text }] }]
-      if (opts.checkpointed && entry?.attempted === true && beganWithRequest(sessionKey, request, 1, true)) texts = []
-      else texts.push(text)
+      if (opts.checkpointed && entry?.attempted === true) {
+        const parts = Array.isArray(entry.parts) && entry.parts.every((part) => typeof part === "string")
+          && entry.parts.join("\n") === text ? entry.parts : [text]
+        const content = parts.map((part) => ({ type: "text" as const, text: part }))
+        if (beganWithRequest(sessionKey, [{ role: "user", content }], 1, true)) {
+          texts = []
+          continue
+        }
+      }
+      texts.push(text)
     }
     if (opts.omitted) texts.unshift(opts.omitted)
     return texts.join("\n\n") || undefined
@@ -2620,7 +2628,11 @@ async function doStreamImpl(
             sessionManager.close(activeSession)
           }
           try {
-            controller.error(hostFacingError(e))
+            // An error part, not controller.error(): OpenCode 2.6 classifies a
+            // mid-stream failure (status, `x-should-retry`, body) only from the
+            // part and retries a stream that rejects as an unknown failure.
+            controller.enqueue({ type: "error", error: hostFacingError(e) })
+            controller.close()
           } catch {
             /* controller already errored/closed */
           }
@@ -6828,33 +6840,23 @@ export async function pump(
     || !!session.planReviewDeclined
     || isHostAgentHandoffPending(session.openCodeSessionId, session.sessionId)
   const replaySafety = new AttemptReplaySafety(session.sessionId, session.replaySafety ??= {})
-  const failRunProtocol = (message: string, code: string): never => {
+  const failRunProtocol = (message: string, code: string, cause?: unknown): never => {
     replaySafety.markBarrier("unknown-or-malformed-frame")
-    const error = new CursorProtocolError(message, { code })
+    const error = new CursorProtocolError(message, { code, cause, retryable: code === RUN_REPLY_FAILED ? false : undefined })
     sessionManager.close(session, "remote-error", error)
     throw error
   }
   const rethrowTransportWriteFailure = (error: unknown): void => {
     if (error instanceof CursorProviderError && error.origin !== "protocol") throw error
   }
-  const writeExecFrames = async (
-    frames: Uint8Array[],
-    operation: string,
-  ): Promise<boolean> => {
+  // Throw through the pump so the host gets one terminal error part and a
+  // history import without a controller rejects before adopting any state.
+  const writeExecFrames = async (frames: Uint8Array[], operation: string): Promise<void> => {
     try {
-      for (const frame of frames) {
-        await writeWithBackpressure(session.stream, frame, operation)
-      }
-      return true
+      for (const frame of frames) await writeWithBackpressure(session.stream, frame, operation)
     } catch (error) {
       rethrowTransportWriteFailure(error)
-      const wrapped = new Error(
-        `Failed to ${operation}: ${(error as Error).message}`,
-      )
-      trace(`exec: reply FAILED ${wrapped.message}`)
-      safeError(wrapped)
-      sessionManager.close(session)
-      return false
+      failRunProtocol(`Failed to ${operation}: ${(error as Error).message}`, RUN_REPLY_FAILED, error)
     }
   }
   // OpenCode cancels the ReadableStream between turns (see the cancel handler
@@ -6887,30 +6889,17 @@ export async function pump(
       return false
     }
   }
-  const safeError = (err: Error): void => {
-    // A history import has no host stream to report an error through. Let its
-    // caller reject rather than adopt a checkpoint from an unfinished Run.
-    if (!controller) throw new CursorProtocolError(err.message, { code: RUN_REPLY_FAILED, cause: err })
-    if (streamClosed) return
-    try {
-      controller.error(err)
-    } catch (e) {
-      trace(`pump: controller.error failed (suppressing) err=${(e as Error).message}`)
-    }
-    streamClosed = true
-  }
-
   /** Reply on Cursor's correlated exec channel without exposing a host tool call. */
   const replyExecRefusal = async (
     parsed: ParsedExecRequest,
     reason: string,
     label: string,
-  ): Promise<boolean> => {
+  ): Promise<void> => {
     const groundedReason = appendWorkspaceRootGrounding(
       reason,
       workspaceRootFromRequestContext(session.requestContext),
     )
-    const ok = await writeExecFrames(
+    await writeExecFrames(
       buildExecClientMessages({
         execId: parsed.id,
         resultField: parsed.resultField,
@@ -6922,8 +6911,7 @@ export async function pump(
       }),
       `reject ${label} id=${parsed.id}`,
     )
-    if (ok) trace(`exec: REFUSED ${label} toolName=${parsed.toolName} id=${parsed.id} reason=${JSON.stringify(reason)}`)
-    return ok
+    trace(`exec: REFUSED ${label} toolName=${parsed.toolName} id=${parsed.id} reason=${JSON.stringify(reason)}`)
   }
 
   const ensureParallelStep = () => {
@@ -7097,13 +7085,7 @@ export async function pump(
       return true
     } catch (e) {
       rethrowTransportWriteFailure(e)
-      const error = new Error(
-        `Failed to recover Cursor edit read: ${(e as Error).message}`,
-      )
-      trace(`exec: edit read recovery FAILED ${error.message}`)
-      safeError(error)
-      sessionManager.close(session)
-      return true
+      return failRunProtocol(`Failed to recover Cursor edit read: ${(e as Error).message}`, RUN_REPLY_FAILED, e)
     }
   }
 
@@ -7112,27 +7094,24 @@ export async function pump(
    * its subagent request. A host read would put the file in this session's
    * context instead of the child's, cost a step, and claim the display call
    * that carries the Task's title. Answer it here and keep the display call.
-   * Returns undefined when this is not an attachment read, false when the
-   * reply failed and the attempt was closed.
    */
   const answerTaskAttachmentRead = async (
     parsed: ParsedExecRequest,
     displayCallId: string | undefined,
-  ): Promise<boolean | undefined> => {
-    if (!displayCallId || parsed.resultField !== "read_result" || parsed.toolName !== "read") return undefined
+  ): Promise<boolean> => {
+    if (!displayCallId || parsed.resultField !== "read_result" || parsed.toolName !== "read") return false
     const display = parseDisplayToolCall(displayCallId, session.displayToolCalls.get(displayCallId))
-    if (display?.variant !== "task_tool_call") return undefined
+    if (display?.variant !== "task_tool_call") return false
     const requested = opencodePathArg(parsed.args) ?? ""
     const workspaceRoot = workspaceRootFromRequestContext(session.requestContext)
     const target = resolveReadTargetPath(requested, workspaceRoot)
     if (!taskToolCallAttachments(session.displayToolCalls.get(displayCallId)).some(
       (attachment) => resolveReadTargetPath(attachment, workspaceRoot) === target,
-    )) return undefined
-    const ok = await writeExecFrames(
+    )) return false
+    await writeExecFrames(
       buildTaskAttachmentReadMessages(parsed.id, target, requested),
       `reply to task attachment read id=${parsed.id}`,
     )
-    if (!ok) return false
     replaySafety.recordProviderAnswer(parsed.id, "task-attachment")
     trace(`exec: task attachment read answered id=${parsed.id} callId=${displayCallId} path=${JSON.stringify(requested)}`)
     return true
@@ -7185,13 +7164,7 @@ export async function pump(
       return true
     } catch (e) {
       rethrowTransportWriteFailure(e)
-      const error = new Error(
-        `Failed to reject Cursor read of a missing path: ${(e as Error).message}`,
-      )
-      trace(`exec: missing read rejection FAILED ${error.message}`)
-      safeError(error)
-      sessionManager.close(session)
-      return true
+      return failRunProtocol(`Failed to reject Cursor read of a missing path: ${(e as Error).message}`, RUN_REPLY_FAILED, e)
     }
   }
 
@@ -7686,7 +7659,7 @@ export async function pump(
         if (!current || current !== held.pending || current.state !== "pending" || current.aborted) continue
         const row = earlyRows.claim(held.callId)
         if (row) closeEarlyRow(row, { kind: "outcome", ...cursorEditFailure(row.path, HELD_CALL_CANCELLED_REASON) })
-        if (!await replyExecRefusal(held.request, HELD_CALL_CANCELLED_REASON, "held call cancelled")) return
+        await replyExecRefusal(held.request, HELD_CALL_CANCELLED_REASON, "held call cancelled")
         sessionManager.resolve(session.sessionId, held.execId)
       }
       const released = session.parallelStep ? [] : takeReleasableExecs(order).filter((held) => {
@@ -8414,10 +8387,10 @@ export async function pump(
         if (isPlanTurnEnding()) {
           const parsed = parseExecServerMessage(esm, session.hostToolDialect)
           if (parsed) {
-            if (!await rejectExec(parsed, session.planReviewDeclined
+            await rejectExec(parsed, session.planReviewDeclined
               ? CREATE_PLAN_NOT_APPROVED_REASON
               : "The host agent is switching. End this turn; the next agent continues the work.",
-              session.planReviewDeclined ? "plan execution declined" : "agent handoff")) return
+              session.planReviewDeclined ? "plan execution declined" : "agent handoff")
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
             continue
@@ -8427,11 +8400,7 @@ export async function pump(
         // even a terminal/catalog attachment must keep its Task's display owner.
         if (session.allowTools && esm.read_args) {
           const parsedRead = parseExecServerMessage(esm, session.hostToolDialect)
-          if (parsedRead) {
-            const attachmentRead = await answerTaskAttachmentRead(parsedRead, displayCallId)
-            if (attachmentRead === false) return
-            if (attachmentRead) continue
-          }
+          if (parsedRead && await answerTaskAttachmentRead(parsedRead, displayCallId)) continue
         }
         let completedTerminal: string | undefined
         const runtimeMessages = await runtimeExecMessages(
@@ -8464,7 +8433,7 @@ export async function pump(
               ? "run"
               : orderExec(order, callId, isFileChangeExec(request.resultField, request.toolName))
             if (decision === "cancel") {
-              if (!await rejectExec(request, HELD_CALL_CANCELLED_REASON, "after a refused file change")) return
+              await rejectExec(request, HELD_CALL_CANCELLED_REASON, "after a refused file change")
               disposeExecCall()
               if (closeIfParallelStepComplete()) return
               continue
@@ -8554,8 +8523,8 @@ export async function pump(
             : undefined
           if (editCall && [...session.pending.values()].some(pending =>
             pending.resultMetadata?.correlatedEditCallId === displayCallId)) {
-            if (!await rejectExec(parsed, "Wait for the host-authorized edit read before sending its replacement.",
-              "edit read authorization pending")) return
+            await rejectExec(parsed, "Wait for the host-authorized edit read before sending its replacement.",
+              "edit read authorization pending")
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
             continue
@@ -8590,7 +8559,7 @@ export async function pump(
         trace(`exec: id=${parsed?.id} variant=${parsed ? Object.keys(parsed).join(",") : "none"} toolName=${parsed?.toolName} resultField=${parsed?.resultField}`)
         if (parsed) {
           if (parsed.localError) {
-            if (!await rejectExec(parsed, parsed.localError, "invalid mapping")) return
+            await rejectExec(parsed, parsed.localError, "invalid mapping")
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
             continue
@@ -8607,7 +8576,7 @@ export async function pump(
             // may have already closed the stream behind queued finish frames.
             const uncorrelatedBinaryWrite = !displayCallId && !!binaryWritePayload(parsed)
             if (!(uncorrelatedBinaryWrite && session.stream.isClosed())) {
-              if (!await rejectExec(parsed, reason, "allowTools=false")) return
+              await rejectExec(parsed, reason, "allowTools=false")
             }
             lifecycleRefusedExec = true
             if (toollessText) {
@@ -8709,7 +8678,7 @@ export async function pump(
                   }
                 }
                 if (!(inputImage && session.stream.isClosed())) {
-                  if (!await rejectExec(parsed, refusal.reason, refusal.label)) return
+                  await rejectExec(parsed, refusal.reason, refusal.label)
                   wroteToRun = true
                 }
               } catch (error) {
@@ -8736,14 +8705,14 @@ export async function pump(
                 // A Run Cursor already ended (its frames queued while the host
                 // saved an earlier image) cannot take the reply, and needs none.
                 if (!session.stream.isClosed()) {
-                  if (!await writeExecFrames(
+                  await writeExecFrames(
                     [imageWriteSuccessFrame(parsed.id, target, binaryWrite.data.length)],
                     `answer input image write id=${parsed.id}`,
-                  )) return
+                  )
                   invalidateResumeCheckpoint(session, beforeReply, true)
                 }
               } catch (error) {
-                if (!session.stream.isClosed()) throw error
+                if (error instanceof CursorProtocolError || !session.stream.isClosed()) throw error
                 trace(`exec: Cursor ended the Run before the input-image reply id=${parsed.id}; it never reads it`)
               }
               trace(`recovery: input-image write answered at once; Cursor neither waits for nor completes it execId=${parsed.id}`)
@@ -8808,7 +8777,7 @@ export async function pump(
               `exec: unavailable catalog target toolName=${parsed.toolName} ` +
                 `advertised=[${advertisedToolNames.join(",")}]`,
             )
-            if (!await rejectExec(parsed, reason, "unavailable tool")) return
+            await rejectExec(parsed, reason, "unavailable tool")
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
             continue
@@ -8826,7 +8795,7 @@ export async function pump(
               `exec: not permitted this turn toolName=${parsed.toolName} ` +
                 `permitted=[${[...permittedToolNames].sort().join(",")}]`,
             )
-            if (!await rejectExec(parsed, reason, "not permitted this turn")) return
+            await rejectExec(parsed, reason, "not permitted this turn")
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
             continue
@@ -8838,7 +8807,7 @@ export async function pump(
             const reason = session.sessionPermissionsUnavailable
               ? SESSION_PERMISSIONS_UNAVAILABLE_REASON
               : SESSION_EDITS_DENIED_SWITCH_REASON
-            if (!await rejectExec(parsed, reason, "plan exit blocked")) return
+            await rejectExec(parsed, reason, "plan exit blocked")
             session.planReviewDeclined = true
             if (displayCallId) session.displayToolCalls.delete(displayCallId)
             disposeExecCall()
@@ -8857,7 +8826,7 @@ export async function pump(
             const reason = `Tool '${parsed.toolName}' does not accept a shell command. `
               + "No command was executed. Call the advertised `bash` or `shell` tool with `command`, "
               + "or use this tool's own input schema; do not retry the misplaced command."
-            if (!await rejectExec(parsed, reason, "misplaced shell command")) return
+            await rejectExec(parsed, reason, "misplaced shell command")
             if (displayCallId) session.displayToolCalls.delete(displayCallId)
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
@@ -8868,7 +8837,7 @@ export async function pump(
             const reason = `Tool '${parsed.toolName}' is missing required arguments: `
               + `${missingArguments.join(", ")}. Obtain its current input schema and supply those `
               + "arguments before retrying. Do not retry the same incomplete arguments or invent required values."
-            if (!await rejectExec(parsed, reason, "missing required arguments")) return
+            await rejectExec(parsed, reason, "missing required arguments")
             if (displayCallId) session.displayToolCalls.delete(displayCallId)
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
@@ -10297,12 +10266,14 @@ export function assertMeasuredContextFits(input: {
   if (tokens <= budget) return
   trace(`seed over measured context: model=${input.cursorModelId} estimatedTokens=${tokens} budget=${budget} ` +
     "→ requesting host compaction")
+  const message = `prompt is too long: rebuilding this session on ${input.cursorModelId} needs ~${tokens} tokens, ` +
+    `over the ${budget} its route reliably keeps`
   throw new APICallError({
-    message: `prompt is too long: rebuilding this session on ${input.cursorModelId} needs ~${tokens} tokens, ` +
-      `over the ${budget} its route reliably keeps`,
+    message,
     url: "cursor://agent.v1.AgentService/Run",
     requestBodyValues: {},
     statusCode: 413,
+    responseBody: JSON.stringify({ error: { message } }),
     isRetryable: false,
   })
 }

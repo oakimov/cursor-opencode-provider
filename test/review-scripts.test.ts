@@ -106,6 +106,75 @@ function reply(stdout: string, code: string | number = 0): { status: number; out
   }
 }
 
+describe("live error scenario", () => {
+  it("distinguishes a host retry after output from a provider reopening its Run", () => {
+    const result = run("python3", ["-B", "-c", `
+import runpy
+scenario = runpy.run_path("scripts/live-error.py")
+check = scenario["check_host_retry"]
+failed = "recovery: interrupted hostSessionId=test sessionId=first attempt=0 barrier=output-only checkpoint=false"
+done = "recovery: pump-complete hostSessionId=test sessionId=second attempt=0 closed=true"
+reopen = "recovery: reopened hostSessionId=test previousSessionId=first"
+check("\\n".join([failed, reopen.replace("=test ", "=other "), done]), "test")
+for events in ([done, failed], [failed, reopen, done], [failed, done.replace("attempt=0", "attempt=1")],
+               [failed.replace("output-only", "none"), done], [failed, done.replace("=test ", "=other ")]):
+    try:
+        check("\\n".join(events), "test")
+    except scenario["Failure"]:
+        continue
+    raise AssertionError(events)
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it.each(["invalid", "exit", "interrupt"])("stops stand-in helpers during startup (%s)", (mode) => {
+    const result = run("python3", ["-B", "-c", `
+import json, os, runpy, signal, sys, tempfile
+from pathlib import Path
+mode = sys.argv[1]
+group_alive = runpy.run_path("scripts/test-harness.py")["group_alive"]
+scenario = runpy.run_path("scripts/live-error.py")
+Standin = scenario["Standin"]
+expected = {"invalid": json.JSONDecodeError, "exit": scenario["Failure"], "interrupt": KeyboardInterrupt}
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    node = root / "node"
+    # Force escalation in the interrupted case. The others can exit on TERM.
+    trap = "trap '' TERM" if mode == "interrupt" else ""
+    node.write_text(f"""#!/bin/sh
+{trap}
+sleep 15 &
+echo $$ > "$HOME/pid"
+""" + {"invalid": "echo 'CURSOR_STANDIN_READY {'\\nwait", "exit": "exit 1", "interrupt": "wait"}[mode])
+    node.chmod(0o755)
+    os.environ["PATH"] = directory + os.pathsep + os.environ["PATH"]
+    if mode == "interrupt":
+        # Signal only the owner once the helper exists and Popen has returned.
+        signal.signal(signal.SIGTERM, scenario["SHELL"]["interrupted"])
+        def interrupt(*args):
+            scenario["wait_for"]((root / "pid").exists, 5, "Helper did not start")
+            os.kill(os.getpid(), signal.SIGTERM)
+        Standin.__init__.__globals__["wait_for"] = interrupt
+    server = Standin.__new__(Standin)
+    try:
+        server.__init__(root, root)
+        raise AssertionError("Startup should have failed")
+    except expected[mode]:
+        assert not group_alive(int((root / "pid").read_text())), "Startup helper still alive"
+        assert server.log.closed
+    finally:
+        if (root / "pid").exists():
+            group = int((root / "pid").read_text())
+            if group_alive(group):
+                os.killpg(group, signal.SIGKILL)
+        if server.process is not None:
+            server.process.wait(timeout=5)
+            server.log.close()
+`, mode])
+    expect(result.status, result.stderr).toBe(0)
+  })
+})
+
 describe("live narration eval", () => {
   it("observes original completion bytes without changing what the host decodes", () => {
     const result = run("bun", ["--no-env-file", "-e", `
@@ -509,6 +578,46 @@ with TemporaryDirectory() as root:
     `])
     expect(result.status, result.stderr).toBe(0)
   })
+
+  it("continues a matching host sequence when the wire source is missing or ambiguous", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "narration-score-"))
+    const stdoutPath = path.join(directory, "stdout")
+    const evidencePath = path.join(directory, "wire")
+    const samplePath = path.join(directory, "sample.txt")
+    const read = JSON.stringify({ type: "tool_use", part: { type: "tool", tool: "read", state: { status: "completed" } } })
+    const matched = [textEvent("Checking the sample."), read, textEvent("sample-value")].join("\n") + "\n"
+    fs.writeFileSync(samplePath, "sample-value\n")
+    const score = (wire: string, stdout = matched, status = "0") => {
+      fs.writeFileSync(stdoutPath, stdout)
+      fs.writeFileSync(evidencePath, wire)
+      return run("node", [path.join(root, "scripts/narration-eval.mjs"), "score", stdoutPath, evidencePath, samplePath, status])
+    }
+    try {
+      const empty = score("")
+      expect(empty.status, empty.stderr).toBe(0)
+      expect(empty.stdout).toContain("NARRATION_EVAL=inconclusive wire= host=note,read-ok,answer exit=0")
+      const unclassified = score("other-unmarked\nother-unmarked\n")
+      expect(unclassified.status, unclassified.stderr).toBe(0)
+      expect(unclassified.stdout).toContain("NARRATION_EVAL=inconclusive wire=other-unmarked,other-unmarked host=note,read-ok,answer")
+      const ambiguous = score("marked\ntext\n")
+      expect(ambiguous.status, ambiguous.stderr).toBe(0)
+      expect(ambiguous.stdout).toContain("NARRATION_EVAL=inconclusive wire=marked,text host=note,read-ok,answer")
+      const marked = score("marked\n")
+      expect(marked.status, marked.stderr).toBe(0)
+      expect(marked.stdout).toContain("NARRATION_EVAL=marked wire=marked host=note,read-ok,answer")
+      const negative = score("negative\n")
+      expect(negative.status, negative.stderr).toBe(1)
+      expect(negative.stdout).toContain("NARRATION_EVAL=failed wire=negative host=note,read-ok,answer")
+      const short = score("marked\n", [read, textEvent("sample-value")].join("\n") + "\n")
+      expect(short.status, short.stderr).toBe(1)
+      expect(short.stdout).toContain("NARRATION_EVAL=failed")
+      const crashed = score("marked\n", matched, "1")
+      expect(crashed.status, crashed.stderr).toBe(1)
+      expect(crashed.stdout).toContain("NARRATION_EVAL=failed")
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
 })
 
 describe("live reply", () => {
@@ -842,12 +951,34 @@ def shape(found):
     return [(record["role"], record["usage"], record["categories"].get("total")) for record in found]
 
 found = records(2, lambda session: native)
-assert shape(found) == [("launch", "present", 18), ("compact", "missing", None), ("followup", "present", 18)], found
+# The host stores no tokens for a summary Cursor wrote. A call it did not finish stays missing.
+assert shape(found) == [("launch", "present", 18), ("compact", "unreported", None), ("followup", "present", 18)], found
+assert found[1]["steps_missing"] == 0
+rows = [{"type": "compaction", "status": "completed", "tokens": tokens}, {"type": "compaction", "status": "running"},
+        {"type": "compaction", "status": "failed"}]
+assert shape(records(2, lambda session: rows)) == [("compact", "present", 18), ("compact", "missing", None), ("compact", "missing", None)]
 assert all(record["labels"] == {"major": "2"} and record["script"] == "live-shell" for record in found)
 assert "ses_secret" not in str(found)
 found = records(1, lambda session: classic)
 assert shape(found) == [("launch", "present", 18), ("compact", "present", 18), ("followup", "missing", None)], found
 assert shape(records(1, unreadable)) == [("launch", "missing", None)]
+
+# The image scenario uses the same reader under its own names.
+with TemporaryDirectory() as root:
+    found = harness["model_records"](SimpleNamespace(
+        major=2, root=Path(root), model="cursor/test", sessions=[("same-name", "ses_secret")],
+        messages=lambda session: native), "live-image", only_role="turn")
+assert [(record["script"], record["scenario"], record["role"], record["call"]) for record in found] == [
+    ("live-image", "same-name", "turn", f"turn-{index}") for index in (1, 2, 3)], found
+
+# The switch scenario counts Cursor's calls only, its token-less summary included.
+cursor, peer = ({"providerID": name, "id": "test"} for name in ("cursor", "peer"))
+switched = [{**native[1], "model": cursor}, {**native[1], "model": peer}, {**native[3], "model": cursor}, {**native[3], "model": peer}]
+switch = run_path("scripts/live-switch.py")
+with TemporaryDirectory() as root:
+    found = switch["cursor_records"](SimpleNamespace(
+        major=2, root=Path(root), model="cursor/test", sessions=[("rows", "ses_secret")], messages=lambda session: switched))
+assert shape(found) == [("turn", "present", 18), ("compact", "unreported", None)], found
 `], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status, result.stderr).toBe(0)
   })
@@ -915,12 +1046,12 @@ with TemporaryDirectory() as root:
     const skipped = run("python3", ["-B", "scripts/live-image.py"], { env: without(["CURSOR_API_KEY"]) })
     expect(skipped.status, skipped.stderr).toBe(0)
     expect(skipped.stdout).toContain("LIVE_IMAGE=skipped")
-    const refused = run("python3", ["-B", "scripts/live-image.py"], {
+    const refused = run(selectedPython(), ["-B", "scripts/live-image.py"], {
       // No host is on this PATH, so a missed refusal cannot start one.
       env: { ...process.env, OPENCODE_LIVE_IMAGE_MODEL: "other/model", CURSOR_API_KEY: "harmless", PATH: SYSTEM_PATH },
     })
     expect(refused.status).toBe(1)
-    expect(refused.stdout).toContain("LIVE_IMAGE=failed (select a Cursor model)")
+    expect(refused.stdout, refused.stderr).toContain("LIVE_IMAGE=failed (select a Cursor model)")
   })
 
   it("matches the image receipt to either form of the write trace, and logs the proven plugin once", () => {
@@ -1934,6 +2065,7 @@ exit 0
       "--live-switch": "check_run_live_switch",
       "--live-image": "check_run_live_image",
       "--live-read": "check_run_live_read",
+      "--live-error": "check_run_live_error",
     } as const
     const flags = Object.keys(runners) as Array<keyof typeof runners>
 
@@ -1972,6 +2104,14 @@ exit 0
         // with a stub on PATH and print the variables they were given.
         const bin = path.join(directory, "bin")
         fs.mkdirSync(bin)
+        // Keep the sandbox's Git (including the local fetch helper) and Python
+        // when narrowing PATH. The system launchers need blocked Xcode libraries.
+        if (process.platform === "darwin" && process.env.CURSOR_ISOLATE_SANDBOX === "1") {
+          const selectedGit = bash(["-c", "command -v git"]).stdout.trim()
+          fs.symlinkSync(selectedGit, path.join(bin, "git"))
+          fs.symlinkSync(selectedGit, path.join(bin, "git-upload-pack"))
+          fs.symlinkSync(selectedPython(), path.join(bin, "python3"))
+        }
         if (hosts) {
           if (hosts.recorded !== undefined) {
             fs.mkdirSync(path.join(checkout, "scripts"), { recursive: true })
@@ -2109,6 +2249,7 @@ exit 0
         "host-history-rewrite", "compaction-run", "compaction-hook", "host-tail-note"], []],
       ["CHECK_IMAGE_PATHS", ["image-save", "image-save-tool", "image-staging", "generate-image"], []],
       ["CHECK_READ_PATHS", ["image-input", "host-tail-note"], []],
+      ["CHECK_ERROR_PATHS", ["errors"], []],
     ])("%s lists its modules and every file that imports one", (variable, modules, extra) => {
       const listed = bashHere(`source scripts/isolated-check.sh; printf '%s\\n' "\${${variable}[@]}"`, {})
       expect(listed.status, listed.stderr).toBe(0)
@@ -2202,15 +2343,18 @@ exit 0
       })
     })
 
-    describe("automatic live read", () => {
-      const changed = "src/image-input.ts"
+    describe.each([
+      { name: "read", changed: "src/image-input.ts" },
+      { name: "error", changed: "src/errors.ts" },
+    ])("automatic live $name against the local stand-in", ({ name, changed }) => {
+      const label = `LIVE_${name.toUpperCase()}`
 
-      it("runs on trust alone when the diff touches host media reads, with or without a key", () => {
+      it("runs on trust alone when the diff touches its paths, with or without a key", () => {
         for (const key of ["harmless", ""]) {
           const result = checkLive([], { changed, key })
           expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
-          expect(result.stdout).toContain(`LIVE_READ_DIFF=${changed}`)
-          expect(result.stdout).toContain(`check_run_live_read tree=reviewed key=${key ? "present" : ""}\n`)
+          expect(result.stdout).toContain(`${label}_DIFF=${changed}`)
+          expect(result.stdout).toContain(`check_run_live_${name} tree=reviewed key=${key ? "present" : ""}\n`)
           expect(result.stdout).toContain("live_needed=none")
         }
       })
@@ -2218,22 +2362,22 @@ exit 0
       it("is reported as needed without trust", () => {
         const result = checkLive([], { changed, trust: false })
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
-        expect(result.stdout).toContain("LIVE_READ=skipped\nThis revision needs the live read test.")
-        expect(result.stdout).toContain("live_needed=LIVE_READ\n")
-        expect(result.stdout).not.toContain("check_run_live_read")
+        expect(result.stdout).toContain(`${label}=skipped\nThis revision needs the live ${name} test.`)
+        expect(result.stdout).toContain(`live_needed=${label}\n`)
+        expect(result.stdout).not.toContain(`check_run_live_${name}`)
       })
 
       it("passes no key into the boundary", () => {
         const result = bashHere(`
           source scripts/isolated-check.sh
           check_supervise() { printf '%s\\n' "$@"; }
-          check_run_live_read /archive
+          check_run_live_${name} /archive
         `, { PATH: SYSTEM_PATH })
         expect(result.status, result.stderr).toBe(0)
         const args = result.stdout.trim().split("\n")
         expect(args).not.toContain("CURSOR_API_KEY")
         expect(args.filter((_arg, index) => args[index - 1] === "--tool")).toContain("openssl")
-        expect(args.slice(-3)).toEqual(["python3", "-B", "/opt/harness/scripts/live-read.py"])
+        expect(args.slice(-3)).toEqual(["python3", "-B", `/opt/harness/scripts/live-${name}.py`])
       })
     })
 
@@ -2264,7 +2408,7 @@ exit 0
         const result = checkLive([], { changed: "README.md", trust: false, hosts: { recorded, installed: { opencode: "opencode v2.6.4", opencode1: "1.20.0" } } })
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
         expect(result.stdout).toContain(
-          "live_needed=LIVE_TEST,NARRATION_EVAL,LIVE_COMPACTION,LIVE_SHELL,LIVE_SWITCH,LIVE_IMAGE,LIVE_READ\n")
+          "live_needed=LIVE_TEST,NARRATION_EVAL,LIVE_COMPACTION,LIVE_SHELL,LIVE_SWITCH,LIVE_IMAGE,LIVE_READ,LIVE_ERROR\n")
         expect(result.stdout).not.toContain("key=")
       })
 

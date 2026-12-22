@@ -1,0 +1,11 @@
+---
+description: Medium. A value given to a host is checked on every path that delivers it.
+globs: src/**,test/**
+alwaysApply: false
+---
+
+Greptile id: host-delivery
+Severity: medium
+Scope: src/**, test/**
+
+A value the provider hands an OpenCode host, such as an error's status, headers, body or class, reaches it by every path the code can take: a rejected call, a part inside the stream, a stream that rejects, and the non-streaming result. For each major, cite the current release's code that reads the value on each path and check what it does next (shown text, class, retry, permission). A path where the host drops or replaces the value is a finding when the change claims to cover it, even when the value is right on another path. A unit test of the value alone is not evidence that a host reads it.

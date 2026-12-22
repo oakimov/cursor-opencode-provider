@@ -77,6 +77,7 @@ import { hasLostRequest, peekLostRequest, rememberLostRequest, resetLostRequests
 import { recordEarlySteer, resetHostSteersForTests, serializeEarlySteers } from "../src/host-steer.js"
 import { MAX_ACTIVE_CONVERSATION_BINDINGS, peekConversationId, sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { seedText } from "./seed-text.js"
+import { hostReader } from "./host-reader.js"
 import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
 
 const ORIGIN = "https://agentn.native-compaction-test.cursor.sh"
@@ -250,7 +251,7 @@ async function read(options: Partial<LanguageModelV3CallOptions>, sessionId = SE
     ...options,
   } as LanguageModelV3CallOptions)
   const parts: LanguageModelV3StreamPart[] = []
-  const reader = stream.getReader()
+  const reader = hostReader(stream)
   for (;;) {
     const { done, value } = await reader.read()
     if (done) return parts
@@ -1362,9 +1363,15 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(sentText(before)).not.toContain(COMPACTION_CONTINUE_TEXT)
     })
 
+    // A host plugin can add a `<system-reminder>` part to the request it sends, which the compaction's history lacks.
+    const pluginReminder = { type: "text" as const, text: "<system-reminder>\nThe user's environment.\n</system-reminder>" }
+    const reminded = (text: string): LanguageModelV3Prompt[number] =>
+      ({ role: "user", content: [{ type: "text", text }, pluginReminder] })
+
     it.each([
-      ["OpenCode 2", false, false], ["OpenCode 2", false, true], ["OpenCode 1.x", true, false], ["OpenCode 1.x", true, true],
-    ])("is not one Cursor already took before the host stopped the turn (%s, classic: %p, restart: %p)", async (_host, classic, restarted) => {
+      ["OpenCode 2", false, false, false], ["OpenCode 2", false, true, false], ["OpenCode 1.x", true, false, false], ["OpenCode 1.x", true, true, false],
+      ["OpenCode 2", false, false, true], ["OpenCode 1.x", true, false, true],
+    ])("is not one Cursor already took before the host stopped the turn (%s, classic: %p, restart: %p, reminder: %p)", async (_host, classic, restarted, reminder) => {
       script = (run, message) => {
         if (runs.indexOf(run) === 1 && message.run_request) {
           run.send({ conversation_checkpoint_update: checkpoint(55) })
@@ -1374,7 +1381,8 @@ describe("compaction when the checkpoint is missing host history", () => {
         answer(run, message)
       }
       await read({ prompt: [user("Hello")], tools })
-      await read({ prompt: [...turn, user("Delete it")], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+      await read({ prompt: [...turn, (reminder ? reminded : user)("Delete it")], tools }, SESSION, model({ maxAttempts: 1 }))
+        .catch(() => undefined)
       if (restarted) {
         await restart()
         resetTurnProvenanceForTests()
@@ -1391,6 +1399,146 @@ describe("compaction when the checkpoint is missing host history", () => {
       const before = runs.length
       const compacted = classic ? [user("What did we do so far?"), assistant("CURSOR SUMMARY")] : [summaryCopy()]
       await read({ prompt: [...compacted, user("Next")], tools, ...(classic ? { providerOptions: await classicTurn("cursor") } : {}) })
+      expect(sentText(before)).toStartWith("Next")
+      expect(sentText(before)).not.toContain("Delete it")
+    })
+
+    // OpenCode 1.x session/reminders.ts can also persist prompt/build-switch.txt.
+    const buildSwitch = `<system-reminder>
+Your operational mode has changed from plan to build.
+You are no longer in read-only mode.
+You are permitted to make file changes, run shell commands, and utilize your arsenal of tools as needed.
+</system-reminder>
+`
+    it.each([
+      { host: "OpenCode 1.x", classic: true, stored: [] },
+      { host: "OpenCode 1.x after plan mode", classic: true, stored: [buildSwitch] },
+      { host: "OpenCode 2.x", classic: false, stored: [] },
+    ])("keeps literal tags separate from a plugin reminder across Stop and restart ($host)", async ({ classic, stored }) => {
+      const request = "Delete lines starting with <system-reminder> from the example."
+      const parts = [request, ...stored].map((text) => ({ type: "text" as const, text }))
+      const pumping = Promise.withResolvers<void>()
+      script = (run, message) => {
+        if (runs.indexOf(run) !== 1) return answer(run, message)
+        if (message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(55) })
+          run.send({ exec_server_message: { id: 1, request_context_args: {} } })
+        } else if (message.exec_client_message?.request_context_result) {
+          pumping.resolve()
+        } else if (message.conversation_action?.cancel_action) {
+          run.send({ interaction_update: { turn_ended: {} } })
+          run.end()
+        }
+      }
+      await read({ prompt: [user("Hello")], tools })
+      const live = { role: "user" as const, content: [...parts, pluginReminder] }
+      const stopped = read({ prompt: [...turn, live], tools }).catch((error: unknown) => error)
+      await pumping.promise
+      await stopAfterEarlierCalls()
+      expect(await stopped).toBeInstanceOf(CursorLocalCancellationError)
+      expect(runs[1]!.received.some((message) => message.conversation_action?.cancel_action)).toBe(true)
+      expect(sentText(1)).toContain(request)
+      expect(sentText(1)).toContain("The user's environment.")
+      await restart()
+      resetTurnProvenanceForTests()
+
+      if (classic) {
+        const messages = async () => [
+          { info: { role: "user", id: "msg_stop" }, parts },
+          { info: { role: "assistant", providerID: "cursor", parentID: "msg_stop", error: { name: "MessageAbortedError" } }, parts: [] },
+        ]
+        const hooks = await CursorPlugin({ directory: root, client: { session: { messages } } } as never)
+        const output = { options: {} as Record<string, JSONValue> }
+        await hooks["chat.params"]?.({ sessionID: SESSION, agent: "compaction", model: { providerID: "cursor" } } as never, output as never)
+        const body = [request, ...stored].join("\n")
+        await compaction([user(`<conversation>\n[User]: ${body}\n</conversation>\n\nSummarize.`)], output.options)
+      } else {
+        await compaction(compactionPrompt([], [...turn, user(request)]), HOOK)
+      }
+      expect(runs[2]!.request.action.summarize_action).toEqual({})
+      expect(Array.from(runs[2]!.request.conversation_state)).toEqual(Array.from(checkpoint(55)))
+      const compacted = classic ? [user("What did we do so far?"), assistant("CURSOR SUMMARY")] : [summaryCopy()]
+      await read({ prompt: [...compacted, user("Next")], tools, ...(classic ? { providerOptions: await classicTurn("cursor") } : {}) })
+      expect(runs[3]!.request.conversation_id).toBe(runs[1]!.request.conversation_id)
+      expect(sentText(3)).toStartWith("Next")
+      expect(sentText(3)).not.toContain(request)
+    })
+
+    it.each([
+      { host: "the build switch", reminder: buildSwitch },
+      { host: "the build switch with a plan file", reminder: `${buildSwitch}\n\nA plan file exists at /plans/a.md.` },
+    ])("sends no stored reminder for an image-only 1.x request Cursor took ($host)", async ({ reminder }) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 1 && message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(55) })
+          run.send({ interaction_update: { turn_ended: {} } })
+          return run.end()
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      const live: LanguageModelV3Prompt[number] = { role: "user",
+        content: [{ type: "file", mediaType: "image/png", data: "AQID" }, { type: "text", text: reminder }] }
+      await read({ prompt: [...turn, live], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+      const messages = async () => [
+        { info: { role: "user", id: "msg_stop" }, parts: [
+          { type: "file", mime: "image/png", url: "data:image/png;base64,AQID" },
+          { type: "text", text: reminder, synthetic: true },
+        ] },
+        { info: { role: "assistant", providerID: "cursor", parentID: "msg_stop", error: { name: "MessageAbortedError" } }, parts: [] },
+      ]
+      const hooks = await CursorPlugin({ directory: root, client: { session: { messages } } } as never)
+      const output = { options: {} as Record<string, JSONValue> }
+      await hooks["chat.params"]?.({ sessionID: SESSION, agent: "compaction", model: { providerID: "cursor" } } as never, output as never)
+      await compaction([user("<conversation>\n[User]: [Attached image/png: shot.png]\n</conversation>\n\nSummarize.")], output.options)
+      await read({ prompt: [user("What did we do so far?"), assistant("CURSOR SUMMARY"), user("Next")], tools,
+        providerOptions: await classicTurn("cursor") })
+      expect(sentText(3)).toStartWith("Next")
+      expect(sentText(3)).not.toContain("operational mode")
+    })
+
+    it("keeps a different attempted 1.x request intact when the first delivery fails", async () => {
+      const request = "Explain <system-reminder>second</system-reminder>."
+      const parts = [request, pluginReminder.text]
+      const text = parts.join("\n")
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return rejectRun(run, "resource_exhausted")
+        answer(run, message)
+      }
+      await read({ prompt: [user("Explain <system-reminder>first</system-reminder>.")], tools })
+      await compaction([user(`<conversation>\n[User]: ${text}\n</conversation>\n\nSummarize.`)], {
+        [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "cursor",
+        [CURSOR_COMPACTION_PENDING_OPTION]: [{ text, parts, attempted: true }],
+      })
+      const next = {
+        prompt: [user("What did we do so far?"), assistant("CURSOR SUMMARY"), user("Next")],
+        tools, providerOptions: await classicTurn("cursor"),
+      }
+      await expect(read(next, SESSION, model({ maxAttempts: 1 }))).rejects.toThrow()
+      await restart()
+      resetTurnProvenanceForTests()
+      await read(next)
+      for (const index of [2, 3]) {
+        expect(sentText(index)).toStartWith(`${text}\n\nNext`)
+        expect(times(sentText(index), request)).toBe(1)
+      }
+    })
+
+    it("is not one Cursor already took when the next message is inside the compaction too", async () => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 1 && message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(55) })
+          run.send({ interaction_update: { turn_ended: {} } })
+          return run.end()
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await read({ prompt: [...turn, reminded("Delete it")], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+      await compaction([...turn, user("Delete it"), user("Next")], HOOK)
+      expect(runs[2]!.request.action.summarize_action).toEqual({})
+      const before = runs.length
+      await read({ prompt: [summaryCopy()], tools })
       expect(sentText(before)).toStartWith("Next")
       expect(sentText(before)).not.toContain("Delete it")
     })
@@ -3488,7 +3636,7 @@ describe("native compaction edge cases", () => {
         expect(await read({ prompt: step, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
       } else {
         const { stream } = await model().doStream({ prompt: step, tools, headers: { "x-opencode-session-id": SESSION } })
-        const reader = stream.getReader()
+        const reader = hostReader(stream)
         for (;;) {
           const part = await reader.read()
           if (part.done) throw new Error("Expected the continuation's text before the shutdown")
@@ -3694,7 +3842,7 @@ describe("native compaction edge cases", () => {
       { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "IMPORTANT BUILD RESULT" } }] },
     ]
     const { stream } = await model().doStream({ prompt: history, tools, headers: { "x-opencode-session-id": SESSION } })
-    const reader = stream.getReader()
+    const reader = hostReader(stream)
     try {
       for (;;) {
         const part = await reader.read()

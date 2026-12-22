@@ -51,7 +51,8 @@ That path is not the untrusted-PR boundary.
 | `scripts/live-switch.py` | live sessions switched between Cursor and a scripted strict model, and compacted by either, on both majors |
 | `scripts/live-image.py` | two generated images saved under one name on both majors: the first file is kept, the second is saved beside it, and Cursor is told where |
 | `scripts/live-read.py` | a PNG, a PDF and (2.x) a WAV read in one step through each major's native read tool, against a local Cursor stand-in: the image reaches Cursor with its read, the others as text |
-| `scripts/cursor-standin.mjs` | loopback stand-in for Cursor's API and agent host, used by `live-read.py`; it needs no account |
+| `scripts/live-error.py` | Cursor errors before the stream opens and inside it, on both majors, against the same stand-in: a final one ends the turn after its one Run with Cursor's message and class, a transient one is sent again |
+| `scripts/cursor-standin.mjs` | loopback stand-in for Cursor's API and agent host, used by `live-read.py` and `live-error.py`; it needs no account |
 | `scripts/live-host-versions.txt` | the OpenCode releases every live run last passed on |
 | `scripts/review-model-contracts.mjs` | catalog invariants and OpenCode 2.x alias selection against archived source |
 | `scripts/review-model-cache-contract.mjs` | Node localhost Run capture across equal-timestamp cache generations and recovery after corrupt metadata |
@@ -115,8 +116,8 @@ a finding; an unknown cause keeps the review incomplete. See
 verify the gate, not whether an agent's assessment is correct. Maintainers
 still test reviewer behavior before accepting an instruction change.
 
-Re-review keeps one current summary post (updated on the same head, superseded
-by a new one on a new head) and publishes current-diff findings as native
+Re-review keeps one summary post, updated in place on the same head and on a
+new head, and publishes current-diff findings as native
 code threads. Existing inline findings bind their comment snapshots so their
 bodies can be updated without duplication. A summary receipt alone does not
 complete publication: every approved inline anchor needs readback, and partial
@@ -173,6 +174,37 @@ under the boundary temp). Passing unit tests never sets the trust variables. A
 failed check never receives the key. The PR's own `scripts/live-test.sh` is not
 executed.
 
+#### Which run proves the plugin
+
+For a review, the required proof is the `--live` run of `isolated-check.sh`. It
+loads the archived copy of the trusted commit, `/src/dist/plugin.js` on OpenCode
+1.x and `/src/dist/plugin-opencode2.js` on 2.x (on macOS the same files under
+the private directory that stands in for `/src`), and every live script must log
+that path once with its version and init count 1, per major. The key reaches
+that run only, after the trust decision for that exact commit.
+
+A live script run from a linked worktree is optional and proves only that
+worktree's `dist/`. It passes the key to that tree's code without the boundary,
+so run it only on code you trust as your own. `configure-opencode.sh` alone
+proves nothing: a config that no OpenCode process loaded is not evidence, and a
+`PLUGIN_LOADED` line has to come from the run it is recorded for.
+
+#### Where a review checkout goes
+
+`isolated-check.sh` needs no worktree. It archives the commit into a new
+directory under `TMPDIR` (else `/tmp`) and removes it on exit. For a checkout to
+read or build, use a new directory in the same place, not a fixed path such as
+one under `/agent`, which can belong to root on a cloud agent:
+
+```bash
+review_tree="$(mktemp -d "${TMPDIR:-/tmp}/pr-review.XXXXXX")/tree"
+git fetch origin pull/<n>/head
+git worktree add --detach "$review_tree" FETCH_HEAD
+# when the review ends, also after a failure:
+git worktree remove --force "$review_tree" && rmdir "$(dirname "$review_tree")"
+git worktree list   # the review tree must be gone
+```
+
 For narration changes, add `--live-narration` with the same trust variables.
 On a trusted local build, run
 `OPENCODE_LIVE_MODEL=cursor/default bash scripts/live-test.sh --narration`.
@@ -188,8 +220,8 @@ printing the note or answer.
 | `marked` | A thinking block with a positive marker became the visible note. |
 | `fallback` | An unmarked thinking block became the visible note. |
 | `text-control` | Cursor sent ordinary text. The display worked but promotion was untested. |
-| `inconclusive` | The host output matched but the source was missing or ambiguous. |
-| `failed` | Check model compliance, read status, event order and wire evidence before attributing a defect. |
+| `inconclusive` | The host output matched but the source was missing or ambiguous. The live run continues, and promotion stays unverified. |
+| `failed` | Check model compliance, read status, event order and wire evidence before attributing a defect. The live run fails. |
 
 Use the independent bytes in `test/narration.test.ts` to challenge the negative
 and missing flags even when a live model produces only text controls.
@@ -231,7 +263,8 @@ Set `OPENCODE_LIVE_MODEL` (with `OPENCODE_LIVE_VARIANT`, if needed),
 new or empty directory that keeps each run's transcript, wire record and
 edited file, failed runs included. The isolated check does not keep them.
 Each run prints `NARRATION_QUESTION_RUN` with its result and the host and
-wire order, and each major prints a count per result.
+wire order, and each major prints a count per result. The eval ends with
+[`MODEL_STATS`](#model-usage) lines for both majors, failed runs included.
 
 | Result | Evidence |
 |---|---|
@@ -301,9 +334,8 @@ Without them, the check says that the revision needs the scenario and withholds
 the key. Pass `--live-shell` to run it for a diff that touches none of those
 files. A diff that cannot be read fails the check.
 
-The run ends with `MODEL_STATS` lines, one record for each model call in the
-session transcripts plus subtotals, also after a failed scenario. A call
-without token data in the transcript is `missing`.
+The run ends with [`MODEL_STATS`](#model-usage) lines, one record for each model
+call in the session transcripts plus subtotals, also after a failed scenario.
 
 Record the `LIVE_SHELL` results separately from the reply smoke test and
 supervisor contract probes. These checks use the native APIs that back job
@@ -352,8 +384,13 @@ edit does.
 `CHECK_SWITCH_PATHS` and runs the scenarios under the same rules as the shell
 one. `--live-switch` runs them for any other diff. Every review also runs the
 offline versions, which need no key: the `switch-*` conditions of
-`COMPACTION_RETRY_CONTRACTS`, its `pending-*` conditions for a request the host
-compacted before sending, and the edit row checks of `COMPACTION_CONTRACTS`.
+`COMPACTION_RETRY_CONTRACTS` and the edit row checks of `COMPACTION_CONTRACTS`.
+The same Node probe checks what the first Run after compaction receives.
+`pending-modern` and `pending-classic` require one copy of a request compacted
+before delivery. `stopped-modern` and `stopped-classic` require zero copies of
+a checkpointed request after Stop, even when it quotes an opening tag and
+the host drops the following reminder part. `pending-quoted-classic` keeps a
+different attempted request whose quoted reminder is the only change.
 
 #### Generated image scenario
 
@@ -403,6 +440,61 @@ It prints `LIVE_READ_<major>_<EXT>` for each file and `LIVE_READ`.
 `CHECK_READ_PATHS` and runs it under the same trust gate as the other
 scenarios, without `CURSOR_API_KEY`; `--live-read` runs it for any other diff.
 
+#### Cursor error scenario
+
+`scripts/live-error.py` uses the same stand-in to fail turns, and checks what
+each host shows and how many Runs Cursor receives. A provider error reaches a
+host by more than one path, and a host can read it on one and lose it on
+another, so the cases cover both sides of the stream's opening:
+
+| Case | Failure or control | The host must |
+| --- | --- | --- |
+| `SETUP` | HTTP 401 on `GetServerConfig`, before any Run | show the sign-in message, with no Run |
+| `LIMIT` | a usage limit as the Run's only answer | show it after one Run |
+| `POLICY` | a policy block as the Run's only answer | show it after one Run |
+| `ESCAPED_STATUS`, `ESCAPED_NETWORK`, `ESCAPED_RATE`, `ESCAPED_REQUESTS` | policy text whose JSON escapes create a retry or rate-limit match | preserve the decoded detail and policy classification after one Run |
+| `REFUSAL` | a content refusal sent as `unauthenticated` | show it after one Run |
+| `LIMIT_AFTER_TEXT` | a usage limit after some text | keep the text and show it after one Run |
+| `REPLY_WRITE`, `REPLY_DRAIN` | a missing-file reply throws or fails to drain after some text | keep the text and report the specific failure after one Run |
+| `TRANSIENT` | `unavailable` after some text, once | send the turn again and finish it |
+
+OpenCode 1.x must record `APIError`. OpenCode 2.x must preserve the specific
+class, such as `provider.quota`. For the two reply cases, the temporary
+plugin wrapper loads `scripts/live-error-reply.mjs` to fail just the matching
+session's missing-file reply. The subject's build stays unchanged.
+
+For `TRANSIENT`, the provider trace must show an output-only interruption
+and a fresh host call for that session. An internal reopen alone also sends
+two Runs, so counting them cannot establish a host retry.
+
+```bash
+bun run build
+python3 -B scripts/live-error.py
+```
+
+It prints `LIVE_ERROR_<major>_<CASE>` for each case and `LIVE_ERROR`.
+`scripts/isolated-check.sh` prints `LIVE_ERROR_DIFF` for each changed file in
+`CHECK_ERROR_PATHS` and runs it like the media read scenario, without
+`CURSOR_API_KEY`; `--live-error` runs it for any other diff.
+
+#### Model usage
+
+Every live script that calls Cursor ends with `MODEL_STATS` lines from
+`scripts/lib/model-stats.py`: one record per call, then subtotals and a total by
+category. Read the counts even when the script exits 0.
+
+| `usage` | Meaning | Counted in |
+|---|---|---|
+| `present` | The host reported every step's tokens. A reported zero stays zero. | the sums |
+| `partial` | Some of the call's usage is missing. | the sums and `partial_calls` |
+| `unreported` | OpenCode 2.x completed the compaction and stored no token object. | `unreported_calls` |
+| `missing` | Usage was expected and is not there, or the call did not finish. | `missing_calls` |
+
+Cursor sends no token counters for its own summaries. OpenCode 2.x then stores a
+completed summary without tokens, and OpenCode 1.x stores zeros, so the same
+compaction is `unreported` on 2.x and `present` with a zero total on 1.x. Neither
+says that the summary was free.
+
 #### Host releases
 
 `scripts/live-host-versions.txt` records the OpenCode releases every live run
@@ -417,7 +509,10 @@ A live run the diff or a flag asked for that did not run (no trust, no
 `CURSOR_API_KEY`, failed checks, or a diff that could not be read) is named in
 `CHECK_SUMMARY`'s `live_needed`; the diff is read even when checks fail. With
 passing checks and nothing failed, a nonempty `live_needed` exits 3, not 0.
-Until each one passes, the review is incomplete. For the private log, each
+Until each one passes, the review is incomplete. The same goes for a GitHub job
+that ended `cancelled`: it did not pass. One that never got a runner has no log,
+so read its annotations (`gh api repos/<owner>/<repo>/check-runs/<job id>/annotations`)
+and rerun it. For the private log, each
 live run names the host version and the proven plugin per major:
 `live-test.sh` prints `OPENCODE_MAJOR=`, `OPENCODE_VERSION=` and
 `PLUGIN_LOADED=<marker>`; `live-compaction.sh` prints
@@ -653,14 +748,14 @@ backend. Details of that runner stay in [pr-review.md](pr-review.md#local-checks
 ## What gets posted
 
 Only after `approve` of the exact preview digest does `post` call GitHub. It
-creates a **pull-request review**, updates that review's summary on a
-same-head re-review, or posts a new one that supersedes it on a new head:
+creates a **pull-request review**, or updates that review's summary on every
+re-review, including a new head:
 
 | Piece | Content |
 |-------|---------|
 | Author | App bot (default), or the user account for a `--token-env` PAT |
 | Event | `COMMENT` only — never Approve or Request changes |
-| Commit | a new review: the approved `head` SHA; a same-head update keeps it |
+| Commit | a new review: the approved `head` SHA; an update keeps the review's original commit, and the summary names the head that was reviewed |
 | Summary body | review summary text, plus a stamp `<!-- cursor-review:<digest> -->` used to find the same review on retry |
 | Inline comments | optional; each has repository-relative `path`, diff `line`, `side` (`LEFT`/`RIGHT`), and `body` |
 
@@ -673,11 +768,9 @@ chat reply. Those are not a submitted review receipt.
 
 On a re-review, the approved payload may list `resolve` actions for earlier
 threads. First use `review-publish.py reviews` to inventory this reviewer's
-existing post and set the result's `update` (same head) or `supersede` (new
-head) target as described in
-[re-reviewing](pr-review.md#re-review-and-thread-resolution). Either requires a
-new approved preview. A failed update must not create a replacement post; a
-superseding review is confirmed before the earlier summary is marked superseded.
+existing post and set the result's `update` target as described in
+[re-reviewing](pr-review.md#re-review-and-thread-resolution). That requires a
+new approved preview. A failed update must not create a replacement post.
 Thread actions run only after the review or summary update is confirmed and the thread
 still matches the inventoried snapshot. Reply proposals in the payload are not
 sent. Publication never merges the pull request.

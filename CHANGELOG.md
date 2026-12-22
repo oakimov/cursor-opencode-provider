@@ -4,19 +4,29 @@
 
 ### Added
 
+- Gemini Helium has token prices and context windows for its 300k and 1M entries, and accepts image input after a live Cursor probe ([#297](https://github.com/oakimov/cursor-opencode-provider/issues/297), [@lazyalex616](https://github.com/lazyalex616)).
 - OpenCode 2.x can keep native compaction for Cursor sessions while other sessions use `agents.compaction.model`. Set `CURSOR_OPENCODE2_NATIVE_COMPACTION=1` before startup ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273), [@clouddra](https://github.com/clouddra)).
 
 ### Changed
 
+- `scripts/isolated-check.sh` has a local Cursor stand-in fail turns on each OpenCode major, with no key, when a trusted pull request changes the errors a host receives; `--live-error` runs it for any other. A final error must end the turn after one Run with Cursor's message. A new review rule asks for every path that delivers a value to a host.
+- The live narration check continues when the host showed the progress note, a completed read and the answer while the wire source was missing or ambiguous. That result stays `inconclusive` and leaves promotion unverified.
 - `scripts/isolated-check.sh` reads media through each OpenCode major's read tool against a local Cursor stand-in, with no key, when a trusted pull request changes how read media reaches Cursor; `--live-read` runs it for any other diff. Every live run is needed while an installed OpenCode release differs from `scripts/live-host-versions.txt`.
 - `scripts/isolated-check.sh` switches live sessions between Cursor and a scripted strict model, and compacts them with either, when a trusted pull request changes what the next model receives. `--live-switch` runs it for any other diff ([#278](https://github.com/oakimov/cursor-opencode-provider/pull/278)).
-- A re-review of a new head posts its summary on that head and marks the earlier summary superseded, so GitHub records the commit that was reviewed. Same-head re-reviews still update the summary in place.
+- A re-review updates the pull request's existing summary in place, including when the head changed. The summary names the head that was reviewed.
 - `scripts/isolated-check.sh` runs the live compaction check without `--live-compaction` when a trusted pull request changes compaction. It names needed live runs in `live_needed` even when checks fail, and exits 3 instead of 0 while any of them did not run.
 
 ### Fixed
 
 - OpenCode 2.x `session.generate` calls (`warming` keep-alive pings and `/btw`) no longer overwrite the session's Cursor checkpoint, blobs, or turn provenance, so subsequent pings and real turns resume warmly without `foreign-history` / `unfinished-prior-run` resets or repeated `cursor_image_save` calls. When no matching checkpoint is usable or a Run is held open, `generate` runs isolated without touching session state ([#290](https://github.com/oakimov/cursor-opencode-provider/issues/290), [@adonm](https://github.com/adonm)).
+- Escaped control characters in a terminal error can no longer trigger a retry on OpenCode 1.x or a false rate limit on 2.x.
+- A failed Cursor exec reply or an interrupted buffered reply now ends the step with a non-retryable error on both OpenCode majors.
+- OpenCode 2.6 now shows the provider's sanitized error message instead of `Provider request failed with HTTP <status> (POST null/Run)` for terminal Cursor errors (auth, refusal, limit, server, and retry exhaustion), and classifies measured 413 context-overflow rejections as context overflow rather than payload too large ([#295](https://github.com/oakimov/cursor-opencode-provider/issues/295), [#312](https://github.com/oakimov/cursor-opencode-provider/pull/312), [@adonm](https://github.com/adonm)).
+- OpenCode 2.6 no longer sends a turn again after a final Cursor error, such as a usage limit, a policy block or a refused request, that arrives after the request was accepted ([#312](https://github.com/oakimov/cursor-opencode-provider/pull/312)).
 - Switching providers in OpenCode 1.x keeps pruned Cursor edit results out of the new model's request ([#279](https://github.com/oakimov/cursor-opencode-provider/pull/279)).
+- A request Cursor took before you stopped the turn is no longer sent again with the first message after a compaction when a host plugin added a `<system-reminder>` part to it, which the compaction's history lacks ([#314](https://github.com/oakimov/cursor-opencode-provider/issues/314), [@nkoynov](https://github.com/nkoynov)).
+- OpenCode 1.x no longer sends its own plan or build reminder as your message after a compaction, for a request without text such as a lone image ([#319](https://github.com/oakimov/cursor-opencode-provider/pull/319)).
+- Muse Ember 1.1 uses the rates Cursor states for after its free promotion, which ended on 15 December 2026, instead of showing $0 ([#297](https://github.com/oakimov/cursor-opencode-provider/issues/297)).
 - OpenCode 2.x no longer adds Cursor request options to other providers' turns and compactions, addressing the HTTP 400 errors reported with Google AI plan. It also leaves their local tool results unchanged ([#291](https://github.com/oakimov/cursor-opencode-provider/issues/291), [#292](https://github.com/oakimov/cursor-opencode-provider/pull/292), [@adonm](https://github.com/adonm)).
 - An image read with OpenCode 2.6.4's read tool reaches Cursor with its image again. 2.6.4 answers it with `Image read successfully: <path> [image/png]`, which the provider did not recognise, so it dropped the image OpenCode attaches after the result ([#304](https://github.com/oakimov/cursor-opencode-provider/issues/304), [#305](https://github.com/oakimov/cursor-opencode-provider/pull/305), [@nkoynov](https://github.com/nkoynov)).
 - OpenAI Chat models can compact or continue an OpenCode 2.x session containing Cursor edit status rows, and continue an OpenCode 1.x one. The request keeps each row's outcome as history ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273)).
