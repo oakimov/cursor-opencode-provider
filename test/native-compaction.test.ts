@@ -77,6 +77,7 @@ import { hasLostRequest, peekLostRequest, rememberLostRequest, resetLostRequests
 import { recordEarlySteer, resetHostSteersForTests, serializeEarlySteers } from "../src/host-steer.js"
 import { MAX_ACTIVE_CONVERSATION_BINDINGS, peekConversationId, sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { seedText } from "./seed-text.js"
+import { hostReader } from "./host-reader.js"
 import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
 
 const ORIGIN = "https://agentn.native-compaction-test.cursor.sh"
@@ -250,7 +251,7 @@ async function read(options: Partial<LanguageModelV3CallOptions>, sessionId = SE
     ...options,
   } as LanguageModelV3CallOptions)
   const parts: LanguageModelV3StreamPart[] = []
-  const reader = stream.getReader()
+  const reader = hostReader(stream)
   for (;;) {
     const { done, value } = await reader.read()
     if (done) return parts
@@ -3635,7 +3636,7 @@ describe("native compaction edge cases", () => {
         expect(await read({ prompt: step, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
       } else {
         const { stream } = await model().doStream({ prompt: step, tools, headers: { "x-opencode-session-id": SESSION } })
-        const reader = stream.getReader()
+        const reader = hostReader(stream)
         for (;;) {
           const part = await reader.read()
           if (part.done) throw new Error("Expected the continuation's text before the shutdown")
@@ -3841,7 +3842,7 @@ describe("native compaction edge cases", () => {
       { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "IMPORTANT BUILD RESULT" } }] },
     ]
     const { stream } = await model().doStream({ prompt: history, tools, headers: { "x-opencode-session-id": SESSION } })
-    const reader = stream.getReader()
+    const reader = hostReader(stream)
     try {
       for (;;) {
         const part = await reader.read()

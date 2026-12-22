@@ -606,6 +606,9 @@ describe("foreign-history rebase", () => {
     expect(APICallError.isInstance(thrown)).toBe(true)
     expect((thrown as APICallError).statusCode).toBe(413)
     expect((thrown as APICallError).message).toMatch(/^prompt is too long/i)
+    expect((thrown as APICallError).responseBody).toBe(
+      JSON.stringify({ error: { message: (thrown as APICallError).message } }),
+    )
   })
 
   it("trims an import to the newest messages that fit and says how many it left out", () => {

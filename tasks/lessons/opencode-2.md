@@ -95,7 +95,18 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   spent or side-effecting provider retries terminal, alongside final server
   verdicts. An output-only failure needs `x-should-retry: true` and no status:
   2.x then continues after the shown output (`hostFacingError`,
-  `test/errors.test.ts`, `test/run-error-host.test.ts`).
+  `test/errors.test.ts`, `test/run-error-host.test.ts`). Since 2.6.0 the host
+  reads status, headers and body only from a rejected `doStream` or an `error`
+  stream part; a stream that rejects loses all three and retries as
+  `provider.unknown`, so a final usage limit sent Run after Run. It also shows
+  the message from `responseBody` alone, never the error's own (#295). Check
+  both the failure before the stream and the one inside it, on the host.
+  A failed exec reply bypassed the pump's error part, and a buffered reply
+  whose drain failed carried no retry verdict. Fail both through the pump
+  with a terminal verdict (`ends a failed missing-file reply`).
+  Both hosts also read the raw JSON. An escape and the next word can
+  form a retry or rate-limit phrase absent from the decoded text
+  (`keeps JSON escapes` in `test/errors.test.ts`).
 - **A final 429 reads as the user's limit.** 2.x classifies it as
   `provider.rate-limit`, and clients title it "Usage limit reached". Cursor
   sends its provider errors and High Load with `resource_exhausted`, like usage

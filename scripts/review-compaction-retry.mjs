@@ -161,7 +161,11 @@ async function checkCompactionRetries() {
           } },
         })
         const parts = []
-        for await (const part of stream) parts.push(part)
+        for await (const part of stream) {
+          // Both OpenCode majors fail the step on an error part.
+          if (part.type === "error") throw part.error
+          parts.push(part)
+        }
         return parts
       }
       let timer, running

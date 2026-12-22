@@ -5,6 +5,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test"
 import { hasSeedHistory } from "./seed-text.js"
+import { hostReader } from "./host-reader.js"
 import fs from "node:fs"
 import http2 from "node:http2"
 import net from "node:net"
@@ -141,7 +142,7 @@ async function collect(model: ReturnType<ReturnType<typeof createCursor>["langua
     headers: { "x-opencode-session-id": sessionKey },
   } as LanguageModelV3CallOptions)
   const parts: LanguageModelV3StreamPart[] = []
-  const reader = stream.getReader()
+  const reader = hostReader(stream)
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break
@@ -301,7 +302,7 @@ describe("a turn stopped mid-step, continued by the next process", () => {
         tools: [{ type: "function", name: "read", description: "Read a file.", inputSchema: { type: "object", properties: {} } }],
         headers: { "x-opencode-session-id": sessionKey },
       } as LanguageModelV3CallOptions)
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { value } = await reader.read()
         if (value?.type === "text-delta") break
@@ -364,7 +365,7 @@ describe("a turn stopped mid-step, continued by the next process", () => {
         headers: { "x-opencode-session-id": sessionKey },
         abortSignal: stop.signal,
       } as LanguageModelV3CallOptions)
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { value } = await reader.read()
         if (value?.type === "text-delta") break
@@ -417,7 +418,7 @@ describe("a turn stopped mid-step, continued by the next process", () => {
         tools: [{ type: "function", name: "read", description: "Read a file.", inputSchema: { type: "object", properties: {} } }],
         headers: { "x-opencode-session-id": sessionKey },
       } as LanguageModelV3CallOptions)
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       // The host has read "Partial " when OpenCode 2's Stop cancels the stream during the turn-end save.
       let stopped = false
       setConversationPersistenceHookForTests(async (phase) => {
@@ -479,18 +480,18 @@ describe("a turn stopped mid-step, continued by the next process", () => {
         headers: { "x-opencode-session-id": sessionKey },
       }) as LanguageModelV3CallOptions
       const turn1: Prompt = [{ role: "user", content: [{ type: "text", text: "Read probe.txt." }] }]
-      const step = (await model().doStream(options(turn1))).stream.getReader()
+      const step = hostReader((await model().doStream(options(turn1))).stream)
       let call: { toolCallId: string; input: string } | undefined
       while (!call) {
         const { value } = await step.read()
         if (value?.type === "tool-call") call = value as { toolCallId: string; input: string }
       }
       // The host left the step's finish unread; its cancel comes after the continuation took over the Run.
-      const continuation = (await model().doStream(options([
+      const continuation = hostReader((await model().doStream(options([
         ...turn1,
         { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "read", input: JSON.parse(call.input) }] },
         { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "read", output: { type: "text", value: "alpha" } }] },
-      ]))).stream.getReader()
+      ]))).stream)
       const parts: LanguageModelV3StreamPart[] = []
       while (!parts.some((part) => part.type === "text-delta")) {
         const { value, done } = await continuation.read()
