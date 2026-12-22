@@ -130,8 +130,10 @@ const DISPLAY_NAME_TO_MODEL_ID: Record<string, string> = {
   "Claude Opus 4.8": "claude-opus-4-8",
   "Claude Opus 5": "claude-opus-5",
   "Claude Opus 5.5": "claude-opus-5-5",
+  "Claude Opus 5.6": "claude-opus-5-6",
   "Claude Sonnet 5": "claude-sonnet-5",
   "Claude Sonnet 5.5": "claude-sonnet-5-5",
+  "Claude Sonnet 5.6": "claude-sonnet-5-6",
   "Composer 2.5": "composer-2.5",
   "DeepSeek V4.1 Flash 1017": "deepseek-v41-flash-1017",
   "Gemini 2.5 Flash": "gemini-2.5-flash",
@@ -177,6 +179,8 @@ const DISPLAY_NAME_TO_MODEL_ID: Record<string, string> = {
 
 /** Rows we intentionally ignore (variant-only pricing, unused models, duplicates). */
 const SKIP_DISPLAY_NAMES = new Set([
+  // No matching selectable wire ID in the live catalog.
+  "Amazon Ergo",
   "Composer 1",
   "Claude Opus 4.7 (fast mode)",
   "Gemini 3 Pro",
@@ -212,11 +216,13 @@ const MODEL_PAGE_SLUG: Record<string, string> = {
   "claude-opus-4-8": "claude-opus-4-8",
   "claude-opus-5": "claude-opus-5",
   "claude-opus-5-5": "claude-opus-5-5",
+  "claude-opus-5-6": "claude-opus-5-6",
   "claude-sonnet-4": "claude-4-sonnet",
   "claude-sonnet-4-5": "claude-4-5-sonnet",
   "claude-sonnet-4-6": "claude-4-6-sonnet",
   "claude-sonnet-5": "claude-sonnet-5",
   "claude-sonnet-5-5": "claude-sonnet-5-5",
+  "claude-sonnet-5-6": "claude-sonnet-5-6",
   "composer-2.5": "cursor-composer-2-5",
   "deepseek-v41-flash-1017": "deepseek-v4-1-flash-1017",
   "gemini-2.5-flash": "gemini-2-5-flash",

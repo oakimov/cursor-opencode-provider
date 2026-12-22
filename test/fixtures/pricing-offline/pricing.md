@@ -76,7 +76,11 @@ All prices are per million tokens:
 
 * Claude Opus 5.5 (Anthropic): input $4/M, cache write $5/M, cache read $0.2/M, output $20/M
 
+* Claude Opus 5.6 (Anthropic): input $4/M, cache write $5/M, cache read $0.2/M, output $20/M
+
 * Claude Sonnet 5.5 (Anthropic): input $2/M, cache write $2.5/M, cache read $0.1/M, output $10/M
+
+* Claude Sonnet 5.6 (Anthropic): input $2/M, cache write $2.5/M, cache read $0.1/M, output $10/M
 
 * Gemini 3.1 Pro (Google): input $2/M, cache write -, cache read $0.2/M, output $12/M
 

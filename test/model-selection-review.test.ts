@@ -108,6 +108,21 @@ describe("adversarial model selection", () => {
     }
   })
 
+  it.each(["claude-opus-5-6", "claude-sonnet-5-6"])("offers image input for both %s context windows", name => {
+    const models = mapAvailableModelsResponse({ models: [{
+      name, supportsImages: false, maxContext: 300000, maxContextForMaxMode: 1000000,
+      variants: [{ ...variant("300k", "high"), isMaxMode: false, isDefaultNonMax: true }, variant("1m", "xhigh")],
+    }] })
+    const classic = modelsToConfig(models)
+    const modern = modelsToCatalogModelMap(models)
+    for (const id of [name, name + "-1m"]) {
+      expect(classic[id].attachment).toBe(true)
+      expect(classic[id].modalities.input).toContain("image")
+      expect(modern[id]?.capabilities.input).toContain("image")
+      expect(modern[id]?.modelID).toBe(name)
+    }
+  })
+
   it("advertises recorded image input for every context/Fast entry on both hosts despite a false live flag", () => {
     const [model] = mapAvailableModelsResponse({ models: [{
       name: "grok-4.7", supportsImages: false,

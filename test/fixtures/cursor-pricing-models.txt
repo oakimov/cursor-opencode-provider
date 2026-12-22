@@ -25,6 +25,7 @@ claude-opus-4-8-fast
 claude-opus-5
 claude-opus-5-fast
 claude-opus-5-5
+claude-opus-5-6
 claude-opus-5-5-fast
 claude-sonnet-4
 claude-sonnet-4-1m
@@ -32,6 +33,7 @@ claude-sonnet-4-5
 claude-sonnet-4-6
 claude-sonnet-5
 claude-sonnet-5-5
+claude-sonnet-5-6
 gemini-2.5-flash
 gemini-3-flash
 gemini-3.1-pro
