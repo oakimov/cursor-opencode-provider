@@ -130,6 +130,12 @@ These are failure lessons shared by both hosts, not a replacement for
   The reverse also holds: Cursor's in-turn summary frames (#9-#11) were unknown
   members, so every drop while Cursor condensed an oversized seed was final. They
   reach the conversation only through a later checkpoint (#226).
+  A new field inside a known member does the same: a message id on text deltas
+  made every Run that wrote text final when cut, while no Cursor CLI or IDE
+  descriptor named it (#330). Every fixture and the review stand-in wrote text
+  with the provider's own encoder, which cannot send an unnamed field, so all of
+  them passed. Write such frames as raw bytes (`scripts/lib/cursor-frames.mjs`)
+  and read `LIVE_FRAMES` from the live test for layouts not recognized yet.
 - **Apply protobuf defaults deliberately.** Omitted scalars may mean zero, while
   protobufjs encodes explicitly owned zero values; omission assertions need raw
   field inspection or sparse decoding. Fragmented varints also need a streaming

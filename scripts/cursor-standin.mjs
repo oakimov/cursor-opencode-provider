@@ -16,22 +16,27 @@
 // JSON line per read goes to <state>/reads.jsonl and the turn ends. With
 // "error": {"code": ..., "message": ..., "details": [...]} such a Run ends in
 // that Connect error instead, after "text" when given, and only for the first
-// "times" Runs when given; later ones answer "ok". "refuseServerConfig": true
+// "times" Runs when given; later ones answer "ok". With "cutAfterReads": true the
+// first such Run closes without a checkpoint or turn end once its reads are
+// back; the next one answers "ok" and logs whether its request holds every read
+// file's text. "refuseServerConfig": true
 // answers GetServerConfig with HTTP 401. Any other
 // Run, such as a title, answers "ok". Messages are encoded with the subject's
-// own dist/protocol, as the review contracts do.
+// own dist/protocol, as the review contracts do, except text: that is written
+// as the raw bytes live Cursor sends (lib/cursor-frames.mjs).
 //
 // Prints `CURSOR_STANDIN_READY {"api":..., "proxy":..., "ca":...}` once
 // listening, and stops on SIGTERM or when stdin closes.
 
 import { execFileSync } from "node:child_process"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import http2 from "node:http2"
 import net from "node:net"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
+import { textDelta } from "./lib/cursor-frames.mjs"
 
 export const AGENT_HOST = "agentn.standin.cursor.sh"
 export const MODEL = "composer-2.5"
@@ -158,10 +163,23 @@ function summary(path, result) {
 
 let failing = { plan: undefined, runs: 0 }
 
+/** Runs that carried this plan's request before this one; each new plan restarts the count. */
+function earlierRuns(plan) {
+  const text = JSON.stringify(plan)
+  if (failing.plan !== text) failing = { plan: text, runs: 0 }
+  return failing.runs++
+}
+
 function run(stream) {
   const send = (message) => stream.write(encodeFrame(0, encodeMessage("AgentServerMessage", message)))
+  // One block per call, so each has its own id; Cursor times a Run's first output.
+  let timed = false
+  const say = (text) => {
+    stream.write(encodeFrame(0, textDelta(text, randomUUID(), { timing: !timed })))
+    timed = true
+  }
   const finish = (text) => {
-    send({ interaction_update: { text_delta: { text } } })
+    say(text)
     send({ interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } } })
     stream.end(encodeFrame(2, Buffer.from("{}")))
   }
@@ -184,21 +202,25 @@ function run(stream) {
           continue
         }
         if (plan.error) {
-          // The count restarts with each plan the scenario writes.
-          const text = JSON.stringify(plan)
-          if (failing.plan !== text) failing = { plan: text, runs: 0 }
-          if (failing.runs++ >= (plan.times ?? Infinity)) {
+          if (earlierRuns(plan) >= (plan.times ?? Infinity)) {
             log("run answered")
             finish("ok")
             continue
           }
           log("run error")
-          if (plan.text) send({ interaction_update: { text_delta: { text: plan.text } } })
+          if (plan.text) say(plan.text)
           stream.end(encodeFrame(2, Buffer.from(JSON.stringify({ error: plan.error }))))
           continue
         }
+        if (plan.cutAfterReads && earlierRuns(plan) > 0) {
+          const request = strings(message.run_request)
+          const held = plan.reads.every((path) => request.some((text) => text.includes(readFileSync(path, "utf8").trim())))
+          log(`run rebuilt results=${held}`)
+          finish("ok")
+          continue
+        }
         log(`run reads ${plan.reads.length}`)
-        if (plan.text) send({ interaction_update: { text_delta: { text: plan.text } } })
+        if (plan.text) say(plan.text)
         pending = new Map(plan.reads.map((path, index) => [index + 1, path]))
         const results = new Map()
         pending.results = results
@@ -216,7 +238,8 @@ function run(stream) {
             appendFileSync(join(state, "reads.jsonl"), `${JSON.stringify(pending.results.get(id))}\n`)
           }
           pending = undefined
-          finish("done")
+          if (readPlan().cutAfterReads) stream.end()
+          else finish("done")
         }
       }
     }

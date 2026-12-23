@@ -569,7 +569,9 @@ as well as the decoded message for retry triggers. Trace local reply failures
 after visible output through both a thrown write and a failed drain. Verify
 the host's recorded class and whether a second Run came from the host or
 from provider recovery. A failed case names the Runs
-Cursor received, or the text or class the host showed. See
+Cursor received, or the text or class the host showed. For a diff that changes
+which Cursor frames the provider recognizes, also record the live test's
+`LIVE_FRAMES` lines: `none` on both majors confirms it, `unrecorded` does not. See
 [the Cursor error scenario](../../../docs/review-harness.md#cursor-error-scenario).
 
 When a `LIVE_HOSTS=changed` line reports an installed OpenCode release other

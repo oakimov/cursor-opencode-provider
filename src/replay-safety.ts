@@ -539,9 +539,16 @@ function validInteractionUpdateWire(
   // #2 is `TextDeltaUpdate.is_server_notice` (bool) or
   // `ThinkingDeltaUpdate.thinking_style` (enum); both varints.
   const flag = delta.filter((field) => field.fn === 2)
+  // Since 2026-12-22 a text delta also names its message in #3: one id for all
+  // deltas of a text block, which Cursor stores again as #4 of the block's
+  // `AssistantMessage`. Neither Cursor CLI 2026.12.15 nor Cursor IDE 3.35.11
+  // declares it. It adds nothing the host or the model saw, so a rebuild loses
+  // nothing without it. Thinking deltas carry none.
+  const messageId = update.fn === 1 ? delta.filter((field) => field.fn === 3) : []
   return text.length === 1 && text[0]!.wt === 2
     && optionalField(delta, 2, 0)
-    && delta.length === text.length + flag.length
+    && optionalField(messageId, 3, 2)
+    && delta.length === text.length + flag.length + messageId.length
 }
 
 function validInteractionQueryWire(

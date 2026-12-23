@@ -127,6 +127,46 @@ for events in ([done, failed], [failed, reopen, done], [failed, done.replace("at
     expect(result.status, result.stderr).toBe(0)
   })
 
+  it("requires a cut Run to be rebuilt from its completed host results", () => {
+    const result = run("python3", ["-B", "-c", `
+import runpy
+scenario = runpy.run_path("scripts/live-error.py")
+check = scenario["check_history_rebuild"]
+held = "recovery: history-check hostSessionId=test sessionId=first reason=completed-tool-results execs=1"
+opened = "recovery: reopened hostSessionId=test previousSessionId=first sessionId=second kind=rebase reason=completed-tool-results"
+other = held.replace("=test ", "=other ").replace("completed-tool-results", "opaque-activity")
+check("\\n".join([other, held, held, opened]), "test")
+for events in ([], [opened], [held], [held, held.replace("completed-tool-results", "opaque-activity"), opened],
+               [held, opened.replace("=test ", "=other ")], [held, opened, opened],
+               [held, opened.replace("kind=rebase reason=completed-tool-results", "kind=resume reason=checkpoint")]):
+    try:
+        check("\\n".join(events), "test")
+    except scenario["Failure"]:
+        continue
+    raise AssertionError(events)
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("has the stand-in write text in the layouts live Cursor sends, which the subject decodes and accepts", () => {
+    const result = run("bun", ["--no-env-file", "-e", `
+      import assert from "node:assert/strict"
+      import { textDelta } from "./scripts/lib/cursor-frames.mjs"
+      import { decodeMessage } from "./src/protocol/messages.ts"
+      import { analyzeReplayFrame, describeFrameLayout } from "./src/replay-safety.ts"
+      const text = "Partial answer. " + "é".repeat(200)
+      for (const [timing, layout] of [[false, "1:2{1:2{1:2,3:2},25:0}"],
+                                      [true, "1:2{1:2{1:2,3:2},25:0},8:2{1:1,2:1,3:1,4:1,8:1}"]]) {
+        const frame = textDelta(text, "7f1c1d0e-5a52-4c39-9d0b-0c6f1f3f2a11", { timing })
+        assert.equal(describeFrameLayout(frame), layout)
+        const { interaction_update: interactionUpdate } = decodeMessage("AgentServerMessage", frame)
+        assert.equal(interactionUpdate.text_delta.text, text)
+        assert.equal(analyzeReplayFrame(frame, { interactionUpdate }).barrier, undefined)
+      }
+    `])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
   it.each(["invalid", "exit", "interrupt"])("stops stand-in helpers during startup (%s)", (mode) => {
     const result = run("python3", ["-B", "-c", `
 import json, os, runpy, signal, sys, tempfile
@@ -1902,6 +1942,9 @@ exit 1
       const classicPath = fs.realpathSync(path.join(tree, "dist/plugin.js"))
       expect(passed.stdout).toContain(`PLUGIN_LOADED=CURSOR_REVIEW_PLUGIN=${classicPath} version=9.9.9`)
       expect(passed.stdout.match(/LIVE_TEST=passed/g)).toEqual(["LIVE_TEST=passed", "LIVE_TEST=passed"])
+      // The fake hosts load no provider, so there is no trace to read.
+      expect(passed.stdout.match(/LIVE_FRAMES .*/g)).toEqual(
+        ["LIVE_FRAMES major=2 unknown=unrecorded", "LIVE_FRAMES major=1 unknown=unrecorded"])
       expect(passed.stdout).not.toContain(secret)
       expect(passed.stdout).toContain(fs.realpathSync(path.join(reviewHome, "config", "opencode2")))
       expect(passed.stdout).toContain(fs.realpathSync(path.join(reviewHome, "config", "opencode1")))
@@ -1960,6 +2003,31 @@ exit 0
     } finally {
       if (aliasParent) fs.rmSync(aliasParent, { recursive: true, force: true })
       fs.rmSync(tree, { recursive: true, force: true })
+    }
+  })
+
+  it("reports the frame layouts a live run did not recognize, and never a missing trace as none", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-frames-"))
+    const log = path.join(directory, "provider.log")
+    const source = fs.readFileSync(path.join(root, "scripts/live-test.sh"), "utf8")
+    const body = source.slice(source.indexOf("report_live_frames() {"), source.indexOf("record_live_stats() {"))
+    const report = () => {
+      const result = bashHere(`set -euo pipefail\n${body}\nreport_live_frames 2 "$LOG"`, { ...process.env, LOG: log })
+      expect(result.status, result.stderr).toBe(0)
+      return result.stdout
+    }
+    const done = "2026-12-23T00:00:00.000Z recovery: pump-complete hostSessionId=a sessionId=b attempt=0 closed=true\n"
+    const unknown = (layout: string) => `2026-12-23T00:00:00.000Z replay frame unknown: layout=${layout} bytes=9\n`
+    try {
+      expect(report()).toBe("LIVE_FRAMES major=2 unknown=unrecorded\n")
+      fs.writeFileSync(log, unknown("1:2{1:2{1:2,3:2},25:0}"))
+      expect(report()).toBe("LIVE_FRAMES major=2 unknown=unrecorded\n")
+      fs.writeFileSync(log, done)
+      expect(report()).toBe("LIVE_FRAMES major=2 unknown=none\n")
+      fs.writeFileSync(log, unknown("5:2{1:2}") + unknown("1:2{1:2{1:2,3:2},25:0}") + unknown("5:2{1:2}") + done)
+      expect(report()).toBe("LIVE_FRAMES major=2 unknown=1:2{1:2{1:2,3:2},25:0} 5:2{1:2}\n")
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
     }
   })
 

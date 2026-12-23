@@ -51,7 +51,7 @@ That path is not the untrusted-PR boundary.
 | `scripts/live-switch.py` | live sessions switched between Cursor and a scripted strict model, and compacted by either, on both majors |
 | `scripts/live-image.py` | two generated images saved under one name on both majors: the first file is kept, the second is saved beside it, and Cursor is told where |
 | `scripts/live-read.py` | a PNG, a PDF and (2.x) a WAV read in one step through each major's native read tool, against a local Cursor stand-in: the image reaches Cursor with its read, the others as text |
-| `scripts/live-error.py` | Cursor errors before the stream opens and inside it, on both majors, against the same stand-in: a final one ends the turn after its one Run with Cursor's message and class, a transient one is sent again |
+| `scripts/live-error.py` | Cursor errors before the stream opens and inside it, on both majors, against the same stand-in: a final one ends the turn after its one Run with Cursor's message and class, a transient one is sent again, a Run cut after a tool result is rebuilt from history |
 | `scripts/cursor-standin.mjs` | loopback stand-in for Cursor's API and agent host, used by `live-read.py` and `live-error.py`; it needs no account |
 | `scripts/live-host-versions.txt` | the OpenCode releases every live run last passed on |
 | `scripts/review-model-contracts.mjs` | catalog invariants and OpenCode 2.x alias selection against archived source |
@@ -145,6 +145,12 @@ must reply exactly `pong`.
   `CURSOR_REVIEW_PLUGIN_INIT count=1 path=<path>` once. A missing, wrong, or
   duplicate plugin fails that major. Default model is `cursor/default`
   (`OPENCODE_LIVE_MODEL` overrides it).
+- Prints `LIVE_FRAMES major=<n> unknown=<layouts>`: the frames live Cursor sent
+  that the provider did not recognize, as field numbers and wire types, or
+  `none`. Any layout is protocol drift that keeps a cut Run from being retried
+  or rebuilt. It does not fail the run, since Cursor can change without a diff:
+  report it, as pre-existing unless the diff caused it. `unrecorded` means that
+  no provider trace was read, which is not `none`.
 - Needs a deadline command: GNU `timeout` / `gtimeout`, or `LIVE_TEST_TIMEOUT`
   naming an executable that accepts `SECONDS COMMAND...`.
 
@@ -457,6 +463,7 @@ another, so the cases cover both sides of the stream's opening:
 | `LIMIT_AFTER_TEXT` | a usage limit after some text | keep the text and show it after one Run |
 | `REPLY_WRITE`, `REPLY_DRAIN` | a missing-file reply throws or fails to drain after some text | keep the text and report the specific failure after one Run |
 | `TRANSIENT` | `unavailable` after some text, once | send the turn again and finish it |
+| `CUT_AFTER_READ` | the Run closes without a checkpoint after some text, one read and its delivered result | keep the text and finish the turn: the provider rebuilds the Run once from host history, with the read's result |
 
 OpenCode 1.x must record `APIError`. OpenCode 2.x must preserve the specific
 class, such as `provider.quota`. For the two reply cases, the temporary
@@ -465,7 +472,16 @@ session's missing-file reply. The subject's build stays unchanged.
 
 For `TRANSIENT`, the provider trace must show an output-only interruption
 and a fresh host call for that session. An internal reopen alone also sends
-two Runs, so counting them cannot establish a host retry.
+two Runs, so counting them cannot establish a host retry. For
+`CUT_AFTER_READ` the trace must show the opposite: the provider's own history
+check passed and it reopened the Run once.
+
+The stand-in writes text as raw bytes in the layout live Cursor sends
+(`scripts/lib/cursor-frames.mjs`). The subject's encoder drops fields its schema
+does not name, so it cannot stand in for Cursor here: a provider that takes such
+a delta for an unknown frame fails both of those cases
+([#330](https://github.com/oakimov/cursor-opencode-provider/issues/330)). When
+`LIVE_FRAMES` reports a new layout, change that file with the provider.
 
 ```bash
 bun run build
