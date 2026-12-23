@@ -43,6 +43,7 @@ gemini-4-argon
 gemini-4-carbon
 gemini-4-hydrogen
 gemini-4-neon
+gemini-helium
 glm-5.2
 glm-5p3
 glm-5p3-flash

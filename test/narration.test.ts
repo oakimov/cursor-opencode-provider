@@ -250,26 +250,41 @@ describe("progress update streamed as a thinking block", () => {
     expect(kinds(parts)).toEqual(["reasoning-start", "reasoning-end", "text-start", "text-end", "tool-call", "finish"])
   })
 
-  it("shows the second block before the final answer as text", async () => {
+  it("keeps both unmarked blocks in reasoning when text precedes a tool call", async () => {
+    // Independent completion bytes: duration only, no narration marker (#287).
+    const unmarked = { flags: 0, payload: Uint8Array.of(10, 5, 42, 3, 8, 176, 9) }
+    const second = "More reasoning.\n\n".repeat(300)
+    const parts = await pass([
+      thinking("First. "), unmarked, thinking(second), thinking("Last.\n\n"), unmarked,
+      checkpoint, text("Checking "), text("the totals."), ...shellCall(1, "call-1"),
+    ])
+    expect(joined(parts, "reasoning-delta")).toBe(`First. ${second}Last.\n\n`)
+    expect(joined(parts, "text-delta")).toBe("Checking the totals.")
+    expect(kinds(parts)).toEqual(["reasoning-start", "reasoning-end", "text-start", "text-end", "tool-call", "finish"])
+    expectSeparateSpans(parts)
+  })
+
+  it.each([undefined, 0, 1])("shows only marked notes before the final answer (marker %p)", async (flag) => {
     const parts = await pass([
       thinking("Check the totals.\n\n"),
       thinkingDone,
       thinking("All totals match.\n\n"),
-      thinkingDone,
+      flag === undefined ? thinkingDone : completed(flag),
       text("Done."),
       checkpoint,
       ended,
     ])
-    expect(joined(parts, "reasoning-delta")).toBe("Check the totals.\n\n")
-    expect(joined(parts, "text-delta")).toBe("All totals match.\n\nDone.")
+    expect(joined(parts, "reasoning-delta")).toBe(flag === 1 ? "Check the totals.\n\n" : "Check the totals.\n\nAll totals match.\n\n")
+    expect(joined(parts, "text-delta")).toBe(flag === 1 ? "All totals match.\n\nDone." : "Done.")
+    expectSeparateSpans(parts)
   })
 
-  it("breaks the paragraph between the shown block and the answer", async () => {
+  it("breaks the paragraph between a marked note and the answer", async () => {
     const parts = await pass([
       thinking("Check the totals."),
       thinkingDone,
       thinking("All totals match."),
-      thinkingDone,
+      completed(1),
       text("Done."),
       checkpoint,
       ended,

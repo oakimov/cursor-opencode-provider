@@ -193,6 +193,14 @@ describe("pricing", () => {
     }
   })
 
+  it("uses Gemini Helium's published context windows and rate for both tiers", () => {
+    expect(catalogIdForPricingDisplayName("Gemini Helium")).toBe("gemini-helium")
+    expect(getDocumentedCursorModelContext("gemini-helium")).toEqual({
+      maxContext: 300_000, maxContextForMaxMode: 1_000_000,
+    })
+    expect(getCursorModelCost("gemini-helium-1m")).toEqual({ input: 1.5, output: 7.5, cache_read: 0.075 })
+  })
+
   it("maps Cursor Models pool rates, including Fast variants", () => {
     expect(getCursorModelCost("grok-4.6")).toEqual({
       input: 2,
@@ -1392,11 +1400,150 @@ globalThis.fetch = async (url) => {
     expect(() => priceFromProviderPages(pricing, ["claude-fable-5-2"], [{
       provider: "anthropic",
       html: anthropic
-        .replace("Claude Fable 5.2 and Claude Mythos 5.2 0.025x", "Claude Fable 5.2 and Claude Mythos 5.2 see")
-        .replace("All other models 0.1x", "All other models see"),
+        .replace(/(What a cache hit costs)([\s\S]*?<\/table>)/, (_, head: string, table: string) => head + table.replace(/\d+(?:\.\d+)?x/g, "see")),
     }])).toThrow(/no single cache hit multiplier/)
     expect(pricing.costs["claude-fable-5-2-fast"]).toBeUndefined()
     expect(takeNetworkAttempts()).toEqual([])
+  })
+
+  const offline = join(import.meta.dir, "fixtures", "pricing-offline")
+  /** A fixture edit that must hit, so a changed fixture cannot turn a case into a no-op. */
+  const edited = (source: string, from: string | RegExp, to: string) => {
+    const next = source.replace(from, to)
+    if (next === source) throw new Error(`fixture no longer contains ${String(from)}`)
+    return next
+  }
+
+  it("files a pricing note under every model it names, whatever the markup, and never under a nearby card", () => {
+    const item = (span: string, names: string, note: string) => `<li><span class="${span}">${names}<!-- -->:</span> <!-- -->${note}</li>`
+    for (const span of ["text-fg", "text-primary font-medium", "renamed"]) {
+      const notes = pricingNotesFromHtml(`
+<span class="text-primary text-[14px] font-medium">Composer 2.5</span><ul class="text-fg-muted">
+${item(span, "Claude 4 Sonnet, Claude 4 Sonnet 1M", "Counts as 2 requests")}
+${item(span, "Claude 4 Sonnet 1M", "The cost is 2x when the input exceeds <b>200k</b> tokens")}
+${item(span, "Claude 4 Sonnet 1M", "Counts as 2 requests")}
+${item(span, "Claude 4 Sonnet", "")}
+<li>Same per-token rates (no long-context surcharge)</li></ul>`)
+      expect([...notes]).toEqual([
+        ["Claude 4 Sonnet", "Counts as 2 requests"],
+        ["Claude 4 Sonnet 1M", "Counts as 2 requests; The cost is 2x when the input exceeds 200k tokens"],
+      ])
+    }
+  })
+
+  it("rejects a pricing note that names a model without a price row", () => {
+    const row = "* Grok 4.7 (SpaceXSI): input $2/M, cache write -, cache read $0.5/M, output $6/M"
+    expect(() => buildPricing(row, {}, new Map([["Grok 4.7", "a"], ["Grok 4.7 Fats", "b"]])))
+      .toThrow("Pricing notes name models without a price row: Grok 4.7 Fats")
+  })
+
+  it("keeps a promotional note when the model label contains inline markup", () => {
+    const notes = readFileSync(join(offline, "notes.html"), "utf8")
+    const marked = edited(notes, "Muse Ember 1.1", "<strong>Muse Ember 1.1</strong>")
+    expect(pricingNotesFromHtml(marked)).toEqual(pricingNotesFromHtml(notes))
+    expect(() => pricingNotesFromHtml("<li>Free promotional pricing through December 15, 2026</li>"))
+      .toThrow("Cannot identify the model")
+  })
+
+  it("uses the rates a promotional note states once its own end time has passed", () => {
+    const row = "* Muse Ember 1.1 (Meta): input free, cache write $1/M, cache read free, output free"
+    const live = pricingNotesFromHtml(readFileSync(join(offline, "notes.html"), "utf8")).get("Muse Ember 1.1")!
+    const at = (iso: string, note = live) => buildPricing(row, {}, new Map([["Muse Ember 1.1", note]]), new Date(iso)).costs["muse-ember-1.1"]
+    const promo = { input: 0, output: 0, cache_read: 0, cache_write: 1 }
+    const after = { input: 0.07, output: 0.35, cache_read: 0.002 }
+    // December 15, 2026 at 4:00 PM PST is midnight UTC.
+    expect(at("2026-12-15T23:59:59.999Z")).toEqual(promo)
+    expect(at("2026-12-16T00:00:00Z")).toEqual(after)
+    const noon = edited(live, "4:00 PM PST", "12:00 PM PDT")
+    expect(at("2026-12-15T18:59:59Z", noon)).toEqual(promo)
+    expect(at("2026-12-15T19:00:00Z", noon)).toEqual(after)
+    const midnight = edited(live, "4:00 PM PST", "12:30 AM UTC")
+    expect(at("2026-12-15T00:29:59Z", midnight)).toEqual(promo)
+    expect(at("2026-12-15T00:30:00Z", midnight)).toEqual(after)
+    for (const note of [
+      edited(live, "Free promotional pricing through", "Promo runs until"),
+      edited(live, "PST", "CET"),
+      edited(live, "4:00 PM", "13:00 PM"),
+      edited(live, "4:00 PM", "4:60 PM"),
+      edited(live, /December 15, 2026/g, "November 31, 2026"),
+      edited(live, "$0.07 input", "$0..07 input"),
+      edited(live, /December 15, 2026/g, "2026-12-15"),
+      live + "; Price changes on January 5, 2027",
+      live + "; " + edited(live, "$0.07 input", "$0.99 input"),
+      edited(live, "After December 15, 2026", "After December 16, 2026"),
+      edited(live, "$0.07 input, ", ""),
+      `From January 5, 2027: ${edited(live, /December 15, 2026/g, "Smarch 15, 2026")}`,
+      "Price changes on January 5, 2027",
+    ]) {
+      for (const time of ["2026-12-01T00:00:00Z", "2027-02-01T00:00:00Z"]) {
+        expect(() => at(time, note)).toThrow("Unrecognized dated pricing note for Muse Ember 1.1")
+      }
+    }
+  })
+
+  it("reads the Gemini 3.1 Pro long-context rate only from the paid Standard table", () => {
+    const google = readFileSync(join(offline, "providers", "google.md"), "utf8")
+    const page = { modelId: "gemini-3.1-pro", html: readFileSync(join(offline, "pages", "gemini-3.1-pro.html"), "utf8") }
+    const price = (html: string, input = "$2") => assemblePricing(
+      `* Gemini 3.1 Pro (Google): input ${input}/M, cache write -, cache read $0.2/M, output $12/M`,
+      "# Gemini 3.1 Pro\n\n* Context window: 200k\n\n* Max context: 1M",
+      [page],
+      [{ id: "gemini-3.1-pro", maxContext: 1_000_000, variants: [] }],
+      [{ provider: "google", html }],
+    ).costs["gemini-3.1-pro"]
+    expect(price(google)).toEqual({
+      input: 2, output: 12, cache_read: 0.2,
+      context_over_200k: { input: 4, output: 18, cache_read: 0.4 },
+    })
+    const unreadable = /no unambiguous Gemini 3\.1 Pro Standard tier for/
+    expect(() => price(edited(google, "## Gemini 3.1 Pro Preview", "## Gemini 9 Pro Preview"))).toThrow(unreadable)
+    expect(() => price(edited(google, /^Standard$/m, "Standard\n\nSee below."))).toThrow(unreadable)
+    expect(() => price(edited(google, "Paid Tier, per 1M tokens in USD", "Priority Tier"))).toThrow(unreadable)
+    expect(() => price(edited(google, "Free Tier", "Paid Tier, per 1M tokens in USD"))).toThrow(unreadable)
+    expect(() => price(edited(google, /^Standard$/m, "Standard\n<table></table>\nStandard"))).toThrow(unreadable)
+    const inputRow = /<tr>\s*<th>\s*Input price[\s\S]*?<\/tr>/.exec(google)![0]
+    expect(() => price(edited(google, inputRow, inputRow + edited(inputRow, "$4.00", "$44.00")))).toThrow(unreadable)
+    expect(() => price(edited(google, "$4.00, prompts > 200k tokens", "$&\n$44.00, prompts > 500k tokens"))).toThrow(unreadable)
+    expect(() => price(google + "\n" + google)).toThrow(unreadable)
+    expect(() => price(edited(google, "$4.00, prompts > 200k", "$4.00, prompts > 300k"))).toThrow(unreadable)
+    expect(() => price(edited(google, /(\$0\.20, prompts <= )200k( tokens\s+\$0\.40, prompts > )200k/, "$1300k$2300k"))).toThrow(/disagree with each other/)
+    expect(() => price(google, "$3")).toThrow(/disagree with each other or Cursor's base rate/)
+  })
+
+  it("reads Claude Fast prices and cache multipliers only from their own sections and tables", () => {
+    const anthropic = readFileSync(join(offline, "providers", "anthropic.html"), "utf8")
+    const price = (html: string, id = "claude-fable-5-2") => {
+      const pricing = buildPricing("* Claude Fable 5.2 (Anthropic): input $8/M, cache write $10/M, cache read $0.2/M, output $40/M")
+      priceFromProviderPages(pricing, [id], [{ provider: "anthropic", html }])
+      return pricing.costs[`${id}-fast`]
+    }
+    const fable = { input: 16, output: 80, cache_read: 0.4, cache_write: 20 }
+    expect(price(anthropic)).toEqual(fable)
+    // Not named in the cache table: "All other models" 0.1x.
+    expect(price(anthropic, "claude-opus-5")).toEqual({ input: 10, output: 50, cache_read: 1, cache_write: 12.5 })
+    expect(price(edited(anthropic, "The following prices apply across", `${"It uses the same model. ".repeat(20)}The following prices apply across`))).toEqual(fable)
+    const fullWindow = /does not say Fast mode pricing applies across the full context window/
+    const caching = /does not say prompt caching multipliers apply on top/
+    expect(() => price(edited(anthropic, "prices apply across", "prices do not apply across"))).toThrow(fullWindow)
+    expect(() => price(edited(anthropic, "apply on top of fast mode prices", "do not apply on top of fast mode prices"))).toThrow(caching)
+    expect(() => price(edited(anthropic, ">Fast mode pricing</h3>", ">Speed</h3>"))).toThrow(/Expected one "Fast mode pricing" heading, found 0/)
+    expect(() => price(edited(anthropic, "$16 USD / MTok", "from $16"))).toThrow(/not a positive rate/)
+    expect(() => price(anthropic, "claude-sonnet-5-5")).toThrow(/Fast mode table has 0 rows for Claude Sonnet 5\.5/)
+    const heading = "<h3 id=\"fast-mode-pricing\">Fast mode pricing</h3>"
+    expect(() => price(edited(anthropic, heading, `${heading}<p>Moved.</p>${heading}`))).toThrow(/heading, found 2/)
+    const row = /<tr>(?:(?!<\/tr>).)*Claude Fable 5\.2<\/td>(?:(?!<\/tr>).)*<\/tr>/
+    expect(() => price(edited(anthropic, row, "$&$&"))).toThrow(/Fast mode table has 2 rows/)
+    expect(() => price(edited(anthropic, "<th>Input</th><th>Output</th>", "<th>Output</th><th>Input</th>"))).toThrow(/Fast mode table has 0 rows/)
+    expect(() => price(edited(anthropic, ">Claude Fable 5.1 and Claude Mythos 5.1<", ">Claude Fable 5.2 and Claude Mythos 5.1<"))).toThrow(/no single cache hit multiplier/)
+    expect(() => price(edited(anthropic, "5-minute cache write</td>", "5-minute write</td>"))).toThrow(/no single cache hit and 5-minute cache write multiplier/)
+    // A 1.1x data residency multiplier follows these tables and must never stand in for a missing one.
+    expect(() => price(edited(anthropic, ">0.025x<", ">see<"))).toThrow(/no single cache hit multiplier/)
+    expect(() => price(edited(anthropic, "Cache hit multiplier", "Regional multiplier").replace(">0.025x<", ">1.1x<")))
+      .toThrow(/no single cache hit/)
+    expect(() => price(edited(anthropic, ">Multiplier<", ">Regional multiplier<"))).toThrow(/no single cache hit and 5-minute cache write/)
+    expect(price(edited(anthropic, "Claude Fable 5.2 and Claude Mythos", "Claude Fable 5.2, Claude Mythos"))).toEqual(fable)
+    expect(() => price(edited(anthropic, "Cache hit multiplier", "x").replace("<th style=\"text-align:left\">Model</th>", "<th>Family</th>"))).toThrow(/no single cache hit and 5-minute cache write multiplier/)
+    expect(() => price(edited(anthropic, "1.25x base input price", "see below"))).toThrow(/no single 5-minute cache write multiplier/)
   })
 
   it("leaves a model with no docs page unpriced before choosing a provider page", () => {
@@ -1532,12 +1679,15 @@ globalThis.fetch = async (url) => {
       `<li><span class="text-primary font-medium">Claude 4 Sonnet 1M<!-- -->:</span> <!-- -->The cost is 2x when the input exceeds 200k tokens</li>`,
     )
     expect(notes.get("Claude 4 Sonnet 1M")).toBe("The cost is 2x when the input exceeds 200k tokens")
-    const cardNotes = pricingNotesFromHtml(`
-<li class="py-3.5"><div><span class="text-primary text-[14px] font-medium">Claude 4 Sonnet 1M</span></div>
-<ul class="text-fg-muted mt-2 space-y-1 text-[13px]"><li>Thinking variant counts as 2 requests in legacy pricing</li>
-<li>The cost is 2x when the input exceeds 200k tokens</li></ul></li>
+    // A shared note list under one card names its own models; never file it under that card.
+    const sharedNotes = pricingNotesFromHtml(`
+<span class="text-primary text-[14px] font-medium">Auto</span><table></table>
+<ul class="text-fg-muted mt-3 space-y-1 text-[13px]"><li><span class="text-fg">Claude 4 Sonnet, Claude 4 Sonnet 1M<!-- -->:</span> <!-- -->Thinking variant counts as 2 requests in legacy pricing</li>
+<li><span class="text-fg">Claude 4 Sonnet 1M<!-- -->:</span> <!-- -->The cost is 2x when the input exceeds 200k tokens</li></ul>
 `)
-    expect(cardNotes.get("Claude 4 Sonnet 1M")).toBe(
+    expect(sharedNotes.get("Auto")).toBeUndefined()
+    expect(sharedNotes.get("Claude 4 Sonnet")).toBe("Thinking variant counts as 2 requests in legacy pricing")
+    expect(sharedNotes.get("Claude 4 Sonnet 1M")).toBe(
       "Thinking variant counts as 2 requests in legacy pricing; The cost is 2x when the input exceeds 200k tokens",
     )
     const sonnet = buildPricing(`

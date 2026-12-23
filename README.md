@@ -32,6 +32,7 @@ Host guides: [OpenCode clones](https://github.com/oakimov/opencode-plugin-compat
 - Live model discovery with local cache; OpenCode 2.x refreshes an expired catalog on host activity without reloading the Location
 - Streaming Runs with HTTP/2 health checks, held-tool continuations, and checkpoint-based recovery
 - Tools from the advertised OpenCode catalog (Task → `task` / `subagent`; OCP translates other host vocabularies)
+- [OpenCode 2.x MCP tools](docs/opencode-2.md#mcp-tools) follow the host's Code Mode settings. Set `codemode: false` on a server to expose its tools individually.
 - Native Cursor compaction (`summarize_action`) for Cursor models; image input only where live probes recorded a positive result
 - Reasoning deltas, plan/todo display bridges, and priced Fast / long-context catalog entries
 - OpenCode 2.x: Cursor plan usage (lanes, pace, reset, 7-day spend, extra usage) in the TUI sidebar and prompt footer, as a desktop app composer pill, and as the `cursor.usage` RPC ([guide](docs/opencode-2.md#usage-limits))
@@ -146,6 +147,11 @@ When Cursor is the compaction model, OpenCode uses Cursor's own `summarize_actio
 
 A history import follows the provider's Run retry policy. Its reply is discarded.
 
+#### Side questions and warming
+
+OpenCode 2.x [side questions and warming](docs/opencode-2.md#side-questions-and-warming)
+can read the session's context without running tools or replacing its checkpoint.
+
 ### Progress notes
 
 On OpenCode 1.x and 2.x, a progress note appears as ordinary assistant text
@@ -153,12 +159,13 @@ even with reasoning hidden. This works across models. Cursor can mark a note
 only at the end of a thinking block, so on tool-enabled turns thinking appears
 one block at a time. An explicit `narration: false` keeps the block in reasoning.
 
-When the marker is absent, the provider infers a note only from a pair of
-completed, nonempty default-style blocks just before a tool, question, answer
-or turn end. The second can still be a reasoning summary. Other unmarked
-styles and incomplete blocks stay in reasoning. Tool-free titles and summaries
-never promote thinking. As with other text, a visible note can enter assistant
-history when a conversation is rebuilt.
+When ordinary assistant text follows a thinking block, only an explicit
+`narration: true` makes the block visible. Without a marker, the provider
+infers a note only from the second of two completed, nonempty default-style
+blocks immediately before a tool, question or turn end. That guess can still
+mistake a reasoning summary for a note. Other unmarked styles and incomplete
+blocks stay in reasoning. Tool-free titles and summaries never promote thinking.
+As with other text, a visible note can enter assistant history on a rebuild.
 
 ### apply_patch / patch on GPT models
 
@@ -255,7 +262,7 @@ Module ownership and invariants live in [AGENTS.md](AGENTS.md). Cache / token / 
 | `./plugin/opencode2` / `./server` | OpenCode 2.x plugin. An npm install loads `./server`, which also re-exports classic for the 1.18 loader |
 | `./tui` | OpenCode 2.x TUI plugin: Cursor usage in the sidebar and prompt footer |
 | `./rpc` | `cursorUsageRpc` definition for `client.rpc(...)` callers |
-| `./gui-experimental` | OpenCode 2.x desktop app plugin (experimental host API): Cursor usage as a composer pill |
+| `./gui-experimental` | OpenCode 2.6+ desktop app plugin (experimental host API, `plugin.toml`): Cursor usage as a composer pill |
 | `./errors`, `./models`, `./pricing`, `./auth`, `./image-save` | Subpath APIs |
 
 ## Troubleshooting

@@ -70,6 +70,45 @@ describe("compaction tool catalog", () => {
     })).toEqual({ advertisedTools: tools, allowTools: false })
   })
 
+  it("keeps frozen catalog advertisement on read-only generate calls without mutating or allowing exec", async () => {
+    const initial = [{ name: "grep" }, { name: "bash" }]
+    // Cold session: readOnly returns ordered tools with allowTools=false and does not cache.
+    expect(await resolveTurnToolState({
+      sessionKey: "ses_ro_cold",
+      incomingTools: initial,
+      isCompaction: false,
+      readOnly: true,
+    })).toEqual({ advertisedTools: [{ name: "bash" }, { name: "grep" }], allowTools: false })
+    // Subsequent real turn starts fresh with its own catalog.
+    expect(await resolveTurnToolState({
+      sessionKey: "ses_ro_cold",
+      incomingTools: [{ name: "read" }],
+      isCompaction: false,
+    })).toEqual({ advertisedTools: [{ name: "read" }], allowTools: true })
+
+    // Warm session: readOnly keeps cached order and does not append newcomers to the cache.
+    const warm = [{ name: "bash" }, { name: "grep" }]
+    expect(await resolveTurnToolState({
+      sessionKey: "ses_ro_warm",
+      incomingTools: warm,
+      isCompaction: false,
+    })).toEqual({ advertisedTools: warm, allowTools: true })
+
+    expect(await resolveTurnToolState({
+      sessionKey: "ses_ro_warm",
+      incomingTools: [...warm, { name: "read" }],
+      isCompaction: false,
+      readOnly: true,
+    })).toEqual({ advertisedTools: [...warm, { name: "read" }], allowTools: false })
+
+    // Real turn still sees the unmutated cached catalog without the read-only newcomer.
+    expect(await resolveTurnToolState({
+      sessionKey: "ses_ro_warm",
+      incomingTools: warm,
+      isCompaction: false,
+    })).toEqual({ advertisedTools: warm, allowTools: true })
+  })
+
   it("preserves a literal no-tool call when no session key can correlate a sibling", async () => {
     expect(await resolveTurnToolState({
       incomingTools: [],

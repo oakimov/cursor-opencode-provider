@@ -27,7 +27,13 @@ The generator is `scripts/generate-cursor-pricing.ts`. Guards are
   A markdown row wins when the page disagrees. A note can supply the billing
   threshold for that row, which can differ from the model's default context.
   Parse the visible text of pricing notes so inline markup preserves the threshold.
-  A note alone supplies no rate.
+  A note alone supplies no rate, with one exception: a promotional note that
+  states its end time and the rates after it. Cursor kept the Muse Ember 1.1 row
+  at "free" after the promotion ended on 15 December 2026, and only the note had
+  the new rates. The generator uses them once that time passes (`currentRow`).
+  Check all dated notes before choosing a rate. Returning at the first expired
+  offer hid later changes, and JavaScript normalized invalid dates into valid
+  deadlines. Reject ambiguous offers and invalid timestamps or amounts.
   Auto remains unpriced. The provider page exists
   because Cursor bills third-party models at API list price and sometimes
   publishes no number of its own for a variant. Copying the standard row into
@@ -70,10 +76,10 @@ The generator is `scripts/generate-cursor-pricing.ts`. Guards are
 
 - **Anthropic Fast mode is a published input and output, with cache multipliers on top.**
   [Anthropic pricing](https://docs.anthropic.com/en/docs/about-claude/pricing)
-  says "Fast mode pricing applies across the full context window, including
+  says the Fast prices "apply across the full context window, including
   requests over 200k input tokens." The Fast table (20 Nov 2026) lists Claude
-  Fable 5.2 at "$16 USD / MTok" input and "$80 USD / MTok" output. "Prompt
-  caching multipliers apply on top of fast mode pricing." The 5-minute cache
+  Fable 5.2 at "$16 USD / MTok" input and "$80 USD / MTok" output. The Prompt
+  caching multipliers apply on top of the Fast prices. The 5-minute cache
   write is "1.25x base input price" ($20). The 1-hour write is 2×; Cursor's
   Claude `cache_write` is the 5-minute factor, so the generator uses 1.25×.
   Cache read is not the dollar in the cache-hit table. That table's
@@ -148,6 +154,21 @@ The generator is `scripts/generate-cursor-pricing.ts`. Guards are
   `src/billing.ts`). The catalog now splits those three Fast variants onto
   the provider list price (`test/models.test.ts`,
   `test/selectable-pricing.test.ts`).
+
+## Page layouts
+
+- **Read a price by its section, table and column, never by position in flattened text.**
+  Three layout changes stopped the release refresh at once
+  ([#297](https://github.com/oakimov/cursor-opencode-provider/issues/297)).
+  The notes moved into shared lists and were filed under the nearest model card.
+  The Claude Fast wording changed. Google replaced its tabs with HTML tables.
+  Scanning flattened text also hid a wrong price: without a cache hit multiplier,
+  the scan ran on to the 1.1x data residency multiplier. Notes now belong to the
+  models they name, and an unknown name fails. Replace an old layout; do not
+  keep both.
+- **Keep saved pages as excerpts of the real markup.** The Claude fixture was
+  flattened prose, so no test could see these layouts. Trim a capture, but keep
+  its headings, tables and tags.
 
 ## Offline generation and the version-bump gate
 

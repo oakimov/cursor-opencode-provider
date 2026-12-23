@@ -47,6 +47,7 @@ import { dispatchHostEventBridge } from "./host-event-bridge.js"
 import { noteHostHistoryRewrite, settleHostHistoryRewrites } from "./host-history-rewrite.js"
 import { createPromptHostAgentModeSwitch, setHostAgentModeSwitch } from "./host-agent-mode.js"
 import { isHostPlanFileResolved, resolveHostPlanFile } from "./host-plan-file.js"
+import { SYSTEM_REMINDER_OPEN } from "./protocol/host-tail-note.js"
 import { loadSessionForPermissions, permissionsFromSession, sessionRulesDenyEdits } from "./protocol/session-edits.js"
 import { forgetShellCompletions, restoreClassicShellWatches, setShellCompletionIdleDeliver } from "./shell-completion.js"
 
@@ -116,8 +117,8 @@ function isModelAnswer({ info, parts }: ClassicMessage): boolean {
 }
 
 /** The user messages after the latest answer or finished summary, with the text 1.19.6 gives the model. */
-function pendingUserMessages(messages: readonly unknown[]): Array<{ text: string; attempted: boolean }> {
-  const pending: Array<{ text: string; attempted: boolean }> = []
+function pendingUserMessages(messages: readonly unknown[]) {
+  const pending: Array<{ text: string; attempted: boolean; parts?: string[] }> = []
   const attempted = new Set<unknown>()
   for (const message of [...messages].reverse() as Array<ClassicMessage | undefined>) {
     const info = message?.info
@@ -129,9 +130,17 @@ function pendingUserMessages(messages: readonly unknown[]): Array<{ text: string
       if (isModelAnswer(message!)) break
       attempted.add(info.parentID)
     } else if (info?.role === "user" && Array.isArray(message!.parts)) {
-      const text = message!.parts.flatMap((part) =>
-        part?.type === "text" && !part.ignored && typeof part.text === "string" && part.text ? [part.text as string] : []).join("\n")
-      if (text) pending.unshift({ text, attempted: attempted.has(info.id) })
+      const texts = message!.parts.filter((part) =>
+        part?.type === "text" && !part.ignored && typeof part.text === "string" && part.text)
+      // 1.19.6 `session/reminders.ts` stores its reminder on the latest user message. On one with
+      // no other text (an image) that is no request. Its build switch can go on after the closing tag.
+      if (texts.every((part) => part.synthetic && part.text.startsWith(SYSTEM_REMINDER_OPEN))) continue
+      const parts = texts.map((part) => part.text as string)
+      const asked = attempted.has(info.id)
+      pending.unshift({
+        text: parts.join("\n"), attempted: asked,
+        ...(asked && parts.length > 1 ? { parts } : {}),
+      })
     }
   }
   return pending

@@ -60,7 +60,7 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
           fi
           ;;
         *merge-base*) printf '%s\\n' "$BASE_SHA" ;;
-        *diff*scripts/generate-cursor-pricing.ts*|*diff*src/shell-native.ts*|*diff*src/early-tool-rows.ts*|*diff*src/image-staging.ts*|*diff*src/image-input.ts*) return 0 ;;
+        *diff*scripts/generate-cursor-pricing.ts*|*diff*src/shell-native.ts*|*diff*src/early-tool-rows.ts*|*diff*src/image-staging.ts*|*diff*src/image-input.ts*|*diff*src/errors.ts*|*diff*src/context/dynamic-catalog.ts*) return 0 ;;
         *diff*) [[ "$DIFF_NAMES" != unavailable ]] && printf '%s\\n' "$DIFF_NAMES" ;;
         *) return 1 ;;
       esac
@@ -247,7 +247,7 @@ test("compaction contracts flag independent import failures even when ordinary r
       "switch-own-repeat", "switch-same-words", "switch-same-request", "switch-classic-kept-tail",
       "switch-classic-after-summary", "switch-modern-summary", "switch-modern-after-summary",
       "switch-classic-other-summary", "switch-classic-same-request", "switch-modern-same-request",
-      "pending-modern", "pending-classic",
+      "pending-modern", "pending-classic", "stopped-classic", "stopped-modern", "pending-quoted-classic",
     ]) {
       expect(baseline.stdout).toContain(`COMPACTION_RETRY_CONTRACT=${scenario}:passed`)
     }
@@ -259,18 +259,34 @@ test("compaction contracts flag independent import failures even when ordinary r
       ["initialSession: await openInitialImport()", "initialSession: await openImport()"],
       ["await sleepForRetry(delayMs, retryOwner)", "await new Promise((resolve) => setTimeout(resolve, delayMs))"],
       ["if (streamClosed || !controller)", "if (!controller) return true;\n        if (streamClosed)"],
-      ["throw new CursorProtocolError(err.message, { code: RUN_REPLY_FAILED, cause: err });", "return;"],
+      ['await rejectExec(parsed, reason, "allowTools=false");',
+        'try { await rejectExec(parsed, reason, "allowTools=false"); } catch (error) { if (!controller) return; throw error; }'],
     ] as const
     let subject = source
     for (const [before, after] of regressions) {
-      expect(subject.split(before)).toHaveLength(2)
+      expect(subject.split(before), before).toHaveLength(2)
       subject = subject.replace(before, after)
     }
     fs.writeFileSync(file, subject)
 
+    // Reintroduce #319's joined-text matcher in the disposable build. It
+    // crosses part boundaries and also erases examples in the user's text.
+    const provenance = path.join(directory, "dist/protocol/turn-provenance.js")
+    const original = fs.readFileSync(provenance, "utf8")
+    const joined = original.replace(" && !isSystemReminder(part.text)", "")
+      .replace("normalizeText(text);", String.raw`normalizeText(text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, ""));`)
+    expect(joined).not.toBe(original)
+    fs.writeFileSync(provenance, joined)
     const result = runRetryContract()
+    fs.writeFileSync(provenance, original)
     expect(result.status, result.stderr).toBe(1)
     expect(result.stdout).toContain("COMPACTION_RETRY_CONTRACT=import-replay-hook:passed")
+    expect(result.stdout).toContain("COMPACTION_RETRY_CONTRACT=pending-modern:passed")
+    expect(result.stdout).toContain("COMPACTION_RETRY_CONTRACT=pending-classic:passed")
+    for (const host of ["classic", "modern"]) {
+      expect(result.stderr).toContain(`COMPACTION_RETRY_CONTRACT=stopped-${host}:failed compaction replayed the stopped request`)
+    }
+    expect(result.stderr).toContain("COMPACTION_RETRY_CONTRACT=pending-quoted-classic:failed compaction dropped a different request")
     for (const scenario of [
       "import-setup-retry", "import-setup-shared-budget", "import-stop-during-backoff", "import-discarded-finish", "import-failed-refusal",
     ]) {

@@ -1347,6 +1347,39 @@
     ]
   },
   {
+    "id": "gemini-helium",
+    "displayName": "Gemini Helium",
+    "supportsThinking": true,
+    "supportsAgent": true,
+    "maxContext": 300000,
+    "maxContextForMaxMode": 1000000,
+    "supportsMaxMode": true,
+    "supportsNonMaxMode": true,
+    "variants": [
+      {
+        "key": "gemini-helium 300k 0",
+        "displayName": "Gemini Helium High",
+        "isDefaultNonMax": true,
+        "isDefaultMax": false,
+        "parameterValues": [
+          { "id": "context", "value": "300k" },
+          { "id": "reasoning_effort", "value": "high" }
+        ]
+      },
+      {
+        "key": "gemini-helium 1m 0",
+        "displayName": "Gemini Helium 1M High",
+        "isDefaultNonMax": false,
+        "isDefaultMax": true,
+        "isMaxMode": true,
+        "parameterValues": [
+          { "id": "context", "value": "1m" },
+          { "id": "reasoning_effort", "value": "high" }
+        ]
+      }
+    ]
+  },
+  {
     "id": "glm-5.2",
     "displayName": "GLM 5.2",
     "supportsThinking": true,

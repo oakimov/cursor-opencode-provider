@@ -12,22 +12,35 @@
 //
 // <state>/plan.json lists the reads Cursor asks for in one step:
 // {"marker": "...", "reads": ["/abs/a.png", ...]}. A Run whose request holds
-// the marker gets those read execs at once. When every result is back, one
-// JSON line per read goes to <state>/reads.jsonl and the turn ends. Any other
+// the marker gets those read execs after any "text". When every result is back, one
+// JSON line per read goes to <state>/reads.jsonl and the turn ends. With
+// "error": {"code": ..., "message": ..., "details": [...]} such a Run ends in
+// that Connect error instead, after "text" when given, and only for the first
+// "times" Runs when given; later ones answer "ok". With "cutAfterReads": true the
+// first such Run closes without a checkpoint or turn end once its reads are
+// back; the next one answers "ok" and logs whether its request holds every read
+// file's text. "refuseServerConfig": true
+// answers GetServerConfig with HTTP 401. With "calls": [{"server": ...,
+// "tool": ..., "args": {...}}, ...] the Run asks for the MCP catalog and then
+// makes those calls, each after the last one's result. One line for the Run goes
+// to <state>/mcp.jsonl: the tools and rules in its request, the catalog's
+// tools and each result. Any other
 // Run, such as a title, answers "ok". Messages are encoded with the subject's
-// own dist/protocol, as the review contracts do.
+// own dist/protocol, as the review contracts do, except text: that is written
+// as the raw bytes live Cursor sends (lib/cursor-frames.mjs).
 //
 // Prints `CURSOR_STANDIN_READY {"api":..., "proxy":..., "ca":...}` once
 // listening, and stops on SIGTERM or when stdin closes.
 
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import http2 from "node:http2"
 import net from "node:net"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
+import { rebuiltHistoryHolds, stringArgs, textBlock } from "./lib/cursor-frames.mjs"
 
 export const AGENT_HOST = "agentn.standin.cursor.sh"
 export const MODEL = "composer-2.5"
@@ -39,11 +52,21 @@ const load = (name) => import(pathToFileURL(join(subject, "dist", `${name}.js`))
 const { encodeMessage, decodeMessage } = await load("protocol/messages")
 const { encodeFrame, decodeFramePayload } = await load("protocol/framing")
 
+// Absent until the scenario writes its first plan.
+function readPlan() {
+  const file = join(state, "plan.json")
+  return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}
+}
+
 const log = (line) => appendFileSync(join(state, "standin.log"), `${line}\n`)
 
 function certificates() {
   const file = (name) => join(state, name)
-  const openssl = (...args) => execFileSync("openssl", args, { stdio: ["ignore", "ignore", "pipe"] })
+  // Its own config: the default one of an OpenSSL installed outside /usr can
+  // lie outside the review boundary, where it cannot be read.
+  writeFileSync(file("openssl.cnf"), "[req]\ndistinguished_name = name\n[name]\n")
+  const env = { ...process.env, OPENSSL_CONF: file("openssl.cnf") }
+  const openssl = (...args) => execFileSync("openssl", args, { env, stdio: ["ignore", "ignore", "pipe"] })
   openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Cursor stand-in CA",
     "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign",
     "-keyout", file("ca.key"), "-out", file("ca.pem"))
@@ -51,7 +74,8 @@ function certificates() {
     "-keyout", file("agent.key"), "-out", file("agent.csr"))
   writeFileSync(file("agent.ext"), `subjectAltName=DNS:${AGENT_HOST}\nextendedKeyUsage=serverAuth\n`)
   openssl("x509", "-req", "-in", file("agent.csr"), "-CA", file("ca.pem"), "-CAkey", file("ca.key"),
-    "-CAcreateserial", "-days", "1", "-extfile", file("agent.ext"), "-out", file("agent.pem"))
+    // LibreSSL can truncate the CA path at a dot in a parent directory.
+    "-CAserial", file("ca.srl"), "-CAcreateserial", "-days", "1", "-extfile", file("agent.ext"), "-out", file("agent.pem"))
   return { key: readFileSync(file("agent.key")), cert: readFileSync(file("agent.pem")), ca: file("ca.pem") }
 }
 
@@ -81,10 +105,13 @@ function api(agentOrigin) {
   return http.createServer((request, response) => {
     request.resume()
     request.on("end", () => {
-      const body = answer(request.url?.split("?", 1)[0] ?? "")
-      log(`api ${request.method} ${request.url} ${body ? 200 : 404}`)
-      response.writeHead(body ? 200 : 404, { "content-type": "application/json" })
-      response.end(JSON.stringify(body ?? { error: { code: "not_found" } }))
+      const path = request.url?.split("?", 1)[0] ?? ""
+      const refused = path.endsWith("/GetServerConfig") && readPlan().refuseServerConfig === true
+      const body = refused ? undefined : answer(path)
+      const status = body ? 200 : refused ? 401 : 404
+      log(`api ${request.method} ${request.url} ${status}`)
+      response.writeHead(status, { "content-type": "application/json" })
+      response.end(JSON.stringify(body ?? { error: { code: refused ? "unauthenticated" : "not_found" } }))
     })
   })
 }
@@ -138,16 +165,60 @@ function summary(path, result) {
   }
 }
 
+/** Tool names by server identifier. */
+const toolNames = (servers) => Object.fromEntries((servers ?? []).map((server) =>
+  [server.server_identifier, (server.tools ?? []).map((tool) => tool.tool_name)]))
+
+function callResult(result) {
+  const success = result?.success
+  return {
+    ok: success !== undefined && !success.is_error,
+    text: success ? (success.content ?? []).map((item) => item.text?.text ?? "").join("\n") : JSON.stringify(result ?? null),
+  }
+}
+
+let failing = { plan: undefined, runs: 0 }
+
+/** Runs that carried this plan's request before this one; each new plan restarts the count. */
+function earlierRuns(plan) {
+  const text = JSON.stringify(plan)
+  if (failing.plan !== text) failing = { plan: text, runs: 0 }
+  return failing.runs++
+}
+
 function run(stream) {
   const send = (message) => stream.write(encodeFrame(0, encodeMessage("AgentServerMessage", message)))
+  // One block per call, so each has its own id; Cursor times a Run's first output.
+  let timed = false
+  const say = (text, repeatId = false) => {
+    for (const frame of textBlock(text, { timing: !timed, repeatId })) stream.write(encodeFrame(0, frame))
+    timed = true
+  }
   const finish = (text) => {
-    send({ interaction_update: { text_delta: { text } } })
+    say(text)
     send({ interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } } })
     stream.end(encodeFrame(2, Buffer.from("{}")))
   }
   stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
   let buffer = Buffer.alloc(0)
   let pending
+  let mcp
+  const nextCall = () => {
+    const call = mcp.calls[mcp.results.length]
+    if (!call) {
+      const { offered, rules, catalog, results } = mcp
+      appendFileSync(join(state, "mcp.jsonl"), `${JSON.stringify({ offered, rules, catalog, results })}\n`)
+      mcp = undefined
+      finish("done")
+      return
+    }
+    mcp.id += 1
+    send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
+    send({ exec_server_message: { id: mcp.id, mcp_args: {
+      name: `${call.server}-${call.tool}`, args: stringArgs(call.args), tool_call_id: `standin-mcp-${mcp.id}`,
+      provider_identifier: call.server, tool_name: call.tool,
+    } } })
+  }
   stream.on("data", (chunk) => {
     buffer = Buffer.concat([buffer, chunk])
     while (buffer.length >= 5) {
@@ -157,36 +228,79 @@ function run(stream) {
       buffer = buffer.subarray(5 + length)
       const message = decodeMessage("AgentClientMessage", decodeFramePayload(frame))
       if (message.run_request) {
-        const plan = JSON.parse(readFileSync(join(state, "plan.json"), "utf8"))
+        const plan = readPlan()
         if (!strings(message.run_request).some((text) => text.includes(plan.marker))) {
           log("run other")
           finish("ok")
           continue
         }
+        if (plan.error) {
+          if (earlierRuns(plan) >= (plan.times ?? Infinity)) {
+            log("run answered")
+            finish("ok")
+            continue
+          }
+          log("run error")
+          if (plan.text) say(plan.text, plan.repeatId)
+          stream.end(encodeFrame(2, Buffer.from(JSON.stringify({ error: plan.error }))))
+          continue
+        }
+        if (plan.cutAfterReads && earlierRuns(plan) > 0) {
+          const held = rebuiltHistoryHolds(message.run_request, [
+            plan.marker, plan.text, ...plan.reads.map(path => readFileSync(path, "utf8").trim()),
+          ])
+          log(`run rebuilt results=${held}`)
+          finish("ok")
+          continue
+        }
+        if (plan.calls) {
+          log(`run calls ${plan.calls.length}`)
+          const context = message.run_request.action?.user_message_action?.request_context
+          mcp = { id: 1, calls: plan.calls, results: [], rules: strings(context?.rules).join("\n"),
+            offered: toolNames(context?.mcp_meta_tool_options?.mcp_descriptors) }
+          send({ exec_server_message: { id: mcp.id, mcp_state_exec_args: {} } })
+          continue
+        }
         log(`run reads ${plan.reads.length}`)
+        if (plan.text) say(plan.text)
         pending = new Map(plan.reads.map((path, index) => [index + 1, path]))
+        pending.cut = plan.cutAfterReads
         const results = new Map()
         pending.results = results
         send({ interaction_update: { tool_requests_listed: { call_count: plan.reads.length } } })
         for (const [id, path] of pending) {
+          if (pending.cut) send({ interaction_update: { tool_call_started: readCall(id, path) } })
           send({ exec_server_message: { id, read_args: { path, tool_call_id: `standin-read-${id}` } } })
         }
         continue
       }
       const exec = message.exec_client_message
+      if (mcp && exec?.id === mcp.id && (mcp.catalog ? exec.mcp_result : exec.mcp_state_exec_result)) {
+        if (mcp.catalog) mcp.results.push(callResult(exec.mcp_result))
+        else mcp.catalog = toolNames(exec.mcp_state_exec_result.success?.servers)
+        nextCall()
+        continue
+      }
       if (pending && exec?.read_result && pending.has(exec.id) && !pending.results.has(exec.id)) {
         pending.results.set(exec.id, summary(pending.get(exec.id), exec.read_result))
+        if (pending.cut) send({ interaction_update: { tool_call_completed: readCall(exec.id, pending.get(exec.id)) } })
         if (pending.results.size === pending.size) {
           for (const id of pending.keys()) {
             appendFileSync(join(state, "reads.jsonl"), `${JSON.stringify(pending.results.get(id))}\n`)
           }
+          if (pending.cut) stream.end()
+          else finish("done")
           pending = undefined
-          finish("done")
         }
       }
     }
   })
   stream.on("error", () => {})
+}
+
+function readCall(id, path) {
+  const call_id = `standin-read-${id}`
+  return { call_id, tool_call: { tool_call_id: call_id, read_tool_call: { args: { path } } } }
 }
 
 const { key, cert, ca } = certificates()
