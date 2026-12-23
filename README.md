@@ -35,7 +35,7 @@ Host guides: [OpenCode clones](https://github.com/oakimov/opencode-plugin-compat
 - [OpenCode 2.x MCP tools](docs/opencode-2.md#mcp-tools) follow the host's Code Mode settings. Set `codemode: false` on a server to expose its tools individually.
 - Native Cursor compaction (`summarize_action`) for Cursor models; image input only where live probes recorded a positive result
 - Reasoning deltas, plan/todo display bridges, and priced Fast / long-context catalog entries
-- OpenCode 2.x: Cursor plan usage (lanes, pace, reset, 7-day spend, extra usage) in the TUI sidebar and prompt footer and via the `cursor.usage` RPC. The [desktop usage pill](docs/opencode-2.md#usage-limits) is unavailable in OpenCode 2.6.
+- OpenCode 2.x: Cursor plan usage (lanes, pace, reset, 7-day spend, extra usage) in the TUI sidebar and prompt footer, as a desktop app composer pill, and as the `cursor.usage` RPC ([guide](docs/opencode-2.md#usage-limits))
 
 ## Requirements
 
@@ -70,6 +70,11 @@ OpenCode 2.x (prefer a dedicated `OPENCODE_CONFIG_DIR`):
 }
 ```
 
+`@latest` updates by itself; with the bare name, run `opencode2 plugin update`.
+OpenCode Desktop (2.6+) then asks you to enable the plugin and its `server-rpc`
+capability, which the Cursor usage pill needs. It asks again when an update
+changes the plugin's desktop files. See [usage limits](docs/opencode-2.md#usage-limits).
+
 ```bash
 npm install cursor-opencode-provider   # or: bun add cursor-opencode-provider
 # pin if desired: cursor-opencode-provider@0.10.0
@@ -99,7 +104,7 @@ Resolved in order: `createCursor({ cacheDir })` → structural host path bridge 
 | Kind | Default (OpenCode) |
 |------|--------------------|
 | Model / conversation cache | `~/.cache/opencode/` |
-| Cursor usage (one file per account, no token) | `~/.cache/opencode/cursor-usage/` |
+| Cursor usage (one file per account, no token) and its display switch | `~/.cache/opencode/cursor-usage/` |
 | Project metadata (`agent-tools`, terminals, …) | `~/.cache/opencode/projects/<slug>/` |
 | Auth (`auth.json`) | `~/.local/share/opencode/` (`$XDG_DATA_HOME/opencode/` when set) |
 | Config | `~/.config/opencode/` |
@@ -214,6 +219,7 @@ Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCod
 | `CURSOR_PROVIDER_DEBUG_ROTATE_BACKUPS` | Archives to keep (1–100, default 5) |
 | `CURSOR_PROVIDER_CACHE_TTL_MS` | Snapshot retention ms (default `86400000`). Same value in every process that shares the cache |
 | `CURSOR_AGENT_TRANSCRIPTS_FOLDER` | Existing directory advertised as past-chat transcripts; frozen per conversation |
+| `CURSOR_USAGE_UI` | OpenCode 2.x: `0` hides Cursor usage in the TUI and desktop app, `1` (default) shows it. `/cursor-usage` flips it ([guide](docs/opencode-2.md#usage-limits)) |
 | `CURSOR_OPENCODE2_DEV_ENTRY` | Absolute built entry for local 2.x (`aisdk:file://…`); set before `opencode2 service start` |
 | `CURSOR_OPENCODE2_USE_LOCAL_DIST` | Local 2.x build publishes its `dist/index.js` unless `0`; `DEV_ENTRY` wins |
 | `CURSOR_OPENCODE2_NATIVE_COMPACTION` | `1` / `true` keeps Cursor sessions on Cursor when the 2.x compaction agent uses another provider |
@@ -262,7 +268,7 @@ Module ownership and invariants live in [AGENTS.md](AGENTS.md). Cache / token / 
 | `./plugin/opencode2` / `./server` | OpenCode 2.x plugin. An npm install loads `./server`, which also re-exports classic for the 1.18 loader |
 | `./tui` | OpenCode 2.x TUI plugin: Cursor usage in the sidebar and prompt footer |
 | `./rpc` | `cursorUsageRpc` definition for `client.rpc(...)` callers |
-| `./gui-experimental` | Legacy Electron usage pill (`.cjs`); OpenCode 2.6 ignores this bundle |
+| `./gui-experimental` | OpenCode 2.6+ desktop app plugin (experimental host API, `plugin.toml`): Cursor usage as a composer pill |
 | `./errors`, `./models`, `./pricing`, `./auth`, `./image-save` | Subpath APIs |
 
 ## Troubleshooting

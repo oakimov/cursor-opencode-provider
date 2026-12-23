@@ -114,7 +114,7 @@ The executable publish surface is `dist/`; rebuild before testing a local
 | Pricing, billing, shared plain data | `src/pricing.ts`, `src/pricing-data.ts`, `src/billing.ts`, `src/process-shared.ts` |
 | HTTP/2, proxy, ordered writes | `src/transport/`, `src/stream-write.ts` |
 | Planning, image staging/save | `src/host-agent-mode.ts`, `src/host-plan-file.ts`, `src/image-staging.ts`, `src/image-save.ts` |
-| Plan usage limits (2.x): fetch, shared cache, text, RPC, TUI and desktop display | `src/usage-limits.ts`, `src/usage-fetch.ts`, `src/usage-cache.ts`, `src/usage-format.ts`, `src/usage-feed.ts`, `src/opencode2/usage.ts`, `src/opencode2/usage-rpc.ts`, `src/tui/`, `src/gui/` |
+| Plan usage limits (2.x): fetch, shared cache, text, RPC, TUI and desktop display | `src/usage-limits.ts`, `src/usage-fetch.ts`, `src/usage-cache.ts`, `src/usage-format.ts`, `src/usage-ui.ts`, `src/usage-feed.ts`, `src/opencode2/usage.ts`, `src/opencode2/usage-rpc.ts`, `src/tui/`, `src/gui/` |
 
 Package exports are defined in `package.json`. Root exports `createCursor` and
 classic `CursorPlugin`; `CursorPluginV2` stays off the root. Auxiliary APIs stay
@@ -453,10 +453,16 @@ An empty RPC billing cycle is no cycle. One account-keyed snapshot (hash of the 
 shared failure backoff, watched files re-read periodically. Refresh only while a
 client watches. The `./tui` entry imports only host-provided `@opentui/solid`
 and `solid-js`, the RPC definition and transport-free modules. The desktop
-`./gui-experimental` entry is one CommonJS file `bun build` bundles from those
-modules, requiring only the app's `solid-js`; it names the app's registries by
-id and exports a plain definition, never the host SDK. It targets the Electron
-app: OpenCode 2.6 loads only a Psychoscript `plugin.toml` and ignores the bundle.
+`./gui-experimental` entry is a Psychoscript manifest (`dist/gui-experimental/plugin.toml`,
+contract `1.22`, capability `server-rpc`) and one CommonJS bundle (`init.js`)
+built from those transport-free modules, requiring only Desktop's virtual
+`@opencode/plugin` and `@opencode/ui` modules (with no npm dependency on them).
+Its state belongs to one server (`Servers.Current()`), and its RPC names that
+server, the Cursor composer's directory and a timeout.
+`src/usage-ui.ts` holds the one display switch for both clients: only the server
+reads `CURSOR_USAGE_UI`, `/cursor-usage` flips it through the RPC, and a saved
+choice counts only while the variable's value is unchanged. While off, read no
+login and fetch nothing.
 
 ## HARD STOP — release / version bump / tag gate (non-optional)
 

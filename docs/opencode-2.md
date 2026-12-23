@@ -201,9 +201,12 @@ EOF
 cat > "$OPENCODE_CONFIG_DIR/plugins/cursor/tui.js" <<EOF
 export { default } from "/absolute/path/to/cursor-opencode-provider/dist/tui/index.js"
 EOF
+cp /absolute/path/to/cursor-opencode-provider/dist/gui-experimental/plugin.toml \
+   /absolute/path/to/cursor-opencode-provider/dist/gui-experimental/init.js \
+   "$OPENCODE_CONFIG_DIR/plugins/cursor/"
 ```
 
-`index.js` provides the server plugin, tools and usage RPC. `tui.js` displays [usage limits](#usage-limits) in the terminal. If the wrapper's `package.json` defines `exports`, map `".": "./index.js"` and `"./tui": "./tui.js"`. OpenCode 2.6 ignores the legacy desktop bundle, so the wrapper needs no `.cjs` link.
+`index.js` is the server half (provider, tools, the usage RPC); `tui.js` is the TUI half and `plugin.toml` + `init.js` the desktop app half (Psychoscript contract `1.22`) that draw [usage limits](#usage-limits). A directory without `exports` in its `package.json` loads them by these file names. If you give it `exports`, map all three: `".": "./index.js"`, `"./tui": "./tui.js"` and `"./gui-experimental": "./plugin.toml"`. OpenCode 2.6+ rejects a `plugin.toml` whose resolved real path escapes the plugin directory, so copy `plugin.toml` and `init.js` into the wrapper directory (rather than symlinking outside it) after rebuilding. Without a display half the provider works, but that client shows no Cursor usage.
 
 ## Authenticate
 
@@ -275,7 +278,7 @@ export OPENCODE_CONFIG_DIR=~/.config/opencode2
 ```
 
 Example config for the plugin directory created above (with its own
-`package.json`, `index.js` and `tui.js`):
+`package.json`, `index.js`, `tui.js`, `plugin.toml` and `init.js`):
 
 ```json
 {
@@ -349,11 +352,13 @@ The package's `./tui` entry shows usage in the TUI:
 - **Sidebar** (`Cursor Usage · <plan>`), laid out like CodexBar: a card per lane (Cursor for Auto; Third Party for API models; then Total, `Weekly` on a weekly plan, or `Team` for a team's pooled allowance) with `N% left` and `Resets in 5d 2h`, a bar, the pace (`N% in reserve/deficit · Lasts until reset` or `Runs out in …`) and, on a monthly plan, `≈ N% / day to last until reset`; then CodexBar's cost grid over the last 7 local days, today included: *Cursor-metered* (what the plan deducted, the events' `chargedCents`), *Today* and *Last 7 days Cost* (token cost at API rates), *Last 7 days tokens* and *Requests*. A sum with an event missing its amount shows `—`, and the grid is left out when the events cannot be read in full. Then extra usage against the spend limit (`(team)` for a pooled budget). Click the title to collapse it to `(Cursor 55% · 3P 47% · Total 55%)`, like the MCP section; the choice persists.
 - **Prompt footer**, for a session on a Cursor model: `Cursor 55% · 3P 47% left` (Total only for a plan that reports nothing else; the reset is on each card).
 
-Numbers use the runtime locale, as OpenCode's own counts do. `/cursor-usage` (also in the command palette as *Hide/Show Cursor usage*) turns the display off and on; it is on by default, and the choice is shared live by every running TUI. *Refresh Cursor usage* refetches unless the data is under 30 s old. While the display is off, the TUI makes no calls.
+Numbers use the runtime locale, as OpenCode's own counts do. *Refresh Cursor usage* refetches unless the data is under 30 s old.
 
-**OpenCode Desktop 2.6:** The Cursor usage pill is unavailable. [OpenCode 2.6](https://github.com/anomalyco/opencode/releases/tag/v2.6.0) moved GUI plugins from Electron to Psychoscript. The [GUI plugin loader](https://opencode.ai/docs/build/plugins/gui/) ignores the package's legacy `./gui-experimental` bundle (`gui-experimental.cjs`) and logs a warning. The provider, TUI and `cursor.usage` RPC have separate entry points. Use the TUI sidebar or the RPC below to check usage.
+**OpenCode Desktop** (2.6 or later) loads the `./gui-experimental` entry instead (OpenCode's [GUI plugin API](https://opencode.ai/docs/build/plugins/gui/) is experimental). A session on a Cursor model gets a composer pill with the footer's line, colored when a lane runs low; clicking it opens a popover with the sidebar's content: cards, cost grid and extra usage. *Refresh Cursor usage* is in the command palette. The first run asks you to enable the plugin and its `server-rpc` capability, and OpenCode asks again when an update changes the plugin's files. The desktop app reads plugins from `opencode.json(c)` only, so list the plugin there. With several servers connected, the pill shows the usage of the server the current session belongs to.
 
-**One fetch for every session.** Sessions, Locations and OpenCode processes share one snapshot per Cursor account under `<host cache>/cursor-usage/` (keyed by the SHA-256 hash of the account subject). The first read after upgrading fetches fresh data because older filenames can collide on case-insensitive filesystems. One process fetches at a time under a lease; every other process picks up the new file. As in Cursor IDE, data is fresh for 30 s, refreshed after 5 min while a TUI or RPC client watches, and retried 30 min after a failure. A turn on a Cursor model refreshes it while one watches; nothing refreshes while none does.
+**Hiding usage.** One switch covers every TUI and desktop window of a server. `CURSOR_USAGE_UI` sets it: `0` hides usage, `1` or unset shows it. The server reads the variable, so set it in the environment OpenCode's service starts with and restart the service; setting it only for a TUI that joins a running service does nothing. `/cursor-usage` flips the switch at once and for good, in the TUI (palette: *Hide/Show Cursor usage*) and in the desktop app (palette: *Show or hide Cursor usage*). That choice lasts until the variable's value changes, and is kept in `<host cache>/cursor-usage/ui.json`. While usage is hidden, the server requests none from Cursor, and `cursor.usage` answers `{ snapshot: null, disabled: true }`. Another plugin that shows Cursor usage can read the same switch there, so usage is not shown twice. A TUI hidden by an earlier version hides usage in the desktop app too after the upgrade, unless a `/cursor-usage` choice was already saved on that server. That hide is kept in `ui-initial.json` beside it until the next `/cursor-usage`. If the server cannot save the hide, only the TUI stays hidden, and its next start tries again.
+
+**One fetch for every session.** Sessions, Locations and OpenCode processes share one snapshot per Cursor account under `<host cache>/cursor-usage/` (keyed by the SHA-256 hash of the account subject). The first read after upgrading fetches fresh data because older filenames can collide on case-insensitive filesystems. One process fetches at a time under a lease; every other process picks up the new file. As in Cursor IDE, data is fresh for 30 s, refreshed after 5 min while a TUI, desktop window or other RPC client watches, and retried 30 min after a failure. A turn on a Cursor model refreshes it while one watches; nothing refreshes while none does.
 
 **Other clients** call the server plugin's RPC with the definition from `./rpc`:
 
@@ -361,11 +366,12 @@ Numbers use the runtime locale, as OpenCode's own counts do. `/cursor-usage` (al
 import { cursorUsageRpc } from "cursor-opencode-provider/rpc"
 
 const usage = client.rpc(cursorUsageRpc)
-const state = await usage.get({})            // { snapshot, error?, retryAt? }
+const state = await usage.get({})            // { snapshot, error?, retryAt?, disabled? }
+await usage.setEnabled({ enabled: false })   // hides usage everywhere, like /cursor-usage
 usage.events.on("changed", (event) => event.data)
 ```
 
-For a local build, see [Config isolation](#config-isolation) for the server and TUI wrapper files.
+The npm package exports `./tui` and `./gui-experimental` (`plugin.toml`). A local wrapper directory needs its own `tui.js` plus copied `plugin.toml` and `init.js` next to `index.js`, mapped in `exports` when its `package.json` has them; see [Config isolation](#config-isolation).
 
 ## Workspace directory
 
@@ -739,8 +745,8 @@ Then `/connect` → **Cursor** if credentials are missing. Filter the picker by 
 | `opencode2 plugin list` shows `-` for the ID and version, or the log says `Plugin entrypoint not found` or `Package checks only support registry and Git package specs` | The `plugins` entry has a subpath. Use the package name: `"cursor-opencode-provider@latest"` ([From npm](#from-npm)), then restart the service. |
 | No Cursor models in the picker | `/connect` → **Cursor** (or shared `auth.json`). Dedicated `OPENCODE_CONFIG_DIR`. npm: the `plugins` entry is the package name without a subpath. Local build: it is a **directory** re-exporting `dist/plugin-opencode2.js`, not a bare `.js`. Filter by provider **Cursor** (`time.released` is `0`). Remove leftover `providers.cursor` (see [Safe transition](#safe-transition)). |
 | Local daemon publishes the npm package | `opencode2 api provider.list` shows `"package": "aisdk:cursor-opencode-provider"` for `cursor`. Rebuild (`bun run build`) so `dist/index.js` exists, load the plugin from that build rather than a copy under `node_modules`, unset `CURSOR_OPENCODE2_USE_LOCAL_DIST`, and restart the daemon. To name the entry yourself, set `CURSOR_OPENCODE2_DEV_ENTRY` before start; see [From a local clone](#from-a-local-clone). |
-| No *Cursor Usage* sidebar section or footer | **No `/cursor-usage` command in the palette:** the TUI half did not load. A local wrapper needs `tui.js`, or a `"./tui"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); restart OpenCode after adding it. **The command is there:** check that it reads *Hide Cursor usage*; *Show Cursor usage* means the display is off. The footer shows only in a session on a Cursor model, and so does the section until a first snapshot exists. **Still nothing:** the TUI waits for the server plugin's `cursor.usage` RPC, retrying up to every 30 s, so the server half (`index.js`) must load too. With `CURSOR_PROVIDER_DEBUG=1`, a host that refuses the RPC logs `opencode2 usage: rpc registration failed`. `Usage unavailable: …` in the section is the fetch's error; every process retries it 30 min later. |
-| No Cursor usage pill in OpenCode Desktop 2.6 | Rebuilding or linking the Electron bundle cannot restore the pill. Check [usage limits](#usage-limits) in the TUI or via `cursor.usage`. |
+| No *Cursor Usage* sidebar section or footer | **No `/cursor-usage` command in the palette:** the TUI half did not load. A local wrapper needs `tui.js`, or a `"./tui"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); restart OpenCode after adding it. **The command is there:** check that it reads *Hide Cursor usage*; *Show Cursor usage* means the display is off, by `/cursor-usage` or `CURSOR_USAGE_UI=0` ([Hiding usage](#usage-limits)). The footer shows only in a session on a Cursor model, and so does the section until a first snapshot exists. **Still nothing:** the TUI waits for the server plugin's `cursor.usage` RPC, retrying up to every 30 s, so the server half (`index.js`) must load too. With `CURSOR_PROVIDER_DEBUG=1`, a host that refuses the RPC logs `opencode2 usage: rpc registration failed`. `Usage unavailable: …` in the section is the fetch's error; every process retries it 30 min later. |
+| No Cursor usage pill in OpenCode Desktop | The pill shows only on a session whose composer uses a Cursor model, once the server answered, and not while usage is hidden (run `/cursor-usage`; see [Hiding usage](#usage-limits)). Check that the plugin is listed in `opencode.json(c)` (the desktop app ignores `cli.json`) and that **Settings › Extensions › Plugins** lists it as loaded, approved (`server-rpc` capability) and switched on. A local wrapper needs `plugin.toml` and `init.js` inside the wrapper directory (not symlinked outside it), or a `"./gui-experimental"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); re-copy after `bun run build`. |
 | Usage cards but no cost grid | The grid needs every usage event of the last 7 days. A page that fails, a count that changes while paging, or a malformed event drops the grid until the next refresh; the cards stay. |
 | The model searches files for an MCP tool | Ask it to discover `execute` and use Code Mode search. To expose that server's tools individually, set `codemode: false`; see [MCP tools](#mcp-tools). |
 | A server's tools are missing | Check that it is connected and the agent permits its tools. With Code Mode enabled, look in `execute` rather than only the direct list. Right after startup a slow server may still be connecting; its tools appear on a later step. |

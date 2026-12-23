@@ -37,6 +37,13 @@ export interface UsageMetric {
   readonly emphasis: boolean
 }
 
+/** Number formatters; a host without `Intl` (OpenCode Desktop's Psychoscript VM) passes its own. */
+export interface UsageNumberFormat {
+  readonly money: (value: number) => string
+  readonly compact: (value: number) => string
+  readonly percent: (value: number) => string
+}
+
 export interface UsageView {
   readonly cards: readonly UsageCard[]
   /** CodexBar's cost grid, two cells to a row: metered, today, the window's cost, tokens and requests. */
@@ -52,9 +59,22 @@ export interface UsageView {
 const LOW_LEFT_PERCENT = 10
 const DAY_MS = 24 * 60 * 60 * 1000
 
-const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })
-/** CodexBar's compact counts: `615M` tokens, `1.2K` requests. */
-const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 })
+let intlFormat: UsageNumberFormat | undefined
+
+/** Created on first use: Desktop's bundle holds this module and must load without `Intl`. */
+function intlNumberFormat(): UsageNumberFormat {
+  if (!intlFormat) {
+    const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })
+    /** CodexBar's compact counts: `615M` tokens, `1.2K` requests. */
+    const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 })
+    intlFormat = {
+      money: (value) => money.format(value),
+      compact: (value) => compact.format(value),
+      percent: (value) => value.toLocaleString(undefined, { maximumFractionDigits: 2 }),
+    }
+  }
+  return intlFormat
+}
 
 /** CodexBar's compact countdown: `5d 2h`, `3h 20m`, `45m`. */
 export function formatCountdown(ms: number): string {
@@ -88,10 +108,6 @@ export function dailyShare(leftPercent: number, resetsAt: number | undefined, no
   return leftPercent / Math.max(1, days + (resetsAt > resetDay ? 1 : 0))
 }
 
-function percentNumber(value: number): string {
-  return value.toLocaleString(undefined, { maximumFractionDigits: 2 })
-}
-
 function left(lane: UsageLane): number {
   return Math.round(100 - lane.usedPercent)
 }
@@ -120,7 +136,12 @@ function paceLine(snapshot: CursorUsageSnapshot, lane: UsageLane, now: number): 
   return { text: `${stage} · ${outlook}`, tone: pace.lastsUntilReset ? "muted" : "warning" }
 }
 
-function card(snapshot: CursorUsageSnapshot, lane: UsageLane, now: number): UsageCard {
+function card(
+  snapshot: CursorUsageSnapshot,
+  lane: UsageLane,
+  now: number,
+  format: UsageNumberFormat,
+): UsageCard {
   const leftPercent = left(lane)
   const details: UsageLine[] = []
   const pace = paceLine(snapshot, lane, now)
@@ -128,7 +149,7 @@ function card(snapshot: CursorUsageSnapshot, lane: UsageLane, now: number): Usag
   // CodexBar shows the daily share on monthly windows only.
   const share = snapshot.period === "monthly" ? dailyShare(100 - lane.usedPercent, snapshot.resetsAt, now) : undefined
   if (share !== undefined && leftPercent > 0) {
-    details.push({ text: `≈ ${percentNumber(share)}% / day to last until reset`, tone: "muted" })
+    details.push({ text: `≈ ${format.percent(share)}% / day to last until reset`, tone: "muted" })
   }
   return {
     title: `${laneLabel(lane, snapshot)} ${leftPercent}% left`,
@@ -154,21 +175,29 @@ function laneSummary(snapshot: CursorUsageSnapshot): string | undefined {
 }
 
 /** CodexBar's Cursor cost KPIs; today's cost only while the snapshot is from today. */
-function spendMetrics(spend: UsageSpend | undefined, now: number): UsageMetric[] {
+function spendMetrics(
+  spend: UsageSpend | undefined,
+  now: number,
+  format: UsageNumberFormat,
+): UsageMetric[] {
   if (!spend) return []
-  const amount = (usd: number | undefined) => usd === undefined ? "—" : money.format(usd)
+  const amount = (usd: number | undefined) => usd === undefined ? "—" : format.money(usd)
   const window = `Last ${spend.days} days`
   return [
-    ...(spend.meteredUsd === undefined ? [] : [{ label: "Cursor-metered", value: money.format(spend.meteredUsd), emphasis: true }]),
+    ...(spend.meteredUsd === undefined ? [] : [{ label: "Cursor-metered", value: format.money(spend.meteredUsd), emphasis: true }]),
     { label: "Today", value: amount(spend.today.day === localDay(now) ? spend.today.costUsd : undefined), emphasis: true },
     { label: `${window} Cost`, value: amount(spend.costUsd), emphasis: true },
-    { label: `${window} tokens`, value: compact.format(spend.tokens), emphasis: false },
-    { label: "Requests", value: compact.format(spend.requests), emphasis: false },
+    { label: `${window} tokens`, value: format.compact(spend.tokens), emphasis: false },
+    { label: "Requests", value: format.compact(spend.requests), emphasis: false },
   ]
 }
 
 /** The sidebar section's content, without its title. */
-export function usageView(state: UsageState, now = Date.now()): UsageView {
+export function usageView(
+  state: UsageState,
+  now = Date.now(),
+  format: UsageNumberFormat = intlNumberFormat(),
+): UsageView {
   const snapshot = state.snapshot
   if (!snapshot) {
     if (!state.error) return { cards: [], metrics: [], lines: [{ text: "Loading usage…", tone: "muted" }] }
@@ -178,10 +207,10 @@ export function usageView(state: UsageState, now = Date.now()): UsageView {
   const lines: UsageLine[] = []
   if (snapshot.lanes.length === 0) lines.push({ text: "No plan usage reported", tone: "muted" })
   if (snapshot.extra) {
-    const limit = snapshot.extra.limitUsd === undefined ? "" : ` / ${money.format(snapshot.extra.limitUsd)}`
+    const limit = snapshot.extra.limitUsd === undefined ? "" : ` / ${format.money(snapshot.extra.limitUsd)}`
     const reached = snapshot.extra.limitUsd !== undefined && snapshot.extra.usedUsd >= snapshot.extra.limitUsd
     lines.push({
-      text: `Extra usage${snapshot.extra.pooled ? " (team)" : ""}: ${money.format(snapshot.extra.usedUsd)}${limit}`,
+      text: `Extra usage${snapshot.extra.pooled ? " (team)" : ""}: ${format.money(snapshot.extra.usedUsd)}${limit}`,
       tone: reached ? "danger" : "normal",
     })
   }
@@ -193,8 +222,8 @@ export function usageView(state: UsageState, now = Date.now()): UsageView {
   const ordered = [...snapshot.lanes.filter((lane) => lane.id !== "total"), ...snapshot.lanes.filter((lane) => lane.id === "total")]
   const summary = laneSummary({ ...snapshot, lanes: ordered })
   return {
-    cards: ordered.map((lane) => card(snapshot, lane, now)),
-    metrics: spendMetrics(snapshot.spend, now),
+    cards: ordered.map((lane) => card(snapshot, lane, now, format)),
+    metrics: spendMetrics(snapshot.spend, now, format),
     lines,
     ...(snapshot.plan ? { plan: snapshot.plan.name } : {}),
     ...(summary ? { summary } : {}),

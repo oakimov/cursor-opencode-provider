@@ -1,210 +1,465 @@
 /**
- * OpenCode 2.x desktop app entry (`./gui-experimental`): the Cursor account's
- * usage as a composer pill on a session using a Cursor model, the pill text
- * the TUI footer's lanes, and CodexBar's cards and cost grid in the pill's
- * popover. Data comes from the server plugin's `cursor.usage` RPC, like the TUI.
+ * OpenCode 2.6+ desktop app entry (`./gui-experimental`, Psychoscript
+ * `plugin.toml` + `init.js`, contract 1.22): the Cursor account's usage as a
+ * composer pill on a session using a Cursor model, the pill text the TUI
+ * footer's lanes, and CodexBar's cards and cost grid in the pill's popover.
+ * Data comes from the server plugin's `cursor.usage` RPC (`server-rpc`
+ * capability) and live `rpc.cursor.usage.changed` events.
  *
- * The app evaluates one prebuilt CommonJS file that may require only the
- * modules it provides, so `bun build` bundles this entry with the plain
- * formatters and keeps the host's `solid-js` external. It imports no host
- * plugin SDK: the default export is the plain definition `Plugin.define`
- * returns, and registries are named by the ids the app keys them by
- * (opencode `packages/plugin/src/gui/registries.ts`). The app's own switch in
- * Settings › Extensions › Plugins turns the display off.
+ * The desktop app evaluates one CommonJS bundle (`dist/gui-experimental/init.js`)
+ * that requires only the host's virtual `@opencode/plugin` and `@opencode/ui`
+ * modules. `/cursor-usage` flips the server's display switch (`usage-ui.ts`),
+ * which the TUI follows too; the app's own switch in Settings › Extensions ›
+ * Plugins unloads this plugin.
  */
 
-import { createRenderEffect } from "solid-js"
-import { cursorUsageRpc } from "../opencode2/usage-rpc.js"
+import plugin, {
+  type DesktopComposerPillView,
+  type DesktopI18nService,
+  type DesktopWindowContext,
+} from "@opencode/plugin"
+import ui, { type DesktopUiNode } from "@opencode/ui"
 import { CURSOR_PROVIDER_ID } from "../shared.js"
-import { createUsageFeed, type UsageClient } from "../usage-feed.js"
+import type { UsageState } from "../usage-cache.js"
 import {
   usageStatusLine,
   usageView,
   type UsageCard,
   type UsageLine,
   type UsageMetric,
+  type UsageNumberFormat,
   type UsageTone,
   type UsageView,
 } from "../usage-format.js"
 
-interface RegistryToken {
-  readonly kind: "registry"
-  readonly id: string
+const CURSOR_USAGE_RPC_ID = "cursor.usage"
+const CURSOR_USAGE_CHANGED_EVENT = "rpc.cursor.usage.changed"
+
+/** The server refreshes a watched snapshot after five minutes (`USAGE_REFRESH_MS`). */
+export const DESKTOP_USAGE_POLL_MS = 5 * 60_000
+/** Relative reset times and the pace move with the clock. */
+export const DESKTOP_USAGE_CLOCK_MS = 30_000
+/** Desktop waits ten minutes by default, and one hung call would hold back every poll. */
+export const DESKTOP_USAGE_TIMEOUT_S = 60
+const FIRST_RETRY_MS = 1_000
+const MAX_RETRY_MS = 30_000
+
+const HEADER_TEXT = Object.freeze({ size: 13, weight: "medium", lineHeight: 18, tracking: -0.04, color: "text-chrome" })
+const PLAN_TEXT = Object.freeze({ size: 13, weight: "regular", lineHeight: 18, tracking: -0.04, color: "text-muted" })
+const CARD_TITLE = Object.freeze({ size: 13, weight: "medium", lineHeight: 18, tracking: -0.04 })
+const DETAIL_TEXT = Object.freeze({ size: 12, weight: "regular", lineHeight: 16 })
+const METRIC_LABEL = Object.freeze({ size: 12, weight: "regular", lineHeight: 16, color: "text-muted" })
+const METRIC_VALUE = Object.freeze({ size: 13, lineHeight: 18, tabular: true, color: "text-chrome" })
+
+function isUsageState(value: unknown): value is UsageState {
+  return !!value && typeof value === "object" && "snapshot" in value
 }
 
-/** The window registries this entry contributes to, by the ids the app's `Registry.define` gives them. */
-export const GUI_REGISTRY = {
-  command: { kind: "registry", id: "command" },
-  composerPill: { kind: "registry", id: "composer-pill" },
-  style: { kind: "registry", id: "style" },
-} as const satisfies Record<string, RegistryToken>
-
-type PillTone = "success" | "warning" | "danger"
-
-/** What a composer pill's `show` and `menu` receive: read fields where used, never destructured. */
-export interface PillInput {
-  readonly screen: {
-    readonly composer: {
-      readonly model: () => { readonly providerID: string } | undefined
-    }
+/**
+ * Unwraps the JSON body returned by `Server.RpcAsync("cursor.usage", "get", ...)`:
+ * OpenCode's HTTP RPC endpoint wraps the method return value under `{ output }`,
+ * and intermediate envelopes may nest it under `{ data: { output } }`.
+ */
+export function unwrapRpcUsageState(value: unknown): UsageState | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const record = value as Record<string, unknown>
+  if ("output" in record && isUsageState(record.output)) return record.output
+  const data = record.data
+  if (data && typeof data === "object" && "output" in data && isUsageState((data as Record<string, unknown>).output)) {
+    return (data as { output: UsageState }).output
   }
+  return isUsageState(value) ? value : undefined
 }
 
-export interface PillView {
-  readonly label: string
-  readonly icon?: string
-  readonly tone?: PillTone
-  readonly title?: string
+/** Unwraps `event.data` from `Server.OnEvent("rpc.cursor.usage.changed")`. */
+export function unwrapEventUsageState(value: unknown): UsageState | undefined {
+  if (!value || typeof value !== "object") return undefined
+  if (isUsageState(value)) return value
+  const nested = (value as Record<string, unknown>).data
+  return isUsageState(nested) ? nested : undefined
 }
 
-export interface ComposerPill {
-  readonly id: string
-  readonly show: (input: PillInput) => PillView | undefined
-  readonly menu: (input: PillInput) => Node
+function pillTone(tone: UsageTone | undefined): DesktopComposerPillView["tone"] {
+  return tone === "warning" || tone === "danger" ? tone : undefined
 }
 
-export interface GuiCommand {
-  readonly id: string
-  readonly title: string
-  readonly group?: string
-  readonly run: () => void
+function textColor(tone: UsageTone): string {
+  if (tone === "danger") return "status-danger-strong"
+  if (tone === "warning") return "status-warning"
+  return tone === "muted" ? "text-muted" : "text-chrome"
 }
 
-/** The window context this entry uses (opencode `packages/plugin/src/gui/context.ts`). */
-export interface GuiContext {
-  /** The client of the app's own server; a new object after that server restarts. */
-  readonly client: { readonly rpc: (definition: typeof cursorUsageRpc) => UsageClient }
-  readonly add: (registry: RegistryToken, item: unknown) => () => void
+function barTone(tone: UsageTone): "accent" | "warning" | "danger" {
+  if (tone === "danger") return "danger"
+  if (tone === "warning") return "warning"
+  return "accent"
 }
 
-/** The app's theme variables, so the popover follows light, dark and custom themes. */
-const STYLE = `
-[data-component="cursor-usage"] {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 4px 8px 8px;
-  font-size: 13px;
-  line-height: var(--line-height-base);
-  color: var(--v2-text-text-base);
-}
-[data-component="cursor-usage"] :is(p, dl, dd) { margin: 0; }
-[data-component="cursor-usage"] [data-slot="header"] { font-weight: var(--font-weight-medium); }
-[data-component="cursor-usage"] [data-slot="row"] { display: flex; gap: 8px; align-items: baseline; }
-[data-component="cursor-usage"] [data-slot="title"] { flex: 1; min-width: 0; font-weight: var(--font-weight-medium); }
-[data-component="cursor-usage"] [data-slot="bar"] {
-  height: 4px;
-  margin: 4px 0;
-  border-radius: 2px;
-  overflow: hidden;
-  background: var(--v2-border-border-base);
-}
-[data-component="cursor-usage"] [data-slot="fill"] { height: 100%; background: var(--v2-text-text-accent); }
-[data-component="cursor-usage"] [data-tone="muted"] { color: var(--v2-text-text-muted); }
-[data-component="cursor-usage"] [data-tone="warning"] { color: var(--v2-state-fg-warning); }
-[data-component="cursor-usage"] [data-tone="danger"] { color: var(--v2-state-fg-danger); }
-[data-component="cursor-usage"] [data-slot="fill"][data-tone="warning"] { background: var(--v2-state-fg-warning); }
-[data-component="cursor-usage"] [data-slot="fill"][data-tone="danger"] { background: var(--v2-state-fg-danger); }
-[data-component="cursor-usage"] [data-slot="metrics"] { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; }
-[data-component="cursor-usage"] dt { color: var(--v2-text-text-muted); }
-[data-component="cursor-usage"] dd[data-emphasis] { font-weight: var(--font-weight-medium); }
-`
-
-function element(tag: string, attributes: Record<string, string> = {}, children: readonly (Node | string)[] = []) {
-  const node = document.createElement(tag)
-  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value)
-  node.append(...children)
-  return node
+function lineNode(line: UsageLine, dir: "ltr" | "rtl", key: string): DesktopUiNode {
+  return ui.text(line.text, DETAIL_TEXT, {
+    key,
+    color: textColor(line.tone),
+    dir,
+    wrap: true,
+    w: "full",
+  })
 }
 
-function lineNode(line: UsageLine): Node {
-  return element("p", { "data-tone": line.tone }, [line.text])
-}
-
-/** CodexBar's card: title and reset on one row, the bar, then pace and daily share. */
-function cardNode(card: UsageCard): Node {
-  const fill = element("div", { "data-slot": "fill", "data-tone": card.tone })
-  fill.style.width = `${card.leftPercent}%`
-  return element("section", { "data-slot": "card" }, [
-    element("div", { "data-slot": "row" }, [
-      element("span", { "data-slot": "title", "data-tone": card.tone }, [card.title]),
-      ...(card.reset ? [element("span", { "data-tone": "muted" }, [card.reset])] : []),
+/** CodexBar's card: title and reset on one row, the progress bar, then pace and daily share. */
+function cardNode(card: UsageCard, dir: "ltr" | "rtl", index: number): DesktopUiNode {
+  return ui.col({ key: `cursor-usage-card-${index}`, w: "full", gap: 4 }, [
+    ui.row({ w: "full", gap: 8, align: "center" }, [
+      ui.text(card.title, CARD_TITLE, {
+        color: textColor(card.tone),
+        dir,
+        grow: 1,
+        shrink: true,
+        minW: 0,
+        truncate: true,
+      }),
+      ...(card.reset
+        ? [ui.text(card.reset, DETAIL_TEXT, { color: "text-muted", dir })]
+        : []),
     ]),
-    element("div", { "data-slot": "bar", role: "presentation" }, [fill]),
-    ...card.details.map(lineNode),
+    ui.progressBar({
+      key: `cursor-usage-bar-${index}`,
+      w: "full",
+      value: card.leftPercent,
+      max: 100,
+      height: 4,
+      tone: barTone(card.tone),
+      label: card.title,
+    }),
+    ...card.details.map((detail, detailIndex) =>
+      lineNode(detail, dir, `cursor-usage-card-${index}-detail-${detailIndex}`),
+    ),
   ])
 }
 
 /** CodexBar's cost grid: two cells to a row, a muted label over its value. */
-function metricsNode(metrics: readonly UsageMetric[]): Node {
-  return element("dl", { "data-slot": "metrics" }, metrics.map((metric) => element("div", {}, [
-    element("dt", {}, [metric.label]),
-    element("dd", metric.emphasis ? { "data-emphasis": "" } : {}, [metric.value]),
-  ])))
+function metricsNode(metrics: readonly UsageMetric[], dir: "ltr" | "rtl"): DesktopUiNode {
+  const cell = (metric: UsageMetric, key: string) =>
+    ui.col({ key, grow: 1, shrink: true, minW: 0, gap: 2 }, [
+      ui.text(metric.label, METRIC_LABEL, { dir, truncate: true }),
+      ui.text(metric.value, METRIC_VALUE, {
+        weight: metric.emphasis ? "medium" : "regular",
+        dir,
+        truncate: true,
+      }),
+    ])
+  const rows: DesktopUiNode[] = []
+  for (let index = 0; index < metrics.length; index += 2) {
+    const first = metrics[index]!
+    const second = metrics[index + 1]
+    rows.push(
+      ui.row({ key: `cursor-usage-metrics-${index}`, w: "full", gap: 16, align: "start" }, [
+        cell(first, `cursor-usage-metric-${index}`),
+        second
+          ? cell(second, `cursor-usage-metric-${index + 1}`)
+          : ui.box({ key: `cursor-usage-metric-${index + 1}-pad`, grow: 1, shrink: true, minW: 0 }),
+      ]),
+    )
+  }
+  return ui.col({ key: "cursor-usage-metrics", w: "full", gap: 8 }, rows)
 }
 
-/** The popover's content: the TUI sidebar section, expanded. */
-export function usageNodes(view: UsageView): Node[] {
-  return [
-    element("p", { "data-slot": "header" }, [
-      "Cursor Usage",
-      ...(view.plan ? [element("span", { "data-tone": "muted" }, [` · ${view.plan}`])] : []),
-    ]),
-    ...view.cards.map(cardNode),
-    ...(view.metrics.length > 0 ? [metricsNode(view.metrics)] : []),
-    ...(view.lines.length > 0 ? [element("div", {}, view.lines.map(lineNode))] : []),
+/** The composer pill popover's content: header, lane cards, cost grid, and extra/status lines. */
+export function renderUsagePopover(
+  view: UsageView,
+  dir: "ltr" | "rtl",
+  onRefresh: () => void,
+): DesktopUiNode {
+  const titleChildren: DesktopUiNode[] = [
+    ui.text("Cursor Usage", HEADER_TEXT, { dir }),
   ]
+  if (view.plan) {
+    titleChildren.push(ui.text(` · ${view.plan}`, PLAN_TEXT, { dir, truncate: true, shrink: true, minW: 0 }))
+  }
+  const children: DesktopUiNode[] = [
+    ui.row({ key: "cursor-usage-header", w: "full", gap: 8, align: "center" }, [
+      ui.row({ grow: 1, shrink: true, minW: 0, align: "center" }, titleChildren),
+      ui.iconButton({
+        key: "cursor-usage-refresh",
+        icon: "refresh",
+        label: "Refresh Cursor usage",
+        help: "Refresh Cursor usage",
+        size: "small",
+        onPress: onRefresh,
+      }),
+    ]),
+    ...view.cards.map((card, index) => cardNode(card, dir, index)),
+    ...(view.metrics.length > 0 ? [metricsNode(view.metrics, dir)] : []),
+    ...(view.lines.length > 0
+      ? [ui.col({ key: "cursor-usage-lines", w: "full", gap: 4 }, view.lines.map((line, index) => lineNode(line, dir, `cursor-usage-line-${index}`)))]
+      : []),
+  ]
+  return ui.col({ key: "cursor-usage", w: "full", gap: 12, pt: 4, px: 8, pb: 8 }, children)
 }
 
-function pillTone(tone: UsageTone | undefined): PillTone | undefined {
-  return tone === "warning" || tone === "danger" ? tone : undefined
+const COMPACT_UNITS = ["", "K", "M", "B", "T"] as const
+
+/** `1.5M`, as the TUI shows it: Desktop's own compact notation drops the fraction (`2m`). */
+function compactNumber(i18n: DesktopI18nService, value: number): string {
+  let scaled = value
+  let unit = 0
+  while (unit < COMPACT_UNITS.length - 1 && Math.round(Math.abs(scaled) * 10) >= 10_000) {
+    scaled /= 1_000
+    unit++
+  }
+  return `${i18n.Number(scaled, { maxFraction: 1 })}${COMPACT_UNITS[unit]}`
 }
 
-const plugin = {
-  setup(ctx: GuiContext): () => void {
-    // `rpc` builds a new client each call; one per server client keeps one subscription.
-    const clients = new WeakMap<object, UsageClient>()
-    const client = () => {
-      const server = ctx.client
-      let usage = clients.get(server)
-      if (!usage) clients.set(server, usage = server.rpc(cursorUsageRpc))
-      return usage
+function desktopNumberFormat(i18n: DesktopI18nService): UsageNumberFormat {
+  return {
+    money: (value) => i18n.Number(value, { style: "currency", currency: "USD", maxFraction: 2 }),
+    compact: (value) => compactNumber(i18n, value),
+    percent: (value) => i18n.Number(value, { maxFraction: 2 }),
+  }
+}
+
+function spawnAsync(fn: () => Promise<void>): void {
+  if (typeof task !== "undefined" && typeof task.spawn === "function") {
+    task.spawn(fn)
+    return
+  }
+  void fn()
+}
+
+export function setupDesktopUsage(ctx: DesktopWindowContext): void {
+  const Server = ctx.GetService("Server")
+  const Servers = ctx.GetService("Servers")
+  const Composer = ctx.GetService("Composer")
+  const I18n = ctx.GetService("I18n")
+  const Theme = ctx.GetService("Theme")
+  const System = ctx.GetService("System")
+
+  const changed = ctx.CreateSignal()
+  const numberFormat = desktopNumberFormat(I18n)
+  const currentTime = () => (typeof System?.Now === "function" ? System.Now() : Date.now())
+
+  /** The server `state` came from; another tab can move the window to a different one. */
+  let server = Servers.Current()
+  /** A plugin listed only in a project answers only in that project's Location. */
+  let directory = ""
+  let state: UsageState = { snapshot: null }
+  let reached = false
+  let now = currentTime()
+  let loading = false
+  let loadedAt = Number.NEGATIVE_INFINITY
+  let requestGen = 0
+  let retryDelay = FIRST_RETRY_MS
+  let retryHandle: DesktopTaskHandle | undefined
+  let retryTimeout: ReturnType<typeof setTimeout> | undefined
+  let disposed = false
+
+  const clearRetry = () => {
+    if (retryHandle !== undefined) {
+      if (typeof task !== "undefined" && typeof task.cancel === "function") task.cancel(retryHandle)
+      retryHandle = undefined
     }
-    const feed = createUsageFeed(client, () => true)
+    if (retryTimeout !== undefined) {
+      clearTimeout(retryTimeout)
+      retryTimeout = undefined
+    }
+  }
 
-    ctx.add(GUI_REGISTRY.style, STYLE)
+  const onStateServer = () => {
+    const current = Servers.Current()
+    return current === null || current === server
+  }
 
-    const pill: ComposerPill = {
-      id: "usage",
-      show: (input) => {
-        if (!feed.reached() || input.screen.composer.model()?.providerID !== CURSOR_PROVIDER_ID) return undefined
-        const line = usageStatusLine(feed.state())
-        const tone = pillTone(line?.tone)
-        return {
-          label: line?.text ?? "Cursor usage",
-          icon: "status",
-          title: "Cursor usage",
-          ...(tone ? { tone } : {}),
+  /** Forgets the previous server's usage and any request still out for it. */
+  const followServer = () => {
+    if (onStateServer()) return
+    server = Servers.Current()
+    directory = ""
+    state = { snapshot: null }
+    reached = false
+    loading = false
+    loadedAt = Number.NEGATIVE_INFINITY
+    requestGen++
+    retryDelay = FIRST_RETRY_MS
+    clearRetry()
+    changed.Fire()
+  }
+
+  const apply = (next: UsageState | undefined): boolean => {
+    if (!next) return false
+    state = next
+    reached = true
+    retryDelay = FIRST_RETRY_MS
+    clearRetry()
+    changed.Fire()
+    return true
+  }
+
+  const scheduleRetry = () => {
+    if (disposed || retryHandle !== undefined || retryTimeout !== undefined) return
+    const delayMs = retryDelay
+    retryDelay = Math.min(retryDelay * 2, MAX_RETRY_MS)
+    const runRetry = () => {
+      retryHandle = undefined
+      retryTimeout = undefined
+      load(false)
+    }
+    if (typeof task !== "undefined" && typeof task.delay === "function") {
+      retryHandle = task.delay(delayMs / 1000, runRetry)
+    } else {
+      retryTimeout = setTimeout(runRetry, delayMs)
+    }
+  }
+
+  const isCursorModel = () => Composer.Model()?.providerId === CURSOR_PROVIDER_ID
+
+  const load = (refresh = false) => {
+    if (disposed) return
+    followServer()
+    if (!Server.IsLive() || (loading && !refresh)) return
+    call("get", refresh ? { refresh: true } : {})
+  }
+
+  /** Calls the RPC and applies its answer unless a newer call or push overtook it. */
+  const call = (method: "get" | "setEnabled", input: Readonly<Record<string, boolean>>) => {
+    loading = true
+    loadedAt = currentTime()
+    const gen = ++requestGen
+    let answered = false
+    if (!reached || isCursorModel()) directory = Composer.Directory() || directory
+    const options = {
+      ...(server === null ? {} : { server }),
+      ...(directory ? { directory } : {}),
+      timeout: DESKTOP_USAGE_TIMEOUT_S,
+    }
+    spawnAsync(async () => {
+      try {
+        const res = await Server.RpcAsync(CURSOR_USAGE_RPC_ID, method, input, options)
+        if (disposed || gen !== requestGen) return
+        if (res && res.ok) {
+          answered = apply(unwrapRpcUsageState(res.json))
+          if (answered) return
+          if (reached) {
+            state = { ...state, error: "Invalid usage response" }
+            changed.Fire()
+          }
+        } else if (reached) {
+          state = { ...state, error: res?.error || "Request failed" }
+          changed.Fire()
         }
-      },
-      menu: () => {
-        const root = element("div", { "data-component": "cursor-usage" })
-        createRenderEffect(() => { root.replaceChildren(...usageNodes(usageView(feed.state(), feed.now()))) })
-        return root
-      },
-    }
-    ctx.add(GUI_REGISTRY.composerPill, pill)
+      } catch (error: unknown) {
+        if (disposed || gen !== requestGen) return
+        if (reached) {
+          const message = error instanceof Error ? error.message : String(error)
+          state = { ...state, error: message }
+          changed.Fire()
+        }
+      } finally {
+        if (gen === requestGen) {
+          loading = false
+          // A restarted server answers `rpc.unavailable` until its plugins are loaded.
+          if (!answered && (!reached || method === "get")) scheduleRetry()
+        }
+      }
+    })
+  }
 
-    const refresh: GuiCommand = {
-      id: "usage.refresh",
-      title: "Refresh Cursor usage",
-      group: "Cursor",
-      run: () => feed.load(true),
-    }
-    ctx.add(GUI_REGISTRY.command, refresh)
+  const enabled = () => state.disabled !== true
+  const visible = () => reached && enabled() && onStateServer() && isCursorModel()
 
-    return feed.dispose
-  },
+  ctx.AddComposerPill({
+    id: "usage",
+    show() {
+      if (!visible()) return null
+      const line = usageStatusLine(state)
+      const tone = pillTone(line?.tone)
+      return {
+        label: line?.text ?? "Cursor usage",
+        icon: "status",
+        title: "Cursor usage",
+        ...(tone ? { tone } : {}),
+      }
+    },
+    renderMenu(view) {
+      if (!visible()) return null
+      const dir = I18n.Direction()
+      const locale = I18n.Locale().id
+      const theme = Theme.Current().id
+      const dark = Theme.IsDark()
+      return view.Memo(
+        "cursor-usage-menu",
+        `${changed.Version()}:${locale}:${theme}:${dark}`,
+        () => renderUsagePopover(usageView(state, now, numberFormat), dir, () => load(true)),
+      )
+    },
+  })
+
+  ctx.AddCommand({
+    id: "refresh",
+    title: "Refresh Cursor usage",
+    group: "Cursor",
+    keywords: "cursor usage quota allowance refresh",
+    enabled: () => Server.IsLive() && enabled(),
+    run: () => {
+      load(true)
+    },
+  })
+
+  ctx.AddCommand({
+    id: "toggle",
+    title: "Show or hide Cursor usage",
+    group: "Cursor",
+    keywords: "cursor usage quota allowance toggle",
+    slash: { name: "cursor-usage" },
+    enabled: () => Server.IsLive(),
+    run: () => {
+      followServer()
+      // Until this server answered, its switch is unknown.
+      if (reached) call("setEnabled", { enabled: !enabled() })
+    },
+  })
+
+  Server.OnEvent(CURSOR_USAGE_CHANGED_EVENT).Connect((event) => {
+    if (disposed) return
+    const next = unwrapEventUsageState(event?.data)
+    if (!next) return
+    followServer()
+    if (event?.serverId && server !== null && event.serverId !== server) return
+    // Supersede any in-flight poll so an older response cannot overwrite this push.
+    requestGen++
+    loading = false
+    apply(next)
+  })
+
+  // Fires as the connection drops or returns, and as the window moves to another server.
+  Server.Connected?.Connect((up) => {
+    if (disposed) return
+    if (!up) {
+      followServer()
+      return
+    }
+    clearRetry()
+    retryDelay = FIRST_RETRY_MS
+    load(false)
+  })
+
+  I18n.Changed?.Connect(() => {
+    if (disposed || !reached) return
+    changed.Fire()
+  })
+
+  const clock = setInterval(() => {
+    if (disposed) return
+    now = currentTime()
+    if (reached && enabled()) changed.Fire()
+    if (now - loadedAt >= DESKTOP_USAGE_POLL_MS) load(false)
+  }, DESKTOP_USAGE_CLOCK_MS)
+
+  ctx.Disposing.Connect(() => {
+    disposed = true
+    clearInterval(clock)
+    clearRetry()
+  })
+
+  load(false)
 }
 
-export default plugin
+export default plugin.defineWindow(setupDesktopUsage)

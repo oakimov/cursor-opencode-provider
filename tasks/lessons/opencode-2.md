@@ -25,6 +25,47 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   case-insensitive volumes, and raw UTF-8 replaced lone surrogates. Preserve
   the exact subject when deriving the filename, check distinct accounts after
   restart and leave ambiguous old records unread (`test/usage-cache.test.ts`).
+- **OpenCode 2.6+ Desktop skips legacy `.cjs` GUI bundles.** Export
+  `./gui-experimental` as `dist/gui-experimental/plugin.toml` (Psychoscript
+  contract `1.22`, `capabilities = ["server-rpc"]`, `entry = "init.js"`),
+  unwrap `module.exports` directly to `plugin.defineWindow(...)` for
+  `verify_module_half`, keep `plugin.toml` inside the plugin root's real path,
+  and avoid top-level `Intl.NumberFormat` in shared formatters so Psychoscript
+  VMs use `I18n.Number` (`test/gui-usage.test.ts`, `test/architecture.test.ts`).
+- **A Desktop window outlives its server, and its defaults are not ours.** The
+  active server follows the tab, so key plugin state to `Servers.Current()` and
+  drop replies from the previous one. `Server.RpcAsync` without `directory`
+  reaches the server's own Location, where a project-only plugin has no RPC, and
+  waits ten minutes without `timeout`. Its compact notation drops the fraction
+  (`2m` for 1.5M). A fake host built on `Intl` hid that: copy the host's
+  behaviour from its source (`test/gui-usage.test.ts`). It has no environment
+  access either, so a setting both clients share belongs on the server
+  (`src/usage-ui.ts`). Moving one there: the old client setting counts until
+  the server reports it saved; clearing it when the call is sent loses it when
+  the save fails. The client file may be unwritable too, so hand it over only
+  while the server has no saved choice (`ifUnset`), or the next start undoes a
+  later one (`test/tui-usage.test.ts`).
+- **TUI commands need `mode: "global"`.** A keymap layer without a mode belongs
+  to `base`, which ends while the prompt completes a slash command or the
+  palette is open, so `/cursor-usage` never appeared. A fake keymap that keeps
+  every layer reachable hid that; try commands in a real TUI.
+- **A client outlives its server's restart.** The event stream is back before
+  the server has loaded its plugins, so the first RPC fails with
+  `rpc.unavailable`: retry every failed read, not only the first ever. In the
+  TUI, `client.rpc(...).events.on` ends with the connection; use `ctx.data.on`,
+  also for `server.connected`. Restart a real server under open clients to test
+  this (`test/tui-usage.test.ts`, `test/gui-usage.test.ts`).
+- **RPC handlers run at the same time, and events overtake answers.** A handler
+  that checks a file before replacing it loses the write that lands in between.
+  A queue or an exclusive create does not close that: each Location loads its
+  own module copy, other processes share the file, and a damaged file has to be
+  replaced. Give a write that must yield its own file, which counts only while
+  the other holds nothing, and have it look again after writing, or it returns
+  after the other save removed it (`test/usage-ui.test.ts`). Three fixes in a
+  row each left one order open: walk through every interleaving of the file
+  steps in a small model before choosing the next one. A client drops
+  the state of a read or switch that a `changed` event overtook, but still
+  takes the answer as proof that the server saved it (`test/tui-usage.test.ts`).
 - **Published types outrank early API docs.** Hook arity, domains and the
   `aisdk:` discriminator differed. Check actual usages through the compiled
   host contract (`test/opencode2-conformance.types.ts`).

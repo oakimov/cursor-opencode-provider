@@ -173,7 +173,10 @@ void (async () => {
   usage?.executionEnded("s")
   usage?.credentialChanged()
   await usage?.dispose()
-  const registration = await ctx.rpc.register(cursorUsageRpc, { get: async () => ({ snapshot: null }) })
+  const registration = await ctx.rpc.register(cursorUsageRpc, {
+    get: async () => ({ snapshot: null }),
+    setEnabled: async () => ({ snapshot: null, disabled: true }),
+  })
   await registration.events.emit("changed", { snapshot: null })
   await registration.dispose()
 })

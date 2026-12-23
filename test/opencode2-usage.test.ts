@@ -49,7 +49,10 @@ function serveDashboard(status: () => number = () => 200) {
 
 interface Harness {
   readonly ctx: Pick<PluginContext, "rpc" | "integration" | "session">
-  readonly handlers: () => { get: (input: unknown, context: { signal: AbortSignal }) => Promise<unknown> }
+  readonly handlers: () => {
+    get: (input: unknown, context: { signal: AbortSignal }) => Promise<unknown>
+    setEnabled: (input: { enabled: boolean; ifUnset?: boolean }, context: { signal: AbortSignal }) => Promise<unknown>
+  }
   readonly emitted: UsageState[]
   readonly definitions: unknown[]
   disposed: number
@@ -114,6 +117,14 @@ async function settle(): Promise<void> {
   for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 5))
 }
 
+async function until(done: () => boolean): Promise<void> {
+  const deadline = Date.now() + 10_000
+  while (!done()) {
+    if (Date.now() > deadline) throw new Error("timed out")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
 describe("cursor.usage RPC", () => {
   it("is skipped by a host without an RPC domain", async () => {
     const { ctx } = harness()
@@ -140,6 +151,134 @@ describe("cursor.usage RPC", () => {
     expect(calls).toHaveLength(6)
     await service.dispose()
     expect(h.disposed).toBe(1)
+  })
+
+  describe("display switch", () => {
+    const signal = new AbortController().signal
+    const get = (h: Harness, input = {}) => h.handlers().get(input, { signal }) as Promise<UsageState>
+    const setEnabled = (h: Harness, enabled: boolean, ifUnset?: boolean) =>
+      h.handlers().setEnabled(ifUnset ? { enabled, ifUnset: true } : { enabled }, { signal }) as Promise<UsageState>
+    const OFF = { snapshot: null, disabled: true } as const
+    const previous = process.env.CURSOR_USAGE_UI
+    afterEach(() => {
+      if (previous === undefined) delete process.env.CURSOR_USAGE_UI
+      else process.env.CURSOR_USAGE_UI = previous
+    })
+
+    it("CURSOR_USAGE_UI=0 answers disabled without a login or a request, until turned on", async () => {
+      process.env.CURSOR_USAGE_UI = "0"
+      const calls = serveDashboard()
+      const h = harness()
+      h.loadFailure = new Error("the login must not be read")
+      const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root() }))!
+      expect(await get(h)).toEqual(OFF)
+      expect(await get(h, { refresh: true })).toEqual(OFF)
+      service.executionEnded("s")
+      service.credentialChanged()
+      await settle()
+      expect(calls).toHaveLength(0)
+      expect(h.emitted.every((state) => state.disabled)).toBe(true)
+
+      h.loadFailure = undefined
+      const on = await setEnabled(h, true)
+      expect(on.disabled).toBeUndefined()
+      expect(on.snapshot?.plan).toEqual({ name: "Pro" })
+      expect(h.emitted.at(-1)).toEqual(on)
+      await service.dispose()
+    })
+
+    it("turns every Location and process off and on, and keeps new usage to itself while off", async () => {
+      serveDashboard()
+      const cacheRoot = await root()
+      const [a, b] = [harness(), harness()]
+      const services = [(await registerCursorUsage(a.ctx, { cacheRoot }))!, (await registerCursorUsage(b.ctx, { cacheRoot }))!]
+      await get(a)
+      await get(b)
+      a.emitted.length = b.emitted.length = 0
+
+      expect(await setEnabled(a, false)).toEqual(OFF)
+      expect(a.emitted).toEqual([OFF])
+      await until(() => b.emitted.length > 0)
+      expect(b.emitted).toEqual([OFF])
+      expect(await get(b)).toEqual(OFF)
+
+      // Another process stores newer usage: not news while off.
+      const file = path.join(cacheRoot, USAGE_CACHE_DIR, `${usageAccountKey(a.token!).key}.json`)
+      const record = JSON.parse(await readFile(file, "utf8")) as { updatedAt: number }
+      await writeFile(file, JSON.stringify({ ...record, updatedAt: record.updatedAt + 1 }))
+      await new Promise((resolve) => setTimeout(resolve, 2_200))
+      expect([...a.emitted, ...b.emitted].every((state) => state.disabled)).toBe(true)
+
+      await setEnabled(b, true)
+      await until(() => a.emitted.at(-1)?.snapshot != null)
+      expect(a.emitted.at(-1)?.snapshot?.plan).toEqual({ name: "Pro" })
+
+      // A disposed Location follows nothing.
+      await services[0]!.dispose()
+      const heard = a.emitted.length
+      await setEnabled(b, false)
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      expect(a.emitted).toHaveLength(heard)
+      await services[1]!.dispose()
+      const shared = processShared("usage-limits.v2", () => ({ watchers: new Map<string, unknown>() }))
+      expect(shared.watchers.size).toBe(0)
+    }, 20_000)
+
+    it("a fetch that outlasts the switch does not bring the display back", async () => {
+      serveDashboard()
+      const dashboard = globalThis.fetch
+      let release = () => {}
+      const held = new Promise<void>((resolve) => { release = resolve })
+      let started = () => {}
+      const fetching = new Promise<void>((resolve) => { started = resolve })
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        started()
+        await held
+        return dashboard(input, init)
+      }) as typeof fetch
+      const h = harness()
+      const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root() }))!
+      const first = get(h)
+      await fetching
+      await setEnabled(h, false)
+      release()
+      expect(await first).toEqual(OFF)
+      await settle()
+      expect(h.emitted).toEqual([OFF])
+      await service.dispose()
+    })
+
+    it("reports a switch it cannot save, and one whose usage cannot be read", async () => {
+      serveDashboard()
+      const cacheRoot = await root()
+      const h = harness()
+      const service = (await registerCursorUsage(h.ctx, { cacheRoot }))!
+      await writeFile(path.join(cacheRoot, USAGE_CACHE_DIR), "")
+      await expect(setEnabled(h, false)).rejects.toThrow()
+      expect(h.emitted).toEqual([])
+      await service.dispose()
+    })
+
+    it("ifUnset adopts an unset switch once without undoing a later explicit show", async () => {
+      serveDashboard()
+      const cacheRoot = await root()
+      const h = harness()
+      const service = (await registerCursorUsage(h.ctx, { cacheRoot }))!
+      expect(await setEnabled(h, false, true)).toEqual(OFF)
+      expect(h.emitted).toEqual([OFF])
+
+      const shown = await setEnabled(h, true)
+      expect(shown.disabled).toBeUndefined()
+      expect(shown.snapshot?.plan).toEqual({ name: "Pro" })
+      h.emitted.length = 0
+
+      // A restarted TUI whose settings file stayed read-only retries with ifUnset and leaves the saved show intact.
+      const kept = await setEnabled(h, false, true)
+      expect(kept.disabled).toBeUndefined()
+      expect(kept.snapshot?.plan).toEqual({ name: "Pro" })
+      expect(h.emitted).toEqual([])
+      await service.dispose()
+    })
   })
 
   it("stores fresh RPC data through a broken website setting and retries the summary on schedule", async () => {
@@ -261,7 +400,7 @@ describe("cursor.usage RPC", () => {
     class OtherCopyAccountChanged extends Error {
       readonly code = "cursor_usage_account_changed"
     }
-    const shared = processShared("usage-limits.v1", () => ({
+    const shared = processShared("usage-limits.v2", () => ({
       records: new Map(),
       inflight: new Map<string, Promise<unknown>>(),
       watchers: new Map(),
