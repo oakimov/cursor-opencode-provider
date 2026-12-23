@@ -40,7 +40,9 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   (`2m` for 1.5M). A fake host built on `Intl` hid that: copy the host's
   behaviour from its source (`test/gui-usage.test.ts`). It has no environment
   access either, so a setting both clients share belongs on the server
-  (`src/usage-ui.ts`).
+  (`src/usage-ui.ts`). Moving one there: the old client setting counts until
+  the server reports it saved; clearing it when the call is sent loses it when
+  the save fails (`test/tui-usage.test.ts`).
 - **Published types outrank early API docs.** Hook arity, domains and the
   `aisdk:` discriminator differed. Check actual usages through the compiled
   host contract (`test/opencode2-conformance.types.ts`).

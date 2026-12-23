@@ -14,7 +14,7 @@
  */
 
 import { createElement, spread } from "@opentui/solid"
-import { createMemo } from "solid-js"
+import { createMemo, createSignal } from "solid-js"
 import { cursorUsageRpc } from "../opencode2/usage-rpc.js"
 import { CURSOR_PROVIDER_ID } from "../shared.js"
 import { createUsageFeed, type UsageClient } from "../usage-feed.js"
@@ -71,7 +71,7 @@ export interface TuiContext {
 }
 
 export interface UsageSettings {
-  /** `false`: hidden by a version that kept the switch here; handed to the server once. */
+  /** `false`: hidden by a version that kept the switch here; counts until the server took it over. */
   enabled?: boolean
   /** The sidebar section is expanded; absent (older settings) means expanded. */
   open?: boolean
@@ -84,13 +84,31 @@ const plugin = {
   setup(ctx: TuiContext): () => void {
     const [settings, updateSettings] = ctx.storage.store<UsageSettings>(USAGE_SETTINGS_KEY, { initial: { open: true } })
     const open = () => settings.open !== false
-    const clearLegacyHide = () => { void updateSettings((draft) => { draft.enabled = true }).catch(() => {}) }
     const client = ctx.client.rpc(cursorUsageRpc)
-    const { state, reached, now, load, setEnabled, dispose } = createUsageFeed(client, () => {
-      if (settings.enabled !== false) return
-      void setEnabled(false).then((applied) => { if (applied) clearLegacyHide() })
+    /** Dropped here even when the settings file cannot be written. */
+    const [oldHideDropped, setOldHideDropped] = createSignal(false)
+    const oldHide = () => settings.enabled === false && !oldHideDropped()
+    const dropOldHide = () => {
+      setOldHideDropped(true)
+      void updateSettings((draft) => { draft.enabled = true })
+        .catch((error: unknown) => console.error("Failed to persist Cursor usage display state", error))
+    }
+    let asked = false
+    const { state, reached, now, load, setEnabled, dispose } = createUsageFeed(client, (answer) => {
+      if (!oldHide()) return
+      // Only a server that reports usage hidden has taken the old setting over.
+      // Until then this TUI stays hidden, and the next start asks again.
+      if (answer.disabled) return dropOldHide()
+      if (asked) return
+      asked = true
+      setEnabled(false)
     })
-    const enabled = () => state().disabled !== true && settings.enabled !== false
+    const enabled = () => !oldHide() && state().disabled !== true
+    const toggle = () => {
+      const next = !enabled()
+      if (oldHide()) dropOldHide()
+      setEnabled(next)
+    }
 
     const isCursorSession = (sessionID: string | undefined) =>
       sessionID !== undefined && ctx.data.session.get(sessionID)?.model?.providerID === CURSOR_PROVIDER_ID
@@ -252,9 +270,7 @@ const plugin = {
           group: "Cursor",
           palette: true,
           slash: { name: "cursor-usage" },
-          run: () => {
-            void setEnabled(!enabled()).then((applied) => { if (applied && settings.enabled === false) clearLegacyHide() })
-          },
+          run: toggle,
         },
         {
           id: "cursor.usage.refresh",

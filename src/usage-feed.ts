@@ -35,8 +35,8 @@ export interface UsageFeed {
   readonly now: Accessor<number>
   /** Reads the state; `refresh` asks the server to refetch unless its data is under 30 s old. */
   readonly load: (refresh?: boolean) => void
-  /** Turns the display on or off for every client of the server; resolves `true` when applied. */
-  readonly setEnabled: (enabled: boolean) => Promise<boolean>
+  /** Turns the display on or off for every client of the server. */
+  readonly setEnabled: (enabled: boolean) => void
   readonly dispose: () => void
 }
 
@@ -55,10 +55,10 @@ function errorText(error: unknown): string {
  * Reads now, then every `USAGE_POLL_MS`, and follows the `changed` event once
  * the RPC answered (before the server registers it, the client's event stream
  * can end for good). While the display is off the server answers without
- * fetching, and the event or a poll reports when it is on again. `onReached`
- * runs once, after the first answer.
+ * fetching, and the event or a poll reports when it is on again. `onAnswer`
+ * runs for every state the server reports, never for a failed call.
  */
-export function createUsageFeed(client: UsageClient, onReached: () => void): UsageFeed {
+export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageState) => void): UsageFeed {
   const [state, setState] = createSignal<UsageState>({ snapshot: null })
   const [reached, setReached] = createSignal(false)
   const [now, setNow] = createSignal(Date.now())
@@ -76,17 +76,14 @@ export function createUsageFeed(client: UsageClient, onReached: () => void): Usa
     if (!next) return false
     setState(next)
     setReached(true)
+    onAnswer(next)
     return true
   }
 
   const answered = (value: unknown) => {
-    if (disposed || !apply(value)) return false
+    if (disposed || !apply(value)) return
     retryDelay = FIRST_RETRY_MS
-    if (!unsubscribe) {
-      unsubscribe = client.events.on("changed", (event) => { apply(event.data) })
-      onReached()
-    }
-    return true
+    unsubscribe ??= client.events.on("changed", (event) => { apply(event.data) })
   }
 
   const failed = (error: unknown) => {
@@ -133,13 +130,10 @@ export function createUsageFeed(client: UsageClient, onReached: () => void): Usa
     load,
     setEnabled: (enabled) => {
       const current = ++generation
-      return client.setEnabled({ enabled }).then(
-        (value) => current === generation && answered(value),
-        (error) => {
-          if (current === generation) failed(error)
-          return false
-        },
-      )
+      // A later flip of the switch decides; this one's answer or failure is old.
+      void client.setEnabled({ enabled })
+        .then((value) => { if (current === generation) answered(value) })
+        .catch((error: unknown) => { if (current === generation) failed(error) })
     },
     dispose: () => {
       disposed = true

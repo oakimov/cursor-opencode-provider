@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, mock } from "bun:test"
+import { afterEach, describe, expect, it, mock, spyOn } from "bun:test"
 import type { UsageState } from "../src/usage-cache.js"
 import { localDay, USAGE_SNAPSHOT_VERSION } from "../src/usage-limits.js"
 import { solidJsStub } from "./solid-js-stub.js"
@@ -52,7 +52,7 @@ const state: UsageState = {
   },
 }
 
-function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: boolean) => Promise<unknown>; provider?: string; hidden?: boolean } = {}) {
+function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: boolean) => Promise<unknown>; provider?: string; hidden?: boolean; save?: () => Promise<void> } = {}) {
   const settings: { enabled?: boolean; open?: boolean } = options.hidden ? { enabled: false } : {}
   const calls: unknown[] = []
   const slots = new Map<string, (input: Record<string, unknown>) => unknown>()
@@ -88,7 +88,11 @@ function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: bo
       store: (key: string, init: { initial: object }) => {
         expect(key).toBe(USAGE_SETTINGS_KEY)
         expect(init.initial).toEqual({ open: true })
-        return [settings, async (mutate: (draft: typeof settings) => void) => mutate(settings)] as const
+        // Like the host's store: a write that fails changes nothing.
+        return [settings, async (mutate: (draft: typeof settings) => void) => {
+          await options.save?.()
+          mutate(settings)
+        }] as const
       },
     },
     ui: {
@@ -357,5 +361,95 @@ describe("Cursor usage TUI plugin", () => {
     expect(third.calls).toEqual([{}, { enabled: false }, { enabled: true }])
     expect(third.settings.enabled).toBe(true)
     expect(text(third.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
+  })
+
+  it("keeps an older version's hidden setting until the server saved it, asking once per start", async () => {
+    let refuse: (() => void) | undefined
+    const h = host({
+      hidden: true,
+      setEnabled: () => new Promise((_resolve, reject) => { refuse = () => reject({ message: "read-only cache" }) }),
+    })
+    const stillHidden = () => {
+      expect(h.calls).toEqual([{}, { enabled: false }])
+      expect(h.settings.enabled).toBe(false)
+      expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
+      expect(text(h.slots.get("prompt.footer.status")!({ sessionID: "s" }))).toBe("")
+      expect(h.command("cursor.usage.toggle").title).toBe("Show Cursor usage")
+    }
+    cleanup = plugin.setup(h.ctx as never)
+    await settle()
+    stillHidden()
+    refuse!()
+    await settle()
+    stillHidden()
+    // One request per start, whatever the server reports next.
+    h.changed(state)
+    await settle()
+    stillHidden()
+  })
+
+  it("takes a switch another client turned off for the older setting's hand-over", async () => {
+    const h = host({ hidden: true, setEnabled: () => Promise.reject({ message: "read-only cache" }) })
+    cleanup = plugin.setup(h.ctx as never)
+    await settle()
+    h.changed({ snapshot: null, disabled: true })
+    await settle()
+    expect(h.settings.enabled).toBe(true)
+    h.changed(state)
+    expect(h.calls).toEqual([{}, { enabled: false }])
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
+  })
+
+  it("shows usage on request although neither the server nor the settings file can save it", async () => {
+    const error = spyOn(console, "error").mockImplementation(() => {})
+    try {
+      const failure = new Error("read-only state")
+      const h = host({
+        hidden: true,
+        setEnabled: () => Promise.reject({ message: "read-only cache" }),
+        save: () => Promise.reject(failure),
+      })
+      cleanup = plugin.setup(h.ctx as never)
+      await settle()
+      h.command("cursor.usage.toggle").run()
+      await settle()
+      expect(h.calls).toEqual([{}, { enabled: false }, { enabled: true }])
+      expect(h.command("cursor.usage.toggle").title).toBe("Hide Cursor usage")
+      const sidebar = text(h.slots.get("sidebar.content")!({ sessionID: "s" }))
+      expect(sidebar).toContain("Total 75% left")
+      expect(sidebar).toContain("Last update failed")
+      expect(error).toHaveBeenCalledWith("Failed to persist Cursor usage display state", failure)
+      h.changed(state)
+      expect(h.calls).toHaveLength(3)
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it("ignores the hand-over's answer once the user turned usage back on", async () => {
+    const answers: ((value: unknown) => void)[] = []
+    const failures: ((error: unknown) => void)[] = []
+    for (const late of ["answer", "failure"]) {
+      answers.length = failures.length = 0
+      const h = host({
+        hidden: true,
+        setEnabled: () => new Promise((resolve, reject) => { answers.push(resolve); failures.push(reject) }),
+      })
+      cleanup?.()
+      cleanup = plugin.setup(h.ctx as never)
+      await settle()
+      h.command("cursor.usage.toggle").run()
+      await settle()
+      expect(h.calls).toEqual([{}, { enabled: false }, { enabled: true }])
+      answers[1]!(state)
+      await settle()
+      if (late === "answer") answers[0]!({ snapshot: null, disabled: true })
+      else failures[0]!({ message: "read-only cache" })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      const sidebar = text(h.slots.get("sidebar.content")!({ sessionID: "s" }))
+      expect(sidebar).toContain("Total 75% left")
+      expect(sidebar).not.toContain("Last update failed")
+      expect(h.settings.enabled).toBe(true)
+    }
   })
 })
