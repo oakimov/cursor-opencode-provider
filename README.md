@@ -70,6 +70,11 @@ OpenCode 2.x (prefer a dedicated `OPENCODE_CONFIG_DIR`):
 }
 ```
 
+`@latest` updates by itself; with the bare name, run `opencode2 plugin update`.
+OpenCode Desktop (2.6+) then asks you to enable the plugin and its `server-rpc`
+capability, which the Cursor usage pill needs. It asks again when an update
+changes the plugin's desktop files. See [usage limits](docs/opencode-2.md#usage-limits).
+
 ```bash
 npm install cursor-opencode-provider   # or: bun add cursor-opencode-provider
 # pin if desired: cursor-opencode-provider@0.10.0
