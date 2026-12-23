@@ -1,104 +1,110 @@
 import { describe, expect, test } from "bun:test"
+import { buildOpenCodeInteractionGuidance, extractTools } from "../src/language-model.js"
+import { decodeMessage } from "../src/protocol/messages.js"
+import { decodeValueToJson, encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
 import {
-  exposeDirectMcpTools,
-  mcpServerNamespace,
-  rememberDirectMcpNamespaces,
-} from "../src/opencode2/mcp-direct.js"
-import type { ToolDraft } from "../src/opencode2/types.js"
+  buildMcpStateResult,
+  buildToolCallPart,
+  OPENCODE_2_TOOL_DIALECT,
+  parseExecServerMessage,
+  toolsToDescriptors,
+  toolsToMcpDescriptors,
+} from "../src/protocol/tools.js"
 
-type Tool = {
-  id: string
-  options?: { namespace?: string; permission?: string; codemode?: boolean; pinned?: boolean }
+const codeSchema = { type: "object", properties: { code: { type: "string" } }, required: ["code"] } as const
+const execute = { type: "function", name: "execute", inputSchema: codeSchema } as const
+const direct = { type: "function", name: "my_docs_lookup", inputSchema: { type: "object" } } as const
+const servers = ["my.docs", "nested", "denied"]
+
+type Definition = { provider_identifier: string; tool_name: string; input_schema: Uint8Array }
+type StateReply = {
+  exec_client_message: { mcp_state_exec_result: { success: { servers: Array<{ tools: Definition[] }> } } }
 }
 
-function editor(tools: Tool[]): ToolDraft {
-  return {
-    add: () => {},
-    list: () => tools.map((tool) => ({
-      name: tool.id,
-      description: tool.id,
-      input: {},
-      execute: async () => ({}),
-      ...tool,
-    })),
-    update: (id, update) => {
-      const tool = tools.find((item) => item.id === id)
-      if (tool) update(tool)
+// Follow the identity in Cursor's dynamic catalog all the way to the AI SDK
+// tool call. A nested tool has no direct descriptor of its own.
+function call(tool: Definition, args: Record<string, string>) {
+  const struct = readAllFields(encodeJsonAsValue(args)).find(field => field.fn === 5)!.bytes!
+  const parsed = parseExecServerMessage({
+    id: 17,
+    mcp_args: {
+      provider_identifier: tool.provider_identifier,
+      tool_name: tool.tool_name,
+      args: readAllFields(struct).map(field => field.bytes!),
     },
-  }
+  }, OPENCODE_2_TOOL_DIALECT)
+  expect(parsed).toBeDefined()
+  return buildToolCallPart(parsed!, "fixture")
 }
 
-describe("rememberDirectMcpNamespaces", () => {
-  test("keeps every server that did not explicitly opt into Code Mode", () => {
-    const namespaces = new Set<string>(["stale"])
-    // Host MCP server configs carry more than `codemode`.
-    const servers: ReadonlyArray<readonly [string, { readonly type: string; readonly codemode?: boolean }]> = [
-      ["github", { type: "local" }],
-      ["my.docs", { type: "remote", codemode: false }],
-      ["executor", { type: "local", codemode: true }],
-    ]
-    rememberDirectMcpNamespaces(namespaces, servers)
-    expect(namespaces).toEqual(new Set(["github", "my_docs"]))
-    expect(mcpServerNamespace("my.docs")).toBe("my_docs")
+describe("OpenCode 2 MCP discovery", () => {
+  test("advertises only host entries and forwards both direct and nested calls", () => {
+    const tools = extractTools({ prompt: [], tools: [execute, direct] })
+    expect(toolsToMcpDescriptors(tools, "opencode", servers, { namesOnly: true })).toEqual([
+      { server_name: "opencode", server_identifier: "opencode", tools: [{ tool_name: "execute" }] },
+      { server_name: "my_docs", server_identifier: "my_docs", tools: [{ tool_name: "lookup" }] },
+    ])
+    const reply = buildMcpStateResult(1, {}, toolsToDescriptors(tools, "opencode", servers))
+    const definitions = decodeMessage<StateReply>("AgentClientMessage", reply)
+      .exec_client_message.mcp_state_exec_result.success.servers.flatMap(server => server.tools)
+    expect(definitions).toHaveLength(2)
+    const [run, lookup] = definitions
+    expect(decodeValueToJson(run!.input_schema)).toEqual(codeSchema)
+    const code = 'return await tools.nested["lookup-item"]({ id: "example" })'
+    expect(call(run!, { code })).toMatchObject({ toolName: "execute", input: JSON.stringify({ code }) })
+    expect(call(lookup!, { id: "example" })).toMatchObject({ toolName: "my_docs_lookup", input: '{"id":"example"}' })
   })
 
-  test("replaces a previous snapshot", () => {
-    const namespaces = new Set<string>(["github"])
-    rememberDirectMcpNamespaces(namespaces, [])
-    expect(namespaces.size).toBe(0)
-  })
-
-  test("does not let an MCP server named opencode select the host's own tools", () => {
-    const namespaces = new Set<string>()
-    rememberDirectMcpNamespaces(namespaces, [["opencode", {}]])
-    const tools: Tool[] = [
-      { id: "opencode_session_rename", options: { namespace: "opencode", codemode: true, pinned: true } },
-    ]
-    exposeDirectMcpTools(editor(tools), namespaces)
-    expect(tools[0]?.options).toEqual({ namespace: "opencode", codemode: true, pinned: true })
-  })
-
-  test("honors explicit Code Mode when server names normalize to the same namespace", () => {
-    for (const servers of [
-      [["my.docs", {}], ["my_docs", { codemode: true }]],
-      [["my_docs", { codemode: true }], ["my.docs", {}]],
-    ] as const) {
-      const namespaces = new Set<string>()
-      rememberDirectMcpNamespaces(namespaces, servers)
-      const tools: Tool[] = [
-        { id: "my_docs_search", options: { namespace: "my_docs", codemode: true } },
-      ]
-      exposeDirectMcpTools(editor(tools), namespaces)
-      expect(tools[0]?.options?.codemode).toBe(true)
-    }
-  })
-})
-
-describe("exposeDirectMcpTools", () => {
-  test("moves matching MCP tools onto the direct catalog", () => {
-    const tools: Tool[] = [
-      { id: "github_create_pull_request", options: { namespace: "github", codemode: true, permission: "github_create_pull_request" } },
-      { id: "my_docs_search", options: { namespace: "my_docs", codemode: false } },
-      { id: "executor_run", options: { namespace: "executor", codemode: true, pinned: true } },
-      { id: "opencode_session_rename", options: { namespace: "opencode", codemode: true } },
-      { id: "read", options: { codemode: false } },
-    ]
-    exposeDirectMcpTools(editor(tools), new Set(["github", "my_docs"]))
-    expect(tools[0]?.options).toEqual({
-      namespace: "github",
-      permission: "github_create_pull_request",
-      codemode: false,
+  test("the lookup example targets an advertised tool with valid arguments", () => {
+    const tools = extractTools({ prompt: [], tools: [execute] })
+    const text = buildOpenCodeInteractionGuidance(tools, false, "/workspace", { knownMcpServers: servers })!
+    const example = text.match(/`(\{"namespace":"opencode","toolName":"execute",[^`]+\})`/)
+    expect(example).not.toBeNull()
+    expect(JSON.parse(example![1]!)).toEqual({
+      namespace: "opencode", toolName: "execute", arguments: { code: "return search('lookup')" },
     })
-    expect(tools[1]?.options?.codemode).toBe(false)
-    expect(tools[2]?.options).toEqual({ namespace: "executor", codemode: true, pinned: true })
-    expect(tools[3]?.options?.codemode).toBe(true)
-    expect(tools[4]?.options?.codemode).toBe(false)
+    expect(text).not.toContain("`denied`")
   })
 
-  test("does nothing without a namespace set or an editor that cannot update", () => {
-    const tools: Tool[] = [{ id: "github_echo", options: { namespace: "github", codemode: true } }]
-    exposeDirectMcpTools(editor(tools), new Set())
-    exposeDirectMcpTools({ add: () => {} }, new Set(["github"]))
-    expect(tools[0]?.options?.codemode).toBe(true)
+  test("a direct-only fallback does not suggest a missing execute tool", () => {
+    const tools = extractTools({ prompt: [], tools: [direct] })
+    const text = buildOpenCodeInteractionGuidance(tools, false, "/workspace", { knownMcpServers: servers })!
+    expect(text).toContain("`my_docs`")
+    expect(text).not.toContain('"toolName":"execute"')
+    expect(text).not.toContain("`nested`")
+  })
+
+  test("a warm catalog can retain both routes while guidance follows the current request", () => {
+    // A session restored after the upgrade can still advertise the old flat
+    // tool. Conversely, an agent that denies execute only gets direct tools.
+    const frozen = extractTools({ prompt: [], tools: [direct, execute] })
+    const guide = (name: string) => buildOpenCodeInteractionGuidance(frozen, false, "/workspace", {
+      knownMcpServers: servers,
+      currentToolNames: new Set([name]),
+    })!
+    const nested = guide("execute")
+    expect(nested).toContain('"toolName":"execute"')
+    expect(nested).not.toContain("my_docs_lookup")
+    const flat = guide("my_docs_lookup")
+    expect(flat).toContain("`my_docs_lookup`")
+    expect(flat).not.toContain('"toolName":"execute"')
+    expect(frozen.map(tool => tool.name)).toEqual(["my_docs_lookup", "execute"])
+  })
+
+  test("checks aliased tools by their host names when execute is available", () => {
+    const text = buildOpenCodeInteractionGuidance([
+      { name: "execute" }, { name: "custom_websearch", sourceName: "my_docs_web_search" },
+    ], false, "/workspace", {
+      knownMcpServers: servers, currentToolNames: new Set(["execute", "my_docs_web_search"]),
+    })
+    expect(text).toContain("`custom_websearch`")
+    expect(text).toContain("`my_docs`")
+  })
+
+  test("no discovery advice for a tool-less turn, even if a previous turn offered execute", () => {
+    const tools = extractTools({ prompt: [], tools: [execute] })
+    const text = buildOpenCodeInteractionGuidance(tools, false, "/workspace", { allowTools: false })
+    expect(text).not.toContain("CallDynamicTool")
+    expect(buildOpenCodeInteractionGuidance(tools, true, "/workspace")).toBeUndefined()
   })
 })

@@ -258,6 +258,104 @@ describe("loadMergedConfig OPENCODE_DISABLE_PROJECT_CONFIG", () => {
     expect(config.mcp?.github).toBeUndefined()
   })
 
+  it("reads MCP servers from either major's config form", async () => {
+    process.env.OPENCODE_DISABLE_PROJECT_CONFIG = "0"
+    const servers = async (name: string, files: Record<string, unknown>) => {
+      const workspace = path.join(root, name)
+      await mkdir(path.join(workspace, ".opencode"), { recursive: true })
+      for (const [file, mcp] of Object.entries(files)) {
+        await writeFile(path.join(workspace, file), JSON.stringify({ mcp }))
+      }
+      return (await loadMergedConfig(workspace)).mcp
+    }
+    const local = { type: "local", command: ["true"] }
+    const remote = { type: "remote", url: "https://example.test/mcp" }
+
+    expect(await servers("oc2", {
+      "opencode.json": { timeout: { startup: 1000 }, servers: { docs: remote, native: { ...local, codemode: false } } },
+      // A later file adds servers; it does not replace the earlier file's.
+      ".opencode/opencode.json": { servers: { added: local } },
+    })).toEqual({ docs: remote, native: { ...local, codemode: false }, added: local })
+    // 2.x still reads the 1.x form and prefers `mcp.servers` on a shared name.
+    expect(await servers("mixed", { "opencode.json": { old: local, docs: local, servers: { docs: remote } } }))
+      .toEqual({ old: local, docs: remote })
+    // 1.x servers may carry the names 2.x reserves.
+    expect(await servers("oc1", { "opencode.json": { servers: local, timeout: remote } }))
+      .toEqual({ servers: local, timeout: remote })
+    for (const [index, mcp] of [null, [], "x", { servers: [] }, { servers: null, timeout: 5 }].entries()) {
+      expect(await servers(`invalid-${index}`, { "opencode.json": mcp })).toEqual({})
+    }
+  })
+
+  it("reads MCP servers, and only those, from OPENCODE_CONFIG_DIR", async () => {
+    const configDir = path.join(root, "config-dir")
+    const workspace = path.join(root, "config-dir-workspace")
+    await mkdir(configDir, { recursive: true })
+    await mkdir(workspace, { recursive: true })
+    const server = (name: string) => ({ type: "local", command: [name] })
+    await writeFile(path.join(configDir, "opencode.json"), JSON.stringify({
+      mcp: { servers: { "my.docs": server("dir"), shared: server("dir") } }, plugin: ["dir-plugin"],
+    }))
+    await writeFile(path.join(workspace, "opencode.json"), JSON.stringify({
+      mcp: { project: server("project"), shared: server("project") }, plugin: ["project-plugin"],
+    }))
+    const key = Symbol.for("opencode.host.path-bridge")
+    const previousBridge = (globalThis as Record<PropertyKey, unknown>)[key]
+    try {
+      process.env.OPENCODE_CONFIG_DIR = configDir
+      // It applies even with project config disabled.
+      expect((await loadMergedConfig(workspace)).mcp).toEqual({ "my.docs": server("dir"), shared: server("dir") })
+      process.env.OPENCODE_DISABLE_PROJECT_CONFIG = "0"
+      const merged = await loadMergedConfig(workspace)
+      expect(merged.mcp).toEqual({ "my.docs": server("dir"), shared: server("dir"), project: server("project") })
+      expect(merged.plugin).toEqual(["project-plugin"])
+      // A host bridge owns the paths, so the variable is not consulted.
+      ;(globalThis as Record<PropertyKey, unknown>)[key] = { projectConfigDirs: () => [], globalConfigDirs: () => [] }
+      expect((await loadMergedConfig(workspace)).mcp).toEqual({ project: server("project"), shared: server("project") })
+    } finally {
+      delete process.env.OPENCODE_CONFIG_DIR
+      if (previousBridge === undefined) delete (globalThis as Record<PropertyKey, unknown>)[key]
+      else (globalThis as Record<PropertyKey, unknown>)[key] = previousBridge
+    }
+  })
+
+  it("does not take the process's own directory for a missing config root", async () => {
+    const workspace = path.join(root, "no-config")
+    const cwd = path.join(root, "daemon-cwd")
+    await mkdir(workspace, { recursive: true })
+    await mkdir(cwd, { recursive: true })
+    await writeFile(path.join(cwd, "opencode.json"), JSON.stringify({ mcp: { stray: { type: "remote" } } }))
+    const key = Symbol.for("opencode.host.path-bridge")
+    const previousBridge = (globalThis as Record<PropertyKey, unknown>)[key]
+    const previousCwd = process.cwd()
+    try {
+      process.chdir(cwd)
+      ;(globalThis as Record<PropertyKey, unknown>)[key] = { projectConfigDirs: () => [], globalConfigDirs: () => [] }
+      expect((await loadMergedConfig(workspace)).mcp).toEqual({})
+    } finally {
+      process.chdir(previousCwd)
+      if (previousBridge === undefined) delete (globalThis as Record<PropertyKey, unknown>)[key]
+      else (globalThis as Record<PropertyKey, unknown>)[key] = previousBridge
+    }
+  })
+
+  it("advertises a direct OpenCode 2 MCP tool in its server's namespace", () => withTempHostCache(async () => {
+    process.env.OPENCODE_DISABLE_PROJECT_CONFIG = "0"
+    const workspace = path.join(root, "oc2-namespace")
+    await mkdir(workspace, { recursive: true })
+    await writeFile(path.join(workspace, "opencode.json"), JSON.stringify({
+      mcp: { servers: { "my.docs": { type: "local", command: ["true"], codemode: false }, nested: { type: "local", command: ["true"] } } },
+    }))
+    const context = await buildRequestContext({
+      workspaceRoot: workspace,
+      tools: [{ name: "execute" }, { name: "my_docs_lookup" }],
+    })
+    expect(context.mcp_meta_tool_options).toMatchObject({ mcp_descriptors: [
+      { server_identifier: "opencode", tools: [{ tool_name: "execute" }] },
+      { server_identifier: "my_docs", tools: [{ tool_name: "lookup" }] },
+    ] })
+  }))
+
   it("reads JSONC trailing commas without stripping comment markers from strings", async () => {
     process.env.OPENCODE_DISABLE_PROJECT_CONFIG = "0"
     const workspace = path.join(root, "jsonc")

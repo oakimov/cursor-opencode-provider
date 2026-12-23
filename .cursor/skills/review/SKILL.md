@@ -577,6 +577,13 @@ missing observations separately. Verify that a repeated id still ends the
 turn and that a valid interrupted turn retains its text and tool result. See
 [the Cursor error scenario](../../../docs/review-harness.md#cursor-error-scenario).
 
+For a diff that touches how MCP tools reach Cursor, the check prints
+`LIVE_MCP_DIFF` and runs the MCP placement scenario the same way, against the
+same stand-in and without the key; `--live-mcp` runs it for any other diff.
+Record each `LIVE_MCP_<major>_<CASE>` result. A failed case names the tools
+Cursor or the other provider got, or the call that failed. See
+[the MCP placement scenario](../../../docs/review-harness.md#mcp-placement-scenario).
+
 When a `LIVE_HOSTS=changed` line reports an installed OpenCode release other
 than the recorded one, every live run is needed. Record the installed releases
 with the results. See [host releases](../../../docs/review-harness.md#host-releases).

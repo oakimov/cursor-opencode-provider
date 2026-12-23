@@ -3,6 +3,7 @@ import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { decodeStructEntriesToJson } from "../src/protocol/struct.js"
 import { systemPath } from "./system-path.js"
 
 // Each case spawns Python, Bash or Git several times; Bun's 5 s default fails
@@ -105,6 +106,73 @@ function reply(stdout: string, code: string | number = 0): { status: number; out
     fs.rmSync(directory, { recursive: true, force: true })
   }
 }
+
+describe("live MCP scenario", () => {
+  it("rejects each way a provider can disagree with the host's placement", () => {
+    const result = run("python3", ["-B", "-c", `
+import copy, runpy
+scenario = runpy.run_path("scripts/live-mcp.py")
+check = scenario["check_placement"]
+servers = {"opencode": ["read", "execute"], "direct_docs": ["echo"]}
+good = {"offered": servers, "catalog": servers,
+        "rules": "servers such as \`direct_docs\` " + scenario["EXECUTE_RULE"]}
+peer = ["read", "execute", "direct_docs_echo"]
+check(good, peer, ["direct_docs"], True)
+def changed(edit):
+    run = copy.deepcopy(good)
+    edit(run)
+    return run
+flat = {"opencode": ["read", "direct_docs_echo", "execute"]}
+for case, tools in (
+        # A tool moved onto every provider's list.
+        (good, [*peer, "nested_echo"]), (good, ["read", "direct_docs_echo"]),
+        # Lost, extra or misplaced for Cursor alone.
+        (changed(lambda run: run.update(offered=flat)), peer),
+        (changed(lambda run: run.update(catalog=flat)), peer),
+        (changed(lambda run: run["offered"].update(nested=["echo"])), peer),
+        (changed(lambda run: run["offered"]["opencode"].append("denied_echo")), peer),
+        (changed(lambda run: run["catalog"]["opencode"].remove("execute")), peer),
+        # Rules that miss a route or name a server without direct tools.
+        (changed(lambda run: run.update(rules="\`direct_docs\`")), peer),
+        (changed(lambda run: run.update(rules=scenario["EXECUTE_RULE"])), peer),
+        (changed(lambda run: run.update(rules=good["rules"] + " \`nested\`")), peer)):
+    try:
+        check(case, tools, ["direct_docs"], True)
+    except scenario["Failure"]:
+        continue
+    raise AssertionError((case, tools))
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("requires every call's result from its own server", () => {
+    const result = run("python3", ["-B", "-c", `
+import runpy
+scenario = runpy.run_path("scripts/live-mcp.py")
+check = scenario["check_results"]
+ok = {"ok": True, "text": "nested received two"}
+check({"results": [ok]}, [["nested received"]])
+for results in ([], [ok, ok], [{**ok, "ok": False}], [{**ok, "text": "direct.docs received two"}]):
+    try:
+        check({"results": results}, [["nested received"]])
+    except scenario["Failure"]:
+        continue
+    raise AssertionError(results)
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("writes string arguments that the provider decodes as Cursor's", () => {
+    const result = run("node", ["--input-type=module", "-e", `
+      import { stringArgs } from "./scripts/lib/cursor-frames.mjs"
+      console.log(JSON.stringify(stringArgs({ code: "return 1", text: "é" }).map((entry) => entry.toString("hex"))))
+    `])
+    expect(result.status, result.stderr).toBe(0)
+    const entries = (JSON.parse(result.stdout) as string[]).map((entry) => new Uint8Array(Buffer.from(entry, "hex")))
+    expect(Buffer.from(entries[1]!).toString("hex")).toBe("0a047465787412041a02c3a9")
+    expect(decodeStructEntriesToJson(entries)).toEqual({ code: "return 1", text: "é" })
+  })
+})
 
 describe("live error scenario", () => {
   it("distinguishes a host retry after output from a provider reopening its Run", () => {
@@ -2264,6 +2332,7 @@ exit 0
       "--live-image": "check_run_live_image",
       "--live-read": "check_run_live_read",
       "--live-error": "check_run_live_error",
+      "--live-mcp": "check_run_live_mcp",
     } as const
     const flags = Object.keys(runners) as Array<keyof typeof runners>
 
@@ -2448,6 +2517,7 @@ exit 0
       ["CHECK_IMAGE_PATHS", ["image-save", "image-save-tool", "image-staging", "generate-image"], []],
       ["CHECK_READ_PATHS", ["image-input", "host-tail-note"], []],
       ["CHECK_ERROR_PATHS", ["errors"], ["src/protocol/framing.ts", "src/protocol/messages.ts", "src/protocol/struct.ts"]],
+      ["CHECK_MCP_PATHS", ["rules", "dynamic-catalog"], ["src/context/paths.ts", "src/plugin-opencode2.ts", "src/protocol/tools.ts"]],
     ])("%s lists its modules and every file that imports one", (variable, modules, extra) => {
       const listed = bashHere(`source scripts/isolated-check.sh; printf '%s\\n' "\${${variable}[@]}"`, {})
       expect(listed.status, listed.stderr).toBe(0)
@@ -2544,6 +2614,7 @@ exit 0
     describe.each([
       { name: "read", changed: "src/image-input.ts" },
       { name: "error", changed: "src/errors.ts" },
+      { name: "mcp", changed: "src/context/dynamic-catalog.ts" },
     ])("automatic live $name against the local stand-in", ({ name, changed }) => {
       const label = `LIVE_${name.toUpperCase()}`
 
@@ -2606,7 +2677,7 @@ exit 0
         const result = checkLive([], { changed: "README.md", trust: false, hosts: { recorded, installed: { opencode: "opencode v2.6.4", opencode1: "1.20.0" } } })
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
         expect(result.stdout).toContain(
-          "live_needed=LIVE_TEST,NARRATION_EVAL,LIVE_COMPACTION,LIVE_SHELL,LIVE_SWITCH,LIVE_IMAGE,LIVE_READ,LIVE_ERROR\n")
+          "live_needed=LIVE_TEST,NARRATION_EVAL,LIVE_COMPACTION,LIVE_SHELL,LIVE_SWITCH,LIVE_IMAGE,LIVE_READ,LIVE_ERROR,LIVE_MCP\n")
         expect(result.stdout).not.toContain("key=")
       })
 

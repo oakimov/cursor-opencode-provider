@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- OpenCode 2.x: loading Cursor no longer puts MCP tools on every provider's direct list. Servers that omit `codemode` follow OpenCode's default. Set `codemode: false` on a server if you need individual tools instead of `execute` ([#284](https://github.com/oakimov/cursor-opencode-provider/issues/284), [@lazyalex616](https://github.com/lazyalex616)).
+
 ### Added
 
 - Gemini Helium has token prices and context windows for its 300k and 1M entries, and accepts image input after a live Cursor probe ([#297](https://github.com/oakimov/cursor-opencode-provider/issues/297), [@lazyalex616](https://github.com/lazyalex616)).
@@ -9,6 +13,7 @@
 
 ### Changed
 
+- `scripts/isolated-check.sh` runs local MCP servers on each OpenCode major, with no key, when a trusted pull request changes how MCP tools reach Cursor; `--live-mcp` runs it for any other. Cursor and another provider must both get the placement OpenCode chose, and Cursor must be able to call the tools ([#285](https://github.com/oakimov/cursor-opencode-provider/pull/285)).
 - The live test reports unknown frames and whether text deltas carried a message id. The local Cursor stand-in checks both wire layouts, refusal to retry a repeated id, and recovery of text and read results after a cut Run.
 - `scripts/isolated-check.sh` has a local Cursor stand-in fail turns on each OpenCode major, with no key, when a trusted pull request changes the errors a host receives; `--live-error` runs it for any other. A final error must end the turn after one Run with Cursor's message. A new review rule asks for every path that delivers a value to a host.
 - The live narration check continues when the host showed the progress note, a completed read and the answer while the wire source was missing or ambiguous. That result stays `inconclusive` and leaves promotion unverified.
@@ -47,6 +52,7 @@
 - OpenCode 2.x no longer repeats a background shell completion when a session returns from compaction in another location or after a plugin reload. Pending host notes also survive a failed snapshot transfer within the same process ([#269](https://github.com/oakimov/cursor-opencode-provider/issues/269), [@nkoynov](https://github.com/nkoynov)).
 - Skip automatic copies of input images into cache assets when the host plan agent is active or the session denies edits. Images stay in the conversation, and explicit workspace saves use host permissions. ([#274](https://github.com/oakimov/cursor-opencode-provider/pull/274), [@clouddra](https://github.com/clouddra))
 - Preserve same-named files during image generation, including parallel generations. Ask permission again if the target changes. Saves, refusals, failures and the save tool's path name the file as Cursor staged it, also under a symlinked folder, and only a confirmed save reports success ([#289](https://github.com/oakimov/cursor-opencode-provider/pull/289), [@lazyalex616](https://github.com/lazyalex616)).
+- OpenCode 2.x: direct tools of servers under `mcp.servers` now appear to Cursor in their server's namespace. The provider read only the 1.x `mcp` form, so they were listed under `opencode` without their server's name. On both majors it also reads the servers in `OPENCODE_CONFIG_DIR`, which it ignored ([#284](https://github.com/oakimov/cursor-opencode-provider/issues/284)).
 
 ## [0.10.0] - 2026-12-13
 

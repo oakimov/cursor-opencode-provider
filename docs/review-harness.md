@@ -52,7 +52,8 @@ That path is not the untrusted-PR boundary.
 | `scripts/live-image.py` | two generated images saved under one name on both majors: the first file is kept, the second is saved beside it, and Cursor is told where |
 | `scripts/live-read.py` | a PNG, a PDF and (2.x) a WAV read in one step through each major's native read tool, against a local Cursor stand-in: the image reaches Cursor with its read, the others as text |
 | `scripts/live-error.py` | Cursor errors before the stream opens and inside it, on both majors, against the same stand-in: a final one ends the turn after its one Run with Cursor's message and class, a transient one is sent again, a Run cut after a tool result is rebuilt from history |
-| `scripts/cursor-standin.mjs` | loopback stand-in for Cursor's API and agent host, used by `live-read.py` and `live-error.py`; it needs no account |
+| `scripts/cursor-standin.mjs` | loopback stand-in for Cursor's API and agent host, used by `live-read.py`, `live-error.py` and `live-mcp.py`; it needs no account |
+| `scripts/live-mcp.py`, `scripts/mcp-standin.mjs` | MCP tools of four local servers on both majors: Cursor and another provider get the placement the host chose, and Cursor calls them directly and through Code Mode |
 | `scripts/live-host-versions.txt` | the OpenCode releases every live run last passed on |
 | `scripts/review-model-contracts.mjs` | catalog invariants and OpenCode 2.x alias selection against archived source |
 | `scripts/review-model-cache-contract.mjs` | Node localhost Run capture across equal-timestamp cache generations and recovery after corrupt metadata |
@@ -500,6 +501,40 @@ It prints `LIVE_ERROR_<major>_<CASE>` for each case and `LIVE_ERROR`.
 `CHECK_ERROR_PATHS`, including framing, protobuf decoding and replay checks,
 and runs it like the media read scenario, without
 `CURSOR_API_KEY`; `--live-error` runs it for any other diff.
+
+#### MCP placement scenario
+
+`scripts/live-mcp.py` starts four local MCP servers (`scripts/mcp-standin.mjs`)
+on each host and runs one turn with Cursor, played by the same stand-in, and
+one with a scripted model of another provider in the same location. Both must
+get the MCP tools the host's own rules give them; a plugin that edits the
+host's shared tool list changes the other provider's too
+([#284](https://github.com/oakimov/cursor-opencode-provider/issues/284)).
+
+| Case | Servers | Expected placement |
+| --- | --- | --- |
+| 1.x `DIRECT` | all, in the 1.x config form | every tool listed directly |
+| 2.x `CODE_MODE` | `codemode` unset, `true` and `false`, under `mcp.servers` | only the `false` server listed directly; the others found by `search` and called inside `execute` |
+| 2.x `NO_EXECUTE` | the same, with an agent that may not use `execute` | every tool listed directly |
+
+A direct tool must be in its server's namespace, in the request and in the
+catalog Cursor asks for. The rules sent to Cursor must name the servers with
+direct tools, and explain `execute` only where it is offered. Every call must
+return its own server's answer. The fourth server's tool is denied and must
+not be listed or found. The servers are configured in `OPENCODE_CONFIG_DIR`,
+and two names contain a dot, so the provider can only place their tools by
+reading that config.
+
+```bash
+bun run build
+python3 -B scripts/live-mcp.py
+```
+
+It prints `LIVE_MCP_<major>_<CASE>` for each case and `LIVE_MCP`.
+`scripts/isolated-check.sh` prints `LIVE_MCP_DIFF` for each changed file in
+`CHECK_MCP_PATHS` and runs it like the media read scenario, without
+`CURSOR_API_KEY`; `--live-mcp` runs it for any other diff. It does not show
+whether a live Cursor model picks the right route.
 
 #### Model usage
 

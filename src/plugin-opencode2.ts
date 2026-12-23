@@ -47,7 +47,6 @@ import {
   applyCursorIntegration,
   requireCursorAccessToken,
 } from "./opencode2/integration.js"
-import { exposeDirectMcpTools, rememberDirectMcpNamespaces } from "./opencode2/mcp-direct.js"
 import { registerTodoTools } from "./opencode2/todo-tools.js"
 import { registerCursorImageSaveTool } from "./opencode2/image-save-tool.js"
 import { registerCursorUsage } from "./opencode2/usage.js"
@@ -446,18 +445,8 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       )
     }
 
-    // Namespaces whose tools belong on the direct catalog. Filled by the MCP
-    // transform (config is not written) and read when tool transforms replay,
-    // including after a later MCP discovery reload.
-    const directMcpNamespaces = new Set<string>()
-    if (ctx.mcp) {
-      await track(
-        ctx.mcp.transform((editor) => {
-          rememberDirectMcpNamespaces(directMcpNamespaces, editor.list())
-        }),
-      )
-    }
-
+    // This editor is shared by every provider at the location. Only register
+    // our own tools here; OpenCode places MCP tools when it snapshots a request.
     await track(
       ctx.tool.transform((draft) => {
         // OpenCode 2 dropped host todowrite/todoread. Off by default
@@ -466,11 +455,6 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         // the host does not already own those names. When off, register none.
         registerTodoTools(draft, ctx)
         registerCursorImageSaveTool(draft, ctx)
-        // MCP tools default into Code Mode. Move every server that did not
-        // explicitly opt in onto the direct catalog so this provider can
-        // advertise them to Cursor (issue #29 still routes via CallDynamicTool).
-        // See `opencode2/mcp-direct.ts`.
-        exposeDirectMcpTools(draft, directMcpNamespaces)
       }),
     )
 

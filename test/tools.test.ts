@@ -424,6 +424,14 @@ describe("toolsToMcpDescriptors", () => {
 })
 
 describe("mcpRealToolName", () => {
+  it("resolves tools of a server named like the default one", () => {
+    // OpenCode's own `opencode_*` tools share that prefix when `execute` is denied.
+    for (const name of ["opencode_session_rename", "my_docs_lookup", "read"]) {
+      const { server, toolName } = resolveToolServerIdentity(name, "opencode", ["opencode", "my.docs"])
+      expect(mcpRealToolName({ provider_identifier: server, tool_name: toolName })).toBe(name)
+    }
+  })
+
   it("reconstructs OpenCode MCP ids from provider + bare tool", () => {
     expect(
       mcpRealToolName({
