@@ -60,7 +60,7 @@ export interface TuiContext {
     }
   }
   readonly theme: TuiTheme
-  readonly keymap: { readonly layer: (factory: () => { readonly commands: readonly KeymapCommand[] }) => void }
+  readonly keymap: { readonly layer: (factory: () => { readonly mode: "global"; readonly commands: readonly KeymapCommand[] }) => void }
   readonly storage: {
     readonly store: <Value extends object>(
       key: string,
@@ -264,6 +264,8 @@ const plugin = {
     })
 
     ctx.keymap.layer(() => ({
+      // The default mode, `base`, ends while the prompt completes a slash command or the palette is open.
+      mode: "global",
       commands: [
         {
           id: "cursor.usage.toggle",

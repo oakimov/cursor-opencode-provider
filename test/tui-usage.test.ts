@@ -56,7 +56,7 @@ function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: bo
   const settings: { enabled?: boolean; open?: boolean } = options.hidden ? { enabled: false } : {}
   const calls: unknown[] = []
   const slots = new Map<string, (input: Record<string, unknown>) => unknown>()
-  let layer: (() => { commands: readonly { id: string; title: string; run: () => void }[] }) | undefined
+  let layer: (() => { mode?: string; commands: readonly { id: string; title: string; run: () => void }[] }) | undefined
   let changed: ((event: { data?: unknown }) => void) | undefined
   const disposed: string[] = []
   let subscriptions = 0
@@ -109,6 +109,7 @@ function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: bo
     calls,
     slots,
     command,
+    mode: () => layer!().mode,
     disposed,
     subscribed: () => changed !== undefined,
     subscriptions: () => subscriptions,
@@ -266,6 +267,14 @@ describe("Cursor usage TUI plugin", () => {
     cleanup()
     cleanup = undefined
     expect(h.disposed.sort()).toEqual(["events", "prompt.footer.status", "sidebar.content"])
+  })
+
+  it("keeps its commands reachable from slash completion and the palette", () => {
+    const h = host()
+    cleanup = plugin.setup(h.ctx as never)
+    // Both leave the host's `base` mode, which a layer without a mode belongs to
+    // (OpenCode 2.6.7 `packages/tui/src/context/keymap.tsx`, `prompt/autocomplete.tsx`, `ui/dialog.tsx`).
+    expect(h.mode()).toBe("global")
   })
 
   it("follows the switch another client flips", async () => {

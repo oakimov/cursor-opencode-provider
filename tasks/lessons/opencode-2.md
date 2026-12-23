@@ -45,6 +45,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   the save fails. The client file may be unwritable too, so hand it over only
   while the server has no saved choice (`ifUnset`), or the next start undoes a
   later one (`test/tui-usage.test.ts`).
+- **TUI commands need `mode: "global"`.** A keymap layer without a mode belongs
+  to `base`, which ends while the prompt completes a slash command or the
+  palette is open, so `/cursor-usage` never appeared. A fake keymap that keeps
+  every layer reachable hid that; try commands in a real TUI.
 - **Published types outrank early API docs.** Hook arity, domains and the
   `aisdk:` discriminator differed. Check actual usages through the compiled
   host contract (`test/opencode2-conformance.types.ts`).
