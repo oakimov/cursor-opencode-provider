@@ -23,6 +23,8 @@ import { usageStatusLine, usageView, type UsageCard, type UsageLine, type UsageM
 /** Bar cells, inside the sidebar's 42 columns and its padding. */
 const BAR_WIDTH = 36
 
+const CHANGED_EVENT = `rpc.${cursorUsageRpc.id}.changed` as const
+
 type Color = unknown
 
 interface TuiTheme {
@@ -55,6 +57,11 @@ interface KeymapCommand {
 export interface TuiContext {
   readonly client: { readonly rpc: (definition: typeof cursorUsageRpc) => UsageClient }
   readonly data: {
+    /**
+     * Every server event, across reconnects, each of which opens with
+     * `server.connected`. An RPC client's own `events.on` ends with the connection.
+     */
+    readonly on: (type: "server.connected" | typeof CHANGED_EVENT, handler: (event: { readonly data?: unknown }) => void) => () => void
     readonly session: {
       readonly get: (sessionID: string) => { readonly model?: { readonly providerID: string } } | undefined
     }
@@ -94,7 +101,7 @@ const plugin = {
         .catch((error: unknown) => console.error("Failed to persist Cursor usage display state", error))
     }
     let asked = false
-    const { state, reached, now, load, setEnabled, dispose } = createUsageFeed(client, (answer, fromSwitch) => {
+    const { state, reached, now, load, reconnected, changed, setEnabled, dispose } = createUsageFeed(client, (answer, fromSwitch) => {
       if (!oldHide()) return
       // Either the server already reports hidden, or our `ifUnset` hand-over settled
       // (preserving any explicit show already saved on the server if settings could
@@ -104,6 +111,8 @@ const plugin = {
       asked = true
       setEnabled(false, { ifUnset: true })
     })
+    const disposeConnected = ctx.data.on("server.connected", reconnected)
+    const disposeChanged = ctx.data.on(CHANGED_EVENT, (event) => changed(event.data))
     const enabled = () => !oldHide() && state().disabled !== true
     const toggle = () => {
       const next = !enabled()
@@ -287,6 +296,8 @@ const plugin = {
     }))
 
     return () => {
+      disposeConnected()
+      disposeChanged()
       dispose()
       disposeSidebar()
       disposeFooter()

@@ -57,9 +57,8 @@ function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: bo
   const calls: unknown[] = []
   const slots = new Map<string, (input: Record<string, unknown>) => unknown>()
   let layer: (() => { mode?: string; commands: readonly { id: string; title: string; run: () => void }[] }) | undefined
-  let changed: ((event: { data?: unknown }) => void) | undefined
+  const events = new Map<string, (event: { data?: unknown }) => void>()
   const disposed: string[] = []
-  let subscriptions = 0
   const ctx = {
     client: {
       rpc: () => ({
@@ -72,16 +71,16 @@ function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: bo
           if (options.setEnabled) return options.setEnabled(enabled, ifUnset)
           return enabled ? state : { snapshot: null, disabled: true }
         },
-        events: {
-          on: (_name: string, handler: (event: { data?: unknown }) => void) => {
-            changed = handler
-            subscriptions++
-            return () => { disposed.push("events") }
-          },
-        },
       }),
     },
-    data: { session: { get: () => ({ model: { providerID: options.provider ?? "cursor" } }) } },
+    data: {
+      on: (type: string, handler: (event: { data?: unknown }) => void) => {
+        expect(events.has(type)).toBe(false)
+        events.set(type, handler)
+        return () => { disposed.push(type) }
+      },
+      session: { get: () => ({ model: { providerID: options.provider ?? "cursor" } }) },
+    },
     theme: { text: { base: "base", muted: "muted", action: { primary: { base: "accent" } }, feedback: { warning: { base: "warn" }, error: { base: "err" } } } },
     keymap: { layer: (factory: typeof layer) => { layer = factory } },
     storage: {
@@ -111,9 +110,8 @@ function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: bo
     command,
     mode: () => layer!().mode,
     disposed,
-    subscribed: () => changed !== undefined,
-    subscriptions: () => subscriptions,
-    changed: (data: unknown) => changed!({ data }),
+    changed: (data: unknown) => events.get("rpc.cursor.usage.changed")!({ data }),
+    connected: () => events.get("server.connected")!({ data: {} }),
   }
 }
 
@@ -173,15 +171,57 @@ describe("Cursor usage TUI plugin", () => {
     cleanup = plugin.setup(h.ctx as never)
     await settle()
     expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
-    expect(h.subscribed()).toBe(false)
     await new Promise((resolve) => setTimeout(resolve, 1_100))
     await settle()
     expect(answers).toBe(2)
-    expect(h.subscribed()).toBe(true)
     expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
     expect(text(h.slots.get("prompt.footer.status")!({ sessionID: "s" }))).toBe("")
     h.changed({ snapshot: { ...state.snapshot!, lanes: [{ id: "total", label: "Total", usedPercent: 90 }] } })
     expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 10% left")
+  })
+
+  it("follows a server that restarted with the display off, also while its plugins still load", async () => {
+    let restarted = false
+    let answers = 0
+    const h = host({
+      get: () => {
+        if (!restarted) return Promise.resolve(state)
+        return ++answers === 1
+          ? Promise.reject({ type: "rpc.unavailable", message: "RPC is unavailable: cursor.usage" })
+          : Promise.resolve({ snapshot: null, disabled: true })
+      },
+    })
+    cleanup = plugin.setup(h.ctx as never)
+    await settle()
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
+    restarted = true
+    h.connected()
+    await settle()
+    expect(answers).toBe(1)
+    await new Promise((resolve) => setTimeout(resolve, 1_100))
+    await settle()
+    expect(answers).toBe(2)
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
+    // Answered: nothing is left to retry, and a reconnect reads at once.
+    await new Promise((resolve) => setTimeout(resolve, 1_100))
+    expect(answers).toBe(2)
+    h.connected()
+    expect(answers).toBe(3)
+  })
+
+  it("reads at once when the server is back, not after the retry delay it had reached", async () => {
+    let answers = 0
+    const h = host({ get: () => { answers++; return Promise.reject({ message: "connection refused" }) } })
+    cleanup = plugin.setup(h.ctx as never)
+    await settle()
+    await new Promise((resolve) => setTimeout(resolve, 1_100))
+    expect(answers).toBe(2)
+    // The next retry would wait two seconds; the reconnect reads now and starts again at one.
+    h.connected()
+    expect(answers).toBe(3)
+    await settle()
+    await new Promise((resolve) => setTimeout(resolve, 1_100))
+    expect(answers).toBe(4)
   })
 
   it("shows a failed refresh with the RPC failure's message", async () => {
@@ -263,10 +303,9 @@ describe("Cursor usage TUI plugin", () => {
     h.command("cursor.usage.refresh").run()
     expect(h.calls).toEqual([{}, { enabled: false }, { enabled: true }, { refresh: true }])
     await settle()
-    expect(h.subscriptions()).toBe(1)
     cleanup()
     cleanup = undefined
-    expect(h.disposed.sort()).toEqual(["events", "prompt.footer.status", "sidebar.content"])
+    expect(h.disposed.sort()).toEqual(["prompt.footer.status", "rpc.cursor.usage.changed", "server.connected", "sidebar.content"])
   })
 
   it("keeps its commands reachable from slash completion and the palette", () => {

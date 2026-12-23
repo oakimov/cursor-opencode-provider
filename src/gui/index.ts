@@ -294,7 +294,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
   }
 
   const scheduleRetry = () => {
-    if (disposed || reached || retryHandle !== undefined || retryTimeout !== undefined) return
+    if (disposed || retryHandle !== undefined || retryTimeout !== undefined) return
     const delayMs = retryDelay
     retryDelay = Math.min(retryDelay * 2, MAX_RETRY_MS)
     const runRetry = () => {
@@ -323,6 +323,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     loading = true
     loadedAt = currentTime()
     const gen = ++requestGen
+    let answered = false
     if (!reached || isCursorModel()) directory = Composer.Directory() || directory
     const options = {
       ...(server === null ? {} : { server }),
@@ -334,7 +335,8 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
         const res = await Server.RpcAsync(CURSOR_USAGE_RPC_ID, method, input, options)
         if (disposed || gen !== requestGen) return
         if (res && res.ok) {
-          if (apply(unwrapRpcUsageState(res.json))) return
+          answered = apply(unwrapRpcUsageState(res.json))
+          if (answered) return
           if (reached) {
             state = { ...state, error: "Invalid usage response" }
             changed.Fire()
@@ -353,7 +355,8 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
       } finally {
         if (gen === requestGen) {
           loading = false
-          if (!disposed && !reached) scheduleRetry()
+          // A restarted server answers `rpc.unavailable` until its plugins are loaded.
+          if (!answered && (!reached || method === "get")) scheduleRetry()
         }
       }
     })
@@ -433,6 +436,8 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
       followServer()
       return
     }
+    clearRetry()
+    retryDelay = FIRST_RETRY_MS
     load(false)
   })
 

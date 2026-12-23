@@ -9,6 +9,8 @@
  *     every TUI and desktop window, as `/cursor-usage` does; with
  *     `ifUnset: true` only while no choice was ever saved on that server
  *   client.rpc(cursorUsageRpc).events.on("changed", (event) => event.data)
+ *     follows changes until the connection ends; the TUI's `ctx.data.on` with
+ *     `rpc.cursor.usage.changed` keeps going after a reconnect
  *
  * `UsageState` is `{ snapshot: CursorUsageSnapshot | null, error?, retryAt?, disabled? }`;
  * `disabled: true` while usage is hidden, when nothing is fetched.

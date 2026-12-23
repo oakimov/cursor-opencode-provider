@@ -862,6 +862,51 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
     expect(delayed.map(({ seconds, cancelled }) => [seconds, cancelled])).toEqual([[1, false], [2, true], [1, false]])
   })
 
+  it("follows a server that restarted with the display off, also while its plugins still load", async () => {
+    const delayed: Array<{ seconds: number; cb: () => void; cancelled: boolean }> = []
+    ;(globalThis as { task?: unknown }).task = {
+      spawn: (fn: () => Promise<void>) => { void fn(); return {} },
+      delay: (seconds: number, cb: () => void) => {
+        const entry = { seconds, cb, cancelled: false }
+        delayed.push(entry)
+        return entry
+      },
+      cancel: (handle: { cancelled: boolean }) => { handle.cancelled = true },
+    }
+    let answer: { ok: boolean; status: number; json?: unknown; error?: string } = { ok: true, status: 200, json: { output: baseState } }
+    const h = createHost({ rpc: async () => ({ text: "", ...answer }) })
+    cleanups.push(() => h.dispose())
+    setupDesktopUsage(h.ctx as never)
+    await settle()
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 50% left")
+
+    // OpenCode 2.6.7 answers this until the restarted server has loaded its plugins.
+    answer = { ok: false, status: 400, error: "RPC is unavailable: cursor.usage" }
+    h.emitConnected(false)
+    h.emitConnected(true)
+    await settle()
+    delayed[0]!.cb()
+    await settle()
+    expect(delayed.map(({ seconds, cancelled }) => [seconds, cancelled])).toEqual([[1, false], [2, false]])
+
+    // Another reconnect reads at once and drops the delay reached so far.
+    h.emitConnected(true)
+    await settle()
+    expect(delayed.map(({ seconds, cancelled }) => [seconds, cancelled])).toEqual([[1, false], [2, true], [1, false]])
+
+    answer = { ok: true, status: 200, json: { output: { snapshot: null, disabled: true } } }
+    delayed[2]!.cb()
+    await settle()
+    expect(h.pill().show(h.pillProps)).toBeNull()
+    expect(delayed).toHaveLength(3)
+
+    // A switch that failed is shown, not sent again.
+    answer = { ok: false, status: 500, error: "read-only cache" }
+    h.toggle().run()
+    await settle()
+    expect(delayed).toHaveLength(3)
+  })
+
   it("/cursor-usage flips the server's switch, which also hides the pill from elsewhere", async () => {
     const realSetInterval = globalThis.setInterval
     let tick = () => {}

@@ -49,6 +49,12 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   to `base`, which ends while the prompt completes a slash command or the
   palette is open, so `/cursor-usage` never appeared. A fake keymap that keeps
   every layer reachable hid that; try commands in a real TUI.
+- **A client outlives its server's restart.** The event stream is back before
+  the server has loaded its plugins, so the first RPC fails with
+  `rpc.unavailable`: retry every failed read, not only the first ever. In the
+  TUI, `client.rpc(...).events.on` ends with the connection; use `ctx.data.on`,
+  also for `server.connected`. Restart a real server under open clients to test
+  this (`test/tui-usage.test.ts`, `test/gui-usage.test.ts`).
 - **Published types outrank early API docs.** Hook arity, domains and the
   `aisdk:` discriminator differed. Check actual usages through the compiled
   host contract (`test/opencode2-conformance.types.ts`).

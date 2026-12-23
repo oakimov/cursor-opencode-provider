@@ -12,8 +12,9 @@ export const USAGE_POLL_MS = 5 * 60_000
 /** Relative reset times and the pace move with the clock. */
 export const USAGE_CLOCK_MS = 30_000
 /**
- * A client can start before the server plugin registers `cursor.usage` (the
- * call then fails), so first answers are retried with a growing delay.
+ * A client can start or reconnect before the server plugin registers
+ * `cursor.usage` (the call then fails), so a failed read is retried with a
+ * growing delay.
  */
 const FIRST_RETRY_MS = 1_000
 const MAX_RETRY_MS = 30_000
@@ -22,9 +23,6 @@ const MAX_RETRY_MS = 30_000
 export interface UsageClient {
   readonly get: (input: { readonly refresh?: boolean }) => Promise<unknown>
   readonly setEnabled: (input: { readonly enabled: boolean; readonly ifUnset?: boolean }) => Promise<unknown>
-  readonly events: {
-    readonly on: (name: "changed", handler: (event: { readonly data?: unknown }) => void) => () => void
-  }
 }
 
 export interface UsageFeed {
@@ -35,6 +33,10 @@ export interface UsageFeed {
   readonly now: Accessor<number>
   /** Reads the state; `refresh` asks the server to refetch unless its data is under 30 s old. */
   readonly load: (refresh?: boolean) => void
+  /** Reads anew after the event stream opened: a restarted server may have other settings. */
+  readonly reconnected: () => void
+  /** Takes the state a `changed` event carries. */
+  readonly changed: (data: unknown) => void
   /** Turns the display on or off for every client of the server; `ifUnset` leaves an existing saved choice alone. */
   readonly setEnabled: (enabled: boolean, options?: { readonly ifUnset?: boolean }) => void
   readonly dispose: () => void
@@ -52,9 +54,8 @@ function errorText(error: unknown): string {
 }
 
 /**
- * Reads now, then every `USAGE_POLL_MS`, and follows the `changed` event once
- * the RPC answered (before the server registers it, the client's event stream
- * can end for good). While the display is off the server answers without
+ * Reads now, then every `USAGE_POLL_MS`; the caller passes on the `changed`
+ * event and reconnects. While the display is off the server answers without
  * fetching, and the event or a poll reports when it is on again. `onAnswer`
  * runs for every state the server reports, never for a failed call.
  */
@@ -68,7 +69,6 @@ export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageStat
   let retry: ReturnType<typeof setTimeout> | undefined
   /** Bumped by the switch, so a read it overtook cannot undo it. */
   let generation = 0
-  let unsubscribe: (() => void) | undefined
   let disposed = false
 
   const apply = (value: unknown, fromSwitch = false) => {
@@ -80,10 +80,16 @@ export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageStat
     return true
   }
 
-  const answered = (value: unknown, fromSwitch = false) => {
-    if (disposed || !apply(value, fromSwitch)) return
+  const clearRetry = () => {
+    if (retry) clearTimeout(retry)
+    retry = undefined
     retryDelay = FIRST_RETRY_MS
-    unsubscribe ??= client.events.on("changed", (event) => { apply(event.data) })
+  }
+
+  const answered = (value: unknown, fromSwitch = false) => {
+    if (disposed || !apply(value, fromSwitch)) return false
+    clearRetry()
+    return true
   }
 
   const failed = (error: unknown) => {
@@ -92,7 +98,7 @@ export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageStat
   }
 
   const scheduleRetry = () => {
-    if (retry || disposed || reached()) return
+    if (retry || disposed) return
     retry = setTimeout(() => {
       retry = undefined
       load()
@@ -106,12 +112,13 @@ export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageStat
     loading = true
     loadedAt = Date.now()
     const current = generation
+    let settled = false
     void client.get(refresh ? { refresh: true } : {})
-      .then((value) => { if (current === generation) answered(value) })
+      .then((value) => { settled = current === generation ? answered(value) : reached() })
       .catch(failed)
       .finally(() => {
         loading = false
-        scheduleRetry()
+        if (!settled) scheduleRetry()
       })
   }
 
@@ -128,6 +135,11 @@ export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageStat
     reached,
     now,
     load,
+    reconnected: () => {
+      clearRetry()
+      load()
+    },
+    changed: (data) => { if (!disposed) apply(data) },
     setEnabled: (enabled, options) => {
       const current = ++generation
       // A later flip of the switch decides; this one's answer or failure is old.
@@ -138,8 +150,7 @@ export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageStat
     dispose: () => {
       disposed = true
       clearInterval(clock)
-      if (retry) clearTimeout(retry)
-      unsubscribe?.()
+      clearRetry()
     },
   }
 }
