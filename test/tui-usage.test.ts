@@ -52,7 +52,7 @@ const state: UsageState = {
   },
 }
 
-function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: boolean) => Promise<unknown>; provider?: string; hidden?: boolean; save?: () => Promise<void> } = {}) {
+function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: boolean, ifUnset?: boolean) => Promise<unknown>; provider?: string; hidden?: boolean; save?: () => Promise<void> } = {}) {
   const settings: { enabled?: boolean; open?: boolean } = options.hidden ? { enabled: false } : {}
   const calls: unknown[] = []
   const slots = new Map<string, (input: Record<string, unknown>) => unknown>()
@@ -67,9 +67,9 @@ function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: bo
           calls.push(input)
           return options.get ? options.get() : state
         },
-        setEnabled: async ({ enabled }: { enabled: boolean }) => {
-          calls.push({ enabled })
-          if (options.setEnabled) return options.setEnabled(enabled)
+        setEnabled: async ({ enabled, ifUnset }: { enabled: boolean; ifUnset?: boolean }) => {
+          calls.push(ifUnset ? { enabled, ifUnset } : { enabled })
+          if (options.setEnabled) return options.setEnabled(enabled, ifUnset)
           return enabled ? state : { snapshot: null, disabled: true }
         },
         events: {
@@ -307,12 +307,12 @@ describe("Cursor usage TUI plugin", () => {
     const h = host({ hidden: true })
     cleanup = plugin.setup(h.ctx as never)
     await settle()
-    expect(h.calls).toEqual([{}, { enabled: false }])
+    expect(h.calls).toEqual([{}, { enabled: false, ifUnset: true }])
     expect(h.settings.enabled).toBe(true)
     expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
     h.command("cursor.usage.toggle").run()
     await settle()
-    expect(h.calls).toEqual([{}, { enabled: false }, { enabled: true }])
+    expect(h.calls).toEqual([{}, { enabled: false, ifUnset: true }, { enabled: true }])
     expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
   })
 
@@ -327,7 +327,7 @@ describe("Cursor usage TUI plugin", () => {
     })
     cleanup = plugin.setup(first.ctx as never)
     await settle()
-    expect(first.calls).toEqual([{}, { enabled: false }])
+    expect(first.calls).toEqual([{}, { enabled: false, ifUnset: true }])
     expect(first.settings.enabled).toBe(false)
     expect(text(first.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
     expect(text(first.slots.get("prompt.footer.status")!({ sessionID: "s" }))).toBe("")
@@ -339,7 +339,7 @@ describe("Cursor usage TUI plugin", () => {
     const second = host({ hidden: true })
     cleanup = plugin.setup(second.ctx as never)
     await settle()
-    expect(second.calls).toEqual([{}, { enabled: false }])
+    expect(second.calls).toEqual([{}, { enabled: false, ifUnset: true }])
     expect(second.settings.enabled).toBe(true)
     expect(text(second.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
 
@@ -358,7 +358,7 @@ describe("Cursor usage TUI plugin", () => {
     expect(third.settings.enabled).toBe(false)
     third.command("cursor.usage.toggle").run()
     await settle()
-    expect(third.calls).toEqual([{}, { enabled: false }, { enabled: true }])
+    expect(third.calls).toEqual([{}, { enabled: false, ifUnset: true }, { enabled: true }])
     expect(third.settings.enabled).toBe(true)
     expect(text(third.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
   })
@@ -370,7 +370,7 @@ describe("Cursor usage TUI plugin", () => {
       setEnabled: () => new Promise((_resolve, reject) => { refuse = () => reject({ message: "read-only cache" }) }),
     })
     const stillHidden = () => {
-      expect(h.calls).toEqual([{}, { enabled: false }])
+      expect(h.calls).toEqual([{}, { enabled: false, ifUnset: true }])
       expect(h.settings.enabled).toBe(false)
       expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
       expect(text(h.slots.get("prompt.footer.status")!({ sessionID: "s" }))).toBe("")
@@ -396,7 +396,7 @@ describe("Cursor usage TUI plugin", () => {
     await settle()
     expect(h.settings.enabled).toBe(true)
     h.changed(state)
-    expect(h.calls).toEqual([{}, { enabled: false }])
+    expect(h.calls).toEqual([{}, { enabled: false, ifUnset: true }])
     expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
   })
 
@@ -413,7 +413,7 @@ describe("Cursor usage TUI plugin", () => {
       await settle()
       h.command("cursor.usage.toggle").run()
       await settle()
-      expect(h.calls).toEqual([{}, { enabled: false }, { enabled: true }])
+      expect(h.calls).toEqual([{}, { enabled: false, ifUnset: true }, { enabled: true }])
       expect(h.command("cursor.usage.toggle").title).toBe("Hide Cursor usage")
       const sidebar = text(h.slots.get("sidebar.content")!({ sessionID: "s" }))
       expect(sidebar).toContain("Total 75% left")
@@ -440,7 +440,7 @@ describe("Cursor usage TUI plugin", () => {
       await settle()
       h.command("cursor.usage.toggle").run()
       await settle()
-      expect(h.calls).toEqual([{}, { enabled: false }, { enabled: true }])
+      expect(h.calls).toEqual([{}, { enabled: false, ifUnset: true }, { enabled: true }])
       answers[1]!(state)
       await settle()
       if (late === "answer") answers[0]!({ snapshot: null, disabled: true })
@@ -450,6 +450,41 @@ describe("Cursor usage TUI plugin", () => {
       expect(sidebar).toContain("Total 75% left")
       expect(sidebar).not.toContain("Last update failed")
       expect(h.settings.enabled).toBe(true)
+    }
+  })
+
+  it("preserves a server-saved show on restart when the TUI settings file could not be updated", async () => {
+    const error = spyOn(console, "error").mockImplementation(() => {})
+    try {
+      let savedChoice: boolean | undefined
+      const serverToggle = async (enabled: boolean, ifUnset?: boolean) => {
+        if (!ifUnset || savedChoice === undefined) savedChoice = enabled
+        return savedChoice ? state : { snapshot: null, disabled: true }
+      }
+      const serverGet = async () => (savedChoice === false ? { snapshot: null, disabled: true } : state)
+
+      // Start 1: server saves the hand-over hide, settings write fails, then user turns usage back on.
+      const first = host({ hidden: true, get: serverGet, setEnabled: serverToggle, save: () => Promise.reject(new Error("read-only")) })
+      cleanup = plugin.setup(first.ctx as never)
+      await settle()
+      expect(savedChoice).toBe(false)
+      expect(first.settings.enabled).toBe(false)
+      first.command("cursor.usage.toggle").run()
+      await settle()
+      expect(savedChoice).toBe(true)
+      expect(text(first.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
+
+      // Start 2: TUI still reads enabled: false from disk, sends ifUnset: true, and follows the server's saved show.
+      cleanup()
+      const second = host({ hidden: true, get: serverGet, setEnabled: serverToggle, save: () => Promise.reject(new Error("read-only")) })
+      cleanup = plugin.setup(second.ctx as never)
+      await settle()
+      expect(savedChoice).toBe(true)
+      expect(second.calls).toEqual([{}, { enabled: false, ifUnset: true }])
+      expect(text(second.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
+      expect(second.command("cursor.usage.toggle").title).toBe("Hide Cursor usage")
+    } finally {
+      error.mockRestore()
     }
   })
 })

@@ -34,7 +34,7 @@ function choiceFile(options: UsageUiOptions): string {
   return path.join(options.cacheRoot ?? opencodeGlobalCacheDir(), USAGE_CACHE_DIR, "ui.json")
 }
 
-export async function usageUiEnabled(options: UsageUiOptions = {}): Promise<boolean> {
+async function readUsageUiChoice(options: UsageUiOptions): Promise<boolean | undefined> {
   const value = variable(options)
   try {
     const choice = JSON.parse(await readFile(choiceFile(options), "utf8")) as Record<string, unknown> | null
@@ -44,16 +44,28 @@ export async function usageUiEnabled(options: UsageUiOptions = {}): Promise<bool
   } catch {
     // Never toggled, or unreadable: the variable decides.
   }
+  return undefined
+}
+
+export async function usageUiEnabled(options: UsageUiOptions = {}): Promise<boolean> {
+  const saved = await readUsageUiChoice(options)
+  if (saved !== undefined) return saved
+  const value = variable(options)
   return value !== "0" && value !== "false"
 }
 
-export async function setUsageUiEnabled(enabled: boolean, options: UsageUiOptions = {}): Promise<void> {
+export async function setUsageUiEnabled(
+  enabled: boolean,
+  options: UsageUiOptions & { readonly ifUnset?: boolean } = {},
+): Promise<boolean> {
+  if (options.ifUnset && (await readUsageUiChoice(options)) !== undefined) return false
   const file = choiceFile(options)
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
   const temporary = path.join(path.dirname(file), `.ui.json.${process.pid}.${randomUUID()}.tmp`)
   try {
     await writeFile(temporary, JSON.stringify({ version: CHOICE_VERSION, enabled, variable: variable(options) }), { mode: 0o600, flag: "wx" })
     await rename(temporary, file)
+    return true
   } finally {
     await unlink(temporary).catch(() => {})
   }

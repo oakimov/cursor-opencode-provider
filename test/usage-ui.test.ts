@@ -52,4 +52,13 @@ describe("CURSOR_USAGE_UI", () => {
       expect([content, await usageUiEnabled({ cacheRoot, env: env() })]).toEqual([content, true])
     }
   })
+
+  it("ifUnset writes when no choice is saved and preserves an explicit choice", async () => {
+    const cacheRoot = await root()
+    expect(await setUsageUiEnabled(false, { cacheRoot, env: env(), ifUnset: true })).toBe(true)
+    expect(await usageUiEnabled({ cacheRoot, env: env() })).toBe(false)
+    expect(await setUsageUiEnabled(true, { cacheRoot, env: env() })).toBe(true)
+    expect(await setUsageUiEnabled(false, { cacheRoot, env: env(), ifUnset: true })).toBe(false)
+    expect(await usageUiEnabled({ cacheRoot, env: env() })).toBe(true)
+  })
 })

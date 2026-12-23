@@ -37,7 +37,10 @@ export const cursorUsageRpc = {
     setEnabled: {
       input: {
         type: "object",
-        properties: { enabled: { type: "boolean" } },
+        properties: {
+          enabled: { type: "boolean" },
+          ifUnset: { type: "boolean" },
+        },
         required: ["enabled"],
       },
       output: usageState,

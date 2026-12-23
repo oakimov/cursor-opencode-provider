@@ -94,14 +94,15 @@ const plugin = {
         .catch((error: unknown) => console.error("Failed to persist Cursor usage display state", error))
     }
     let asked = false
-    const { state, reached, now, load, setEnabled, dispose } = createUsageFeed(client, (answer) => {
+    const { state, reached, now, load, setEnabled, dispose } = createUsageFeed(client, (answer, fromSwitch) => {
       if (!oldHide()) return
-      // Only a server that reports usage hidden has taken the old setting over.
-      // Until then this TUI stays hidden, and the next start asks again.
-      if (answer.disabled) return dropOldHide()
+      // Either the server already reports hidden, or our `ifUnset` hand-over settled
+      // (preserving any explicit show already saved on the server if settings could
+      // not be written). Until then this TUI stays hidden, and the next start asks again.
+      if (answer.disabled || fromSwitch) return dropOldHide()
       if (asked) return
       asked = true
-      setEnabled(false)
+      setEnabled(false, { ifUnset: true })
     })
     const enabled = () => !oldHide() && state().disabled !== true
     const toggle = () => {

@@ -51,7 +51,7 @@ interface Harness {
   readonly ctx: Pick<PluginContext, "rpc" | "integration" | "session">
   readonly handlers: () => {
     get: (input: unknown, context: { signal: AbortSignal }) => Promise<unknown>
-    setEnabled: (input: { enabled: boolean }, context: { signal: AbortSignal }) => Promise<unknown>
+    setEnabled: (input: { enabled: boolean; ifUnset?: boolean }, context: { signal: AbortSignal }) => Promise<unknown>
   }
   readonly emitted: UsageState[]
   readonly definitions: unknown[]
@@ -156,7 +156,8 @@ describe("cursor.usage RPC", () => {
   describe("display switch", () => {
     const signal = new AbortController().signal
     const get = (h: Harness, input = {}) => h.handlers().get(input, { signal }) as Promise<UsageState>
-    const setEnabled = (h: Harness, enabled: boolean) => h.handlers().setEnabled({ enabled }, { signal }) as Promise<UsageState>
+    const setEnabled = (h: Harness, enabled: boolean, ifUnset?: boolean) =>
+      h.handlers().setEnabled(ifUnset ? { enabled, ifUnset: true } : { enabled }, { signal }) as Promise<UsageState>
     const OFF = { snapshot: null, disabled: true } as const
     const previous = process.env.CURSOR_USAGE_UI
     afterEach(() => {
@@ -254,6 +255,27 @@ describe("cursor.usage RPC", () => {
       const service = (await registerCursorUsage(h.ctx, { cacheRoot }))!
       await writeFile(path.join(cacheRoot, USAGE_CACHE_DIR), "")
       await expect(setEnabled(h, false)).rejects.toThrow()
+      expect(h.emitted).toEqual([])
+      await service.dispose()
+    })
+
+    it("ifUnset adopts an unset switch once without undoing a later explicit show", async () => {
+      serveDashboard()
+      const cacheRoot = await root()
+      const h = harness()
+      const service = (await registerCursorUsage(h.ctx, { cacheRoot }))!
+      expect(await setEnabled(h, false, true)).toEqual(OFF)
+      expect(h.emitted).toEqual([OFF])
+
+      const shown = await setEnabled(h, true)
+      expect(shown.disabled).toBeUndefined()
+      expect(shown.snapshot?.plan).toEqual({ name: "Pro" })
+      h.emitted.length = 0
+
+      // A restarted TUI whose settings file stayed read-only retries with ifUnset and leaves the saved show intact.
+      const kept = await setEnabled(h, false, true)
+      expect(kept.disabled).toBeUndefined()
+      expect(kept.snapshot?.plan).toEqual({ name: "Pro" })
       expect(h.emitted).toEqual([])
       await service.dispose()
     })

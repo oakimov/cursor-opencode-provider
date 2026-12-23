@@ -21,7 +21,7 @@ const MAX_RETRY_MS = 30_000
 /** The `cursor.usage` RPC client as the host's `client.rpc(definition)` returns it. */
 export interface UsageClient {
   readonly get: (input: { readonly refresh?: boolean }) => Promise<unknown>
-  readonly setEnabled: (input: { readonly enabled: boolean }) => Promise<unknown>
+  readonly setEnabled: (input: { readonly enabled: boolean; readonly ifUnset?: boolean }) => Promise<unknown>
   readonly events: {
     readonly on: (name: "changed", handler: (event: { readonly data?: unknown }) => void) => () => void
   }
@@ -35,8 +35,8 @@ export interface UsageFeed {
   readonly now: Accessor<number>
   /** Reads the state; `refresh` asks the server to refetch unless its data is under 30 s old. */
   readonly load: (refresh?: boolean) => void
-  /** Turns the display on or off for every client of the server. */
-  readonly setEnabled: (enabled: boolean) => void
+  /** Turns the display on or off for every client of the server; `ifUnset` leaves an existing saved choice alone. */
+  readonly setEnabled: (enabled: boolean, options?: { readonly ifUnset?: boolean }) => void
   readonly dispose: () => void
 }
 
@@ -58,7 +58,7 @@ function errorText(error: unknown): string {
  * fetching, and the event or a poll reports when it is on again. `onAnswer`
  * runs for every state the server reports, never for a failed call.
  */
-export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageState) => void): UsageFeed {
+export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageState, fromSwitch: boolean) => void): UsageFeed {
   const [state, setState] = createSignal<UsageState>({ snapshot: null })
   const [reached, setReached] = createSignal(false)
   const [now, setNow] = createSignal(Date.now())
@@ -71,17 +71,17 @@ export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageStat
   let unsubscribe: (() => void) | undefined
   let disposed = false
 
-  const apply = (value: unknown) => {
+  const apply = (value: unknown, fromSwitch = false) => {
     const next = usageState(value)
     if (!next) return false
     setState(next)
     setReached(true)
-    onAnswer(next)
+    onAnswer(next, fromSwitch)
     return true
   }
 
-  const answered = (value: unknown) => {
-    if (disposed || !apply(value)) return
+  const answered = (value: unknown, fromSwitch = false) => {
+    if (disposed || !apply(value, fromSwitch)) return
     retryDelay = FIRST_RETRY_MS
     unsubscribe ??= client.events.on("changed", (event) => { apply(event.data) })
   }
@@ -128,11 +128,11 @@ export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageStat
     reached,
     now,
     load,
-    setEnabled: (enabled) => {
+    setEnabled: (enabled, options) => {
       const current = ++generation
       // A later flip of the switch decides; this one's answer or failure is old.
-      void client.setEnabled({ enabled })
-        .then((value) => { if (current === generation) answered(value) })
+      void client.setEnabled(options?.ifUnset ? { enabled, ifUnset: true } : { enabled })
+        .then((value) => { if (current === generation) answered(value, true) })
         .catch((error: unknown) => { if (current === generation) failed(error) })
     },
     dispose: () => {

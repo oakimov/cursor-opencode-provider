@@ -167,11 +167,11 @@ export async function registerCursorUsage(
       const refresh = input?.refresh === true
       return serve(refresh ? USAGE_FRESH_MS : USAGE_REFRESH_MS, refresh)
     },
-    setEnabled: async (input: { readonly enabled: boolean }) => {
+    setEnabled: async (input: { readonly enabled: boolean; readonly ifUnset?: boolean }) => {
       lastReadAt = now()
-      await setUsageUiEnabled(input.enabled, files)
+      const written = await setUsageUiEnabled(input.enabled, { ...files, ...(input.ifUnset ? { ifUnset: true } : {}) })
       const state = await serve(USAGE_REFRESH_MS)
-      emit(state)
+      if (written) emit(state)
       return state
     },
   })
