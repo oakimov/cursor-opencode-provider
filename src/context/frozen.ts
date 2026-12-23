@@ -189,6 +189,60 @@ function rememberMaterialized(
   return { context: frozen, reused: false }
 }
 
+async function materializeFromBase(
+  base: Record<string, unknown>,
+  input: BuildRequestContextInput,
+): Promise<Record<string, unknown>> {
+  const dynamic = await buildDynamicRequestContext(input)
+  const skillLocations = await resolveSkillLocations(input, input.workspaceRoot)
+  return materializeRequestContext(base, dynamic, {
+    tools: input.tools,
+    ...skillLocations,
+  })
+}
+
+/**
+ * Read-only RequestContext for a non-mutating `session.generate` Run: reuses
+ * the exact materialized context already sent for `conversationId` when
+ * present, or materializes from its frozen base without mutating any
+ * per-conversation frozen, materialized, or overlay state.
+ */
+export async function peekOrMaterializeRequestContext(
+  conversationId: string,
+  input: BuildRequestContextInput,
+): Promise<{ context: Record<string, unknown>; reused: boolean }> {
+  if (conversationId) {
+    const existing = materializedByConversationId.get(conversationId)
+    if (existing) {
+      trace(
+        `request_context: reused (read-only) conversationId=${conversationId} ` +
+          `tools=${advertisedMetaToolCount(existing.context)}`,
+      )
+      return { context: existing.context, reused: true }
+    }
+    const base = byConversationId.get(conversationId)
+    if (base) {
+      const instructed = withSystemInstructions(base, input.systemInstructions)
+      const context = freezeSnapshot(structuredClone(
+        await materializeFromBase(instructed, { ...input, conversationId: undefined }),
+      ))
+      trace(
+        `request_context: materialized (read-only) conversationId=${conversationId} ` +
+          `tools=${advertisedMetaToolCount(context)}`,
+      )
+      return { context, reused: true }
+    }
+  }
+  const context = freezeSnapshot(structuredClone(
+    await buildRequestContext({ ...input, conversationId: undefined }),
+  ))
+  trace(
+    `request_context: built (read-only) conversationId=${conversationId || "(none)"} ` +
+      `tools=${advertisedMetaToolCount(context)}`,
+  )
+  return { context, reused: false }
+}
+
 /**
  * Return a stable-base + live-overlay RequestContext for `conversationId`.
  * The base is built once; capability sections are rediscovered every Run
@@ -217,14 +271,9 @@ export async function getOrBuildRequestContext(
             `authoritative=${input.systemInstructions?.authoritative ?? false}`,
         )
       }
-      const dynamic = await buildDynamicRequestContext(scoped)
-      const skillLocations = await resolveSkillLocations(scoped, scoped.workspaceRoot)
       const materialized = rememberMaterialized(
         conversationId,
-        materializeRequestContext(base, dynamic, {
-          tools: scoped.tools,
-          ...skillLocations,
-        }),
+        await materializeFromBase(base, scoped),
       )
       trace(
         `request_context: materialized conversationId=${conversationId} ` +

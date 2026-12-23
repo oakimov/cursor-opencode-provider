@@ -5,7 +5,7 @@ import { isBackgroundResultHostNote } from "./host-notes.js"
 // reminders, and detached tool media with a synthetic caption.
 export const SYSTEM_UPDATE_OPEN = "<system-update>"
 export const SYSTEM_UPDATE_CLOSE = "</system-update>"
-const SYSTEM_REMINDER_OPEN = "<system-reminder>"
+export const SYSTEM_REMINDER_OPEN = "<system-reminder>"
 const SYSTEM_REMINDER_CLOSE = "</system-reminder>"
 const TOOL_MEDIA_CAPTION = "Attached media from tool result:"
 // OpenCode 2 loads a nested AGENTS.md during a step as a synthetic user message
@@ -16,6 +16,10 @@ type HostTailNote = { notes?: string[]; media?: unknown[] }
 
 export function wrappedHostNote(text: string, open: string, close: string): boolean {
   return text.startsWith(open) && text.endsWith(close)
+}
+
+export function isSystemReminder(text: string): boolean {
+  return wrappedHostNote(text.trim(), SYSTEM_REMINDER_OPEN, SYSTEM_REMINDER_CLOSE)
 }
 
 export function hostTailNote(message: LanguageModelV3CallOptions["prompt"][number]): HostTailNote | undefined {
@@ -38,7 +42,7 @@ export function hostTailNote(message: LanguageModelV3CallOptions["prompt"][numbe
       append = true
       continue
     }
-    if (wrappedHostNote(text, SYSTEM_REMINDER_OPEN, SYSTEM_REMINDER_CLOSE)) {
+    if (isSystemReminder(text)) {
       reminderOnly = true
       continue
     }

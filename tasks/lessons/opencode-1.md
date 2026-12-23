@@ -67,7 +67,15 @@ Operator setup: [OpenCode 1.x](../../docs/opencode-1.md).
   while another accepted it. The same holds on 2.x (`replayCursorRows`). The
   transform hook names no model; read the last user message's
   (`replayClassicCursorRows`, `test/plugin.test.ts`). 1.x compaction already
-  serializes history as text.
+  serializes history as text. Converting a tool to text bypassed the pruning
+  checks in both `message-v2.ts` and `compaction.ts`. Check a completed row with
+  `time.compacted` alongside a recent result in the same hook test.
+- **A stored reminder is not a request.** 1.19.6 `session/reminders.ts` saves its
+  plan or build-switch reminder on the latest user message. On an image-only
+  message it was the only pending text, matched nothing, and was sent as the
+  user's message after a compaction. The build switch can end with a plan path
+  after the closing tag: drop `synthetic` parts that open with the tag
+  (`pendingUserMessages`, `test/plugin.test.ts`).
 - **Plan entry can exist without `plan_enter`.** The primary-agent continuation
   and native `plan_exit` review still work. Resolve `Session.plan`, not a config
   directory, and never inject primary turns into helpers

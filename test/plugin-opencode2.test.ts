@@ -2566,7 +2566,7 @@ describe("opencode2 setup", () => {
       return { id: "s-retry", location: { directory: "/proj" }, permissions: [{ action: "edit", resource: "*", effect: "deny" }] }
     }
     await setupPlugin(ctx)
-    const event = { sessionID: "s-retry", agent: "plan", options: {} as Record<string, unknown> }
+    const event = { sessionID: "s-retry", agent: "plan", model: { providerID: "cursor" }, options: {} as Record<string, unknown> }
     await hooks.get("session.context")!(event)
     expect(reads).toBe(2)
     expect(event.options.opencodeSessionEditsDenied).toBe(true)
@@ -2587,6 +2587,7 @@ describe("opencode2 setup", () => {
     const event = {
       sessionID: "s-compact",
       agent: "compaction",
+      model: { providerID: "cursor" },
       options: { opencodeSessionEditsDenied: true } as Record<string, unknown>,
     }
     await hooks.get("session.context")!(event)
@@ -3443,7 +3444,7 @@ describe("opencode2 setup", () => {
     expect(parts.map(part => part.type)).toEqual(["text", "text", "text", "tool-call"])
     expect(parts[1]).toEqual(text)
     expect(parts[3]).toEqual(ordinary)
-    expect(replay[1]!.content[0]).toMatchObject(messages[1]!.content[0]!)
+    expect(replay[1]).toStrictEqual(saved[1])
     for (const [index, key, result] of [[0, "one", failed], [2, "two", success]] as const) {
       const part = parts[index]
       if (!part || !("text" in part)) throw new Error("Missing edit history")
@@ -3523,23 +3524,46 @@ describe("opencode2 setup", () => {
     })
   })
 
-  test("session.generate explicitly clears the request-local compaction option", async () => {
+  test("session.generate marks non-mutating generate and clears compaction for cursor only", async () => {
     const { ctx, hooks, sessionLocations } = fakeContext()
     sessionLocations.set("s-g", "/proj")
     await setupPlugin(ctx)
-    const event: any = {
+    const generateEvent: any = {
       sessionID: "s-g",
       agent: "build",
-      model: { providerID: "cursor" },
+      model: { providerID: "cursor", id: "composer-2.5" },
       system: [],
       messages: [],
       tools: {},
     }
-    await hooks.get("session.generate")!(event)
-    expect(event.options.opencodeCompaction).toBe(false)
+    await hooks.get("session.generate")!(generateEvent)
+    expect(generateEvent.options.opencodeCompaction).toBe(false)
+    expect(generateEvent.options.opencodeSessionGenerate).toBe(true)
+
+    const contextEvent: any = {
+      sessionID: "s-g",
+      agent: "build",
+      model: { providerID: "cursor", id: "composer-2.5" },
+      system: [],
+      messages: [],
+      tools: {},
+    }
+    await hooks.get("session.context")!(contextEvent)
+    expect(contextEvent.options.opencodeSessionGenerate).toBeUndefined()
+
+    const compactionEvent: any = {
+      sessionID: "s-g",
+      agent: "compaction",
+      model: { providerID: "cursor", id: "composer-2.5" },
+      system: [],
+      messages: [],
+      tools: {},
+    }
+    await hooks.get("session.compaction")!(compactionEvent)
+    expect(compactionEvent.options.opencodeSessionGenerate).toBeUndefined()
   })
 
-  test("session.title explicitly clears the request-local compaction option", async () => {
+  test("session.title explicitly clears the request-local compaction option without setting generate", async () => {
     const { ctx, hooks, sessionLocations } = fakeContext()
     sessionLocations.set("s-title", "/proj")
     await setupPlugin(ctx)
@@ -3551,6 +3575,43 @@ describe("opencode2 setup", () => {
     }
     await hooks.get("session.title")!(event)
     expect(event.options.opencodeCompaction).toBe(false)
+    expect(event.options.opencodeSessionGenerate).toBeUndefined()
+  })
+
+  test.each(["context", "compaction", "generate", "title"])("%s leaves other providers' options and tool results alone", async name => {
+    const { ctx, hooks } = fakeContext()
+    await setupPlugin(ctx)
+    const get = spyOn(ctx.session, "get")
+    setupCleanups.push(clearCompactionSessions, clearSessionDirectories)
+    const sessionID = "s-foreign"
+    // A concurrent Cursor request owns the opposite compaction marker.
+    const compacting = name !== "compaction"
+    markCompactionSession(sessionID, compacting)
+    markSessionDirectory(sessionID, "/cursor")
+    const messages = [{ role: "tool", content: [{
+      type: "tool-result", id: "local", name: "edit",
+      result: { type: "error", value: { error: { type: "tool.execution", message: "edit failed" } } },
+      providerMetadata: { other: { keep: true } },
+    }] }]
+    const event = {
+      sessionID,
+      ...(name === "title" ? {} : { agent: "build", tools: {} }),
+      model: { providerID: "google-ai-plan", id: "gemini-4-neon" },
+      system: [],
+      messages: structuredClone(messages),
+      options: { maxTokens: 512 },
+    }
+    const hook = hooks.get(`session.${name}`)!
+    const empty = { ...event, messages: [], options: {} }
+    await hook(empty)
+    expect(empty.options).toStrictEqual({})
+    expect(empty.messages).toStrictEqual([])
+    await hook(event)
+    expect(event.options).toStrictEqual({ maxTokens: 512 })
+    expect(event.messages).toStrictEqual(messages)
+    expect(get).not.toHaveBeenCalled()
+    expect(isCompactionSession(sessionID)).toBe(compacting)
+    expect(getSessionDirectory(sessionID)).toBe("/cursor")
   })
 })
 

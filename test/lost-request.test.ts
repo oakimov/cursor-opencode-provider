@@ -4,9 +4,12 @@ import os from "node:os"
 import path from "node:path"
 import {
   carryLostRequest,
+  clearActiveTurnRequest,
   dropLostRequest,
+  hasCompactionTurnRequest,
   noteCheckpoint,
   hasLostRequest,
+  rebindCompactionTurnRequest,
   rememberLostRequest,
   resetLostRequestsForTests,
   restoreLostRequest,
@@ -57,6 +60,71 @@ describe("lost requests", () => {
       expect(carry(held)).toBe(held)
     }
     expect(carry(".")).toBe("waiting")
+    // Stays unsent until Cursor stores a newer checkpoint (so a retry still sends it).
+    expect(peekLostRequest("ses")?.unsent).toBe(true)
+    expect(hasCompactionTurnRequest("ses")).toBe(true)
+    // Rebase rebinds the unsent record to the new conversation and still prepends it.
+    expect(carryLostRequest({
+      sessionKey: "ses",
+      conversationId: "conv-rebased",
+      checkpoint: undefined,
+      text: "later",
+      rebuildFromHistory: true,
+    })).toBe("waiting\n\nlater")
+    expect(peekLostRequest("ses")).toMatchObject({
+      conversationId: "conv-rebased",
+      checkpointKey: "none",
+      text: "waiting",
+      unsent: true,
+    })
+    // First newer checkpoint moves unsent -> activeTurn; subsequent mid-turn checkpoints keep activeTurn.
+    noteCheckpoint("ses", Uint8Array.from([2]))
+    expect(peekLostRequest("ses")).toMatchObject({ text: "waiting", activeTurn: true })
+    expect(peekLostRequest("ses")?.unsent).toBeUndefined()
+    noteCheckpoint("ses", Uint8Array.from([3]))
+    expect(peekLostRequest("ses")).toMatchObject({ text: "waiting", activeTurn: true })
+    // Rebinding across a mid-turn rebuild keeps activeTurn, and persistence round-trips it.
+    rebindCompactionTurnRequest("ses", "conv-rebuilt", undefined)
+    const savedActive = serializeLostRequest("ses")
+    resetLostRequestsForTests()
+    restoreLostRequest("ses", savedActive)
+    expect(peekLostRequest("ses")).toMatchObject({
+      conversationId: "conv-rebuilt",
+      checkpointKey: "none",
+      text: "waiting",
+      activeTurn: true,
+    })
+    // Turn end clears activeTurn (without touching an ordinary lost request).
+    clearActiveTurnRequest("ses")
+    expect(hasLostRequest("ses")).toBe(false)
+    expect(hasCompactionTurnRequest("ses")).toBe(false)
+  })
+
+  it("drops a stale unsent record when a checkpointed turn uses another conversation or checkpoint", () => {
+    const checkpoint = Uint8Array.from([1])
+    rememberLostRequest({ sessionKey: "ses", conversationId: "conv", checkpoint, text: "stale", unsent: true })
+    expect(carryLostRequest({
+      sessionKey: "ses",
+      conversationId: "conv",
+      checkpoint: Uint8Array.from([2]),
+      text: "next turn",
+      rebuildFromHistory: false,
+    })).toBe("next turn")
+    expect(hasLostRequest("ses")).toBe(false)
+  })
+
+  it("never prepends an activeTurn record onto a fresh user turn", () => {
+    const checkpoint = Uint8Array.from([1])
+    rememberLostRequest({ sessionKey: "ses", conversationId: "conv", checkpoint, text: "waiting", unsent: true })
+    noteCheckpoint("ses", Uint8Array.from([2]))
+    expect(peekLostRequest("ses")?.activeTurn).toBe(true)
+    expect(carryLostRequest({
+      sessionKey: "ses",
+      conversationId: "conv",
+      checkpoint: Uint8Array.from([2]),
+      text: "brand new turn",
+      rebuildFromHistory: false,
+    })).toBe("brand new turn")
     expect(hasLostRequest("ses")).toBe(false)
   })
 

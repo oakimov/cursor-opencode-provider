@@ -77,7 +77,10 @@ export function replayClassicCursorRows(messages: readonly unknown[]): any[] {
       const hosted = record(part?.metadata)?.providerExecuted === true
       if (part?.type === "tool" && state && hosted
         && typeof part.callID === "string" && parseEarlyRowToolCallId(part.callID)) {
-        const result = state.status === "completed" ? { type: "text", value: state.output }
+        // OpenCode 1.x session/message-v2.ts and session/compaction.ts mask pruned
+        // output on tool parts. This conversion to text bypasses both checks.
+        const result = state.status === "completed"
+          ? { type: "text", value: record(state.time)?.compacted ? "[Old tool result content cleared]" : state.output }
           : { type: "error", value: state.status === "error" ? state.error : "[Tool execution was interrupted]" }
         const row = {
           id: part.id, sessionID: part.sessionID, messageID: part.messageID, type: "text",

@@ -12,6 +12,8 @@ agent protocol. TypeScript ESM; Bun installs/tests; `tsc` builds `dist/`.
 - Support only the latest OpenCode 1.x and 2.x releases. Add no code, tests or
   backlog scope for earlier ones; when a host contract changes, replace the old
   form instead of accepting both.
+- Re-run the full test suite only when material code changes were made since its
+  last full run. Otherwise run only the test files the change affects.
 - Before changing behavior, read the [lessons index](tasks/lessons.md), the general
   lessons, and the relevant host lessons. Merge incident lessons by cause; keep
   current requirements here and dated validation in private run reports.
@@ -195,7 +197,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   sockets the unref-idle model deliberately drops.
 - Decode Cursor's error title/detail and retry verdict like Cursor CLI: required
   actions, final error codes, `isRetryable: false` and bare `permission_denied`
-  end the turn. Final and auth failures reach both hosts as `APICallError` with
+  end the turn. A failure after the stream opened is an `error` stream part,
+  never a rejected stream: 2.x classifies and stops retrying only from the part.
+  Final and auth failures reach both hosts as `APICallError` with a JSON
+  `responseBody` holding the same sanitized message,
   `x-should-retry: false`, a status below 500 and a message without OpenCode 1.x
   retry triggers (`src/errors.ts`); the Connect code stays on `cause`. A content
   refusal sent as `unauthenticated` is a 400 and never renews the token. A
@@ -232,7 +237,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   `skill` and a usable location; never send their content or freeze the list.
 - Prefer `x-opencode-session-id` over affinity fallbacks. A daemon's session
   workspace comes from host request context, not its process cwd. Persisted
-  host-agent/prompt markers must not remint a conversation. Title/summary helpers
+  host-agent/prompt markers must not remint a conversation. OpenCode 2's
+  `session.generate` (`/btw`, warming) reads the sticky conversation and never
+  writes its checkpoint, blobs, provenance, epoch or receipts; its answer keeps
+  all text, unlike a title's. Title/summary helpers
   cannot supersede a held tool Run.
 - Compaction/rebase discards old checkpoints/blobs, transfers stable workspace
   context/comparison state and admits a new baseline. Direct Cursor model

@@ -33,6 +33,7 @@ export const CURSOR_IMAGE_INPUT = {
   "gemini-4-carbon": true,
   "gemini-4-hydrogen": true,
   "gemini-4-neon": true,
+  "gemini-helium": true,
   "glm-5.2": true,
   "glm-5p3": true,
   "glm-5p3-flash": true,

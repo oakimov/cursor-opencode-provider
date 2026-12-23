@@ -1,5 +1,5 @@
 import type { CursorProviderError } from "./errors.js"
-import { trace } from "./debug.js"
+import { trace, traceVerbose } from "./debug.js"
 import { readAllFieldsStrict, type StrictRawField } from "./protocol/struct.js"
 
 export type ReplayBarrierReason =
@@ -149,6 +149,15 @@ export function announcedCallsClaimed(state: ReplaySafetyState | undefined): boo
     || state?.waitCalls?.[callId]?.completed === true)
 }
 
+export function markHistoryRebaseUnsafe(
+  state: ReplaySafetyState,
+  sessionId: string,
+  cause: string,
+): void {
+  state.historyRebaseUnsafe = true
+  trace(`recovery: history-unsafe cause=${cause} sessionId=${sessionId}`)
+}
+
 export class AttemptReplaySafety {
   private barrierReason: ReplayBarrierReason | undefined
   private stateful = false
@@ -249,8 +258,7 @@ export class AttemptReplaySafety {
   }
 
   private markHistoryUnsafe(cause: string): void {
-    this.state.historyRebaseUnsafe = true
-    trace(`recovery: history-unsafe cause=${cause} sessionId=${this.sessionId}`)
+    markHistoryRebaseUnsafe(this.state, this.sessionId, cause)
   }
 
   private mark(reason: ReplayBarrierReason, historyRepresentable: boolean, detail?: string, injectionEcho = false): void {
@@ -534,14 +542,22 @@ function validInteractionUpdateWire(
       && [1, 2, 3].every((field) => optionalField(lifecycle, field, 2))
   }
   if (![1, 4].includes(update.fn)) return true
-  const delta = update.bytes ? (readAllFieldsStrict(update.bytes) ?? []) : []
-  const text = delta.filter((field) => field.fn === 1)
   // #2 is `TextDeltaUpdate.is_server_notice` (bool) or
   // `ThinkingDeltaUpdate.thinking_style` (enum); both varints.
-  const flag = delta.filter((field) => field.fn === 2)
-  return text.length === 1 && text[0]!.wt === 2
-    && optionalField(delta, 2, 0)
-    && delta.length === text.length + flag.length
+  // Since 2026-12-22 a text delta also names its message in #3: one id for all
+  // deltas of a text block, which Cursor stores again as #4 of the block's
+  // `AssistantMessage`. Neither Cursor CLI 2026.12.15 nor Cursor IDE 3.35.11
+  // declares it. It adds nothing the host or the model saw, so a rebuild loses
+  // nothing without it. Thinking deltas carry none.
+  const delta = onlyFields(update.bytes, update.fn === 1 ? { 1: 2, 2: 0, 3: 2 } : { 1: 2, 2: 0 })
+  if (!delta?.some(field => field.fn === 1)) return false
+  // A clean unknown-frame report alone cannot establish that Cursor sent #3.
+  if (update.fn === 1) {
+    traceVerbose(delta.some(field => field.fn === 3)
+      ? "replay text delta: messageId=present"
+      : "replay text delta: messageId=absent")
+  }
+  return true
 }
 
 function validInteractionQueryWire(
@@ -557,6 +573,36 @@ function validInteractionQueryWire(
     && variants.length === 1
     && variants[0]!.wt === 2
     && INTERACTION_QUERY_FIELDS.has(variants[0]!.fn)
+}
+
+/**
+ * Parse a strict `ExecServerControlMessage.abort` top-level field (#5) into its
+ * uint32 exec id (`0` when `ExecServerAbort.id` is omitted on the wire). Any
+ * other control member, extra or repeated field, wrong wire type, or >uint32 id
+ * returns `undefined`.
+ */
+export function parseExecControlAbortField(topLevel: StrictRawField | undefined): number | undefined {
+  if (!topLevel || topLevel.fn !== 5 || topLevel.wt !== 2) return undefined
+  const abortBytes = soleField(topLevel.bytes, 1)
+  const abortFields = onlyFields(abortBytes, { 1: 0 })
+  if (!abortFields) return undefined
+  const idVarint = abortFields[0]?.varint
+  if (idVarint === undefined) return 0
+  if (idVarint > 0xffff_ffffn) return undefined
+  return Number(idVarint)
+}
+
+function validExecControlWire(
+  topLevel: StrictRawField | undefined,
+  decoded: Record<string, unknown> | undefined,
+): boolean {
+  if (!decoded) return true
+  const wireId = parseExecControlAbortField(topLevel)
+  if (wireId === undefined) return false
+  const abort = decoded.abort as Record<string, unknown> | undefined
+  if (!abort || typeof abort !== "object") return false
+  const decodedId = abort.id === undefined ? 0 : abort.id
+  return typeof decodedId === "number" && decodedId === wireId
 }
 
 function decodedMatchesWire(topLevel: StrictRawField | undefined, decoded: DecodedReplayFrame): boolean {
@@ -602,8 +648,8 @@ export function analyzeReplayFrame(
     || !TOP_LEVEL_FIELDS.has(topLevel.fn)
     || !validInteractionUpdateWire(topLevel, decoded.interactionUpdate)
     || !validInteractionQueryWire(topLevel, decoded.interactionQuery)
+    || !validExecControlWire(topLevel, decoded.execControl)
     || !decodedMatchesWire(topLevel, decoded)
-    || !!decoded.execControl
 
   const started = decoded.interactionUpdate?.tool_call_started as Record<string, unknown> | undefined
   const completed = decoded.interactionUpdate?.tool_call_completed as Record<string, unknown> | undefined

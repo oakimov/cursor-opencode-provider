@@ -5,7 +5,8 @@
  *
  * The pricing markdown is the price for every row it publishes. Context
  * windows come from the model pages listed in the docs sitemap, each read as
- * markdown. A note is not a price.
+ * markdown. A note is not a price, except the rates a promotional note states
+ * for after its own end time.
  * A rendered model page, https://docs.grok.com/build/agents-window/models/<slug>,
  * is fetched only for a selectable model or variant that has no markdown row. A page
  * never replaces a markdown row. Fast rows become synthetic `<id>-fast` ids.
@@ -146,6 +147,7 @@ const DISPLAY_NAME_TO_MODEL_ID: Record<string, string> = {
   "Gemini 4 Carbon": "gemini-4-carbon",
   "Gemini 4 Hydrogen": "gemini-4-hydrogen",
   "Gemini 4 Neon": "gemini-4-neon",
+  "Gemini Helium": "gemini-helium",
   "GLM 5.2": "glm-5.2",
   // Live AvailableModels serves the 5.3 pair as glm-5p3 ids, not glm-5.3.
   "GLM 5.3": "glm-5p3",
@@ -230,6 +232,7 @@ const MODEL_PAGE_SLUG: Record<string, string> = {
   "gemini-4-carbon": "gemini-4-carbon",
   "gemini-4-hydrogen": "gemini-4-hydrogen",
   "gemini-4-neon": "gemini-4-neon",
+  "gemini-helium": "gemini-helium",
   "glm-5.2": "glm-5-2",
   "glm-5p3": "glm-5-3",
   "glm-5p3-flash": "glm-5-3-flash",
@@ -525,34 +528,66 @@ export function catalogIdForPricingDisplayName(displayName: string): string | un
 
 /**
  * Notes the pricing markdown export dropped. The HTML of the same page still
- * lists them: older pages as `<span>Name:</span> note`, current pages as a
- * per-model card with a note `<ul>` under the rates.
+ * lists them, and every item names the models it applies to:
+ * `<li><span>Name, Other Name:</span> note</li>`. An item without that prefix
+ * is not attributed to a nearby model.
  */
 export function pricingNotesFromHtml(html: string): Map<string, string> {
   const notes = new Map<string, string[]>()
-  const add = (name: string, note: string) => {
-    if (name === "" || note === "") return
-    const current = notes.get(name) ?? []
-    if (!current.includes(note)) current.push(note)
-    notes.set(name, current)
-  }
-  const cleaned = stripComments(html)
-  const legacy =
-    /<li\b[^>]*>\s*<span class="text-primary font-medium">([^<]+):\s*<\/span>([\s\S]*?)<\/li>/gi
-  for (const match of cleaned.matchAll(legacy)) {
-    add(cellText(match[1]!), cellText(match[2]!))
-  }
-  // Current docs: <span class="text-primary text-[14px] font-medium">Name</span>
-  // … <ul class="text-fg-muted …"><li>note</li></ul>
-  const cards =
-    /<span class="text-primary[^"]*font-medium">([^<]+)<\/span>[\s\S]*?<ul class="text-fg-muted[^"]*">([\s\S]*?)<\/ul>/gi
-  for (const match of cleaned.matchAll(cards)) {
-    const name = cellText(match[1]!)
-    for (const item of match[2]!.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)) {
-      add(name, cellText(item[1]!))
+  for (const item of stripComments(html).matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)) {
+    const label = /^\s*<span\b[^>]*>([\s\S]*?):\s*<\/span>/i.exec(item[1]!)
+    if (!label) {
+      if (/\bpromotional pricing through\b/i.test(cellText(item[1]!))) {
+        throw new Error("Cannot identify the model for a promotional pricing note")
+      }
+      continue
+    }
+    const note = cellText(item[1]!.slice(label[0].length))
+    if (note === "") continue
+    for (const name of cellText(label[1]!).split(/\s*,\s*/)) {
+      const current = notes.get(name) ?? []
+      if (!current.includes(note)) current.push(note)
+      notes.set(name, current)
     }
   }
   return new Map([...notes].map(([name, lines]) => [name, lines.join("; ")]))
+}
+
+const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+const DATED_PRICE = /\b(?:promotional pricing through|[a-z]+ \d{1,2},? \d{4}|\d{1,2} [a-z]+ \d{4}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}\/\d{1,2}\/\d{4})\b/i
+const UTC_OFFSET_HOURS: Readonly<Record<string, number>> = { UTC: 0, PST: 8, PDT: 7 }
+
+/**
+ * A price row stays at its promotional rate until the end its own note states,
+ * then takes the rates the same note states for afterwards. Any other dated
+ * note fails: the row alone cannot say which rate applies today.
+ */
+function currentRow(row: ParsedRow, now: Date): ParsedRow {
+  const dated = row.notes.split("; ").filter((note) => DATED_PRICE.test(note))
+  if (!dated.length) return row
+  const invalid = () => new Error(`Unrecognized dated pricing note for ${row.displayName}: ${dated.join("; ")}`)
+  // No precedence is defined for two offers on the same row.
+  if (dated.length !== 1) throw invalid()
+  const stated = /^(?:Free )?promotional pricing through (([a-z]+) (\d{1,2}), (\d{4})) at (\d{1,2}):(\d{2}) (AM|PM) ([A-Z]{3})\. After \1: \$(\d+(?:\.\d+)?) input, \$(\d+(?:\.\d+)?) cache read, \$(\d+(?:\.\d+)?) output per 1M tokens$/i.exec(dated[0]!)
+  if (!stated) throw invalid()
+  const month = MONTHS.indexOf(stated[2]!.toLowerCase())
+  const day = Number(stated[3])
+  const year = Number(stated[4])
+  const hour = Number(stated[5])
+  const minute = Number(stated[6])
+  const offset = UTC_OFFSET_HOURS[stated[8]!.toUpperCase()]
+  const input = Number(stated[9])
+  const cacheRead = Number(stated[10])
+  const output = Number(stated[11])
+  // Validate local wall time before Date.UTC normalizes overflow or applies the offset.
+  if (month < 0 || day < 1 || day > new Date(Date.UTC(year, month + 1, 0)).getUTCDate()
+    || hour < 1 || hour > 12 || minute > 59 || offset === undefined
+    || ![input, cacheRead, output].every(Number.isFinite)) {
+    throw invalid()
+  }
+  const hour24 = hour % 12 + (stated[7]!.toUpperCase() === "PM" ? 12 : 0)
+  const ends = Date.UTC(year, month, day, hour24 + offset, minute)
+  return now.getTime() < ends ? row : { ...row, input, cacheRead, cacheWrite: undefined, output }
 }
 
 const PRICING_BULLET =
@@ -952,7 +987,7 @@ function stripComments(value: string): string {
 }
 
 function cellText(raw: string): string {
-  return decodeEntities(stripComments(raw).replace(/<[^>]+>/g, " "))
+  return decodeEntities(stripComments(raw).replace(/<\/?[a-z][^>]*>/gi, " "))
     .replace(/\s+/g, " ")
     .trim()
 }
@@ -966,19 +1001,18 @@ function parsePageMoney(value: string): number | undefined {
   return Number(match[1])
 }
 
+/** Every HTML table as rows of cell text. Only real tags are removed, so "<= 200k" stays. */
+function htmlTables(html: string): string[][][] {
+  return [...html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)].map((table) =>
+    [...table[1]!.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)]
+      .map((row) => [...row[1]!.matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((cell) => cellText(cell[1]!)))
+      .filter((cells) => cells.some((cell) => cell !== "")),
+  ).filter((rows) => rows.length > 0)
+}
+
 /** Pricing tables in a rendered model page. The raw markdown page omits them. */
 export function parseModelPagePricing(html: string): PageRow[] {
-  const tables: string[][][] = []
-  for (const table of html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)) {
-    const rows: string[][] = []
-    for (const row of table[1]!.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
-      const cells = [...row[1]!.matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((cell) =>
-        cellText(cell[1]!),
-      )
-      if (cells.some((cell) => cell !== "")) rows.push(cells)
-    }
-    if (rows.length > 0) tables.push(rows)
-  }
+  const tables = htmlTables(html)
   const pricing = tables.filter((rows) => {
     const header = rows[0]?.map((cell) => cell.toLowerCase()) ?? []
     return header[0] === "name"
@@ -1463,7 +1497,8 @@ function sortRecord<T>(record: Record<string, T>): Record<string, T> {
 }
 
 /**
- * Prices from pricing-table cells only. A note is not a price. An explicit
+ * Prices from pricing-table cells, or from a promotional note once `now` is
+ * past the end it states. No other note is a price. An explicit
  * `1M` or `500k` row becomes a tier at the context table's default window.
  * `(Fast)` and `(fast mode)` rows become `<id>-fast`. Auto is not priced here.
  */
@@ -1471,7 +1506,12 @@ export function buildPricing(
   markdown: string,
   defaultContexts: Readonly<Record<string, number>> = {},
   notesByName: ReadonlyMap<string, string> = new Map(),
+  now: Date = new Date(),
 ): PricingBuild {
+  const rows = parsePricingTables(markdown, notesByName).map((row) => currentRow(row, now))
+  const priced = new Set(rows.map((row) => row.displayName))
+  const unknown = [...notesByName.keys()].filter((name) => !priced.has(name))
+  if (unknown.length > 0) throw new Error(`Pricing notes name models without a price row: ${unknown.join(", ")}`)
   const costs: Record<string, OpenCodeModelCost> = {}
   const explicitLong = new Map<string, { cost: OpenCodeModelCost; displayName: string; notes: string }>()
   const explicitFast = new Map<string, OpenCodeModelCost>()
@@ -1482,7 +1522,7 @@ export function buildPricing(
   }> = []
   const longCoveredByBase = new Set<string>()
 
-  for (const row of parsePricingTables(markdown, notesByName)) {
+  for (const row of rows) {
     const fastModeId = fastModeModelId(row.displayName)
     if (fastModeId) {
       explicitFast.set(fastModeId, cost(row.input, row.output, row.cacheRead, row.cacheWrite))
@@ -1777,10 +1817,6 @@ function providerForModel(modelId: string): ProviderId | undefined {
   return undefined
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-}
-
 function cursorDisplayName(modelId: string): string {
   const names = Object.entries(DISPLAY_NAME_TO_MODEL_ID)
     .filter(([, id]) => id === modelId)
@@ -1984,7 +2020,16 @@ export function parseOpenAiFastPrices(
   return found
 }
 
-function anthropicFastParts(text: string, name: string): {
+/** The part of a page from the heading with this text to the next heading of any level. */
+function headingSection(html: string, title: string): string {
+  const headings = [...html.matchAll(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi)]
+  const matches = headings.flatMap((heading, index) => cellText(heading[2]!) === title ? [index] : [])
+  if (matches.length !== 1) throw new Error(`Expected one ${JSON.stringify(title)} heading, found ${matches.length}`)
+  const at = matches[0]!
+  return html.slice(headings[at]!.index + headings[at]![0].length, headings[at + 1]?.index)
+}
+
+function anthropicFastParts(html: string, name: string): {
   input: number
   output: number
   cacheRead: number
@@ -1993,58 +2038,47 @@ function anthropicFastParts(text: string, name: string): {
   write: number
   evidence: string
 } {
-  if (!/Fast mode pricing applies across the full context window/i.test(text)) {
+  const section = headingSection(html, "Fast mode pricing")
+  const rules = pageText(section)
+  if (!/\b(?:prices|pricing) appl(?:y|ies) across the full context window\b/i.test(rules)) {
     throw new Error(
       `${PROVIDER_PRICING_URL.anthropic} does not say Fast mode pricing applies across the full context window`,
     )
   }
-  if (!/Prompt caching multipliers apply on top of fast mode pricing/i.test(text)) {
+  if (!/\bPrompt caching multipliers(?: and the data residency multiplier)? apply on top of fast mode pric(?:es|ing)\b/i.test(rules)) {
     throw new Error(
       `${PROVIDER_PRICING_URL.anthropic} does not say prompt caching multipliers apply on top of fast mode pricing`,
     )
   }
-  const anchor = text.search(/Fast mode pricing applies across the full context window/i)
-  const tableAt = text.indexOf("Model Input Output", anchor)
-  const tableEnd = text.indexOf("Fast mode pricing stacks", tableAt)
-  if (tableAt < 0 || tableEnd < 0) {
-    throw new Error(`${PROVIDER_PRICING_URL.anthropic} has no Fast mode pricing table`)
-  }
-  const row = new RegExp(
-    `${escapeRegExp(name)}\\s+\\$(\\d+(?:\\.\\d+)?)\\s+USD\\s*/\\s*MTok\\s+\\$(\\d+(?:\\.\\d+)?)\\s+USD\\s*/\\s*MTok`,
-    "g",
-  )
-  const rows = [...text.slice(tableAt, tableEnd).matchAll(row)]
+  const rows = htmlTables(section)
+    .filter((table) => table[0]!.join("|") === "Model|Input|Output")
+    .flatMap((table) => table.slice(1))
+    .filter((cells) => cells[0] === name)
   if (rows.length !== 1) {
-    throw new Error(
-      `${PROVIDER_PRICING_URL.anthropic} Fast mode table has ${rows.length} rows for ${name}`,
-    )
+    throw new Error(`${PROVIDER_PRICING_URL.anthropic} Fast mode table has ${rows.length} rows for ${name}`)
   }
-  const input = Number(rows[0]![1])
-  const output = Number(rows[0]![2])
-  const writeMatches = [...text.matchAll(/5-minute cache write\s+(\d+(?:\.\d+)?)x base input price/gi)]
-  if (writeMatches.length === 0) {
-    throw new Error(`${PROVIDER_PRICING_URL.anthropic} does not state a 5-minute cache write multiplier`)
+  const rate = (cell: string | undefined) => Number(/^\$(\d+(?:\.\d+)?) USD \/ MTok$/.exec(cell ?? "")?.[1])
+  const input = rate(rows[0]![1])
+  const output = rate(rows[0]![2])
+  const caching = htmlTables(headingSection(html, "Prompt caching"))
+  const multiplier = (what: "cache hit" | "5-minute cache write", matches: (label: string) => boolean): number | undefined => {
+    const [key, column] = what === "cache hit" ? ["Model", "Cache hit multiplier"] : ["Cache operation", "Multiplier"]
+    const found = caching.filter((table) => table[0]![0] === key && table[0]![1] === column)
+      .flatMap((table) => table.slice(1))
+      .filter((cells) => matches(cells[0]!))
+    if (found.length === 0) return undefined
+    const value = /^(\d+(?:\.\d+)?)x(?: base input price)?$/.exec(found[0]![1] ?? "")?.[1]
+    if (found.length !== 1 || value === undefined) {
+      throw new Error(`${PROVIDER_PRICING_URL.anthropic} has no single ${what} multiplier for ${name}`)
+    }
+    return Number(value)
   }
-  const write = Number(writeMatches[0]![1])
-  if (writeMatches.some((match) => Number(match[1]) !== write)) {
-    throw new Error(`${PROVIDER_PRICING_URL.anthropic} states conflicting 5-minute cache write multipliers`)
+  const write = multiplier("5-minute cache write", (label) => label === "5-minute cache write")
+  const hit = multiplier("cache hit", (label) => label.split(/,\s*(?:and )?| and /i).includes(name))
+    ?? multiplier("cache hit", (label) => label === "All other models")
+  if (write === undefined || hit === undefined) {
+    throw new Error(`${PROVIDER_PRICING_URL.anthropic} has no single cache hit and 5-minute cache write multiplier for ${name}`)
   }
-  const hitAt = text.search(/What a cache hit costs depends on the model/i)
-  if (hitAt < 0) {
-    throw new Error(`${PROVIDER_PRICING_URL.anthropic} does not state cache hit multipliers`)
-  }
-  const hitSection = text.slice(hitAt)
-  const groups = [...hitSection.matchAll(/((?:Claude|All other models)[^$]*?)\s(\d+(?:\.\d+)?)x\b/g)]
-  const named = groups.filter((group) =>
-    new RegExp(`(?:^|\\s)${escapeRegExp(name)}(?:\\s|$)`).test(group[1]!),
-  )
-  const chosen = named.length > 0
-    ? named
-    : groups.filter((group) => /All other models/.test(group[1]!))
-  if (chosen.length !== 1) {
-    throw new Error(`${PROVIDER_PRICING_URL.anthropic} has no single cache hit multiplier for ${name}`)
-  }
-  const hit = Number(chosen[0]![2])
   if (![input, output, write, hit].every((value) => Number.isFinite(value) && value > 0)) {
     throw new Error(`${PROVIDER_PRICING_URL.anthropic} Fast price for ${name} is not a positive rate`)
   }
@@ -2055,7 +2089,7 @@ function anthropicFastParts(text: string, name: string): {
     cacheWrite: roundRate(input * write),
     hit,
     write,
-    evidence: rows[0]![0].replace(/\s+/g, " "),
+    evidence: rows[0]!.join(" "),
   }
 }
 
@@ -2092,7 +2126,7 @@ export function priceFromProviderPages(
     }
     if (provider === "anthropic") {
       const name = cursorDisplayName(modelId)
-      const parts = anthropicFastParts(pageText(page.html), name)
+      const parts = anthropicFastParts(page.html, name)
       const fastCost = cost(parts.input, parts.output, parts.cacheRead, parts.cacheWrite)
       pricing.costs[fastId] = fastCost
       pricing.longCoveredByBase.add(fastId)
@@ -2156,14 +2190,35 @@ function geminiLongRateMissing(gaps: readonly PricingGap[], pricing: PricingBuil
     && !pricing.longCoveredByBase.has(GEMINI_PRO_ID)
 }
 
+/** Paid Standard cells of the Gemini 3.1 Pro section, by feature. */
+function geminiProStandardRates(markdown: string): Map<string, string> {
+  const sections = markdown.split(/^## /m).filter((part) => part.startsWith("Gemini 3.1 Pro Preview "))
+  if (sections.length !== 1) return new Map()
+  // The table must follow its own label. Batch, Flex and Priority tables come after it.
+  const matches = [...sections[0]!.matchAll(/^Standard\s*(<table>[\s\S]*?<\/table>)/gm)]
+  if (matches.length !== 1) return new Map()
+  const [header, ...rows] = htmlTables(matches[0]![1]!)[0] ?? []
+  const paid = "Paid Tier, per 1M tokens in USD"
+  if (!header || header[0] !== "Feature" || header.filter((cell) => cell === paid).length !== 1) return new Map()
+  const column = header.indexOf(paid)
+  const rates = new Map<string, string>()
+  for (const cells of rows) {
+    const label = cells[0]!
+    if (rates.has(label)) return new Map()
+    rates.set(label, cells[column] ?? "")
+  }
+  return rates
+}
+
 function applyGeminiLongRate(pricing: PricingBuild, markdown: string): DerivedModelPrice {
   // Read only the paid Standard token rows for the model Cursor calls Gemini 3.1 Pro.
-  const section = markdown.split(/^## /m).find((part) => part.startsWith("Gemini 3.1 Pro Preview "))
-  const standard = /\{% tab title="Standard" %\}([\s\S]*?)\{% \/tab %\}/.exec(section ?? "")?.[1] ?? ""
-  const rows = standard.replace(/\r\n/g, "\n").split(/^\s*---\s*$/m)
+  const rates = geminiProStandardRates(markdown)
   const rateFor = (label: string) => {
-    const row = rows.find((part) => part.trimStart().startsWith(`* ${label}\n`)) ?? ""
-    const pair = /\$(\d+(?:\.\d+)?), prompts <= (\d+)k[^\n]*\n\s*\$(\d+(?:\.\d+)?), prompts > (\d+)k\b/.exec(row)
+    let cell = rates.get(label) ?? ""
+    if (label === "Context caching price") {
+      cell = cell.replace(/ \$\d+(?:\.\d+)? \/ 1,000,000 tokens per hour \(storage price\)$/, "")
+    }
+    const pair = /^\$(\d+(?:\.\d+)?), prompts <= (\d+)k(?: tokens)? \$(\d+(?:\.\d+)?), prompts > (\d+)k(?: tokens)?$/.exec(cell)
     if (!pair || pair[2] !== pair[4]) {
       throw new Error(`${PROVIDER_PRICING_URL.google} has no unambiguous Gemini 3.1 Pro Standard tier for ${label}`)
     }
@@ -2172,9 +2227,9 @@ function applyGeminiLongRate(pricing: PricingBuild, markdown: string): DerivedMo
   const input = rateFor("Input price")
   const output = rateFor("Output price (including thinking tokens)")
   const cache = rateFor("Context caching price")
-  const rates = [input, output, cache]
+  const tiers = [input, output, cache]
   const base = pricing.costs[GEMINI_PRO_ID]!
-  if (rates.some((rate) => rate.threshold !== input.threshold || !Number.isFinite(rate.base) || !Number.isFinite(rate.long))
+  if (tiers.some((rate) => rate.threshold !== input.threshold || !Number.isFinite(rate.base) || !Number.isFinite(rate.long))
     || !sameFlat(base, cost(input.base, output.base, cache.base))) {
     throw new Error(`${PROVIDER_PRICING_URL.google} Gemini 3.1 Pro Standard tiers disagree with each other or Cursor's base rate`)
   }

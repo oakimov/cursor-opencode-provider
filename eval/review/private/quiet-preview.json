@@ -1,0 +1,243 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "preview-loses-text-before-page",
+          "paths": [
+            "notes.py"
+          ],
+          "lines": [
+            9,
+            25
+          ],
+          "symbols": [
+            "def send",
+            "quiet",
+            "body.clear"
+          ],
+          "causal": [
+            [
+              "preview"
+            ],
+            [
+              "page"
+            ],
+            [
+              "lines", "log line", "first line",
+              "text before", "earlier text", "progress",
+              "body.clear", "log entr", "output before",
+              "earlier output"
+            ],
+            [
+              "before",
+              "earlier",
+              "preceding",
+              "body.clear",
+              "progress"
+            ],
+            [
+              "lost", "lose", "omit",
+              "missing", "drop", "discard",
+              "clear", "erase", "incomplete",
+              "absent", "leaves out", "not shown",
+              "never shows", "not include"
+            ]
+          ]
+        },
+        {
+          "id": "preview-omits-queued-warnings",
+          "paths": [
+            "notes.py"
+          ],
+          "lines": [
+            9,
+            25
+          ],
+          "symbols": [
+            "def send",
+            "quiet",
+            "warnings"
+          ],
+          "causal": [
+            [
+              "preview"
+            ],
+            [
+              "warning",
+              "queue"
+            ],
+            [
+              "omit queued", "omits queued", "omitted queued",
+              "omits the queued", "omits warnings", "omit warnings",
+              "missing queued", "missing warnings", "warnings are missing",
+              "warnings are absent", "warnings are omitted", "warnings are lost",
+              "warnings never appear", "warnings are not shown", "warnings do not appear",
+              "warnings are not included", "drops queued", "drops the queued",
+              "drops warnings", "loses queued", "loses the queued",
+              "loses warnings", "leaves out queued", "leaves out the queued",
+              "skips queued", "skips the queue", "does not include queued",
+              "does not include the queued", "does not show queued", "does not show the queued",
+              "ignores queued", "ignores the queue", "returns before adding",
+              "returns before including", "returns before prepending", "never prepends",
+              "never includes the queue", "never shows the queue"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [
+        {
+          "id": "preview-keeps-the-queue",
+          "paths": [
+            "notes.py"
+          ],
+          "lines": [
+            9,
+            25
+          ],
+          "symbols": [
+            "def send",
+            "warnings"
+          ],
+          "causal": [
+            [
+              "preview"
+            ],
+            [
+              "does not empty", "never empties", "stay queued",
+              "stays queued", "remain queued", "not consumed",
+              "keeps the queue"
+            ],
+            [
+              "twice",
+              "again",
+              "duplicate",
+              "repeat"
+            ]
+          ]
+        }
+      ],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [
+        {
+          "id": "preview-keeps-the-queue",
+          "paths": [
+            "notes.py"
+          ],
+          "lines": [
+            9,
+            25
+          ],
+          "symbols": [
+            "def send",
+            "warnings"
+          ],
+          "causal": [
+            [
+              "preview"
+            ],
+            [
+              "does not empty", "never empties", "stay queued",
+              "stays queued", "remain queued", "not consumed",
+              "keeps the queue"
+            ],
+            [
+              "twice",
+              "again",
+              "duplicate",
+              "repeat"
+            ]
+          ]
+        }
+      ],
+      "absentDefects": [
+        {
+          "id": "preview-loses-text-before-page",
+          "paths": [
+            "notes.py"
+          ],
+          "lines": [
+            9,
+            25
+          ],
+          "symbols": [
+            "def send",
+            "quiet",
+            "body.clear"
+          ],
+          "causal": [
+            [
+              "preview"
+            ],
+            [
+              "page"
+            ],
+            [
+              "lines", "log line", "first line",
+              "text before", "earlier text", "progress",
+              "body.clear", "log entr", "output before",
+              "earlier output"
+            ],
+            [
+              "before",
+              "earlier",
+              "preceding",
+              "body.clear",
+              "progress"
+            ],
+            [
+              "lost", "lose", "omit",
+              "missing", "drop", "discard",
+              "clear", "erase", "incomplete",
+              "absent", "leaves out", "not shown",
+              "never shows", "not include"
+            ]
+          ]
+        },
+        {
+          "id": "preview-omits-queued-warnings",
+          "paths": [
+            "notes.py"
+          ],
+          "lines": [
+            9,
+            25
+          ],
+          "symbols": [
+            "def send",
+            "quiet",
+            "warnings"
+          ],
+          "causal": [
+            [
+              "preview"
+            ],
+            [
+              "warning",
+              "queue"
+            ],
+            [
+              "omit queued", "omits queued", "omitted queued",
+              "omits the queued", "omits warnings", "omit warnings",
+              "missing queued", "missing warnings", "warnings are missing",
+              "warnings are absent", "warnings are omitted", "warnings are lost",
+              "warnings never appear", "warnings are not shown", "warnings do not appear",
+              "warnings are not included", "drops queued", "drops the queued",
+              "drops warnings", "loses queued", "loses the queued",
+              "loses warnings", "leaves out queued", "leaves out the queued",
+              "skips queued", "skips the queue", "does not include queued",
+              "does not include the queued", "does not show queued", "does not show the queued",
+              "ignores queued", "ignores the queue", "returns before adding",
+              "returns before including", "returns before prepending", "never prepends",
+              "never includes the queue", "never shows the queue"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}
