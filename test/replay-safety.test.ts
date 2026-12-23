@@ -663,6 +663,7 @@ describe("Cursor CLI 2026.09.28 frame shapes", () => {
   const update = (field: number, body: number[], extra: number[] = startedAt): number[] =>
     lengthDelimited(1, Uint8Array.from([...lengthDelimited(field, Uint8Array.from(body)), ...extra]))
   const ttft = lengthDelimited(8, Uint8Array.from([...fixed64(1), ...fixed64(2), ...fixed64(3), ...fixed64(4)]))
+  const messageId = lengthDelimited(3, new TextEncoder().encode("7f1c1d0e-5a52-4c39-9d0b-0c6f1f3f2a11"))
   const callId = lengthDelimited(1, new TextEncoder().encode("call-1"))
   const nested = lengthDelimited(2, Uint8Array.from(lengthDelimited(1, new TextEncoder().encode("x"))))
 
@@ -672,6 +673,10 @@ describe("Cursor CLI 2026.09.28 frame shapes", () => {
     ["1:2{4:2{1:2,2:0},25:0}", update(4, [...text, ...varint(2 << 3), 1]), { thinking_delta: { text: "hm" } }],
     ["1:2{5:2{1:0},25:0}", update(5, [...varint(1 << 3), 42]), {}],
     ["1:2{1:2{1:2},25:0}", update(1, text), { text_delta: { text: "hm" } }],
+    // Message id #3 on text deltas, with and without the timing metrics (#330).
+    ["1:2{1:2{1:2,3:2},25:0}", update(1, [...text, ...messageId]), { text_delta: { text: "hm" } }],
+    ["1:2{1:2{1:2,3:2},25:0},8:2{1:1,2:1,3:1,4:1,8:1}", [...update(1, [...text, ...messageId]), ...lengthDelimited(8, Uint8Array.from(
+      [1, 2, 3, 4, 8].flatMap(fixed64)))], { text_delta: { text: "hm" } }],
     ["1:2{27:2{1:0}}", update(27, [...varint(1 << 3), 2], []), {}],
     ["1:2{7:2{1:2,2:2,4:2},25:0}", update(7, [...callId, ...nested, ...lengthDelimited(4, new TextEncoder().encode("m"))]), { partial_tool_call: {} }],
     ["1:2{15:2{1:2,2:2,3:2},25:0}", update(15, [...callId, ...nested, ...lengthDelimited(3, new TextEncoder().encode("m"))]), {}],
@@ -686,6 +691,28 @@ describe("Cursor CLI 2026.09.28 frame shapes", () => {
       expect(analyzeReplayFrame(frame, { interactionUpdate }).barrier).toBeUndefined()
     })
   }
+
+  it("accepts a message id only on a text delta, once and length-delimited", () => {
+    const flag = [...varint(2 << 3), 0]
+    const barrier = (field: number, body: number[]) => analyzeReplayFrame(Uint8Array.from(update(field, body)), {
+      interactionUpdate: { [field === 1 ? "text_delta" : "thinking_delta"]: { text: "hm" } },
+    }).barrier
+    expect(barrier(1, [...text, ...flag, ...messageId])).toBeUndefined()
+    expect(barrier(1, [...messageId, ...text])).toBeUndefined()
+    for (const [name, field, body] of [
+      ["repeated id", 1, [...text, ...messageId, ...messageId]],
+      ["varint id", 1, [...text, ...varint(3 << 3), 1]],
+      ["truncated id", 1, [...text, ...messageId.slice(0, -1)]],
+      ["repeated text", 1, [...text, ...messageId, ...text]],
+      ["repeated notice", 1, [...text, ...flag, ...messageId, ...flag]],
+      ["mistyped notice", 1, [...text, ...lengthDelimited(2), ...messageId]],
+      ["another field beside the id", 1, [...text, ...messageId, ...lengthDelimited(4, Uint8Array.of(1))]],
+      ["id without text", 1, messageId],
+      ["thinking delta", 4, [...text, ...messageId]],
+    ] as const) {
+      expect(barrier(field, [...body]), name).toBe("unknown-or-malformed-frame")
+    }
+  })
 
   it("decodes an injection state update as status without a barrier", () => {
     const frame = encodeMessage("AgentServerMessage", {

@@ -1,5 +1,5 @@
 import type { CursorProviderError } from "./errors.js"
-import { trace } from "./debug.js"
+import { trace, traceVerbose } from "./debug.js"
 import { readAllFieldsStrict, type StrictRawField } from "./protocol/struct.js"
 
 export type ReplayBarrierReason =
@@ -534,14 +534,22 @@ function validInteractionUpdateWire(
       && [1, 2, 3].every((field) => optionalField(lifecycle, field, 2))
   }
   if (![1, 4].includes(update.fn)) return true
-  const delta = update.bytes ? (readAllFieldsStrict(update.bytes) ?? []) : []
-  const text = delta.filter((field) => field.fn === 1)
   // #2 is `TextDeltaUpdate.is_server_notice` (bool) or
   // `ThinkingDeltaUpdate.thinking_style` (enum); both varints.
-  const flag = delta.filter((field) => field.fn === 2)
-  return text.length === 1 && text[0]!.wt === 2
-    && optionalField(delta, 2, 0)
-    && delta.length === text.length + flag.length
+  // Since 2026-12-22 a text delta also names its message in #3: one id for all
+  // deltas of a text block, which Cursor stores again as #4 of the block's
+  // `AssistantMessage`. Neither Cursor CLI 2026.12.15 nor Cursor IDE 3.35.11
+  // declares it. It adds nothing the host or the model saw, so a rebuild loses
+  // nothing without it. Thinking deltas carry none.
+  const delta = onlyFields(update.bytes, update.fn === 1 ? { 1: 2, 2: 0, 3: 2 } : { 1: 2, 2: 0 })
+  if (!delta?.some(field => field.fn === 1)) return false
+  // A clean unknown-frame report alone cannot establish that Cursor sent #3.
+  if (update.fn === 1) {
+    traceVerbose(delta.some(field => field.fn === 3)
+      ? "replay text delta: messageId=present"
+      : "replay text delta: messageId=absent")
+  }
+  return true
 }
 
 function validInteractionQueryWire(

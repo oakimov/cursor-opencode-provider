@@ -16,10 +16,14 @@
 // JSON line per read goes to <state>/reads.jsonl and the turn ends. With
 // "error": {"code": ..., "message": ..., "details": [...]} such a Run ends in
 // that Connect error instead, after "text" when given, and only for the first
-// "times" Runs when given; later ones answer "ok". "refuseServerConfig": true
+// "times" Runs when given; later ones answer "ok". With "cutAfterReads": true the
+// first such Run closes without a checkpoint or turn end once its reads are
+// back; the next one answers "ok" and logs whether its request holds every read
+// file's text. "refuseServerConfig": true
 // answers GetServerConfig with HTTP 401. Any other
 // Run, such as a title, answers "ok". Messages are encoded with the subject's
-// own dist/protocol, as the review contracts do.
+// own dist/protocol, as the review contracts do, except text: that is written
+// as the raw bytes live Cursor sends (lib/cursor-frames.mjs).
 //
 // Prints `CURSOR_STANDIN_READY {"api":..., "proxy":..., "ca":...}` once
 // listening, and stops on SIGTERM or when stdin closes.
@@ -32,6 +36,7 @@ import http2 from "node:http2"
 import net from "node:net"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
+import { rebuiltHistoryHolds, textBlock } from "./lib/cursor-frames.mjs"
 
 export const AGENT_HOST = "agentn.standin.cursor.sh"
 export const MODEL = "composer-2.5"
@@ -158,10 +163,23 @@ function summary(path, result) {
 
 let failing = { plan: undefined, runs: 0 }
 
+/** Runs that carried this plan's request before this one; each new plan restarts the count. */
+function earlierRuns(plan) {
+  const text = JSON.stringify(plan)
+  if (failing.plan !== text) failing = { plan: text, runs: 0 }
+  return failing.runs++
+}
+
 function run(stream) {
   const send = (message) => stream.write(encodeFrame(0, encodeMessage("AgentServerMessage", message)))
+  // One block per call, so each has its own id; Cursor times a Run's first output.
+  let timed = false
+  const say = (text, repeatId = false) => {
+    for (const frame of textBlock(text, { timing: !timed, repeatId })) stream.write(encodeFrame(0, frame))
+    timed = true
+  }
   const finish = (text) => {
-    send({ interaction_update: { text_delta: { text } } })
+    say(text)
     send({ interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } } })
     stream.end(encodeFrame(2, Buffer.from("{}")))
   }
@@ -184,26 +202,33 @@ function run(stream) {
           continue
         }
         if (plan.error) {
-          // The count restarts with each plan the scenario writes.
-          const text = JSON.stringify(plan)
-          if (failing.plan !== text) failing = { plan: text, runs: 0 }
-          if (failing.runs++ >= (plan.times ?? Infinity)) {
+          if (earlierRuns(plan) >= (plan.times ?? Infinity)) {
             log("run answered")
             finish("ok")
             continue
           }
           log("run error")
-          if (plan.text) send({ interaction_update: { text_delta: { text: plan.text } } })
+          if (plan.text) say(plan.text, plan.repeatId)
           stream.end(encodeFrame(2, Buffer.from(JSON.stringify({ error: plan.error }))))
           continue
         }
+        if (plan.cutAfterReads && earlierRuns(plan) > 0) {
+          const held = rebuiltHistoryHolds(message.run_request, [
+            plan.marker, plan.text, ...plan.reads.map(path => readFileSync(path, "utf8").trim()),
+          ])
+          log(`run rebuilt results=${held}`)
+          finish("ok")
+          continue
+        }
         log(`run reads ${plan.reads.length}`)
-        if (plan.text) send({ interaction_update: { text_delta: { text: plan.text } } })
+        if (plan.text) say(plan.text)
         pending = new Map(plan.reads.map((path, index) => [index + 1, path]))
+        pending.cut = plan.cutAfterReads
         const results = new Map()
         pending.results = results
         send({ interaction_update: { tool_requests_listed: { call_count: plan.reads.length } } })
         for (const [id, path] of pending) {
+          if (pending.cut) send({ interaction_update: { tool_call_started: readCall(id, path) } })
           send({ exec_server_message: { id, read_args: { path, tool_call_id: `standin-read-${id}` } } })
         }
         continue
@@ -211,17 +236,24 @@ function run(stream) {
       const exec = message.exec_client_message
       if (pending && exec?.read_result && pending.has(exec.id) && !pending.results.has(exec.id)) {
         pending.results.set(exec.id, summary(pending.get(exec.id), exec.read_result))
+        if (pending.cut) send({ interaction_update: { tool_call_completed: readCall(exec.id, pending.get(exec.id)) } })
         if (pending.results.size === pending.size) {
           for (const id of pending.keys()) {
             appendFileSync(join(state, "reads.jsonl"), `${JSON.stringify(pending.results.get(id))}\n`)
           }
+          if (pending.cut) stream.end()
+          else finish("done")
           pending = undefined
-          finish("done")
         }
       }
     }
   })
   stream.on("error", () => {})
+}
+
+function readCall(id, path) {
+  const call_id = `standin-read-${id}`
+  return { call_id, tool_call: { tool_call_id: call_id, read_tool_call: { args: { path } } } }
 }
 
 const { key, cert, ca } = certificates()

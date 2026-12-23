@@ -9,6 +9,7 @@
 
 ### Changed
 
+- The live test reports unknown frames and whether text deltas carried a message id. The local Cursor stand-in checks both wire layouts, refusal to retry a repeated id, and recovery of text and read results after a cut Run.
 - `scripts/isolated-check.sh` has a local Cursor stand-in fail turns on each OpenCode major, with no key, when a trusted pull request changes the errors a host receives; `--live-error` runs it for any other. A final error must end the turn after one Run with Cursor's message. A new review rule asks for every path that delivers a value to a host.
 - The live narration check continues when the host showed the progress note, a completed read and the answer while the wire source was missing or ambiguous. That result stays `inconclusive` and leaves promotion unverified.
 - `scripts/isolated-check.sh` reads media through each OpenCode major's read tool against a local Cursor stand-in, with no key, when a trusted pull request changes how read media reaches Cursor; `--live-read` runs it for any other diff. Every live run is needed while an installed OpenCode release differs from `scripts/live-host-versions.txt`.
@@ -18,6 +19,7 @@
 
 ### Fixed
 
+- A Run that has written text is retried or rebuilt from history again when its stream is cut. Since 2026-12-22 Cursor sends a message id with each text delta, which the provider took for an unknown frame, so the turn ended with "automatic retry unsafe" ([#330](https://github.com/oakimov/cursor-opencode-provider/issues/330), [@nkoynov](https://github.com/nkoynov)).
 - OpenCode 2.x `session.generate` calls (`warming` keep-alive pings and `/btw`) no longer overwrite the session's Cursor checkpoint, blobs, or turn provenance, so subsequent pings and real turns resume warmly without `foreign-history` / `unfinished-prior-run` resets or repeated `cursor_image_save` calls. When no matching checkpoint is usable or a Run is held open, `generate` runs isolated without touching session state. `/btw` answers keep all their text when Cursor also tries a tool or copies an attached image, and take a message Cursor has not answered yet into account ([#290](https://github.com/oakimov/cursor-opencode-provider/issues/290), [@adonm](https://github.com/adonm)).
 - Escaped control characters in a terminal error can no longer trigger a retry on OpenCode 1.x or a false rate limit on 2.x.
 - A failed Cursor exec reply or an interrupted buffered reply now ends the step with a non-retryable error on both OpenCode majors.

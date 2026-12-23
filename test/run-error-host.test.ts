@@ -39,7 +39,7 @@ let server: http2.Http2Server
 let client: http2.ClientHttp2Session
 let trailer: Record<string, unknown> = {}
 let runs = 0
-let partialOutput = false
+let partialOutput: boolean | Buffer = false
 let bareEof = false
 let scripted: ((stream: http2.ServerHttp2Stream, message: Record<string, unknown>) => void) | undefined
 const savedProxy: Record<string, string | undefined> = {}
@@ -49,6 +49,17 @@ function frame(payload: Uint8Array, flags = 0): Buffer {
   header[0] = flags
   header.writeUInt32BE(payload.length, 1)
   return Buffer.concat([header, Buffer.from(payload)])
+}
+
+/**
+ * A text delta as Cursor sends it since 2026-12-22 (#330), in independent bytes: AgentServerMessage #1 →
+ * InteractionUpdate text_delta #1 {text #1, message id #3} beside message_started_at_ms #25. The schema has no #3.
+ */
+function textDeltaWithId(text: string, ids = 1): Buffer {
+  const field = (fn: number, body: Uint8Array) => Buffer.from([fn << 3 | 2, body.length, ...body])
+  const id = field(3, Buffer.from("7f1c1d0e-5a52-4c39-9d0b-0c6f1f3f2a11"))
+  const delta = Buffer.concat([field(1, Buffer.from(text)), ...Array<Buffer>(ids).fill(id)])
+  return frame(field(1, Buffer.concat([field(1, delta), Buffer.from([0xc8, 0x01, 0x05])])))
 }
 
 beforeAll(async () => {
@@ -74,9 +85,9 @@ beforeAll(async () => {
         if (!message.run_request) continue
         runs++
         if (partialOutput) {
-          stream.write(frame(encodeMessage("AgentServerMessage", {
+          stream.write(partialOutput === true ? frame(encodeMessage("AgentServerMessage", {
             interaction_update: { thinking_delta: { text: "Already delivered" } },
-          })))
+          })) : partialOutput)
         }
         if (!bareEof) stream.write(frame(Buffer.from(JSON.stringify(trailer)), 2))
         stream.end()
@@ -120,7 +131,7 @@ afterEach(() => {
   scripted = undefined
 })
 
-async function streamError(sessionKey: string): Promise<unknown> {
+async function streamError(sessionKey: string, tools?: LanguageModelV3CallOptions["tools"]): Promise<unknown> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-run-error-"))
   cacheHttp2SessionForTests(ORIGIN, client)
   try {
@@ -131,6 +142,7 @@ async function streamError(sessionKey: string): Promise<unknown> {
       .languageModel("composer-2.5")
     const { stream } = await model.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+      ...(tools ? { tools } : {}),
       headers: { "x-opencode-session-id": sessionKey },
     } as LanguageModelV3CallOptions)
     const reader = hostReader(stream)
@@ -427,7 +439,7 @@ describe("checkpoint eligibility across host results", () => {
     "soft-denied-background", "soft-denied-background-after-result", "soft-denied-fetch",
     "await-sleep", "await-timed-out", "await-named-poll", "await-finished", "await-woken", "await-short-sleep",
     "await-mismatched-task", "await-mismatched-duration",
-    "web-fetch", "summarized",
+    "web-fetch", "summarized", "text-message-id", "text-repeated-message-id",
   ] as const) {
     it(`recovers a post-result drop only from represented completed work (${scenario})`, async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-result-history-"))
@@ -436,6 +448,7 @@ describe("checkpoint eligibility across host results", () => {
       const delivered: number[] = []
       // Cursor announces each host call before its exec and closes it after the result.
       const lifecycle = scenario === "announced" || scenario === "announced-shell" || scenario === "cursor-run-call"
+        || scenario === "text-message-id" || scenario === "text-repeated-message-id"
         || scenario === "unannounced-completion" || scenario === "oversized"
         || scenario === "malformed-completion" || scenario === "repeated-completion-id"
       const shellVariant = scenario === "announced-shell" ? "shell_args" : "shell_stream_args"
@@ -494,6 +507,9 @@ describe("checkpoint eligibility across host results", () => {
               } } },
             } } } })
           }
+          // Text in an earlier step reached the host, so its history holds it.
+          if (scenario === "text-message-id") stream.write(textDeltaWithId("Checking first."))
+          if (scenario === "text-repeated-message-id") stream.write(textDeltaWithId("Checking first.", 2))
           started("first", "echo first")
           send({ exec_server_message: { id: 1, [shellVariant]: { command: "echo first", tool_call_id: "first" } } })
         } else if (message.exec_client_message) {
@@ -642,7 +658,14 @@ describe("checkpoint eligibility across host results", () => {
           const parts = await read()
           const call = parts.find(part => part.type === "tool-call")
           if (!call || call.type !== "tool-call") throw new Error("Expected a host command")
-          prompt.push({ role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.parse(call.input) }] })
+          const text = parts.flatMap(part => part.type === "text-delta" ? [part.delta] : []).join("")
+          if (output === "first completed" && (scenario === "text-message-id" || scenario === "text-repeated-message-id")) {
+            expect(text).toBe("Checking first.")
+          }
+          prompt.push({ role: "assistant", content: [
+            ...(text ? [{ type: "text" as const, text }] : []),
+            { type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.parse(call.input) },
+          ] })
           prompt.push({ role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "text", value: output } }] })
         }
         if (scenario === "missing-history") prompt.splice(1, 2)
@@ -651,7 +674,7 @@ describe("checkpoint eligibility across host results", () => {
           || scenario === "missing-read" || scenario === "new-file-edit" || scenario === "soft-denied-background"
           // A wait that timed out, or a sleep that ran its whole length, told the model nothing history lacks.
           || scenario === "await-sleep" || scenario === "await-timed-out" || scenario === "await-named-poll"
-          || scenario === "summarized") {
+          || scenario === "summarized" || scenario === "text-message-id") {
           const parts = await read()
           expect(parts.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
           expect(parts.some(part => part.type === "tool-call")).toBe(false)
@@ -659,6 +682,10 @@ describe("checkpoint eligibility across host results", () => {
           expect(requests[1]!.action.resume_action).toBeUndefined()
           expect(requests[1]!.conversation_id).not.toBe(requests[0]!.conversation_id)
           const text = seedText(requests[1]!.action.user_message_action)
+          if (scenario === "text-message-id") {
+            expect(text.match(/Checking first\./g)).toHaveLength(1)
+            expect(text.indexOf("Checking first.")).toBeLessThan(text.indexOf("first completed"))
+          }
           expect(text.match(/first completed/g)).toHaveLength(1)
           expect(text.match(/second completed/g)).toHaveLength(1)
           expect(text).toContain("Do not repeat completed work")
@@ -1316,6 +1343,19 @@ describe("Run errors as the host sees them", () => {
     expect((error as Error).message).not.toContain("automatic retry unsafe")
     const cause = (error as APICallError).cause
     expect(cause).toMatchObject({ hostRetryable: true, transient: false, replaySafe: false, code: "unavailable" })
+    expect(runs).toBe(1)
+  }, 30_000)
+
+  it.each([[1, true], [2, false]])("retries after a text delta with %i message id(s) only when its shape is known", async (ids, retryable) => {
+    trailer = { error: { code: "unavailable" } }
+    partialOutput = textDeltaWithId("Already delivered", ids)
+    // A call without tools holds its text, so nothing would have reached the host.
+    const error = await streamError(`ses_text_message_id_${ids}`,
+      [{ type: "function", name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }])
+
+    expect(APICallError.isInstance(error)).toBe(true)
+    expect(error).toMatchObject({ isRetryable: retryable, responseHeaders: { "x-should-retry": String(retryable) } })
+    expect((error as Error).message.includes("automatic retry unsafe")).toBe(!retryable)
     expect(runs).toBe(1)
   }, 30_000)
 })
