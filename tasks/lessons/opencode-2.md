@@ -60,7 +60,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   A queue or an exclusive create does not close that: each Location loads its
   own module copy, other processes share the file, and a damaged file has to be
   replaced. Give a write that must yield its own file, which counts only while
-  the other holds nothing (`test/usage-ui.test.ts`). A client drops
+  the other holds nothing, and have it look again after writing, or it returns
+  after the other save removed it (`test/usage-ui.test.ts`). Three fixes in a
+  row each left one order open: walk through every interleaving of the file
+  steps in a small model before choosing the next one. A client drops
   the state of a read or switch that a `changed` event overtook, but still
   takes the answer as proof that the server saved it (`test/tui-usage.test.ts`).
 - **Published types outrank early API docs.** Hook arity, domains and the
