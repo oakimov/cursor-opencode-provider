@@ -114,6 +114,7 @@ against the budget while it waits for permission.
 
 The classic plugin shows [progress notes](../README.md#progress-notes) as
 assistant text before the tool or question, even with thinking hidden.
+An unmarked thinking block immediately before ordinary text stays in reasoning.
 
 ## Usage and cost
 

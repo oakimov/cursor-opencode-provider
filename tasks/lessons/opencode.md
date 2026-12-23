@@ -633,8 +633,10 @@ These are failure lessons shared by both hosts, not a replacement for
   polluted the real turn; soft-ack it without changing mode. Do not let a title
   turn write a plan (`test/switch-mode.test.ts`).
 - **Completion can change the display channel.** Guessing from block order
-  exposed ordinary reasoning and missed marked first blocks. Preserve optional
-  field presence and check the final host order in both streaming and generated
+  exposed ordinary reasoning and missed marked first blocks. An ordinary text
+  delta ends the guess: even two complete default blocks before it can both be
+  reasoning (#287). Preserve optional field presence and check the final host
+  order in both streaming and generated
   results (`test/narration.test.ts`, `test/generate-early-row.test.ts`).
   A final transcript could pass even when the explanation was missing while
   the question waited. An early setup check also missed a second plugin
