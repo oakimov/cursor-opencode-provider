@@ -18,17 +18,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS runs this check in the macos job: GitHub is short of Mac runners
+        # and cancels a job that gets none, so a run asks for only one.
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test native harness selection and lifecycle
-        # Windows names the interpreter python; Linux and macOS images ship python3.
+        # Windows names the interpreter python; the Linux image ships python3.
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B test/test_harness_test.py
 
   # The whole suite on macOS, where the temp folder sits under a symlinked
   # /var, paths are case-insensitive and isolation uses sandbox-exec instead of
-  # Linux namespaces (those assertions skip themselves here).
+  # Linux namespaces (those assertions skip themselves here). It also runs the
+  # harness-platform check, whatever the suite's result.
   macos:
     name: Test on macOS
     runs-on: macos-latest
@@ -47,6 +50,10 @@ jobs:
 
       - name: Test
         run: bun test
+
+      - name: Test native harness selection and lifecycle
+        if: ${{ !cancelled() }}
+        run: python3 -B test/test_harness_test.py
 
   # The full suite does not pass on Windows yet (#299). These run natively
   # there: hidden, shell-free child processes (no console window under a
