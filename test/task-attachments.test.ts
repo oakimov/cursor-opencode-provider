@@ -323,7 +323,9 @@ describe("Task attachments", () => {
       exec({ id: 2, subagent_args: { tool_call_id: "t", prompt: "Inspect.", subagent_type: "generalPurpose" } }),
     ], root, [{ name: "task", description: "task" }])
     session.stream.write = () => { throw new Error("write failed") }
-    await run(session, parts)
+    await expect(run(session, parts)).rejects.toMatchObject({
+      code: "CURSOR_RUN_REPLY_FAILED", retryable: false, replaySafe: false,
+    })
     expect(session.closed).toBe(true)
     expect(toolCalls(parts)).toEqual([])
     expect(session.pending.size).toBe(0)

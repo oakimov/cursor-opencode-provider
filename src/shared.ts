@@ -17,6 +17,13 @@ export const CURSOR_PROVIDER_ID = "cursor"
 export const CURSOR_DROPPED_VARIANT_OPTION = "cursorDroppedVariant"
 /** Private provider option injected by the OpenCode plugin for summary turns. */
 export const CURSOR_COMPACTION_OPTION = "opencodeCompaction"
+/**
+ * OpenCode 2.x `session.generate` (`packages/core/src/session/generate.ts`,
+ * `packages/core/src/session.ts:236`): one-shot text generation from current
+ * session context (e.g. `warming` pings and `/btw`) without mutating session
+ * history or running a tool loop.
+ */
+export const CURSOR_SESSION_GENERATE_OPTION = "opencodeSessionGenerate"
 /** OpenCode host rebuilt its history without a provider compaction turn. */
 export const CURSOR_HISTORY_REWRITE_OPTION = "opencodeHistoryRewrite"
 /**
@@ -50,9 +57,11 @@ export const CURSOR_LATEST_ANSWER_OPTION = "opencodeLatestAnswer"
 export const CURSOR_COMPACTION_TOOL_RESULTS_OPTION = "opencodeCompactionToolResults"
 /**
  * OpenCode 1.x compaction: the user messages after the session's latest
- * answer, as `{ text, attempted }`. `attempted`: the host already asked a model
- * to answer it. The compaction prompt does not tell them from answered ones,
- * and one too large for the tail the host keeps is in no later prompt.
+ * answer, as `{ text, attempted, parts? }`. `attempted` means the host already
+ * asked a model to answer it. Keep the parts of those requests for matching
+ * and the full text for delivery. A request too large for the tail the host
+ * keeps is in no later prompt. A message whose only text is a reminder the
+ * host stored on it is not listed.
  */
 export const CURSOR_COMPACTION_PENDING_OPTION = "opencodeCompactionPending"
 /** Current OpenCode primary agent; used to invalidate incompatible checkpoints. */

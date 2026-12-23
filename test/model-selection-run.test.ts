@@ -21,6 +21,7 @@ import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { sessionManager } from "../src/session.js"
 import { CURSOR_DROPPED_VARIANT_OPTION, MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { hostReader } from "./host-reader.js"
 
 const origin = "https://agentn.model-selection-test.cursor.sh"
 const proxyKeys = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -181,7 +182,7 @@ it("keeps cache roots and atomic generations distinct even when timestamps match
         continue
       }
       const { stream } = await model.doStream(call)
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
@@ -241,7 +242,7 @@ it.each(scenarios)("sends cached selection $context fast=$fast max=$max through 
         ...(picked ? { [CURSOR_VARIANT_PARAMETERS_KEY]: parameters(picked, true) } : {}),
       } },
     })
-    const reader = stream.getReader()
+    const reader = hostReader(stream)
     for (;;) {
       const { done, value } = await reader.read()
       if (done) break
@@ -281,7 +282,7 @@ for (const host of ["classic", "modern"] as const) {
         prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
         providerOptions: { cursor: { ...(host === "classic" ? classic.options : modern.settings), ...settings } },
       })
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
@@ -336,7 +337,7 @@ for (const host of ["classic", "modern"] as const) {
           ...(host === "classic" ? classic.options : modern.settings), ...settings,
         } },
       })
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
@@ -385,7 +386,7 @@ for (const host of ["classic", "modern"] as const) {
         prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
         providerOptions: { cursor: { ...(host === "classic" ? classic.options : modern.settings), ...settings } },
       })
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break

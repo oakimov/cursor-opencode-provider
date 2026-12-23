@@ -23,6 +23,8 @@ import { resetConversationPersistenceForTests } from "../src/protocol/conversati
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { CURSOR_COMPACTION_OPTION } from "../src/shared.js"
 import { seedText } from "./seed-text.js"
+import { withTempHostCache } from "./host-cache.js"
+import { hostReader } from "./host-reader.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 
 const ORIGIN = "https://agentn.run-error-test.cursor.sh"
@@ -131,7 +133,7 @@ async function streamError(sessionKey: string): Promise<unknown> {
       prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
       headers: { "x-opencode-session-id": sessionKey },
     } as LanguageModelV3CallOptions)
-    const reader = stream.getReader()
+    const reader = hostReader(stream)
     for (;;) {
       const { done } = await reader.read()
       if (done) return undefined
@@ -147,7 +149,7 @@ describe("checkpoint eligibility across host results", () => {
   const readParts = async (model: LanguageModelV3, options: LanguageModelV3CallOptions) => {
     const parts: LanguageModelV3StreamPart[] = []
     const { stream } = await model.doStream(options)
-    const reader = stream.getReader()
+    const reader = hostReader(stream)
     for (;;) {
       const { done, value } = await reader.read()
       if (done) return parts
@@ -626,7 +628,7 @@ describe("checkpoint eligibility across host results", () => {
         const read = async () => {
           const parts: LanguageModelV3StreamPart[] = []
           const { stream } = await model.doStream(options)
-          const reader = stream.getReader()
+          const reader = hostReader(stream)
           for (;;) {
             const { done, value } = await reader.read()
             if (done) break
@@ -666,6 +668,9 @@ describe("checkpoint eligibility across host results", () => {
           expect(APICallError.isInstance(error)).toBe(true)
           expect(error).toMatchObject({ statusCode: 413, isRetryable: false })
           expect((error as APICallError).message).toMatch(/^prompt is too long/)
+          expect((error as APICallError).responseBody).toBe(
+            JSON.stringify({ error: { message: (error as APICallError).message } }),
+          )
           expect(requests).toHaveLength(1)
         } else {
           expect(await read().catch((error: unknown) => error)).toMatchObject({ isRetryable: false,
@@ -773,7 +778,7 @@ describe("checkpoint eligibility across host results", () => {
         const read = async () => {
           const parts: LanguageModelV3StreamPart[] = []
           const { stream } = await model.doStream(options)
-          const reader = stream.getReader()
+          const reader = hostReader(stream)
           for (;;) {
             const { done, value } = await reader.read()
             if (done) break
@@ -845,7 +850,7 @@ describe("checkpoint eligibility across host results", () => {
       const headers = { "x-opencode-session-id": "ses_rebase_overflow" }
       const tools = [{ type: "function" as const, name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
       const first = await model.doStream({ headers, tools, prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }] })
-      for (const reader = first.stream.getReader(); !(await reader.read()).done;) { /* drain */ }
+      for (const reader = hostReader(first.stream); !(await reader.read()).done;) { /* drain */ }
       // Another model answered since, at a length the 200k window cannot hold.
       const error = await Promise.resolve(model.doStream({ headers, tools, prompt: [
         { role: "user", content: [{ type: "text", text: "Hello" }] },
@@ -855,18 +860,21 @@ describe("checkpoint eligibility across host results", () => {
       expect(APICallError.isInstance(error)).toBe(true)
       expect(error).toMatchObject({ statusCode: 413, isRetryable: false })
       expect((error as APICallError).message).toMatch(/^prompt is too long/)
+      expect((error as APICallError).responseBody).toBe(
+        JSON.stringify({ error: { message: (error as APICallError).message } }),
+      )
       expect(requests).toBe(1)
       // Like Cursor CLI, an unmeasured route gets the whole history; Cursor's harness summarizes what does not fit.
       const other = { "x-opencode-session-id": "ses_rebase_whole" }
       const hello = await cursor.languageModel("composer-2.5").doStream({ headers: other, tools,
         prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }] })
-      for (const reader = hello.stream.getReader(); !(await reader.read()).done;) { /* drain */ }
+      for (const reader = hostReader(hello.stream); !(await reader.read()).done;) { /* drain */ }
       const whole = await cursor.languageModel("composer-2.5").doStream({ headers: other, tools, prompt: [
         { role: "user", content: [{ type: "text", text: "Hello" }] },
         { role: "assistant", content: [{ type: "text", text: `Other model ${"x".repeat(1_000_000)}` }] },
         { role: "user", content: [{ type: "text", text: "Continue" }] },
       ] })
-      for (const reader = whole.stream.getReader(); !(await reader.read()).done;) { /* drain */ }
+      for (const reader = hostReader(whole.stream); !(await reader.read()).done;) { /* drain */ }
       expect(requests).toBe(3)
     } finally {
       sessionManager.dispose()
@@ -896,7 +904,7 @@ describe("checkpoint eligibility across host results", () => {
       const tools = [{ type: "function" as const, name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
       const system = { role: "system" as const, content: `Host system prompt ${"s".repeat(60_000)}` }
       const first = await model.doStream({ headers, tools, prompt: [system, { role: "user", content: [{ type: "text", text: "Hello" }] }] })
-      for (const reader = first.stream.getReader(); !(await reader.read()).done;) { /* drain */ }
+      for (const reader = hostReader(first.stream); !(await reader.read()).done;) { /* drain */ }
       // ~36k tokens with the system prompt once, ~51k counted twice; the route keeps 44,800.
       const rebased = await model.doStream({ headers, tools, prompt: [
         system,
@@ -904,7 +912,7 @@ describe("checkpoint eligibility across host results", () => {
         { role: "assistant", content: [{ type: "text", text: `Other model ${"x".repeat(80_000)}` }] },
         { role: "user", content: [{ type: "text", text: "Continue" }] },
       ] })
-      for (const reader = rebased.stream.getReader(); !(await reader.read()).done;) { /* drain */ }
+      for (const reader = hostReader(rebased.stream); !(await reader.read()).done;) { /* drain */ }
       expect(requests).toBe(2)
     } finally {
       sessionManager.dispose()
@@ -966,7 +974,7 @@ describe("checkpoint eligibility across host results", () => {
         const read = async (options: LanguageModelV3CallOptions) => {
           const parts: LanguageModelV3StreamPart[] = []
           const { stream } = await model.doStream(options)
-          const reader = stream.getReader()
+          const reader = hostReader(stream)
           for (;;) {
             const { done, value } = await reader.read()
             if (done) return parts
@@ -1038,7 +1046,7 @@ describe("follow-up checkpoint arrival", () => {
       let wrapped = false
       let arrivedBeforeReopenReturned = false
       const parts: LanguageModelV3StreamPart[] = []
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { done, value: part } = await reader.read()
         if (done) break
@@ -1101,6 +1109,9 @@ describe("Run errors as the host sees them", () => {
             isRetryable: false,
             responseHeaders: { "x-should-retry": "false" },
           })
+          expect((caught as APICallError).responseBody).toBe(
+            JSON.stringify({ error: { message: (caught as APICallError).message } }),
+          )
           expect((caught as APICallError).cause).toBeInstanceOf(CursorAuthError)
           if (failure === "rejected login") expect((caught as APICallError).cause).toBe(authError)
           expect(requests).toBe(1)
@@ -1147,7 +1158,7 @@ describe("Run errors as the host sees them", () => {
         headers: { "x-opencode-session-id": "ses_content_refusal" },
       } as LanguageModelV3CallOptions)
       const error = await (async () => {
-        for (const reader = stream.getReader(); !(await reader.read()).done;) { /* drain */ }
+        for (const reader = hostReader(stream); !(await reader.read()).done;) { /* drain */ }
       })().then(() => undefined, (caught: unknown) => caught)
 
       expect(APICallError.isInstance(error)).toBe(true)
@@ -1155,11 +1166,97 @@ describe("Run errors as the host sees them", () => {
       expect(error).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
       // OpenCode 2 classifies this provider code as `provider.content-filter`.
       expect((error as APICallError).data).toEqual({ error: { code: "content_filter" } })
+      expect((error as APICallError).responseBody).toBe(
+        JSON.stringify({ error: { message: (error as Error).message, code: "content_filter" } }),
+      )
       expect((error as Error).message).toBe("Cursor refused the request: The provider refused to serve this request based on the content")
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
   }, 30_000)
+
+  // OpenCode 2.6 reads the status, `x-should-retry` and body of a mid-stream failure only from an `error` part
+  // (upstream packages/core/src/aisdk.ts `failure`); a stream that rejects is an unknown failure, which it retries.
+  it.each([
+    ["a final verdict", { code: "invalid_argument", message: "Error", details: [{ type: "aiserver.v1.ErrorDetails", value: POLICY_BLOCK }] }, 400],
+    ["a content refusal", { code: "unauthenticated", message: "The provider refused to serve this request based on the content" }, 400],
+    ["a spent retry budget", { code: "unavailable" }, 400],
+  ])("hands the host %s as an error part and ends the stream", async (label, error, statusCode) => {
+    trailer = { error }
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-error-part-"))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const model = createCursor({
+        name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
+        retry: { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 1 },
+      }).languageModel("composer-2.5")
+      const call = (session: string) => ({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+        headers: { "x-opencode-session-id": session },
+      }) as LanguageModelV3CallOptions
+      const parts: LanguageModelV3StreamPart[] = []
+      const reader = (await model.doStream(call(`ses_part_${label}`))).stream.getReader()
+      for (let step = await reader.read(); !step.done; step = await reader.read()) parts.push(step.value)
+
+      expect(parts.map((part) => part.type)).toEqual(["stream-start", "error"])
+      const failure = (parts[1] as { error: unknown }).error as APICallError
+      expect(APICallError.isInstance(failure)).toBe(true)
+      expect(failure).toMatchObject({ statusCode, responseHeaders: { "x-should-retry": "false" } })
+      expect(JSON.parse(failure.responseBody!).error.message).toBe(failure.message)
+
+      const generated = await Promise.resolve(model.doGenerate(call(`ses_generate_${label}`))).catch((caught: unknown) => caught)
+      expect(APICallError.isInstance(generated)).toBe(true)
+      expect(generated).toMatchObject({ statusCode, isRetryable: false })
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it.each(["throw", "drain"])("ends a failed missing-file reply (%s) with one terminal error part", async (mode) => {
+    await withTempHostCache(async (root) => {
+      const key = `ses_failed_reply_${mode}`
+      let peer: http2.ServerHttp2Stream | undefined
+      scripted = (run, message) => {
+        if (!message.run_request) return
+        runs++
+        peer = run
+        run.write(frame(encodeMessage("AgentServerMessage", {
+          interaction_update: { text_delta: { text: "Checking" } },
+        })))
+      }
+      cacheHttp2SessionForTests(ORIGIN, client)
+      const model = createCursor({
+        name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+      }).languageModel("composer-2.5")
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }],
+        tools: [{ type: "function", name: "read", inputSchema: { type: "object", properties: { filePath: { type: "string" } } } }],
+        headers: { "x-opencode-session-id": key },
+      })
+      const parts: LanguageModelV3StreamPart[] = []
+      const reader = stream.getReader()
+      for (let step = await reader.read(); !step.done; step = await reader.read()) {
+        parts.push(step.value)
+        if (step.value.type !== "text-delta") continue
+        const session = sessionManager.findOpenByOpenCodeSessionId(key)!
+        session.stream.write = () => {
+          if (mode === "throw") throw new Error("reply write failed")
+          return false
+        }
+        session.stream.waitForDrain = async () => { throw new Error("drain failed") }
+        peer!.write(frame(encodeMessage("AgentServerMessage", {
+          exec_server_message: { id: 21, read_args: { path: path.join(root, "absent.txt") } },
+        })))
+      }
+      expect(parts.filter(part => part.type === "error" || part.type === "finish")).toHaveLength(1)
+      const last = parts.at(-1)
+      if (last?.type !== "error" || !APICallError.isInstance(last.error)) throw new Error("Expected terminal APICallError")
+      expect(last.error).toMatchObject({ statusCode: 400, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+      expect(JSON.parse(last.error.responseBody!).error.message).toBe(last.error.message)
+      expect(runs).toBe(1)
+      expect(sessionManager.findOpenByOpenCodeSessionId(key)).toBeUndefined()
+    })
+  })
 
   it("keeps an error without a Cursor verdict as the provider error", async () => {
     trailer = { error: { code: "invalid_argument" } }
@@ -1301,7 +1398,7 @@ describe("retry limits across OpenCode calls", () => {
           if (reminderParts && last?.role === "user") last.content.push({ type: "text",
             text: `<system-reminder>Pending task reminder ${runs}</system-reminder>` })
           const { stream } = await model.doStream({ prompt: requestPrompt, headers: { "x-opencode-session-id": "ses_repeated_output" } })
-          const reader = stream.getReader()
+          const reader = hostReader(stream)
           while (!(await reader.read()).done) { /* drain host-visible output */ }
         } catch (error) { return error }
         return undefined
@@ -1393,7 +1490,7 @@ describe("a session that returns to a Location", () => {
       stream.end()
     }
     const read = async (model: LanguageModelV3, options: LanguageModelV3CallOptions) => {
-      const reader = (await model.doStream(options)).stream.getReader()
+      const reader = hostReader((await model.doStream(options)).stream)
       while (!(await reader.read()).done) { /* drain */ }
     }
     const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] })
@@ -1477,7 +1574,7 @@ describe("a session that returns to a Location", () => {
     }
     const read = async (model: LanguageModelV3, options: LanguageModelV3CallOptions) => {
       const parts: LanguageModelV3StreamPart[] = []
-      const reader = (await model.doStream(options)).stream.getReader()
+      const reader = hostReader((await model.doStream(options)).stream)
       for (;;) {
         const { done, value } = await reader.read()
         if (done) return parts
@@ -1527,7 +1624,7 @@ describe("foreign compaction follow-ups", () => {
   const text = (value: string) => ({ role: "user" as const, content: [{ type: "text" as const, text: value }] })
   const readParts = async (model: LanguageModelV3, options: LanguageModelV3CallOptions) => {
     const parts: LanguageModelV3StreamPart[] = []
-    const reader = (await model.doStream(options)).stream.getReader()
+    const reader = hostReader((await model.doStream(options)).stream)
     for (;;) {
       const { done, value } = await reader.read()
       if (done) return parts

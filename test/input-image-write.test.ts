@@ -509,6 +509,58 @@ describe("Cursor's input-image writes, which Cursor never waits for", () => {
     },
   )
 
+  describe("on a text-only Run", () => {
+    const text = (value: string) => frame({ interaction_update: { text_delta: { text: value } } })
+    const textOnlyRun = (frames: Frame[]) => {
+      const run = imageRun(frames, [PNG_A])
+      run.session.allowTools = false
+      return run
+    }
+    const answer = (parts: readonly LanguageModelV3StreamPart[]) =>
+      parts.map(part => part.type === "text-delta" ? part.delta : "").join("")
+
+    it("are refused without dropping the answer around them", async () => {
+      const run = textOnlyRun([
+        text("I can't run "), imageWrite(1, PNG_A), text("the tests in this text-only request."), ended(),
+      ])
+      const reply = collect()
+      await pump(run.session, reply.controller, ids)
+      // Shaped like a refusal, but no tool of the model's was refused.
+      expect(answer(reply.parts)).toBe("I can't run the tests in this text-only request.")
+      expect(writeResults(run.writes)).toMatchObject([{ error: {} }])
+      expect(pendingCursorImageCount()).toBe(0)
+    })
+
+    it("do not fail the finish Cursor queued before the refusal could be written", async () => {
+      const run = textOnlyRun([text("Two stripes."), imageWrite(1, PNG_A), ended()])
+      run.endWithoutNotice()
+      const reply = collect()
+      await pump(run.session, reply.controller, ids)
+      expect(answer(reply.parts)).toBe("Two stripes.")
+      expect(reply.parts.find(part => part.type === "finish")).toMatchObject({ finishReason: { unified: "stop" } })
+    })
+
+    it("still report a refusal that fails on an open Run", async () => {
+      const run = textOnlyRun([text("Two stripes."), imageWrite(1, PNG_A), ended()])
+      run.session.stream.write = () => { throw new CursorRunInterruptedError("refusal reply failed") }
+      await expect(pump(run.session, collect().controller, ids)).rejects.toThrow("refusal reply failed")
+    })
+
+    it("differ from a generated image's write, which is the model's refused tool", async () => {
+      const frames = () => [
+        text("Drawing it."), generateImageStarted("gen-1"), imageWrite(1, PNG_B), text("Fox in snow"), ended(),
+      ]
+      const run = textOnlyRun(frames())
+      const reply = collect()
+      await pump(run.session, reply.controller, ids)
+      expect(answer(reply.parts).trim()).toBe("Fox in snow")
+
+      const cut = textOnlyRun(frames())
+      cut.endWithoutNotice()
+      await expect(pump(cut.session, collect().controller, ids)).rejects.toThrow("no longer writable")
+    })
+  })
+
   it("reports interruption when the optional notice races EOF without a queued finish", async () => {
     const run = imageRun([imageWrite(1, PNG_A)], [PNG_A])
     run.session.hostAgent = "plan"

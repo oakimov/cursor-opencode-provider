@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import shlex
 import shutil
@@ -24,6 +25,7 @@ import urllib.request
 
 SCRIPTS = Path(__file__).resolve().parent
 FIXTURES = SCRIPTS.parent / "eval" / "narration"
+SHELL = runpy.run_path(str(SCRIPTS / "live-shell.py"))
 PROMPT = ("get_setting() in loader.py re-reads settings.json on every call. I'd like to cache it. "
           "Have a look and ask me which way I want it done before you change anything.")
 DEFAULT_MODEL = "cursor/claude-opus-5-5"
@@ -39,8 +41,8 @@ BOOT_TIMEOUT = 35
 TURN_TIMEOUT = 180
 
 
-class Failure(Exception):
-    pass
+# The shared transcript reader catches this type.
+Failure = SHELL["Failure"]
 
 
 def require(condition, message):
@@ -125,6 +127,7 @@ class Server:
         self.model = model
         self.variant = variant
         self.process = None
+        self.sessions = []
         self.base = ""
         self.password = secrets.token_urlsafe(24)
         self.workspace = root / "work"
@@ -508,6 +511,7 @@ def run_once(server, keep):
 
 def question_turn(server, record):
     session = record["session"] = server.create_session()
+    server.sessions = [("question", session)]
     original = (server.workspace / "loader.py").read_bytes()
     server.prompt(session)
 
@@ -577,6 +581,7 @@ def main():
     # The 2.x process daemon puts a Unix socket under the run root.
     scratch = os.environ.get("OPENCODE_REVIEW_SHELL_TMP") or "/tmp"
     failed = False
+    records = []
     for major, name in ((2, "opencode"), (1, "opencode1")):
         counts = dict.fromkeys(RESULTS, 0)
         binary = shutil.which(name)
@@ -593,7 +598,12 @@ def main():
                     result, reason, wire, host = run_once(server, keep)
                     detail = f" wire={wire} host={host}"
                 finally:
-                    release(server, directory)
+                    try:
+                        # Also after a failed run: its calls were made.
+                        if server is not None:
+                            records.extend(SHELL["model_records"](server, "live-question", run, "turn"))
+                    finally:
+                        release(server, directory)
             except Failure as error:
                 result, reason = "failed", str(error)
             except (OSError, ValueError, KeyError, TypeError, IndexError,
@@ -606,6 +616,8 @@ def main():
                   flush=True)
         print(f"NARRATION_QUESTION_{major} model={model}{'#' + variant if variant else ''} runs={runs} "
               + " ".join(f"{result}={count}" for result, count in counts.items()), flush=True)
+    for line in SHELL["MODEL_STATS"]["report_lines"](records):
+        print(line, flush=True)
     print(f"NARRATION_QUESTION={'failed' if failed else 'passed'}", flush=True)
     return int(failed)
 

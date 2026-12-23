@@ -288,10 +288,12 @@ import {
 import { CURSOR_EFFECTIVE_CONTEXT, MEASURED_CONTEXT_SHARE } from "./effective-context-data.js"
 import {
   bindConversationId,
+  boundConversationId,
   isActiveConversationBinding,
   peekConversationId,
   resolveConversationGroupId,
   restoreConversationBinding,
+  sessionIdToUuid,
 } from "./protocol/conversation-bind.js"
 import {
   beganWithRequest,
@@ -371,6 +373,7 @@ import {
   getFrozenRequestContext,
   getLatestRequestContext,
   getOrBuildRequestContext,
+  peekOrMaterializeRequestContext,
   resetFrozenRequestContextsForTests,
   setFrozenRequestContext,
   transferFrozenRequestContext,
@@ -383,6 +386,7 @@ import {
 import {
   admitContextEpoch,
   appendMidConversationMessage,
+  previewHostUpdates,
   reopenContextAdmissionAfterSummary,
   resetContextEpochsForTests,
 } from "./context/epoch.js"
@@ -406,6 +410,7 @@ import {
   CURSOR_LATEST_ANSWER_OPTION,
   CURSOR_HOST_AGENT_OPTION,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
+  CURSOR_SESSION_GENERATE_OPTION,
   CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION,
 } from "./shared.js"
 import { isCompactionSession } from "./compaction-marker.js"
@@ -472,6 +477,7 @@ import {
 } from "./replay-safety.js"
 import { readAllFieldsStrict } from "./protocol/struct.js"
 import {
+  buildLanguageModelV3UsageFromCounters,
   cursorUsageCountersFromTurnEnded,
   emptyLanguageModelV3Usage,
   formatCursorCacheDiagnostics,
@@ -487,6 +493,7 @@ import {
   billingLedger,
   cursorRunCost,
   hostStepPrices,
+  hostUsageCostUsd,
   maxOutputWithinUsd,
   nanoAiuForUsd,
   shapeStepUsage,
@@ -1114,6 +1121,12 @@ function openGeneration(session: CursorSession): { callId?: string } | undefined
   return found === undefined ? undefined : { callId: found || undefined }
 }
 
+/** A reply Cursor never reads failed only because Cursor had already ended the Run. */
+function runEndedBeforeReply(session: CursorSession, error: unknown): boolean {
+  return session.stream.isClosed() && (error instanceof CursorRunInterruptedError
+    || (error instanceof StreamWriteDrainError && error.cause instanceof CursorRunInterruptedError))
+}
+
 function noteRunImageCheckpoint(session: CursorSession, checkpoint: Uint8Array, frame: Frame): void {
   if (!session.historyImages || !session.openCodeSessionId) return
   noteHistoryImageCheckpoint(
@@ -1235,7 +1248,9 @@ export function createCursorLanguageModel(
         resolveCursorWireModelId(callOptions.providerOptions?.cursor, modelId), options.nativeMedia)
     }
     const retryPolicy = resolveRetryPolicy(options.retry)
-    const retryBudget = turnRetryBudget(opencodeSessionKey(callOptions), retryTurnKey(callOptions.prompt))
+    const sessionGenerate = isSessionGenerateCall(callOptions)
+    const budgetSessionKey = sessionGenerate ? undefined : opencodeSessionKey(callOptions)
+    const retryBudget = turnRetryBudget(budgetSessionKey, retryTurnKey(callOptions.prompt))
     const requestedAt = Date.now()
     let outage: OfflineWait | undefined
     for (;;) {
@@ -1244,7 +1259,7 @@ export function createCursorLanguageModel(
       } catch (error) {
         try {
           if (error instanceof CursorLocalCancellationError || callOptions.abortSignal?.aborted) {
-            forgetRetryBudget(opencodeSessionKey(callOptions), retryBudget)
+            forgetRetryBudget(budgetSessionKey, retryBudget)
             throw new CursorLocalCancellationError("Cursor Run setup cancelled", error)
           }
           // Already shaped for the host: a context-overflow 413 must keep its
@@ -1261,12 +1276,12 @@ export function createCursorLanguageModel(
             try {
               await waitForNetwork(outage, failure, {
                 signal: callOptions.abortSignal,
-                stoppedWithSessionId: opencodeSessionKey(callOptions),
+                stoppedWithSessionId: budgetSessionKey,
                 requestedAt,
               })
             } catch (waitError) {
               if (waitError instanceof CursorLocalCancellationError || callOptions.abortSignal?.aborted) {
-                forgetRetryBudget(opencodeSessionKey(callOptions), retryBudget)
+                forgetRetryBudget(budgetSessionKey, retryBudget)
               }
               throw waitError
             }
@@ -1299,6 +1314,7 @@ export function createCursorLanguageModel(
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
+        if (value.type === "error") throw value.error
         parts.push(value)
       }
       return foldStreamParts(parts)
@@ -2055,12 +2071,19 @@ function unsentRequest(
     const pending = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
       ?.[CURSOR_COMPACTION_PENDING_OPTION]
     if (!Array.isArray(pending)) return undefined
-    for (const entry of pending as ReadonlyArray<{ text?: unknown; attempted?: unknown } | null>) {
+    for (const entry of pending as ReadonlyArray<{ text?: unknown; attempted?: unknown; parts?: unknown } | null>) {
       const text = entry?.text
       if (typeof text !== "string" || !text || isCompactionHostNoteText(text)) continue
-      const request: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text }] }]
-      if (opts.checkpointed && entry?.attempted === true && beganWithRequest(sessionKey, request, 1, true)) texts = []
-      else texts.push(text)
+      if (opts.checkpointed && entry?.attempted === true) {
+        const parts = Array.isArray(entry.parts) && entry.parts.every((part) => typeof part === "string")
+          && entry.parts.join("\n") === text ? entry.parts : [text]
+        const content = parts.map((part) => ({ type: "text" as const, text: part }))
+        if (beganWithRequest(sessionKey, [{ role: "user", content }], 1, true)) {
+          texts = []
+          continue
+        }
+      }
+      texts.push(text)
     }
     if (opts.omitted) texts.unshift(opts.omitted)
     return texts.join("\n\n") || undefined
@@ -2230,13 +2253,19 @@ async function doStreamImpl(
   retryBudget: RetryBudget,
   requestedAt: number,
 ): Promise<LanguageModelV3StreamResult> {
-  await restoreSessionState(opencodeSessionKey(callOptions), opencodeGlobalCacheDir())
-  if (isCompactionCall(callOptions, opencodeSessionKey(callOptions))) {
+  const sessionKeyForCall = opencodeSessionKey(callOptions)
+  const sessionGenerate = !isCompactionCall(callOptions, sessionKeyForCall)
+    && isSessionGenerateCall(callOptions)
+  if (!(sessionGenerate && sessionManager.hasOpenRunElsewhere(sessionKeyForCall))) {
+    await restoreSessionState(sessionKeyForCall, opencodeGlobalCacheDir())
+  }
+  if (isCompactionCall(callOptions, sessionKeyForCall)) {
     return compactionStream(modelId, options, callOptions, retryPolicy, requestedAt)
   }
-  const rewriteSessionKey = opencodeSessionKey(callOptions)
+  const rewriteSessionKey = sessionKeyForCall
   const rewriteTools = extractTools(callOptions)
   const hostHistoryRewrite = rewriteSessionKey
+    && !sessionGenerate
     && !isCompactionCall(callOptions, rewriteSessionKey)
     && computeAllowTools(rewriteTools.length, callOptions.toolChoice)
     // An in-session helper is isolated below and must leave the held parent,
@@ -2253,9 +2282,11 @@ async function doStreamImpl(
     }
   }
   const hostPrompt = callOptions.prompt
-  const withoutAnswered = await leaveOutAnsweredEarlySteers(
-    hostPrompt, opencodeSessionKey(callOptions), callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION],
-  )
+  const withoutAnswered = sessionGenerate
+    ? undefined
+    : await leaveOutAnsweredEarlySteers(
+        hostPrompt, sessionKeyForCall, callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION],
+      )
   if (withoutAnswered === "all") return { stream: finishedHostStepStream() }
   if (withoutAnswered) callOptions = { ...callOptions, prompt: withoutAnswered }
   const prompt = callOptions.prompt
@@ -2279,14 +2310,22 @@ async function doStreamImpl(
     return opened
   }
 
+  let trailingToolResults: ExtractedToolResult[] = []
+  let session: CursorSession | undefined
+  if (sessionGenerate) {
+    // OpenCode 2's `session.generate` (`packages/core/src/session/generate.ts`)
+    // never mutates session history, runs tools, or supersedes a held Run.
+    prefetchedToken = await credential.token()
+    session = await openSession()
+  } else {
   // ── Continuation vs fresh turn ──
   // OpenCode embeds *all* historical tool results in every prompt. Only the
   // trailing tool-message suffix (after the last assistant/user message) is a
   // live continuation. Treating mid-prompt history as continuation caused
   // false "orphaned tool results" errors after Cursor turn_ended and OpenCode
   // started the next step with old tools still in the prompt body.
-  let trailingToolResults = extractTrailingToolResults(prompt)
-  let session = findContinuationSession(trailingToolResults)
+  trailingToolResults = extractTrailingToolResults(prompt)
+  session = findContinuationSession(trailingToolResults)
   if (trailingToolResults.length === 0) {
     const steered = continuationAfterEarlySteers(prompt, opencodeSessionKey(callOptions))
     if (steered) ({ results: trailingToolResults, session } = steered)
@@ -2503,9 +2542,11 @@ async function doStreamImpl(
       }
     }
   }
+  }
 
-  let activeSession = session
+  let activeSession = session!
   let pumpingThisStream = false
+  const budgetSessionKey = sessionGenerate ? undefined : sessionKeyForCall
 
   return {
     stream: new ReadableStream<V3Part>({
@@ -2534,6 +2575,7 @@ async function doStreamImpl(
               retryPolicy,
               retryBudget,
               canRebaseFromHistory: (failed) => {
+                if (sessionGenerate) return false
                 const completed = new Set(extractToolResults(prompt)
                   .map(result => `${result.sessionId}:${result.execId}`))
                 // The provider's own answers ran nothing on the host and have no result of their own.
@@ -2564,7 +2606,7 @@ async function doStreamImpl(
             pumpingThisStream = false
           }
           if (activeSession.closed && activeSession.pending.size === 0) {
-            forgetRetryBudget(opencodeSessionKey(callOptions), retryBudget)
+            forgetRetryBudget(budgetSessionKey, retryBudget)
           }
           try {
             controller.close()
@@ -2582,7 +2624,7 @@ async function doStreamImpl(
           })
         } catch (e) {
           if (e instanceof CursorLocalCancellationError || callOptions.abortSignal?.aborted) {
-            forgetRetryBudget(opencodeSessionKey(callOptions), retryBudget)
+            forgetRetryBudget(budgetSessionKey, retryBudget)
           }
           activeSession.pumpActive = false
           trace(`pull: pump threw (cleaning up): ${(e as Error).message}`)
@@ -2601,7 +2643,11 @@ async function doStreamImpl(
             sessionManager.close(activeSession)
           }
           try {
-            controller.error(hostFacingError(e))
+            // An error part, not controller.error(): OpenCode 2.6 classifies a
+            // mid-stream failure (status, `x-should-retry`, body) only from the
+            // part and retries a stream that rejects as an unknown failure.
+            controller.enqueue({ type: "error", error: hostFacingError(e) })
+            controller.close()
           } catch {
             /* controller already errored/closed */
           }
@@ -2665,6 +2711,9 @@ export async function pumpWithRecovery(input: {
   let turnCheckpoint: Uint8Array | undefined
   // The history images `turnCheckpoint` holds, for the Run that resumes it.
   let turnCheckpointImages: string[] | undefined
+  // Ephemeral blobs written during a read-only `session.generate` turn, carried
+  // across in-turn resumes because they are never written to the shared store.
+  let turnReadOnlyBlobs: Map<string, Uint8Array> | undefined
   let resumedAttempt = false
   let noProgressResumes = 0
   let openingFailure: CursorProviderError | undefined
@@ -2690,6 +2739,7 @@ export async function pumpWithRecovery(input: {
     if (!resumedAttempt) {
       turnCheckpoint = undefined
       turnCheckpointImages = undefined
+      turnReadOnlyBlobs = undefined
     }
     // Host notes the failed Run never checkpointed belong to this turn.
     const unackedNotes = takeHostNoteInjections(pumpedSession)
@@ -2717,6 +2767,11 @@ export async function pumpWithRecovery(input: {
       recovery.kind === "resume" ? next.sessionId : undefined,
     )
     if (recovery.kind === "resume") {
+      if (turnReadOnlyBlobs?.size) {
+        // Read-only Runs never write new blobs into the shared conversation store,
+        // so carry this turn's local blobs across an in-turn resume.
+        for (const [key, data] of turnReadOnlyBlobs) next.blobs.set(key, data)
+      }
       next.replaySafety = {
         ...pumpedSession.replaySafety,
         execs: pumpedSession.replaySafety?.execs?.slice(),
@@ -2850,6 +2905,10 @@ export async function pumpWithRecovery(input: {
         `attempt=${attempt} elapsedMs=${Date.now() - pumpStartedAt} code=${failure.code} transient=${failure.transient} ` +
         `replaySafe=${failure.replaySafe} barrier=${failure.replayBarrier ?? "none"} ` +
         `checkpoint=${!!pumpedSession.resumeCheckpoint} revoked=${!!pumpedSession.checkpointRevoked} pending=${pumpedSession.pending.size}`)
+      if (pumpedSession.readOnlyConversation && pumpedSession.blobs.size > 0) {
+        turnReadOnlyBlobs ??= new Map()
+        for (const [key, data] of pumpedSession.blobs) turnReadOnlyBlobs.set(key, data)
+      }
       // A renewable credential error may follow a checkpoint too. Retain it
       // before either recovery path so a later attempt can still resume it.
       if (pumpedSession.resumeCheckpoint) {
@@ -3354,11 +3413,13 @@ async function startSession(
     ? nativeSelection(prompt, mediaAccess, limits, options.nativeMedia.videoFps)
     : undefined
   const nativeVideoTurn = !!selection?.videos.length
+  const sessionGenerate = !isCompaction && isSessionGenerateCall(callOptions)
   const toolState = await resolveTurnToolState({
     sessionKey,
     incomingTools,
     toolChoice: callOptions.toolChoice,
     isCompaction,
+    readOnly: sessionGenerate,
     abortSignal: callOptions.abortSignal,
   })
   const tools = nativeVideoTurn ? [] : toolState.advertisedTools
@@ -3376,10 +3437,22 @@ async function startSession(
   const unfinishedPriorRun = recovery?.kind === "rebase" && recovery.reason === "unfinished-prior-run"
   let resumeRecovery = recovery?.kind === "resume" ? recovery : undefined
   let resuming = !!resumeRecovery
-  const lifecycle = !nativeVideoTurn && !allowTools && !isCompaction && (!recovery || unfinishedPriorRun)
-  // Isolated helpers must not share the parent's openCodeSessionId or sticky
-  // conversation: registerSession would otherwise supersede the held parent Run.
-  const ephemeralRun = lifecycle || isolateHelper
+  const lifecycle = !nativeVideoTurn && !allowTools && !isCompaction && !sessionGenerate
+    && (!recovery || unfinishedPriorRun)
+  // Isolated helpers and non-mutating `session.generate` Runs must not own the
+  // parent's openCodeSessionId or mutate its sticky conversation: registerSession
+  // would otherwise supersede a held Run and turn provenance would advance past
+  // the host's history.
+  const ephemeralRun = lifecycle || isolateHelper || sessionGenerate
+  const warmGenerateCandidate = sessionGenerate && !resuming && !isolateHelper && recovery?.kind !== "rebase"
+    ? resolveWarmGenerateCandidate({
+        sessionKey,
+        cacheDir,
+        prompt,
+        providerOptions,
+      })
+    : undefined
+  const warmGenerate = !!warmGenerateCandidate
   // v1 sets `options.workspaceRoot` correctly per invocation (`input.directory`,
   // one plugin instance per project). OpenCode 2.0 runs one daemon across many
   // projects, so its static option is only a last-resort fallback. Prefer the
@@ -3436,10 +3509,12 @@ async function startSession(
   // system prompt and OpenCode's newly compacted history.
   let bound = resuming
     ? { conversationId: resumeRecovery!.conversationId, reset: false, previousId: undefined }
-    : bindConversationId(isCompaction ? undefined : sessionKey, {
-        reset: resetState.reset || recovery?.kind === "rebase" || !!foreignHistory,
-        ephemeral: ephemeralRun,
-      })
+    : warmGenerateCandidate
+      ? { conversationId: warmGenerateCandidate.conversationId, reset: false, previousId: undefined }
+      : bindConversationId(isCompaction ? undefined : sessionKey, {
+          reset: resetState.reset || recovery?.kind === "rebase" || !!foreignHistory,
+          ephemeral: ephemeralRun,
+        })
   if (historyImport && !resuming) {
     historyImport.conversations.set(bound.conversationId, {})
     if (historyImport.previousId) {
@@ -3452,11 +3527,13 @@ async function startSession(
     if (resetState.reset) clearUnansweredEarlySteers(sessionKey)
     trackTurnProvenance(sessionKey, bound.conversationId)
   }
-  let conversationState = ephemeralRun
-    ? undefined
-    : resuming
-      ? resumeRecovery!.checkpoint
-      : (bound.reset ? undefined : getCheckpoint(bound.conversationId))
+  let conversationState = resuming
+    ? resumeRecovery!.checkpoint
+    : warmGenerateCandidate
+      ? Uint8Array.from(warmGenerateCandidate.checkpoint)
+      : ephemeralRun || bound.reset
+        ? undefined
+        : getCheckpoint(bound.conversationId)
   let checkpointGraph: ConversationBlobGraphStats = conversationState
     ? inspectConversationBlobGraph(bound.conversationId, conversationState)
     : { count: 0, bytes: 0, complete: true }
@@ -3511,25 +3588,22 @@ async function startSession(
     && (!recovery || checkpointUnusable || unfinishedPriorRun)
   // A turn on a checkpoint this provider summarized for the host: the host's
   // copy of that summary is a user message here, and Cursor holds it.
-  const answeredSummary = computesLiveTurn && sessionKey && !recovery && conversationState?.length
+  const answeredSummary = (computesLiveTurn || warmGenerate) && sessionKey && !recovery && conversationState?.length
     ? checkpointedSummary(sessionKey, conversationState) : undefined
   let omittedSummary = false
-  const liveTurn = computesLiveTurn
-    ? liveUserTurn(prompt, answeredSummary ? {
-      omit: (text) => {
-        if (omittedSummary) return false
-        omittedSummary = text.startsWith("<conversation-checkpoint>\n")
-          && text.includes(`\n<summary>\n${answeredSummary}\n</summary>\n`)
-          && text.endsWith("\n</conversation-checkpoint>")
-        return omittedSummary
-      },
-    } : undefined)
-    : undefined
+  const omitSummary = (text: string) => {
+    if (!answeredSummary || omittedSummary) return false
+    omittedSummary = text.startsWith("<conversation-checkpoint>\n")
+      && text.includes(`\n<summary>\n${answeredSummary}\n</summary>\n`)
+      && text.endsWith("\n</conversation-checkpoint>")
+    return omittedSummary
+  }
+  const liveTurn = computesLiveTurn ? liveUserTurn(prompt, { omit: omitSummary }) : undefined
   // An import retry seeds the same transcript and keeps the acknowledgment as its action.
-  const continueInterruptedTurn = recovery?.kind === "rebase" && !isCompaction && !checkpointUnusable && !unfinishedPriorRun
+  const continueInterruptedTurn = recovery?.kind === "rebase" && !isCompaction && !sessionGenerate && !checkpointUnusable && !unfinishedPriorRun
   let userText = continueInterruptedTurn
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
-    : (liveTurn?.text || extractUserText(lastUser) || ".")
+    : (liveTurn?.text || (warmGenerate && unansweredUserText(prompt, sessionKey, omitSummary)) || extractUserText(lastUser) || ".")
   if (omittedSummary) {
     trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   }
@@ -3555,19 +3629,19 @@ async function startSession(
         latest: liveText,
       })
     }
-  } else if (sessionKey && !isCompaction && recovery?.kind === "rebase") {
+  } else if (sessionKey && !isCompaction && !sessionGenerate && recovery?.kind === "rebase") {
     dropLostRequest(sessionKey)
   }
   // The turn held nothing but the summary copy. This text is the provider's
   // own, never a request to carry over or to import as the user's.
-  if (omittedSummary && userText === ".") userText = COMPACTION_CONTINUE_TEXT
+  if (omittedSummary && !sessionGenerate && userText === ".") userText = COMPACTION_CONTINUE_TEXT
   // After an approved SwitchMode, inject the Cursor CLI-shaped mode reminder
   // (same <system_reminder> contract the CLI uses after flipping unifiedMode).
   const startedWithCheckpoint = !!conversationState
-  if (startedWithCheckpoint) {
+  if (startedWithCheckpoint && !sessionGenerate) {
     userText = groundCheckpointTurnText(userText, true, workspaceRoot, cursorTools)
   }
-  if (!isCompaction && !lifecycle && sessionKey) {
+  if (!isCompaction && !lifecycle && !sessionGenerate && sessionKey) {
     const previousHostAgent = promptIdentityBySession.get(sessionKey)?.hostAgent
     const followed = followHostPlanAgent(sessionKey, previousHostAgent, hostAgent)
     if (followed) {
@@ -3584,10 +3658,15 @@ async function startSession(
   // checkpoint Turns — never folded into the frozen system baseline.
   const seeds = historyImport ? new Map<number, SeedHistoryMessage>() : undefined
   let history = extractPromptHistory(prompt, {
-    liveTurnStart: liveTurn?.start,
+    // Generate appends exactly one request. A file-only request has no seed
+    // text to pop, so split by position before converting the earlier messages.
+    liveTurnStart: sessionGenerate && prompt.at(-1)?.role === "user" ? prompt.length - 1 : liveTurn?.start,
     preserveTrailingUser: continueInterruptedTurn,
     // A foreign-history rebase replays the other model's tool results too.
-    toolResults: resetState.reset || foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase
+    // An isolated `session.generate` Run (e.g. `/btw` while a Run is held or
+    // after another provider answered) has no checkpoint and must retain
+    // completed tool results so the side answer sees what earlier tools returned.
+    toolResults: resetState.reset || foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase || (sessionGenerate && !conversationState)
       ? "all" : (recovery?.kind === "rebase" ? "trailing" : "omit"),
     seeds,
   })
@@ -3602,14 +3681,14 @@ async function startSession(
     ...(continueInterruptedTurn ? { seededStepNotes: liveTail(prompt).notes } : {}),
     liveTurnStart: liveTurn?.start,
   })
-  const editGuidance = isCompaction || lifecycle || resuming
+  const editGuidance = isCompaction || lifecycle || sessionGenerate || resuming
     ? undefined
     : sessionEditsGuidance(conversationId, sessionEditsDenied, {
         carriesEarlierState: startedWithCheckpoint,
         carriesEditDeny: userTurnHostNotes.carriedNotes.some(batch =>
           batch.notes.some(note => note.includes(SESSION_EDITS_DENIED_REMINDER))),
       })
-  const modeReminder = isCompaction || lifecycle || resuming
+  const modeReminder = isCompaction || lifecycle || sessionGenerate || resuming
     ? undefined
     : nativePlanPromptOwnsMode
       ? takeActiveCursorModeReminder(undefined, { sessionEditsDenied: editGuidance })
@@ -3618,7 +3697,7 @@ async function startSession(
           ...(hostAgent ? { hostAgent } : {}),
           sessionEditsDenied: editGuidance,
         })
-  const hostPlanAgentNote = isCompaction || lifecycle || resuming
+  const hostPlanAgentNote = isCompaction || lifecycle || sessionGenerate || resuming
     ? undefined
     : takeHostPlanAgentNote(sessionKey, conversationId, hostAgent, cursorTools, {
         ...(hostPlanFileFor(sessionKey) ? { hostPlanFile: hostPlanFileFor(sessionKey)! } : {}),
@@ -3626,6 +3705,7 @@ async function startSession(
       })
   const oneShotReminders = [
     videoHandoff ? "Only the earlier text is available. Do not claim a fresh reading of the earlier video." : undefined,
+    ...(warmGenerate ? previewHostUpdates({ conversationId, hostSystem: baseSystemPrompt, hostAgent, workspaceRoot }) : []),
     hostPlanAgentNote,
     ...userTurnHostNotes.reminders,
     // Deferred notes can contain an older permission reminder. The current
@@ -3639,8 +3719,9 @@ async function startSession(
   // message, which Cursor does not follow.
   let systemPrompt: string | undefined
   let systemInstructions: SystemInstructions | undefined
-  if (lifecycle) {
-    // Ephemeral title/helper Runs — do not initialize a sticky Context Epoch.
+  if (lifecycle || sessionGenerate) {
+    // Ephemeral title/helper and non-mutating `session.generate` Runs must not
+    // initialize or advance a sticky Context Epoch.
     systemPrompt = startedWithCheckpoint
       ? undefined
       : [baseSystemPrompt, interactionGuidance, ...oneShotReminders].filter(Boolean).join("\n\n")
@@ -3649,7 +3730,8 @@ async function startSession(
     }
     const ephemeralText = systemPrompt
       ?? [baseSystemPrompt, interactionGuidance].filter(Boolean).join("\n\n")
-    if (ephemeralText) systemInstructions = { text: ephemeralText, authoritative: true }
+    // A Run on the conversation's checkpoint, a resumed one included, keeps its frozen rule.
+    if (ephemeralText) systemInstructions = { text: ephemeralText, authoritative: !startedWithCheckpoint }
   } else {
     const admitted = admitContextEpoch({
       conversationId,
@@ -3701,7 +3783,9 @@ async function startSession(
 
   const modelInfo = availableModels?.find((m) => m.id === cursorModelId)
   // A Run without a checkpoint (new, reset, rebased or compacted conversation) sends every image.
-  const heldImages = sessionKey && !ephemeralRun && conversationState
+  // A warm `session.generate` Run reads the sticky checkpoint's held-image set
+  // without recording new hashes so history images are skipped.
+  const heldImages = sessionKey && (!ephemeralRun || warmGenerate) && conversationState
     ? heldHistoryImageHashes(sessionKey, conversationId, conversationState)
     : undefined
   const imageUser = selection?.bytes && lastUser
@@ -3777,10 +3861,17 @@ async function startSession(
 
   // Freeze RequestContext per conversation_id (CLI parity). Rebuilding every
   // Run mutates volatile slices (git porcelain, layout) and breaks prompt cache.
-  const { context: requestContext, reused: requestContextReused } = await getOrBuildRequestContext(
-    conversationId,
-    { workspaceRoot, tools: cursorTools, mergedConfig, systemInstructions, sessionID: sessionKey },
-  )
+  // A `session.generate` Run reads the sticky conversation's frozen context
+  // without mutating its frozen base, materialized cache, or overlay hold.
+  const { context: requestContext, reused: requestContextReused } = sessionGenerate
+    ? await peekOrMaterializeRequestContext(
+        warmGenerate || resuming ? conversationId : "",
+        { workspaceRoot, tools: cursorTools, mergedConfig, systemInstructions, sessionID: sessionKey },
+      )
+    : await getOrBuildRequestContext(
+        conversationId,
+        { workspaceRoot, tools: cursorTools, mergedConfig, systemInstructions, sessionID: sessionKey },
+      )
   // RequestContext `agent_skills` is path-desc from the epoch catalog (locations
   // from the host skills bridge / OpenCode 2 skill.list / OpenCode 1 catalog
   // paths). No disk scan and no Mid-Conversation skill XML: host
@@ -3899,9 +3990,9 @@ async function startSession(
     baseURL: agentBaseUrl, headers: options.headers,
   }, reqBytes, "initial Run request", {
     signal: callOptions.abortSignal,
-    stoppedWithSessionId: lifecycle ? undefined : sessionKey,
+    stoppedWithSessionId: lifecycle || sessionGenerate ? undefined : sessionKey,
     requestedAt,
-    preserveLostRequest: isCompaction,
+    preserveLostRequest: isCompaction || sessionGenerate,
     verifiedConnection: isCompaction,
   })
   const stream = await openRun(token).catch(async (error: unknown) => {
@@ -3911,7 +4002,7 @@ async function startSession(
     token = await credential.token()
     return openRun(token)
   })
-  if (!isCompaction && !lifecycle && !resuming) recordSessionEditsGuidance(conversationId, sessionEditsDenied)
+  if (!isCompaction && !lifecycle && !sessionGenerate && !resuming) recordSessionEditsGuidance(conversationId, sessionEditsDenied)
   const historyImages = sessionKey && !ephemeralRun ? runHistoryImages(heldImages) : undefined
   if (historyImages) noteHistoryImagesSent(historyImages, imageExtraction.hashes, requestAfterFrame)
 
@@ -3963,14 +4054,15 @@ async function startSession(
       switchModeInTurn: false,
     },
     openCodeSessionId: ephemeralRun || isCompaction ? undefined : sessionKey,
-    stoppedWithSessionId: lifecycle ? undefined : sessionKey,
-    checkpointRebaseEligible: !ephemeralRun && !resuming && !recovery && !!conversationState,
+    stoppedWithSessionId: lifecycle || sessionGenerate ? undefined : sessionKey,
+    ...(sessionGenerate ? { readOnlyConversation: true } : {}),
+    checkpointRebaseEligible: (!ephemeralRun || warmGenerate) && !resuming && !recovery && !!conversationState,
     hostAgent,
     ...(sessionEditsDenied ? { sessionEditsDenied: true } : {}),
     sessionPermissionsUnavailable: sessionPermissionsUnavailableFromCallOptions(callOptions),
     stableSystemPromptHash: frozenSystemPromptHash,
     postCompactionRebase: false,
-    toolCatalog: sessionKey ? snapshotToolCatalog(sessionKey) : structuredClone(tools),
+    toolCatalog: sessionKey && !sessionGenerate ? snapshotToolCatalog(sessionKey) : structuredClone(tools),
     knownMcpServers,
     stream,
     frames: stream.frames()[Symbol.asyncIterator](),
@@ -4037,7 +4129,7 @@ async function startSession(
       signal,
       stoppedWithSessionId: session.stoppedWithSessionId ?? session.openCodeSessionId,
       requestedAt: session.requestedAt ?? session.createdAt,
-      preserveLostRequest: isCompaction,
+      preserveLostRequest: isCompaction || sessionGenerate,
       verifiedConnection: isCompaction,
     })
     abortIfNeeded(signal, next)
@@ -4936,7 +5028,7 @@ export async function drainSessionUntilTurnEnded(
           if (session.cacheDiagnostics) session.cacheDiagnostics.checkpointUpdates++
           const observation = checkpointObservation(session, frame)
           recordCheckpointedHostNotes(session, bytes)
-          setCheckpoint(session.conversationId, bytes, observation)
+          if (!session.readOnlyConversation) setCheckpoint(session.conversationId, bytes, observation)
           noteCheckpoint(session.openCodeSessionId, bytes)
           acceptResumeCheckpoint(session, bytes, frame)
           markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
@@ -6375,13 +6467,7 @@ async function leaveOutAnsweredEarlySteers(
   })) return undefined
   const hostTurn = steerHostTurn(prompt, tail.start)
   const notes = tail.notes.map(hostTailNote)
-  const answered = new Map<number, EarlySteer>()
-  for (const { index, text } of tail.texts) {
-    const taken = [...answered.values()]
-    const [record] = matchEarlySteers(sessionKey, [text], (candidate) =>
-      candidate.answered && (!candidate.hostTurn || candidate.hostTurn === hostTurn) && !taken.includes(candidate))
-    if (record) answered.set(index, record)
-  }
+  const answered = answeredSteerCopies(sessionKey, tail.texts, hostTurn)
   if (answered.size === 0) return undefined
   const firstCopy = [...answered.values()].some((record) => !record.hostTurn)
   for (const record of answered.values()) record.hostTurn = hostTurn
@@ -6404,6 +6490,50 @@ async function leaveOutAnsweredEarlySteers(
   }
   if (run) await persistTerminalCheckpoint(run)
   return "all"
+}
+
+/** The answered early steer each trailing user message is the host's copy of, by prompt index. */
+function answeredSteerCopies(
+  sessionKey: string | undefined,
+  texts: ReadonlyArray<{ index: number; text: string }>,
+  hostTurn: string,
+): Map<number, EarlySteer> {
+  const answered = new Map<number, EarlySteer>()
+  for (const { index, text } of texts) {
+    const taken = [...answered.values()]
+    const [record] = matchEarlySteers(sessionKey, [text], (candidate) =>
+      candidate.answered && (!candidate.hostTurn || candidate.hostTurn === hostTurn) && !taken.includes(candidate))
+    if (record) answered.set(index, record)
+  }
+  return answered
+}
+
+/**
+ * Every user message the resumed checkpoint lacks, for a read-only Run: like
+ * `leaveOutAnsweredEarlySteers`, but it changes no receipt.
+ */
+function unansweredUserText(
+  prompt: LanguageModelV3CallOptions["prompt"],
+  sessionKey: string | undefined,
+  omitSummary: (text: string) => boolean,
+): string | undefined {
+  const tail = trailingUserTexts(prompt)
+  if (!tail) return undefined
+  // The last message is this call's own request, never a steer's copy.
+  const earlier = tail.texts.filter(({ index }) => index < prompt.length - 1)
+  const answered = answeredSteerCopies(sessionKey, earlier, steerHostTurn(prompt, tail.start))
+  // OpenCode 2 session/generate.ts puts an optional instruction update before
+  // the question. Keep it in order without consuming the ordinary turn's notes.
+  // Only the history can contain host notes. The final request is literal.
+  return prompt.slice(tail.start).flatMap((message, offset) => {
+    const index = tail.start + offset
+    if (message.role !== "user" || answered.has(index)) return []
+    const text = extractUserText(message)
+    if (index === prompt.length - 1) return [text]
+    if (omitSummary(text)) return []
+    const note = hostTailNote(message)
+    return note ? wrapHostNotesForCursor(note.notes ?? []) : [text]
+  }).join("\n\n")
 }
 
 /**
@@ -6803,33 +6933,23 @@ export async function pump(
     || !!session.planReviewDeclined
     || isHostAgentHandoffPending(session.openCodeSessionId, session.sessionId)
   const replaySafety = new AttemptReplaySafety(session.sessionId, session.replaySafety ??= {})
-  const failRunProtocol = (message: string, code: string): never => {
+  const failRunProtocol = (message: string, code: string, cause?: unknown): never => {
     replaySafety.markBarrier("unknown-or-malformed-frame")
-    const error = new CursorProtocolError(message, { code })
+    const error = new CursorProtocolError(message, { code, cause, retryable: code === RUN_REPLY_FAILED ? false : undefined })
     sessionManager.close(session, "remote-error", error)
     throw error
   }
   const rethrowTransportWriteFailure = (error: unknown): void => {
     if (error instanceof CursorProviderError && error.origin !== "protocol") throw error
   }
-  const writeExecFrames = async (
-    frames: Uint8Array[],
-    operation: string,
-  ): Promise<boolean> => {
+  // Throw through the pump so the host gets one terminal error part and a
+  // history import without a controller rejects before adopting any state.
+  const writeExecFrames = async (frames: Uint8Array[], operation: string): Promise<void> => {
     try {
-      for (const frame of frames) {
-        await writeWithBackpressure(session.stream, frame, operation)
-      }
-      return true
+      for (const frame of frames) await writeWithBackpressure(session.stream, frame, operation)
     } catch (error) {
       rethrowTransportWriteFailure(error)
-      const wrapped = new Error(
-        `Failed to ${operation}: ${(error as Error).message}`,
-      )
-      trace(`exec: reply FAILED ${wrapped.message}`)
-      safeError(wrapped)
-      sessionManager.close(session)
-      return false
+      failRunProtocol(`Failed to ${operation}: ${(error as Error).message}`, RUN_REPLY_FAILED, error)
     }
   }
   // OpenCode cancels the ReadableStream between turns (see the cancel handler
@@ -6862,30 +6982,17 @@ export async function pump(
       return false
     }
   }
-  const safeError = (err: Error): void => {
-    // A history import has no host stream to report an error through. Let its
-    // caller reject rather than adopt a checkpoint from an unfinished Run.
-    if (!controller) throw new CursorProtocolError(err.message, { code: RUN_REPLY_FAILED, cause: err })
-    if (streamClosed) return
-    try {
-      controller.error(err)
-    } catch (e) {
-      trace(`pump: controller.error failed (suppressing) err=${(e as Error).message}`)
-    }
-    streamClosed = true
-  }
-
   /** Reply on Cursor's correlated exec channel without exposing a host tool call. */
   const replyExecRefusal = async (
     parsed: ParsedExecRequest,
     reason: string,
     label: string,
-  ): Promise<boolean> => {
+  ): Promise<void> => {
     const groundedReason = appendWorkspaceRootGrounding(
       reason,
       workspaceRootFromRequestContext(session.requestContext),
     )
-    const ok = await writeExecFrames(
+    await writeExecFrames(
       buildExecClientMessages({
         execId: parsed.id,
         resultField: parsed.resultField,
@@ -6897,8 +7004,7 @@ export async function pump(
       }),
       `reject ${label} id=${parsed.id}`,
     )
-    if (ok) trace(`exec: REFUSED ${label} toolName=${parsed.toolName} id=${parsed.id} reason=${JSON.stringify(reason)}`)
-    return ok
+    trace(`exec: REFUSED ${label} toolName=${parsed.toolName} id=${parsed.id} reason=${JSON.stringify(reason)}`)
   }
 
   const ensureParallelStep = () => {
@@ -7072,13 +7178,7 @@ export async function pump(
       return true
     } catch (e) {
       rethrowTransportWriteFailure(e)
-      const error = new Error(
-        `Failed to recover Cursor edit read: ${(e as Error).message}`,
-      )
-      trace(`exec: edit read recovery FAILED ${error.message}`)
-      safeError(error)
-      sessionManager.close(session)
-      return true
+      return failRunProtocol(`Failed to recover Cursor edit read: ${(e as Error).message}`, RUN_REPLY_FAILED, e)
     }
   }
 
@@ -7087,27 +7187,24 @@ export async function pump(
    * its subagent request. A host read would put the file in this session's
    * context instead of the child's, cost a step, and claim the display call
    * that carries the Task's title. Answer it here and keep the display call.
-   * Returns undefined when this is not an attachment read, false when the
-   * reply failed and the attempt was closed.
    */
   const answerTaskAttachmentRead = async (
     parsed: ParsedExecRequest,
     displayCallId: string | undefined,
-  ): Promise<boolean | undefined> => {
-    if (!displayCallId || parsed.resultField !== "read_result" || parsed.toolName !== "read") return undefined
+  ): Promise<boolean> => {
+    if (!displayCallId || parsed.resultField !== "read_result" || parsed.toolName !== "read") return false
     const display = parseDisplayToolCall(displayCallId, session.displayToolCalls.get(displayCallId))
-    if (display?.variant !== "task_tool_call") return undefined
+    if (display?.variant !== "task_tool_call") return false
     const requested = opencodePathArg(parsed.args) ?? ""
     const workspaceRoot = workspaceRootFromRequestContext(session.requestContext)
     const target = resolveReadTargetPath(requested, workspaceRoot)
     if (!taskToolCallAttachments(session.displayToolCalls.get(displayCallId)).some(
       (attachment) => resolveReadTargetPath(attachment, workspaceRoot) === target,
-    )) return undefined
-    const ok = await writeExecFrames(
+    )) return false
+    await writeExecFrames(
       buildTaskAttachmentReadMessages(parsed.id, target, requested),
       `reply to task attachment read id=${parsed.id}`,
     )
-    if (!ok) return false
     replaySafety.recordProviderAnswer(parsed.id, "task-attachment")
     trace(`exec: task attachment read answered id=${parsed.id} callId=${displayCallId} path=${JSON.stringify(requested)}`)
     return true
@@ -7160,13 +7257,7 @@ export async function pump(
       return true
     } catch (e) {
       rethrowTransportWriteFailure(e)
-      const error = new Error(
-        `Failed to reject Cursor read of a missing path: ${(e as Error).message}`,
-      )
-      trace(`exec: missing read rejection FAILED ${error.message}`)
-      safeError(error)
-      sessionManager.close(session)
-      return true
+      return failRunProtocol(`Failed to reject Cursor read of a missing path: ${(e as Error).message}`, RUN_REPLY_FAILED, e)
     }
   }
 
@@ -7198,7 +7289,9 @@ export async function pump(
     // but Cursor still narrates and tries tools first; those calls are refused.
     // Hold its text so the narration before a refused call can be dropped and
     // only the answer reaches the host (a title is the first line of it).
-    if (!session.allowTools && controller) {
+    // A side answer keeps all text. Deliver it before a checkpoint resume
+    // replaces this pump and its title buffer.
+    if (!session.allowTools && !session.readOnlyConversation && controller) {
       toollessText += withParagraphBreak(toollessText, text)
       return
     }
@@ -7427,7 +7520,11 @@ export async function pump(
           ...(targetUsd !== undefined ? { targetUsd } : {}),
         })
       : undefined
-    const stepCostUsd = shaped?.costUsd ?? 0
+    const settledPrices = settledUsage
+      ? hostStepPrices(billing.cost, settledUsage.inputTokens.total ?? 0)
+      : undefined
+    const stepCostUsd = shaped?.costUsd
+      ?? (settledUsage && settledPrices ? hostUsageCostUsd(settledPrices, settledUsage) : 0)
     const usage = settledUsage ?? shaped?.usage ?? emptyLanguageModelV3Usage()
     const counters = te ? cursorUsageCountersFromTurnEnded(te) : undefined
     const ledger = billingLedger.totals(billing.key)
@@ -7484,7 +7581,7 @@ export async function pump(
     // TurnEnded/stop) use prior-prefix cacheRead — never compare that against
     // aggregate TurnEnded request cache ratios (false mismatch). Raw request
     // counters stay on `finish:` and cache diagnosis only.
-    if (occupancyDetails) {
+    if (occupancyDetails && !settledUsage) {
       // The shaped split is the intended partition; validate totals against it.
       const cached = (usage.inputTokens.cacheRead ?? 0) + (usage.inputTokens.cacheWrite ?? 0)
       trace(formatTurnUsageValidation(
@@ -7499,7 +7596,7 @@ export async function pump(
         "occupancy",
       ))
     } else if (counters) {
-      trace(formatTurnUsageValidation(counters, usage, tokenDetails, contextSource))
+      trace(formatTurnUsageValidation(counters, usage, settledUsage ? undefined : tokenDetails, contextSource))
     }
     if (counters) {
       trace(formatCursorCacheDiagnostics(
@@ -7519,12 +7616,12 @@ export async function pump(
       finishEmittedStep(session.openCodeSessionId, session.conversationId)
       if (reason.unified === "tool-calls") scheduleHeldRunSave(session)
     }
-    if (delivered && shaped && occupancyDetails) {
-      billingLedger.recordBilled(billing.key, shaped.costUsd, te ? undefined : billing, {
-        output: shaped.usage.outputTokens.total ?? 0,
-        reasoning: shaped.usage.outputTokens.reasoning ?? 0,
+    if (delivered && ((shaped && occupancyDetails) || settledUsage)) {
+      billingLedger.recordBilled(billing.key, stepCostUsd, te ? undefined : billing, {
+        output: usage.outputTokens.total ?? 0,
+        reasoning: usage.outputTokens.reasoning ?? 0,
       })
-      billing.prefixTokens = occupancyDetails.usedTokens
+      if (occupancyDetails) billing.prefixTokens = occupancyDetails.usedTokens
     }
     const booked = billingLedger.totals(billing.key)
     const bookedOutput = billingLedger.outputTotals(billing.key)
@@ -7533,7 +7630,7 @@ export async function pump(
         `delivered=${delivered} stepUsd=${(delivered ? stepCostUsd : 0).toFixed(6)} ` +
         `sessionRealUsd=${booked.realUsd.toFixed(6)} sessionBilledUsd=${booked.billedUsd.toFixed(6)} ` +
         `sessionEstimatedUsd=${billingLedger.estimated(billing.key).toFixed(6)} ` +
-        `stepOutput=${delivered && shaped ? shaped.usage.outputTokens.total ?? 0 : 0} ` +
+        `stepOutput=${delivered && (shaped || settledUsage) ? usage.outputTokens.total ?? 0 : 0} ` +
         `sessionRealOutput=${bookedOutput.real.output} sessionReportedOutput=${bookedOutput.reported.output} ` +
         `key=${billing.key}`,
     )
@@ -7657,7 +7754,7 @@ export async function pump(
         if (!current || current !== held.pending || current.state !== "pending" || current.aborted) continue
         const row = earlyRows.claim(held.callId)
         if (row) closeEarlyRow(row, { kind: "outcome", ...cursorEditFailure(row.path, HELD_CALL_CANCELLED_REASON) })
-        if (!await replyExecRefusal(held.request, HELD_CALL_CANCELLED_REASON, "held call cancelled")) return
+        await replyExecRefusal(held.request, HELD_CALL_CANCELLED_REASON, "held call cancelled")
         sessionManager.resolve(session.sessionId, held.execId)
       }
       const released = session.parallelStep ? [] : takeReleasableExecs(order).filter((held) => {
@@ -7892,6 +7989,7 @@ export async function pump(
       )
     }
 
+    const textBreakBefore: boolean = textBreakPending
     const newExec = !!esm && !isExecRequestWithoutNewCall(detectExecVariantField(payload))
     if (iu?.tool_call_started || iu?.tool_call_completed || iu?.step_completed || interactionQuery || newExec) {
       textBreakPending = true
@@ -7926,7 +8024,7 @@ export async function pump(
         cacheDiagnostics.checkpointUpdates++
         const observation = checkpointObservation(session, frame)
         recordCheckpointedHostNotes(session, bytes)
-        setCheckpoint(session.conversationId, bytes, observation)
+        if (!session.readOnlyConversation) setCheckpoint(session.conversationId, bytes, observation)
         noteCheckpoint(session.openCodeSessionId, bytes)
         if (!isPlanTurnEnding()) acceptResumeCheckpoint(session, bytes, frame)
         markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
@@ -7948,7 +8046,7 @@ export async function pump(
             (tokenDetails?.rawUsedTokens !== undefined ? ` acceptedContext=${tokenDetails.usedTokens} source=checkpoint-held-spike` : "")
           : " context=unavailable"
         trace(
-          `checkpoint: stored ${bytes.length}B for conversationId=${session.conversationId}${context}`,
+          `checkpoint: ${session.readOnlyConversation ? "observed (read-only)" : "stored"} ${bytes.length}B for conversationId=${session.conversationId}${context}`,
         )
         if (tokenDetails && !rulesCategoryChecked.has(session) && currentCursorTokenBreakdown(tokenDetails)) {
           rulesCategoryChecked.add(session)
@@ -8081,9 +8179,19 @@ export async function pump(
           trace(`progress-only: continuation failed, finishing original turn: ${(error as Error).message}`)
         }
       }
+      // `session.generate` is one-shot (never updates session context occupancy),
+      // and OpenCode 2's warming check compares `cache.read < cache.write` directly
+      // (`packages/core/src/plugin/warming.ts:125`). Report Cursor's TurnEnded
+      // counters instead of occupancy-shaped tokens so cache misses stop warming
+      // even when `cache_write` is unpriced or not the dearest category.
+      const generateUsage = session.readOnlyConversation
+        ? buildLanguageModelV3UsageFromCounters(cursorUsageCountersFromTurnEnded(turnEnded))
+        : undefined
       emitFinish(
         turnEnded,
         { unified: "stop", raw: undefined },
+        generateUsage,
+        generateUsage ? "turn-ended-generate" : undefined,
       )
       sessionManager.close(session)
       return
@@ -8384,10 +8492,10 @@ export async function pump(
         if (isPlanTurnEnding()) {
           const parsed = parseExecServerMessage(esm, session.hostToolDialect)
           if (parsed) {
-            if (!await rejectExec(parsed, session.planReviewDeclined
+            await rejectExec(parsed, session.planReviewDeclined
               ? CREATE_PLAN_NOT_APPROVED_REASON
               : "The host agent is switching. End this turn; the next agent continues the work.",
-              session.planReviewDeclined ? "plan execution declined" : "agent handoff")) return
+              session.planReviewDeclined ? "plan execution declined" : "agent handoff")
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
             continue
@@ -8397,11 +8505,7 @@ export async function pump(
         // even a terminal/catalog attachment must keep its Task's display owner.
         if (session.allowTools && esm.read_args) {
           const parsedRead = parseExecServerMessage(esm, session.hostToolDialect)
-          if (parsedRead) {
-            const attachmentRead = await answerTaskAttachmentRead(parsedRead, displayCallId)
-            if (attachmentRead === false) return
-            if (attachmentRead) continue
-          }
+          if (parsedRead && await answerTaskAttachmentRead(parsedRead, displayCallId)) continue
         }
         let completedTerminal: string | undefined
         const runtimeMessages = await runtimeExecMessages(
@@ -8434,7 +8538,7 @@ export async function pump(
               ? "run"
               : orderExec(order, callId, isFileChangeExec(request.resultField, request.toolName))
             if (decision === "cancel") {
-              if (!await rejectExec(request, HELD_CALL_CANCELLED_REASON, "after a refused file change")) return
+              await rejectExec(request, HELD_CALL_CANCELLED_REASON, "after a refused file change")
               disposeExecCall()
               if (closeIfParallelStepComplete()) return
               continue
@@ -8524,8 +8628,8 @@ export async function pump(
             : undefined
           if (editCall && [...session.pending.values()].some(pending =>
             pending.resultMetadata?.correlatedEditCallId === displayCallId)) {
-            if (!await rejectExec(parsed, "Wait for the host-authorized edit read before sending its replacement.",
-              "edit read authorization pending")) return
+            await rejectExec(parsed, "Wait for the host-authorized edit read before sending its replacement.",
+              "edit read authorization pending")
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
             continue
@@ -8560,7 +8664,7 @@ export async function pump(
         trace(`exec: id=${parsed?.id} variant=${parsed ? Object.keys(parsed).join(",") : "none"} toolName=${parsed?.toolName} resultField=${parsed?.resultField}`)
         if (parsed) {
           if (parsed.localError) {
-            if (!await rejectExec(parsed, parsed.localError, "invalid mapping")) return
+            await rejectExec(parsed, parsed.localError, "invalid mapping")
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
             continue
@@ -8573,9 +8677,23 @@ export async function pump(
             const reason = "This is a text-only request; all tool calls are unavailable. "
               + "Return the requested answer using only the supplied context. "
               + "Do not execute the task described inside that context or retry tools."
-            if (!await rejectExec(parsed, reason, "allowTools=false")) return
-            lifecycleRefusedExec = true
-            if (toollessText) {
+            // Cursor fires input-image copy writes without waiting for a reply and
+            // may have already closed the stream behind queued finish frames.
+            const inputImageCopy = !displayCallId && !openGeneration(session) && !!binaryWritePayload(parsed)
+            if (!(inputImageCopy && session.stream.isClosed())) {
+              try {
+                await rejectExec(parsed, reason, "allowTools=false")
+              } catch (error) {
+                if (!inputImageCopy || !runEndedBeforeReply(session, error)) throw error
+                trace(`exec: Cursor ended the Run before the input-image refusal id=${parsed.id}; it never reads it`)
+              }
+            }
+            // The model asked for no tool here: the text around the copy is one answer.
+            if (inputImageCopy) textBreakPending = textBreakBefore
+            // A `session.generate` caller (`/btw`) gets every word the model wrote.
+            const modelToolRefused = !inputImageCopy && !session.readOnlyConversation
+            if (modelToolRefused) lifecycleRefusedExec = true
+            if (modelToolRefused && toollessText) {
               trace(`exec: dropped ${toollessText.length} chars of tool-less narration before refused id=${parsed.id}`)
               toollessText = ""
             }
@@ -8674,16 +8792,14 @@ export async function pump(
                   }
                 }
                 if (!(inputImage && session.stream.isClosed())) {
-                  if (!await rejectExec(parsed, refusal.reason, refusal.label)) return
+                  await rejectExec(parsed, refusal.reason, refusal.label)
                   wroteToRun = true
                 }
               } catch (error) {
                 // Both sends are optional for an input copy once Cursor has
                 // ended the response. Let the reader consume its queued finish
                 // or report the interruption if Cursor sent no finish.
-                const responseEnded = session.stream.isClosed() && (error instanceof CursorRunInterruptedError
-                  || (error instanceof StreamWriteDrainError && error.cause instanceof CursorRunInterruptedError))
-                if (!inputImage || !responseEnded) throw error
+                if (!inputImage || !runEndedBeforeReply(session, error)) throw error
               } finally {
                 if (inputImage && wroteToRun) invalidateResumeCheckpoint(session, beforeReply, true)
               }
@@ -8701,14 +8817,14 @@ export async function pump(
                 // A Run Cursor already ended (its frames queued while the host
                 // saved an earlier image) cannot take the reply, and needs none.
                 if (!session.stream.isClosed()) {
-                  if (!await writeExecFrames(
+                  await writeExecFrames(
                     [imageWriteSuccessFrame(parsed.id, target, binaryWrite.data.length)],
                     `answer input image write id=${parsed.id}`,
-                  )) return
+                  )
                   invalidateResumeCheckpoint(session, beforeReply, true)
                 }
               } catch (error) {
-                if (!session.stream.isClosed()) throw error
+                if (error instanceof CursorProtocolError || !session.stream.isClosed()) throw error
                 trace(`exec: Cursor ended the Run before the input-image reply id=${parsed.id}; it never reads it`)
               }
               trace(`recovery: input-image write answered at once; Cursor neither waits for nor completes it execId=${parsed.id}`)
@@ -8773,7 +8889,7 @@ export async function pump(
               `exec: unavailable catalog target toolName=${parsed.toolName} ` +
                 `advertised=[${advertisedToolNames.join(",")}]`,
             )
-            if (!await rejectExec(parsed, reason, "unavailable tool")) return
+            await rejectExec(parsed, reason, "unavailable tool")
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
             continue
@@ -8791,7 +8907,7 @@ export async function pump(
               `exec: not permitted this turn toolName=${parsed.toolName} ` +
                 `permitted=[${[...permittedToolNames].sort().join(",")}]`,
             )
-            if (!await rejectExec(parsed, reason, "not permitted this turn")) return
+            await rejectExec(parsed, reason, "not permitted this turn")
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
             continue
@@ -8803,7 +8919,7 @@ export async function pump(
             const reason = session.sessionPermissionsUnavailable
               ? SESSION_PERMISSIONS_UNAVAILABLE_REASON
               : SESSION_EDITS_DENIED_SWITCH_REASON
-            if (!await rejectExec(parsed, reason, "plan exit blocked")) return
+            await rejectExec(parsed, reason, "plan exit blocked")
             session.planReviewDeclined = true
             if (displayCallId) session.displayToolCalls.delete(displayCallId)
             disposeExecCall()
@@ -8822,7 +8938,7 @@ export async function pump(
             const reason = `Tool '${parsed.toolName}' does not accept a shell command. `
               + "No command was executed. Call the advertised `bash` or `shell` tool with `command`, "
               + "or use this tool's own input schema; do not retry the misplaced command."
-            if (!await rejectExec(parsed, reason, "misplaced shell command")) return
+            await rejectExec(parsed, reason, "misplaced shell command")
             if (displayCallId) session.displayToolCalls.delete(displayCallId)
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
@@ -8833,7 +8949,7 @@ export async function pump(
             const reason = `Tool '${parsed.toolName}' is missing required arguments: `
               + `${missingArguments.join(", ")}. Obtain its current input schema and supply those `
               + "arguments before retrying. Do not retry the same incomplete arguments or invent required values."
-            if (!await rejectExec(parsed, reason, "missing required arguments")) return
+            await rejectExec(parsed, reason, "missing required arguments")
             if (displayCallId) session.displayToolCalls.delete(displayCallId)
             disposeExecCall()
             if (closeIfParallelStepComplete()) return
@@ -10262,12 +10378,14 @@ export function assertMeasuredContextFits(input: {
   if (tokens <= budget) return
   trace(`seed over measured context: model=${input.cursorModelId} estimatedTokens=${tokens} budget=${budget} ` +
     "→ requesting host compaction")
+  const message = `prompt is too long: rebuilding this session on ${input.cursorModelId} needs ~${tokens} tokens, ` +
+    `over the ${budget} its route reliably keeps`
   throw new APICallError({
-    message: `prompt is too long: rebuilding this session on ${input.cursorModelId} needs ~${tokens} tokens, ` +
-      `over the ${budget} its route reliably keeps`,
+    message,
     url: "cursor://agent.v1.AgentService/Run",
     requestBodyValues: {},
     statusCode: 413,
+    responseBody: JSON.stringify({ error: { message } }),
     isRetryable: false,
   })
 }
@@ -10488,6 +10606,63 @@ function isCompactionCall(callOptions: LanguageModelV3CallOptions, sessionKey: s
   )
 }
 
+/**
+ * OpenCode 2's `SessionGenerate.generate` (`packages/core/src/session/generate.ts`):
+ * one-shot text generation from current session context without mutating
+ * session history or executing tool calls (e.g. `warming` pings and `/btw`).
+ */
+function isSessionGenerateCall(callOptions: LanguageModelV3CallOptions): boolean {
+  const providerOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
+  return providerOptions?.[CURSOR_SESSION_GENERATE_OPTION] === true
+}
+
+/**
+ * Return the sticky conversation + checkpoint a read-only `session.generate`
+ * Run can safely warm-resume from, or `undefined` when it must run isolated
+ * from seeded host history (e.g. held Run open, foreign history, incomplete
+ * checkpoint, or pending host tool results absent from the checkpoint).
+ */
+function resolveWarmGenerateCandidate(input: {
+  sessionKey: string | undefined
+  cacheDir: string
+  prompt: LanguageModelV3CallOptions["prompt"]
+  providerOptions: Record<string, unknown> | undefined
+}): { conversationId: string; checkpoint: Uint8Array } | undefined {
+  const { sessionKey, cacheDir, prompt, providerOptions } = input
+  if (!sessionKey) return undefined
+  if (
+    sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+    || sessionManager.openSessionsStoppedWith(sessionKey).length > 0
+    || sessionManager.hasOpenRunElsewhere(sessionKey)
+    || postCompactionRebaseBySession.has(sessionKey)
+    || providerOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
+    || pendingHostHistoryRewrite(cacheDir, sessionKey) !== undefined
+    || needsHostHistory(sessionKey, undefined)
+    || hasLostRequest(sessionKey)
+  ) {
+    return undefined
+  }
+  const conversationId = boundConversationId(sessionKey) ?? sessionIdToUuid(sessionKey)
+  const checkpoint = getCheckpoint(conversationId)
+  if (!checkpoint?.length) return undefined
+  const step = getTurnProvenance(sessionKey)
+  if (
+    step?.conversationId === conversationId
+    && (step.checkpointIncomplete || step.unsavedResults || (step.toolCallIds.length > 0 && !step.imported))
+  ) {
+    return undefined
+  }
+  if (detectForeignHistory({
+    sessionKey,
+    conversationId,
+    prompt,
+    latestAnswer: providerOptions?.[CURSOR_LATEST_ANSWER_OPTION],
+  })) {
+    return undefined
+  }
+  return { conversationId, checkpoint }
+}
+
 export function computeAllowTools(
   toolCount: number,
   toolChoice: LanguageModelV3CallOptions["toolChoice"] | undefined,
@@ -10518,9 +10693,11 @@ export async function resolveTurnToolState(input: {
   incomingTools: OpencodeToolDef[]
   toolChoice?: LanguageModelV3CallOptions["toolChoice"]
   isCompaction: boolean
+  /** Read-only `session.generate` calls keep frozen advertisement without mutating the catalog or allowing exec. */
+  readOnly?: boolean
   abortSignal?: AbortSignal
 }): Promise<{ advertisedTools: OpencodeToolDef[]; allowTools: boolean }> {
-  const { sessionKey, incomingTools, isCompaction } = input
+  const { sessionKey, incomingTools, isCompaction, readOnly = false } = input
 
   // Advertisement and permission are deliberately independent.
   //
@@ -10566,15 +10743,15 @@ export async function resolveTurnToolState(input: {
             incomingTools.filter((tool) => !cachedNames.has(tool.name)),
           )
           const merged = [...cached, ...newcomers]
-          rememberToolCatalog(sessionKey, merged)
+          if (!readOnly) rememberToolCatalog(sessionKey, merged)
           advertisedTools = merged
         } else {
-          rememberToolCatalog(sessionKey, cached)
+          if (!readOnly) rememberToolCatalog(sessionKey, cached)
           advertisedTools = cached
         }
       } else {
         const initial = toolsInFixedOrder(incomingTools)
-        rememberToolCatalog(sessionKey, initial)
+        if (!readOnly) rememberToolCatalog(sessionKey, initial)
         advertisedTools = initial
       }
     } else {
@@ -10585,7 +10762,7 @@ export async function resolveTurnToolState(input: {
   }
   return {
     advertisedTools,
-    allowTools: !isCompaction && computeAllowTools(incomingTools.length, input.toolChoice),
+    allowTools: !isCompaction && !readOnly && computeAllowTools(incomingTools.length, input.toolChoice),
   }
 }
 

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 harness = runpy.run_path("scripts/live-question.py")
 Server = harness["Server"]
@@ -74,6 +75,61 @@ class QuestionTest(unittest.TestCase):
                     self.assertTrue(host.answered)
                     self.assertEqual(result[:2], ("marked", "-") if before == NOTE else
                                      ("failed", "not-visible-before-answer"))
+
+    def test_model_stats_for_both_majors(self):
+        """main() reports each model call of both majors, whatever the run's own result."""
+        tokens = {"input": 10, "output": 2, "reasoning": 1, "cache": {"read": 5, "write": 0}}
+
+        class FakeOpenCode(Host):
+            def __init__(self, major, binary, tree, root, key, model, variant):
+                super().__init__(major, root, "" if mode == "failed run" else NOTE)
+                self.root, self.model, self.sessions, self.reads = root, model, [], 0
+
+            def start(self):
+                pass
+
+            def cleanup(self):
+                pass
+
+            def messages(self, session):
+                # The turn reads twice: while the question waits and once it ended. The third read is for usage.
+                self.reads += 1
+                if mode == "unreadable" and self.reads > 2:
+                    raise harness["Failure"]("gone")
+                messages = super().messages(session)
+                calls = [message for message in messages if message.get("type") != "idle"]
+                for index, call in enumerate(calls):
+                    counted = {} if mode == "no usage" and index else {"tokens": tokens}
+                    if self.major == 2:
+                        call.update(counted)
+                    else:
+                        finish = [{"type": "step-finish", **counted}]
+                        call["parts"] = [{"type": "step-start"}, *call.get("parts", []), *finish]
+                return messages
+
+        # On 2.x the closing row is not a model call: two calls there, three on 1.x.
+        for mode, code, calls, missing, total in (
+                ("complete", 0, 5, 0, 90), ("failed run", 1, 5, 0, 90), ("no usage", 0, 5, 3, 36), ("unreadable", 0, 2, 2, None)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as scratch:
+                printed = io.StringIO()
+                environment = {"PATH": os.environ["PATH"], "CURSOR_API_KEY": "not-a-real-key",
+                               "OPENCODE_REVIEW_SHELL_TMP": scratch}
+                with mock.patch.dict(os.environ, environment, clear=True), \
+                        mock.patch.dict(harness["main"].__globals__, Server=FakeOpenCode), \
+                        mock.patch("shutil.which", lambda name: name), contextlib.redirect_stdout(printed):
+                    self.assertEqual(harness["main"](), code)
+                lines = printed.getvalue().splitlines()
+                records = [json.loads(line.split("=", 1)[1]) for line in lines if line.startswith("MODEL_STATS record=")]
+                self.assertEqual(len(records), calls)
+                self.assertEqual({record["labels"]["major"] for record in records}, {"1", "2"})
+                self.assertEqual({(record["script"], record["scenario"], record["role"]) for record in records},
+                                 {("live-question", "question", "turn")})
+                self.assertEqual(sum(record["usage"] == "missing" for record in records), missing)
+                report = next(line for line in lines if line.startswith("MODEL_STATS scope=total ")).split()
+                self.assertIn(f"calls={calls}", report)
+                self.assertIn(f"missing_calls={missing}", report)
+                self.assertIn(f"total={'missing' if total is None else total}", report)
+                self.assertEqual(lines[-1], f"NARRATION_QUESTION={'failed' if code else 'passed'}")
 
     def test_plugin_proof_covers_the_whole_turn(self):
         for stream in ("stdout", "stderr"):

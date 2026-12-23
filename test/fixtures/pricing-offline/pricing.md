@@ -104,6 +104,8 @@ All prices are per million tokens:
 
 * Gemini 4 Neon (Google): input $3/M, cache write -, cache read $0.15/M, output $15/M
 
+* Gemini Helium (Google): input $1.5/M, cache write -, cache read $0.075/M, output $7.5/M
+
 * Muse Ember 1.1 (Meta): input free, cache write -, cache read free, output free
 
 * Muse Wonder (Meta): input $4/M, cache write -, cache read $0.2/M, output $20/M

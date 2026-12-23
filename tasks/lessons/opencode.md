@@ -19,6 +19,11 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Measure behavior, not presence.** A truncation flag reached the wire but was
   ignored. Use an A/B fixture that cannot reveal the answer independently;
   model claims about its prompt are not evidence.
+  The live error check accepted a provider retry as a host retry because
+  both sent two Runs. Match the interrupted and completed pump attempts to
+  the session (`live error scenario` in `test/review-scripts.test.ts`).
+  An interrupted certificate setup also left the stand-in's helper running
+  before the caller could own it. Startup owns cleanup until it returns.
 - **Inspect the encoded payload.** A pre-encoder counter included a dropped
   history entry. Matching limits on two layers also misattributed truncation;
   follow the data before blaming a boundary.
@@ -624,6 +629,10 @@ These are failure lessons shared by both hosts, not a replacement for
   the question waited. An early setup check also missed a second plugin
   initialization after the answer. Check visibility and plugin setup at both
   points and reject ambiguous wire markers (`test/live_question_test.py`, `test/review-scripts.test.ts`).
+  A live `NARRATION_EVAL` of `inconclusive` means that host order matched and
+  the wire source was missing or ambiguous. Promotion stays unverified and the
+  isolated check continues; a wrong host order or a negative marker still fails
+  it (`scripts/narration-eval.mjs`).
 - **Tool-less narration can pollute the answer.** Give explicit context-only
   guidance and suppress narration before a refused call; otherwise it becomes
   the session title (`test/prompt-history.test.ts`).
@@ -1088,8 +1097,9 @@ These are failure lessons shared by both hosts, not a replacement for
   bind (`runs nested isolation with no capabilities and keeps ancestor binds read-only`).
   In the macOS question tests, a restricted PATH selected the Xcode Python
   launcher. The system Git launcher needed the same blocked library.
-  Resolve both executables before restricting their environment
-  (`questionCli`, `isolate_darwin_launched_file`).
+  Resolve both executables before restricting their environment. A local
+  fetch also invokes `git-upload-pack` by name, so preserve that helper too
+  (`questionCli`, `checkLive`, `isolate_darwin_launched_file`).
 - **`/usr/bin` is not where every Linux keeps its tools.** NixOS has only `env`
   there and `sh` in `/bin`, so the boundary and every test with a fixed
   `/usr/bin:/bin` failed. Detect it by the missing tools, not by `/nix/store`,
@@ -1239,6 +1249,14 @@ These are failure lessons shared by both hosts, not a replacement for
   known failure in a truncated log cannot explain later work that never ran.
   Keep validating both host projections after a known failure. Early exit on
   1.x can conceal a different violation in 2.x for the same fixture.
+  The #313 review checked that `session.generate` changed no session state and
+  missed what the reused text-only mode did to its answer: unchanged branches
+  dropped text, pending user messages stayed behind, and a flag computed for the
+  first attempt was false on a resume. Give a mode's new caller its own contract
+  and check every read of the flag against it (`mode-reuse`, the `quiet-preview`
+  case in `test/review-eval.test.ts`). Score each defect alone and against
+  the fixed control. A finding about lost lines that mentioned an intact
+  queue earned credit for missing warnings too.
   Repair the review harness when that is the requested target,
   using the reviewed defect as evaluation evidence rather than turning the
   repair into a patch to the subject (`docs/pr-review.md`).
@@ -1302,10 +1320,13 @@ These are failure lessons shared by both hosts, not a replacement for
   Parse the `--paginate` JSON stream locally, including later-page receipts,
   and reject partial or malformed output before inferring no prior review
   (`publishes and recovers later-page receipts with gh that has no slurp flag`).
-  A re-review can change the verdict without changing the PR head. Keep the
-  reviewer's existing summary current instead of leaving an earlier clean
-  post beside a newer contradictory one. Bind the replacement to the existing
-  review id, author and body digest, then verify its body at that same id;
+  A re-review can change the verdict without changing the PR head, and a new
+  head is still the same pull request. Keep the reviewer's one summary current
+  by updating it in place, including when its commit is an earlier head.
+  Posting a second summary and marking the earlier one superseded left two
+  review comments. Bind the replacement to the existing
+  review id, author and body digest, then verify its body at that same id
+  (`updates a summary of another commit in place`).
   Summary-only edits then flattened anchored findings into prose: the updated
   #183/#184 payloads had empty inline arrays. Keep current-diff findings as
   native code comments, bind existing comment snapshots, and track/read back

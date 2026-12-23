@@ -318,6 +318,12 @@ export type CursorSession = {
     createPlanInTurn?: boolean
     switchModeInTurn?: boolean
   }
+  /**
+   * Non-mutating `session.generate` Run (OpenCode 2 `warming` / `/btw`):
+   * may read from the sticky conversation's checkpoint and blobs for prompt-cache
+   * continuity, but must never overwrite its stored checkpoint or blob store.
+   */
+  readOnlyConversation?: boolean
   /** OpenCode session whose own or descendant activity renews tool leases. */
   openCodeSessionId?: string
   /** OpenCode session whose Stop cancels this Run, also for a helper isolated from it. */

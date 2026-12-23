@@ -95,7 +95,20 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   spent or side-effecting provider retries terminal, alongside final server
   verdicts. An output-only failure needs `x-should-retry: true` and no status:
   2.x then continues after the shown output (`hostFacingError`,
-  `test/errors.test.ts`, `test/run-error-host.test.ts`).
+  `test/errors.test.ts`, `test/run-error-host.test.ts`). Since 2.6.0 the host
+  reads status, headers and body only from a rejected `doStream` or an `error`
+  stream part; a stream that rejects loses all three and retries as
+  `provider.unknown`, so a final usage limit sent Run after Run. It also shows
+  the message from `responseBody` alone, never the error's own (#295). Check
+  both the failure before the stream and the one inside it, on the host.
+  A failed exec reply bypassed the pump's error part, and a buffered reply
+  whose drain failed carried no retry verdict. Fail both through the pump
+  with a terminal verdict (`ends a failed missing-file reply`).
+  Both hosts also read the raw JSON. An escape and the next word can
+  form a retry or rate-limit phrase absent from the decoded text
+  (`keeps JSON escapes` in `test/errors.test.ts`). Ordinary policy and
+  usage errors passed even with these defects. The `ESCAPED_*` and `REPLY_*`
+  cases in `scripts/live-error.py` exercise both hosts directly.
 - **A final 429 reads as the user's limit.** 2.x classifies it as
   `provider.rate-limit`, and clients title it "Usage limit reached". Cursor
   sends its provider errors and High Load with `resource_exhausted`, like usage
@@ -126,6 +139,33 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `providerOptions`. Only stamp result status for Cursor. Compare the entire
   tool result on a provider switch, since a partial match missed the extra
   metadata (`test/plugin-opencode2.test.ts`).
+- **Keep `session.generate` read-only.** OpenCode 2's `warming` pings and `/btw`
+  send the session's full history and tools through `session.generate` without
+  appending to history or running a tool loop (#290). Recording their answer as
+  the session's latest step caused `foreign-history` resets on the next request
+  and left input-image writes pending (`unfinished-prior-run`). Mark `generate`
+  requests with `CURSOR_SESSION_GENERATE_OPTION`, warm-resume from a read-only
+  snapshot of the sticky checkpoint, blobs, held-image hashes and frozen
+  `RequestContext` (`peekOrMaterializeRequestContext`, `readOnlyConversation`),
+  refuse tool execution (`allowTools = false`), report Cursor's TurnEnded cache
+  counters directly on generate finishes so OpenCode's warming miss check
+  (`cache.read < cache.write`) fires across all pricing tiers, and fall back to
+  an isolated ephemeral Run (retaining completed tool results in seeded history)
+  when no matching checkpoint is usable or a held Run is open
+  (`test/session-generate.test.ts`, `test/plugin-opencode2.test.ts`).
+- **A new caller of the text-only Run needs its own answer contract.** The
+  narration and refusal drops were written for titles, which use one line. A
+  `/btw` caller shows the whole answer, so they lost text there. Cursor's
+  input-image copy is no tool call of the model's, so it drops nothing on any
+  text-only Run. A warm `generate` must also send every user message the
+  checkpoint lacks, like an ordinary turn, but omit answered steer copies without
+  changing their receipts. A resumed Run stays on the frozen instructions: base
+  that on having a checkpoint, not on the first attempt being warm. A resume
+  replaces the pump and loses any text buffered for title filtering. Send side
+  text as it arrives. Preview live instructions without admitting them, keep
+  the last request literal, and split it from history before text extraction.
+  Otherwise a file-only request can cost the preceding tool result
+  (`test/session-generate.test.ts`, `test/native-compaction.test.ts`, `test/input-image-write.test.ts`).
 
 ## Catalog and permissions
 
@@ -291,6 +331,12 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `test/plugin-opencode2.test.ts`). For Cursor itself, stamp the result status
   on that assistant part too: the host lowers its error to plain text
   (`test/opencode2-tool-results.test.ts`).
+- **A summary a plugin wrote has no tokens in the host.** OpenCode 2.6.6 stores
+  `tokens` on a compaction only when the hook returned them
+  (`packages/core/src/session/compaction.ts`, `fromHook`), and Cursor sends no
+  counters for its own summaries. The live scripts read that completed row as
+  lost usage. It is `unreported`; a row that did not finish is still `missing`
+  (`test/model-stats.test.ts`).
 - **The message that triggers a compaction is sent by nobody.** The host accepts
   it, compacts, and shows it only in `<recent-context>` of the summary copy the
   next Run leaves out, so Cursor was told to continue the old task. 1.19.6 loses
@@ -301,7 +347,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `test/native-compaction.test.ts`). The host also keeps a stopped request
   without an answer; sending that one again repeats work the user stopped. Save
   which request the last turn began with, so a restart can tell the two apart,
-  and trust it only when a checkpoint exists.
+  and trust it only when a checkpoint exists. A plugin can append a reminder
+  absent from that history. Matching across joined parts let a literal opening
+  tag in the request consume the reminder and replay the stopped request.
+  Compare whole parts, including those from 1.x pending messages
+  (`keeps literal tags separate` in `test/native-compaction.test.ts`).
 - **Summary preparation is not a history rewrite.** OpenCode 2.1.4 prepares
   failed summaries and unused background precomputes through the compaction
   hook; applying a cached summary skips that hook. Observe the durable ended

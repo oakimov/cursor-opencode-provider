@@ -411,6 +411,10 @@ def model_calls(major, messages):
                 role = "followup"
             if kind not in ("assistant", "compaction"):
                 continue
+            # A completed summary without tokens keeps its row: the host has no usage to read.
+            if kind == "compaction" and MODEL_STATS["unreported_compaction"](message):
+                yield "compact", [{"type": "compaction", "status": "completed"}]
+                continue
             events = [{"type": "step_start"}]
             if isinstance(message.get("tokens"), dict):
                 events.append({"type": "step_finish", "tokens": message["tokens"]})
@@ -427,8 +431,9 @@ def model_calls(major, messages):
         yield ("compact" if is_compaction(major, message) else role), events
 
 
-def model_records(server):
-    """One model-stats record per call. An unreadable transcript is a missing call."""
+def model_records(server, script="live-shell", run=1, only_role=None):
+    """One model-stats record per call. An unreadable transcript is a missing call.
+    only_role names every call of a script that does not tell its turns apart."""
     records = []
     scratch = server.root / "model-call.jsonl"
     for scenario, session in server.sessions:
@@ -438,9 +443,10 @@ def model_records(server):
             calls = []
         # Every session here was prompted, so no readable call is a missing one.
         for index, (role, events) in enumerate(calls or [("launch", [{"type": "step_start"}])], 1):
+            role = only_role or role
             scratch.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
             records.append(MODEL_STATS["build_record"](
-                scratch, "live-shell", scenario, 1, role, server.model, f"{role}-{index}",
+                scratch, script, scenario, run, role, server.model, f"{role}-{index}",
                 {"major": str(server.major)}, "", str(server.major), ""))
     return records
 

@@ -1301,6 +1301,19 @@ Gemini 4 Neon is a third-party model, so it isn't part of the usage included wit
 
 #### Models
 
+# Gemini Helium
+
+* Model ID: gemini-helium
+
+* Context window: 300k
+
+* Max context: 1M
+
+* Provider: Google
+
+
+#### Models
+
 # GLM 5.3 Flash
 
 * Model ID: glm-5.3-flash

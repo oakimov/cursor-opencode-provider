@@ -9,6 +9,7 @@ import {
   CURSOR_COMPACTION_OPTION,
   CURSOR_HOST_AGENT_OPTION,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
+  CURSOR_SESSION_GENERATE_OPTION,
   CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION,
 } from "./shared.js"
 import { createSdk, cursorApiBaseURL, cursorGetServerConfigTelemetryEnabled, isCursorPackage } from "./plugin-core.js"
@@ -756,6 +757,11 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
         if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
         markCompactionAndOptions(event, false)
+        // OpenCode 2's `SessionGenerate.generate` (`packages/core/src/session/generate.ts`)
+        // runs one-shot generation (e.g. `warming` pings, `/btw`) without
+        // mutating session history or executing tool calls.
+        event.options ??= {}
+        event.options[CURSOR_SESSION_GENERATE_OPTION] = true
         await rememberSessionDirectory(event.sessionID)
       }),
     )
