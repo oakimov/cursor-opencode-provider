@@ -37,6 +37,12 @@ export function textBlock(text, { timing = true, repeatId = false } = {}) {
   return [textDelta(first, id, { timing }), textDelta(text.slice(first.length), id, { repeatId })]
 }
 
+/** String arguments as Cursor sends McpArgs.args #2: one map entry {key #1, Value #2 {string_value #3}} each. */
+export function stringArgs(args) {
+  return Object.entries(args).map(([key, value]) =>
+    Buffer.concat([field(1, Buffer.from(key)), field(2, field(3, Buffer.from(value)))]))
+}
+
 // Only prepended turns carry the interrupted history. A match in a tool
 // description, request context or the new prompt would prove nothing.
 export function rebuiltHistoryHolds(request, expected) {

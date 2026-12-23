@@ -287,6 +287,58 @@ describe("loadMergedConfig OPENCODE_DISABLE_PROJECT_CONFIG", () => {
     }
   })
 
+  it("reads MCP servers, and only those, from OPENCODE_CONFIG_DIR", async () => {
+    const configDir = path.join(root, "config-dir")
+    const workspace = path.join(root, "config-dir-workspace")
+    await mkdir(configDir, { recursive: true })
+    await mkdir(workspace, { recursive: true })
+    const server = (name: string) => ({ type: "local", command: [name] })
+    await writeFile(path.join(configDir, "opencode.json"), JSON.stringify({
+      mcp: { servers: { "my.docs": server("dir"), shared: server("dir") } }, plugin: ["dir-plugin"],
+    }))
+    await writeFile(path.join(workspace, "opencode.json"), JSON.stringify({
+      mcp: { project: server("project"), shared: server("project") }, plugin: ["project-plugin"],
+    }))
+    const key = Symbol.for("opencode.host.path-bridge")
+    const previousBridge = (globalThis as Record<PropertyKey, unknown>)[key]
+    try {
+      process.env.OPENCODE_CONFIG_DIR = configDir
+      // It applies even with project config disabled.
+      expect((await loadMergedConfig(workspace)).mcp).toEqual({ "my.docs": server("dir"), shared: server("dir") })
+      process.env.OPENCODE_DISABLE_PROJECT_CONFIG = "0"
+      const merged = await loadMergedConfig(workspace)
+      expect(merged.mcp).toEqual({ "my.docs": server("dir"), shared: server("dir"), project: server("project") })
+      expect(merged.plugin).toEqual(["project-plugin"])
+      // A host bridge owns the paths, so the variable is not consulted.
+      ;(globalThis as Record<PropertyKey, unknown>)[key] = { projectConfigDirs: () => [], globalConfigDirs: () => [] }
+      expect((await loadMergedConfig(workspace)).mcp).toEqual({ project: server("project"), shared: server("project") })
+    } finally {
+      delete process.env.OPENCODE_CONFIG_DIR
+      if (previousBridge === undefined) delete (globalThis as Record<PropertyKey, unknown>)[key]
+      else (globalThis as Record<PropertyKey, unknown>)[key] = previousBridge
+    }
+  })
+
+  it("does not take the process's own directory for a missing config root", async () => {
+    const workspace = path.join(root, "no-config")
+    const cwd = path.join(root, "daemon-cwd")
+    await mkdir(workspace, { recursive: true })
+    await mkdir(cwd, { recursive: true })
+    await writeFile(path.join(cwd, "opencode.json"), JSON.stringify({ mcp: { stray: { type: "remote" } } }))
+    const key = Symbol.for("opencode.host.path-bridge")
+    const previousBridge = (globalThis as Record<PropertyKey, unknown>)[key]
+    const previousCwd = process.cwd()
+    try {
+      process.chdir(cwd)
+      ;(globalThis as Record<PropertyKey, unknown>)[key] = { projectConfigDirs: () => [], globalConfigDirs: () => [] }
+      expect((await loadMergedConfig(workspace)).mcp).toEqual({})
+    } finally {
+      process.chdir(previousCwd)
+      if (previousBridge === undefined) delete (globalThis as Record<PropertyKey, unknown>)[key]
+      else (globalThis as Record<PropertyKey, unknown>)[key] = previousBridge
+    }
+  })
+
   it("advertises a direct OpenCode 2 MCP tool in its server's namespace", () => withTempHostCache(async () => {
     process.env.OPENCODE_DISABLE_PROJECT_CONFIG = "0"
     const workspace = path.join(root, "oc2-namespace")

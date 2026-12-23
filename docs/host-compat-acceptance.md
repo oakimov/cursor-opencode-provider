@@ -236,7 +236,9 @@ Compare the direct tool list and Code Mode search results before and after
 loading the plugin, switching providers in one location and adding a tool.
 The MCP placement must match the host at each step. Check a permitted call
 through `execute`, an explicitly direct call, a denied tool, and the host's
-direct fallback when `execute` is denied.
+direct fallback when `execute` is denied. The
+[MCP placement scenario](review-harness.md#mcp-placement-scenario) covers these
+with the plugin loaded; check adding a tool and a live Cursor model by hand.
 
 For one cold session followed by a normal continuation:
 

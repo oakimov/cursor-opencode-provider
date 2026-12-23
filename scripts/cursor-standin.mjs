@@ -20,7 +20,11 @@
 // first such Run closes without a checkpoint or turn end once its reads are
 // back; the next one answers "ok" and logs whether its request holds every read
 // file's text. "refuseServerConfig": true
-// answers GetServerConfig with HTTP 401. Any other
+// answers GetServerConfig with HTTP 401. With "calls": [{"server": ...,
+// "tool": ..., "args": {...}}, ...] the Run asks for the MCP catalog and then
+// makes those calls, each after the last one's result. One line for the Run goes
+// to <state>/mcp.jsonl: the tools and rules in its request, the catalog's
+// tools and each result. Any other
 // Run, such as a title, answers "ok". Messages are encoded with the subject's
 // own dist/protocol, as the review contracts do, except text: that is written
 // as the raw bytes live Cursor sends (lib/cursor-frames.mjs).
@@ -36,7 +40,7 @@ import http2 from "node:http2"
 import net from "node:net"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
-import { rebuiltHistoryHolds, textBlock } from "./lib/cursor-frames.mjs"
+import { rebuiltHistoryHolds, stringArgs, textBlock } from "./lib/cursor-frames.mjs"
 
 export const AGENT_HOST = "agentn.standin.cursor.sh"
 export const MODEL = "composer-2.5"
@@ -161,6 +165,18 @@ function summary(path, result) {
   }
 }
 
+/** Tool names by server identifier. */
+const toolNames = (servers) => Object.fromEntries((servers ?? []).map((server) =>
+  [server.server_identifier, (server.tools ?? []).map((tool) => tool.tool_name)]))
+
+function callResult(result) {
+  const success = result?.success
+  return {
+    ok: success !== undefined && !success.is_error,
+    text: success ? (success.content ?? []).map((item) => item.text?.text ?? "").join("\n") : JSON.stringify(result ?? null),
+  }
+}
+
 let failing = { plan: undefined, runs: 0 }
 
 /** Runs that carried this plan's request before this one; each new plan restarts the count. */
@@ -186,6 +202,23 @@ function run(stream) {
   stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
   let buffer = Buffer.alloc(0)
   let pending
+  let mcp
+  const nextCall = () => {
+    const call = mcp.calls[mcp.results.length]
+    if (!call) {
+      const { offered, rules, catalog, results } = mcp
+      appendFileSync(join(state, "mcp.jsonl"), `${JSON.stringify({ offered, rules, catalog, results })}\n`)
+      mcp = undefined
+      finish("done")
+      return
+    }
+    mcp.id += 1
+    send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
+    send({ exec_server_message: { id: mcp.id, mcp_args: {
+      name: `${call.server}-${call.tool}`, args: stringArgs(call.args), tool_call_id: `standin-mcp-${mcp.id}`,
+      provider_identifier: call.server, tool_name: call.tool,
+    } } })
+  }
   stream.on("data", (chunk) => {
     buffer = Buffer.concat([buffer, chunk])
     while (buffer.length >= 5) {
@@ -220,6 +253,14 @@ function run(stream) {
           finish("ok")
           continue
         }
+        if (plan.calls) {
+          log(`run calls ${plan.calls.length}`)
+          const context = message.run_request.action?.user_message_action?.request_context
+          mcp = { id: 1, calls: plan.calls, results: [], rules: strings(context?.rules).join("\n"),
+            offered: toolNames(context?.mcp_meta_tool_options?.mcp_descriptors) }
+          send({ exec_server_message: { id: mcp.id, mcp_state_exec_args: {} } })
+          continue
+        }
         log(`run reads ${plan.reads.length}`)
         if (plan.text) say(plan.text)
         pending = new Map(plan.reads.map((path, index) => [index + 1, path]))
@@ -234,6 +275,12 @@ function run(stream) {
         continue
       }
       const exec = message.exec_client_message
+      if (mcp && exec?.id === mcp.id && (mcp.catalog ? exec.mcp_result : exec.mcp_state_exec_result)) {
+        if (mcp.catalog) mcp.results.push(callResult(exec.mcp_result))
+        else mcp.catalog = toolNames(exec.mcp_state_exec_result.success?.servers)
+        nextCall()
+        continue
+      }
       if (pending && exec?.read_result && pending.has(exec.id) && !pending.results.has(exec.id)) {
         pending.results.set(exec.id, summary(pending.get(exec.id), exec.read_result))
         if (pending.cut) send({ interaction_update: { tool_call_completed: readCall(exec.id, pending.get(exec.id)) } })
