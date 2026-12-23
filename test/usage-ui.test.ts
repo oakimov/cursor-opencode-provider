@@ -69,6 +69,45 @@ describe("CURSOR_USAGE_UI", () => {
     expect(await usageUiEnabled({ cacheRoot, env: env("1") })).toBe(true)
   })
 
+  it("ifUnset never replaces a choice saved at the same time", async () => {
+    for (const content of [undefined, "", '{"version":2}']) {
+      for (const showFirst of [true, false]) {
+        const cacheRoot = await root()
+        if (content !== undefined) {
+          await mkdir(path.join(cacheRoot, USAGE_CACHE_DIR))
+          await writeFile(path.join(cacheRoot, USAGE_CACHE_DIR, "ui.json"), content)
+        }
+        const show = () => setUsageUiEnabled(true, { cacheRoot, env: env() })
+        const hide = () => setUsageUiEnabled(false, { cacheRoot, env: env(), ifUnset: true })
+        await Promise.all(showFirst ? [show(), hide()] : [hide(), show()])
+        expect([content, showFirst, await usageUiEnabled({ cacheRoot, env: env() })]).toEqual([content, showFirst, true])
+        expect(await readdir(path.join(cacheRoot, USAGE_CACHE_DIR))).toEqual(["ui.json"])
+      }
+    }
+  })
+
+  it("ifUnset yields to a choice another process saves", async () => {
+    const module = path.join(import.meta.dir, "../src/usage-ui.ts")
+    const save = (cacheRoot: string, enabled: boolean, ifUnset: boolean) => Bun.spawn([process.execPath, "-e",
+      `const { setUsageUiEnabled } = await import(${JSON.stringify(module)}); await setUsageUiEnabled(${enabled}, ${JSON.stringify({ cacheRoot, env: {}, ifUnset })})`,
+    ], { stdin: "ignore", stdout: "ignore", stderr: "inherit" }).exited
+    await Promise.all(Array.from({ length: 4 }, async () => {
+      const cacheRoot = await root()
+      expect(await Promise.all([save(cacheRoot, false, true), save(cacheRoot, true, false)])).toEqual([0, 0])
+      expect(await usageUiEnabled({ cacheRoot, env: env() })).toBe(true)
+    }))
+  })
+
+  it("saves after a save that failed", async () => {
+    const cacheRoot = await root()
+    await writeFile(path.join(cacheRoot, USAGE_CACHE_DIR), "not a directory")
+    for (const ifUnset of [true, false]) {
+      await expect(setUsageUiEnabled(false, { cacheRoot, env: env(), ifUnset })).rejects.toThrow()
+    }
+    await rm(path.join(cacheRoot, USAGE_CACHE_DIR))
+    expect(await setUsageUiEnabled(false, { cacheRoot, env: env(), ifUnset: true })).toBe(true)
+  })
+
   it("ifUnset replaces a file it cannot use", async () => {
     const cacheRoot = await root()
     await mkdir(path.join(cacheRoot, USAGE_CACHE_DIR))

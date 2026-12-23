@@ -351,6 +351,66 @@ describe("Cursor usage TUI plugin", () => {
     expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
   })
 
+  it("ignores a read that a change from another client overtook", async () => {
+    const off = { snapshot: null, disabled: true }
+    for (const late of [() => Promise.resolve(state), () => Promise.reject(new Error("old read failed"))]) {
+      for (const [event, shown] of [[off, false], [state, true]] as const) {
+        const release = Promise.withResolvers<void>()
+        let reads = 0
+        const h = host({ get: async () => reads++ === 0 ? state : release.promise.then(late) })
+        const dispose = plugin.setup(h.ctx as never)
+        try {
+          await settle()
+          h.command("cursor.usage.refresh").run()
+          h.changed(event)
+          release.resolve()
+          await settle()
+          const sidebar = text(h.slots.get("sidebar.content")!({ sessionID: "s" }))
+          expect(sidebar.includes("Total")).toBe(shown)
+          expect(sidebar).not.toContain("old read failed")
+        } finally {
+          dispose()
+        }
+      }
+    }
+  })
+
+  it("ignores its own switch's answer once another client's later change arrived", async () => {
+    const release = Promise.withResolvers<unknown>()
+    const h = host({ setEnabled: () => release.promise })
+    cleanup = plugin.setup(h.ctx as never)
+    await settle()
+    h.command("cursor.usage.toggle").run()
+    h.changed(state)
+    release.resolve({ snapshot: null, disabled: true })
+    await settle()
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total")
+  })
+
+  it("settles the older hide's hand-over although a change arrived before its answer", async () => {
+    const release = Promise.withResolvers<unknown>()
+    const h = host({ hidden: true, setEnabled: () => release.promise })
+    cleanup = plugin.setup(h.ctx as never)
+    await settle()
+    h.changed(state)
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
+    release.resolve(state)
+    await settle()
+    expect(h.settings.enabled).toBe(true)
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total")
+  })
+
+  it("hands an older hide over when a change is the first it hears from the server", async () => {
+    const h = host({ hidden: true, get: () => Promise.reject(new Error("rpc.unavailable")) })
+    cleanup = plugin.setup(h.ctx as never)
+    await settle()
+    h.changed(state)
+    await settle()
+    expect(h.calls).toEqual([{}, { enabled: false, ifUnset: true }])
+    expect(h.settings.enabled).toBe(true)
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
+  })
+
   it("hands a display hidden by an older version to the server once", async () => {
     const h = host({ hidden: true })
     cleanup = plugin.setup(h.ctx as never)

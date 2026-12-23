@@ -67,8 +67,10 @@ export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageStat
   let loadedAt = Number.NEGATIVE_INFINITY
   let retryDelay = FIRST_RETRY_MS
   let retry: ReturnType<typeof setTimeout> | undefined
-  /** Bumped by the switch, so a read it overtook cannot undo it. */
+  /** Bumped by the switch and by each change, so an answer they overtook cannot undo them. */
   let generation = 0
+  /** Bumped by the switch alone. */
+  let flips = 0
   let disposed = false
 
   const apply = (value: unknown, fromSwitch = false) => {
@@ -115,7 +117,10 @@ export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageStat
     let settled = false
     void client.get(refresh ? { refresh: true } : {})
       .then((value) => { settled = current === generation ? answered(value) : reached() })
-      .catch(failed)
+      .catch((error: unknown) => {
+        if (current === generation) failed(error)
+        else settled = reached()
+      })
       .finally(() => {
         loading = false
         if (!settled) scheduleRetry()
@@ -139,13 +144,28 @@ export function createUsageFeed(client: UsageClient, onAnswer: (state: UsageStat
       clearRetry()
       load()
     },
-    changed: (data) => { if (!disposed) apply(data) },
+    changed: (data) => {
+      if (disposed || !usageState(data)) return
+      // First: applying it can send the switch, whose answer is newer.
+      generation++
+      apply(data)
+    },
     setEnabled: (enabled, options) => {
       const current = ++generation
+      const flip = ++flips
       // A later flip of the switch decides; this one's answer or failure is old.
       void client.setEnabled(options?.ifUnset ? { enabled, ifUnset: true } : { enabled })
-        .then((value) => { if (current === generation) answered(value, true) })
-        .catch((error: unknown) => { if (current === generation) failed(error) })
+        .then((value) => {
+          if (disposed || flip !== flips) return
+          if (current === generation) {
+            answered(value, true)
+            return
+          }
+          // A change is newer than this answer, which still says that the server took the switch.
+          const taken = usageState(value)
+          if (taken) onAnswer(taken, true)
+        })
+        .catch((error: unknown) => { if (flip === flips) failed(error) })
     },
     dispose: () => {
       disposed = true

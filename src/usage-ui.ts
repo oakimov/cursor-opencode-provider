@@ -56,20 +56,38 @@ export async function usageUiEnabled(options: UsageUiOptions = {}): Promise<bool
   return value !== "0" && value !== "false"
 }
 
+type SaveOptions = UsageUiOptions & { readonly ifUnset?: boolean }
+
+/** The last save, which the next one waits for: `ifUnset` reads before it writes. */
+let saving: Promise<unknown> = Promise.resolve()
+
 /**
  * Saves the choice; false when `ifUnset` found one saved before. That includes
  * one the variable has since overruled, or the caller would overrule it in turn.
  */
-export async function setUsageUiEnabled(
-  enabled: boolean,
-  options: UsageUiOptions & { readonly ifUnset?: boolean } = {},
-): Promise<boolean> {
-  if (options.ifUnset && (await readUsageUiChoice(options)) !== undefined) return false
+export function setUsageUiEnabled(enabled: boolean, options: SaveOptions = {}): Promise<boolean> {
+  const saved = saving.then(() => saveChoice(enabled, options))
+  saving = saved.catch(() => {})
+  return saved
+}
+
+async function saveChoice(enabled: boolean, options: SaveOptions): Promise<boolean> {
   const file = choiceFile(options)
+  const content = JSON.stringify({ version: CHOICE_VERSION, enabled, variable: variable(options) })
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
+  if (options.ifUnset) {
+    // Exclusive, so a choice another process saves meanwhile stays.
+    try {
+      await writeFile(file, content, { mode: 0o600, flag: "wx" })
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+    }
+    if (await readUsageUiChoice(options)) return false
+  }
   const temporary = path.join(path.dirname(file), `.ui.json.${process.pid}.${randomUUID()}.tmp`)
   try {
-    await writeFile(temporary, JSON.stringify({ version: CHOICE_VERSION, enabled, variable: variable(options) }), { mode: 0o600, flag: "wx" })
+    await writeFile(temporary, content, { mode: 0o600, flag: "wx" })
     await rename(temporary, file)
     return true
   } finally {
