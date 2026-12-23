@@ -733,3 +733,52 @@ describe("Cursor CLI 2026.09.28 frame shapes", () => {
       .toBe("unknown-or-malformed-frame")
   })
 })
+
+describe("exec server control aborts", () => {
+  // Independent wire bytes from live captures (#286): AgentServerMessage #5 ->
+  // ExecServerControlMessage.abort #1 -> ExecServerAbort.id #1 (uint32, omitted for 0).
+  const abortZeroOmitted = Uint8Array.of(0x2a, 0x02, 0x0a, 0x00)
+  const abortZeroExplicit = Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x08, 0x00)
+  const abortThree = Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x08, 0x03)
+  const abortMaxUint32 = Uint8Array.of(0x2a, 0x08, 0x0a, 0x06, 0x08, 0xff, 0xff, 0xff, 0xff, 0x0f)
+
+  it("treats exact exec abort frames as control frames with no replay barrier", () => {
+    expect(describeFrameLayout(abortZeroOmitted)).toBe("5:2{1:2}")
+    expect(describeFrameLayout(abortZeroExplicit)).toBe("5:2{1:2{1:0}}")
+    expect(describeFrameLayout(abortThree)).toBe("5:2{1:2{1:0}}")
+
+    for (const [frame, expectedId] of [
+      [abortZeroOmitted, 0],
+      [abortZeroExplicit, 0],
+      [abortThree, 3],
+      [abortMaxUint32, 0xffff_ffff],
+    ] as const) {
+      const decoded = decodeMessage<{ exec_server_control_message: Record<string, unknown> }>("AgentServerMessage", frame)
+      expect(decoded.exec_server_control_message).toEqual({ abort: { id: expectedId } })
+      expect(analyzeReplayFrame(frame, { execControl: decoded.exec_server_control_message })).toEqual({ barrier: undefined })
+    }
+    expect(analyzeReplayFrame(abortZeroOmitted, { execControl: { abort: {} } })).toEqual({ barrier: undefined })
+  })
+
+  it.each([
+    ["empty control message", Uint8Array.of(0x2a, 0x00), {}],
+    ["unknown control member", Uint8Array.of(0x2a, 0x02, 0x12, 0x00), {}],
+    ["extra field beside abort", Uint8Array.of(0x2a, 0x04, 0x0a, 0x00, 0x10, 0x01), { abort: { id: 0 } }],
+    ["repeated abort", Uint8Array.of(0x2a, 0x04, 0x0a, 0x00, 0x0a, 0x00), { abort: { id: 0 } }],
+    ["non-length-delimited abort", Uint8Array.of(0x2a, 0x02, 0x08, 0x01), {}],
+    ["extra field inside abort", Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x02, 0x10, 0x00), { abort: { id: 2 } }],
+    ["repeated id inside abort", Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x01, 0x08, 0x02), { abort: { id: 2 } }],
+    ["non-varint id inside abort", Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x0a, 0x00), { abort: { id: 0 } }],
+    ["id overflowing uint32", Uint8Array.of(0x2a, 0x08, 0x0a, 0x06, 0x08, 0x80, 0x80, 0x80, 0x80, 0x10), { abort: { id: 0 } }],
+    ["second top-level oneof member", Uint8Array.from([...abortZeroOmitted, ...updateFrame(13, [])]), { abort: { id: 0 } }],
+    ["unknown top-level field beside abort", Uint8Array.from([...abortZeroOmitted, 0xa2, 0x06, 0x00]), { abort: { id: 0 } }],
+    ["decoded control missing abort", abortZeroOmitted, {}],
+    ["decoded abort id mismatch", abortThree, { abort: { id: 1 } }],
+  ] as const)("keeps %s as unknown-or-malformed-frame", (_name, frame, execControl) => {
+    expect(analyzeReplayFrame(frame, { execControl }).barrier).toBe("unknown-or-malformed-frame")
+  })
+
+  it("keeps a field-5 frame without decoded execControl as unknown-or-malformed-frame", () => {
+    expect(analyzeReplayFrame(abortZeroOmitted, {}).barrier).toBe("unknown-or-malformed-frame")
+  })
+})

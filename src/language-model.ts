@@ -466,7 +466,9 @@ import {
   AttemptReplaySafety,
   describeFrameLayout,
   historyCoverage,
+  markHistoryRebaseUnsafe,
   markRunInjectionDelivered,
+  parseExecControlAbortField,
   takeAppendedInjection,
   trackRunInjection,
   type ReplayToolLifecycle,
@@ -635,13 +637,14 @@ function responseRequiredChannel(payload: Uint8Array): ResponseRequiredChannel |
 const ASM_INTERACTION_UPDATE_FIELD = 1
 const ASM_CHECKPOINT_UPDATE_FIELD = 3
 const ASM_KV_SERVER_MESSAGE_FIELD = 4
+const ASM_EXEC_SERVER_CONTROL_FIELD = 5
 const INTERACTION_UPDATE_HEARTBEAT_FIELD = 13
 
 /**
  * True when the raw frame holds exactly one control message: a KV request, a
- * checkpoint update, or an interaction update that is only a heartbeat. Extra
- * fields inside a KV request are tolerated (Cursor has sent them live); extra
- * top-level fields are not.
+ * checkpoint update, an exact exec abort, or an interaction update that is only
+ * a heartbeat. Extra fields inside a KV request are tolerated (Cursor has sent
+ * them live); extra top-level fields and unknown exec-control shapes are not.
  */
 export function isSoleControlFrame(payload: Uint8Array): boolean {
   const fields = readAllFieldsStrict(payload)
@@ -649,6 +652,7 @@ export function isSoleControlFrame(payload: Uint8Array): boolean {
   const [field] = fields
   if (field!.wt !== 2) return false
   if (field!.fn === ASM_KV_SERVER_MESSAGE_FIELD || field!.fn === ASM_CHECKPOINT_UPDATE_FIELD) return true
+  if (field!.fn === ASM_EXEC_SERVER_CONTROL_FIELD) return parseExecControlAbortField(field) !== undefined
   if (field!.fn !== ASM_INTERACTION_UPDATE_FIELD || !field!.bytes) return false
   const update = readAllFieldsStrict(field!.bytes)
   return update?.length === 1
@@ -4426,19 +4430,21 @@ function applyExecControl(session: CursorSession, control: Record<string, unknow
   // A held exec never reached the host, so no late result will settle it.
   if (dropHeldExec(session.stepOrder, id)) {
     sessionManager.resolve(session.sessionId, id)
+    markHistoryRebaseUnsafe(session.replaySafety ??= {}, session.sessionId, `aborted-exec execId=${id}`)
     trace(`exec control: Cursor aborted held execId=${id} (${where}) sessionId=${session.sessionId} — it will not run`)
     return
   }
   const pending = session.pending.get(id)
   // Interaction answers share the pending map under their own ids, never an exec's.
   const marked = pending !== undefined && isOwedCursorExec(pending) && sessionManager.markExecAborted(session, id)
+  if (marked) {
+    markHistoryRebaseUnsafe(session.replaySafety ??= {}, session.sessionId, `aborted-exec execId=${id}`)
+  }
   trace(
     `exec control: Cursor aborted execId=${id} (${where}) sessionId=${session.sessionId} ` +
       `${marked ? "— no result will be written for it" : "— not an exec the host still owes"}`,
   )
 }
-
-const ASM_EXEC_SERVER_CONTROL_FIELD = 5
 
 const observedHeldShellWaits = new WeakSet<Frame>()
 
@@ -4471,6 +4477,10 @@ function heldControlFrame(frame: Frame, observeToolLifecycle = false): HeldContr
   const fields = readAllFieldsStrict(payload)
   if (!fields || fields.length !== 1 || fields[0]!.wt !== 2) return undefined
   const field = fields[0]!
+  if (field.fn === ASM_EXEC_SERVER_CONTROL_FIELD) {
+    const id = parseExecControlAbortField(field)
+    return id === undefined ? undefined : { kind: "exec-control", control: { abort: { id } } }
+  }
   if (field.fn === ASM_INTERACTION_UPDATE_FIELD) {
     const update = field.bytes ? readAllFieldsStrict(field.bytes) : undefined
     const heartbeat = update?.length === 1
@@ -4478,7 +4488,7 @@ function heldControlFrame(frame: Frame, observeToolLifecycle = false): HeldContr
       && update[0]!.wt === 2
     if (heartbeat) return { kind: "heartbeat" }
     if (!observeToolLifecycle || !update?.some(({ fn }) => fn === 2 || fn === 3)) return undefined
-  } else if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD && field.fn !== ASM_EXEC_SERVER_CONTROL_FIELD) return undefined
+  } else if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD) return undefined
   let asm: Record<string, unknown>
   try {
     asm = decodeMessage<Record<string, unknown>>("AgentServerMessage", payload)
@@ -4491,9 +4501,7 @@ function heldControlFrame(frame: Frame, observeToolLifecycle = false): HeldContr
     return lifecycle ? { kind: "tool-lifecycle", lifecycle } : undefined
   }
   const kv = asm.kv_server_message as Record<string, unknown> | undefined
-  if (kv) return { kind: "kv", kv }
-  const control = asm.exec_server_control_message as Record<string, unknown> | undefined
-  return control ? { kind: "exec-control", control } : undefined
+  return kv ? { kind: "kv", kv } : undefined
 }
 
 const heldRunReaders = new WeakSet<CursorSession>()
@@ -9402,7 +9410,11 @@ export async function pump(
         if (closeIfParallelStepComplete()) return
       }
     } else if (execControl) {
-      applyExecControl(session, execControl, "pump")
+      if (replayFrame?.barrier === "unknown-or-malformed-frame") {
+        trace(`exec control: ignored malformed control frame layout=${describeFrameLayout(payload)} (pump) sessionId=${session.sessionId}`)
+      } else {
+        applyExecControl(session, execControl, "pump")
+      }
     } else if (kv) {
       // KV blob channel: ack set_blob / answer get_blob, then keep pumping.
       // Not replying hangs the turn — see protocol/kv.ts.
