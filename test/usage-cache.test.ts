@@ -353,6 +353,23 @@ describe("readUsage", () => {
 })
 
 describe("watchUsage", () => {
+  it("reports nothing to a watch stopped during the same notification", async () => {
+    const cacheRoot = await root()
+    const heard: string[] = []
+    let stopSecond = () => {}
+    const stopFirst = watchUsage(tokenA, () => {
+      heard.push("first")
+      stopSecond()
+    }, { cacheRoot })
+    stopSecond = watchUsage(tokenA, () => heard.push("second"), { cacheRoot })
+    const file = path.join(cacheRoot, USAGE_CACHE_DIR, `${usageAccountKey(tokenA).key}.json`)
+    await writeFile(file, JSON.stringify({ version: 1, updatedAt: 1, error: "e", retryAt: 1 }))
+    while (heard.length === 0) await new Promise((resolve) => setTimeout(resolve, 10))
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(heard).toEqual(["first"])
+    stopFirst()
+  })
+
   it("reports another writer's newer record until disposed", async () => {
     const cacheRoot = await root()
     const seen: UsageState[] = []

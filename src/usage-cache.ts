@@ -74,6 +74,8 @@ export interface UsageState {
   readonly snapshot: CursorUsageSnapshot | null
   readonly error?: string
   readonly retryAt?: number
+  /** Usage display is off (`usage-ui.ts`): nothing was read, and clients show nothing. */
+  readonly disabled?: true
 }
 
 export interface UsageReadOptions {
@@ -101,20 +103,16 @@ interface SharedUsage {
 interface DirectoryWatch {
   readonly watcher?: fs.FSWatcher
   readonly poll: ReturnType<typeof setInterval>
-  readonly listeners: Set<UsageListener>
+  readonly listeners: Set<DirectoryListener>
   timer?: ReturnType<typeof setTimeout>
   notifying?: boolean
 }
 
-interface UsageListener {
-  readonly key: string
-  readonly file: string
-  last: number
-  readonly onChange: (record: UsageRecord) => void
-}
+/** Re-reads what its owner follows; `active` turns false once the owner stops watching. */
+type DirectoryListener = (active: () => boolean) => Promise<void>
 
 function shared(): SharedUsage {
-  return processShared("usage-limits.v1", () => ({
+  return processShared("usage-limits.v2", () => ({
     records: new Map<string, UsageRecord>(),
     inflight: new Map<string, Promise<UsageRecord | undefined>>(),
     watchers: new Map<string, DirectoryWatch>(),
@@ -337,29 +335,38 @@ export function watchUsage(
   if (!persistent) return () => {}
   const files = accountFiles(key, options.cacheRoot ?? opencodeGlobalCacheDir())
   const state = shared()
-  const listener: UsageListener = {
-    key,
-    file: files.file,
-    last: state.records.get(key)?.updatedAt ?? 0,
-    onChange: (record) => onChange(toState(record, now())),
-  }
-  let watch = state.watchers.get(files.directory)
+  let last = state.records.get(key)?.updatedAt ?? 0
+  return watchUsageDirectory(async (active) => {
+    const record = await readRecord(files.file)
+    if (!record || record.updatedAt <= last) return
+    last = record.updatedAt
+    const current = newer(state.records.get(key), record)!
+    state.records.set(key, current)
+    if (active()) onChange(toState(current, now()))
+  }, options)
+}
+
+/** Calls `listener` after a file event in the usage directory, and periodically. Returns the disposer. */
+export function watchUsageDirectory(listener: DirectoryListener, options: { readonly cacheRoot?: string } = {}): () => void {
+  const directory = path.join(options.cacheRoot ?? opencodeGlobalCacheDir(), USAGE_CACHE_DIR)
+  const state = shared()
+  let watch = state.watchers.get(directory)
   if (!watch) {
     const created: DirectoryWatch = {
-      watcher: openWatcher(files.directory, () => schedule(created)),
+      watcher: openWatcher(directory, () => schedule(created)),
       poll: setInterval(() => schedule(created), WATCH_POLL_MS),
-      listeners: new Set<UsageListener>(),
+      listeners: new Set<DirectoryListener>(),
     }
     created.poll.unref?.()
     watch = created
-    state.watchers.set(files.directory, watch)
+    state.watchers.set(directory, watch)
   }
   watch.listeners.add(listener)
   return () => {
-    const current = state.watchers.get(files.directory)
+    const current = state.watchers.get(directory)
     if (!current) return
     current.listeners.delete(listener)
-    if (current.listeners.size === 0) closeWatch(files.directory)
+    if (current.listeners.size === 0) closeWatch(directory)
   }
 }
 
@@ -386,17 +393,9 @@ function schedule(watch: DirectoryWatch): void {
 }
 
 async function notify(watch: DirectoryWatch): Promise<void> {
-  const state = shared()
   watch.notifying = true
   try {
-    for (const listener of [...watch.listeners]) {
-      const record = await readRecord(listener.file)
-      if (!record || record.updatedAt <= listener.last) continue
-      listener.last = record.updatedAt
-      const current = newer(state.records.get(listener.key), record)!
-      state.records.set(listener.key, current)
-      if (watch.listeners.has(listener)) listener.onChange(current)
-    }
+    for (const listener of [...watch.listeners]) await listener(() => watch.listeners.has(listener))
   } finally {
     watch.notifying = false
   }

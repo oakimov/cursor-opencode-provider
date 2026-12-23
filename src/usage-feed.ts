@@ -1,8 +1,7 @@
 /**
- * The usage state an OpenCode 2.x client shows, read from the server plugin's
- * `cursor.usage` RPC: the TUI entry and the desktop entry share it. Reactive
- * through the host's own `solid-js`; the server's shared cache keeps every
- * client on one fetch.
+ * The usage state the OpenCode 2.x TUI shows, read from the server plugin's
+ * `cursor.usage` RPC. Reactive through the host's own `solid-js`; the server's
+ * shared cache keeps every client on one fetch.
  */
 
 import { createSignal, type Accessor } from "solid-js"
@@ -19,9 +18,10 @@ export const USAGE_CLOCK_MS = 30_000
 const FIRST_RETRY_MS = 1_000
 const MAX_RETRY_MS = 30_000
 
-/** The `cursor.usage` RPC client as both hosts' `client.rpc(definition)` returns it. */
+/** The `cursor.usage` RPC client as the host's `client.rpc(definition)` returns it. */
 export interface UsageClient {
   readonly get: (input: { readonly refresh?: boolean }) => Promise<unknown>
+  readonly setEnabled: (input: { readonly enabled: boolean }) => Promise<unknown>
   readonly events: {
     readonly on: (name: "changed", handler: (event: { readonly data?: unknown }) => void) => () => void
   }
@@ -35,8 +35,8 @@ export interface UsageFeed {
   readonly now: Accessor<number>
   /** Reads the state; `refresh` asks the server to refetch unless its data is under 30 s old. */
   readonly load: (refresh?: boolean) => void
-  /** Restarts the clock after the display was turned back on, and reads. */
-  readonly resume: () => void
+  /** Turns the display on or off for every client of the server. */
+  readonly setEnabled: (enabled: boolean) => void
   readonly dispose: () => void
 }
 
@@ -52,12 +52,13 @@ function errorText(error: unknown): string {
 }
 
 /**
- * Reads now, then every `USAGE_POLL_MS` while `enabled`, and follows the
- * `changed` event once the RPC answered (before the server registers it, the
- * client's event stream can end for good). `client` is read on every call: a
- * new client object (the desktop app's server restarted) is subscribed again.
+ * Reads now, then every `USAGE_POLL_MS`, and follows the `changed` event once
+ * the RPC answered (before the server registers it, the client's event stream
+ * can end for good). While the display is off the server answers without
+ * fetching, and the event or a poll reports when it is on again. `onReached`
+ * runs once, after the first answer.
  */
-export function createUsageFeed(client: () => UsageClient, enabled: Accessor<boolean>): UsageFeed {
+export function createUsageFeed(client: UsageClient, onReached: () => void): UsageFeed {
   const [state, setState] = createSignal<UsageState>({ snapshot: null })
   const [reached, setReached] = createSignal(false)
   const [now, setNow] = createSignal(Date.now())
@@ -65,7 +66,9 @@ export function createUsageFeed(client: () => UsageClient, enabled: Accessor<boo
   let loadedAt = Number.NEGATIVE_INFINITY
   let retryDelay = FIRST_RETRY_MS
   let retry: ReturnType<typeof setTimeout> | undefined
-  let subscribed: { readonly client: UsageClient; readonly stop: () => void } | undefined
+  /** Bumped by the switch, so a read it overtook cannot undo it. */
+  let generation = 0
+  let unsubscribe: (() => void) | undefined
   let disposed = false
 
   const apply = (value: unknown) => {
@@ -76,10 +79,17 @@ export function createUsageFeed(client: () => UsageClient, enabled: Accessor<boo
     return true
   }
 
-  const subscribe = (current: UsageClient) => {
-    if (disposed || subscribed?.client === current) return
-    subscribed?.stop()
-    subscribed = { client: current, stop: current.events.on("changed", (event) => { apply(event.data) }) }
+  const answered = (value: unknown) => {
+    if (disposed || !apply(value)) return
+    retryDelay = FIRST_RETRY_MS
+    if (unsubscribe) return
+    unsubscribe = client.events.on("changed", (event) => { apply(event.data) })
+    onReached()
+  }
+
+  const failed = (error: unknown) => {
+    if (disposed) return
+    if (reached()) setState({ ...state(), error: errorText(error) })
   }
 
   const scheduleRetry = () => {
@@ -93,20 +103,13 @@ export function createUsageFeed(client: () => UsageClient, enabled: Accessor<boo
   }
 
   const load = (refresh = false) => {
-    if (loading || disposed || !enabled()) return
+    if (loading || disposed) return
     loading = true
     loadedAt = Date.now()
-    const current = client()
-    void current.get(refresh ? { refresh: true } : {})
-      .then((value) => {
-        if (disposed || !apply(value)) return
-        retryDelay = FIRST_RETRY_MS
-        subscribe(current)
-      })
-      .catch((error: unknown) => {
-        if (disposed) return
-        if (reached()) setState({ ...state(), error: errorText(error) })
-      })
+    const current = generation
+    void client.get(refresh ? { refresh: true } : {})
+      .then((value) => { if (current === generation) answered(value) })
+      .catch(failed)
       .finally(() => {
         loading = false
         scheduleRetry()
@@ -114,7 +117,6 @@ export function createUsageFeed(client: () => UsageClient, enabled: Accessor<boo
   }
 
   const clock = setInterval(() => {
-    if (!enabled()) return
     setNow(Date.now())
     if (Date.now() - loadedAt >= USAGE_POLL_MS) load()
   }, USAGE_CLOCK_MS)
@@ -127,16 +129,15 @@ export function createUsageFeed(client: () => UsageClient, enabled: Accessor<boo
     reached,
     now,
     load,
-    resume: () => {
-      setNow(Date.now())
-      load()
+    setEnabled: (enabled) => {
+      generation++
+      void client.setEnabled({ enabled }).then(answered).catch(failed)
     },
     dispose: () => {
       disposed = true
       clearInterval(clock)
       if (retry) clearTimeout(retry)
-      subscribed?.stop()
-      subscribed = undefined
+      unsubscribe?.()
     },
   }
 }

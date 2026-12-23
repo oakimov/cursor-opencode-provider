@@ -121,6 +121,7 @@ interface CommandRegistration {
   readonly title: string
   readonly group?: string
   readonly keywords?: string
+  readonly slash?: { readonly name: string }
   readonly enabled?: boolean | (() => boolean)
   readonly run: () => unknown
 }
@@ -263,6 +264,7 @@ function createHost(options: {
     pillProps,
     pill: () => pills[0]!,
     command: () => commands[0]!,
+    toggle: () => commands[1]!,
     memoMisses: () => memoMisses,
     version: () => signalVersion,
     setLive: (v: boolean) => { live = v },
@@ -319,11 +321,13 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
 
     expect(h.pills).toHaveLength(1)
     expect(h.pill().id).toBe("usage")
-    expect(h.commands).toHaveLength(1)
+    expect(h.commands).toHaveLength(2)
+    expect(h.toggle()).toMatchObject({ id: "toggle", title: "Show or hide Cursor usage", group: "Cursor", slash: { name: "cursor-usage" } })
     expect(h.command()).toMatchObject({ id: "refresh", title: "Refresh Cursor usage", group: "Cursor" })
     expect((h.command().enabled as () => boolean)()).toBe(true)
     h.setLive(false)
     expect((h.command().enabled as () => boolean)()).toBe(false)
+    expect((h.toggle().enabled as () => boolean)()).toBe(false)
     expect(h.rpcCalls).toEqual([{ rpcId: "cursor.usage", method: "get", input: {}, options: REQUEST_OPTIONS }])
   })
 
@@ -821,6 +825,63 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
     h.emitConnected(true)
     await settle()
     expect(delayed.map(({ seconds, cancelled }) => [seconds, cancelled])).toEqual([[1, false], [2, true], [1, false]])
+  })
+
+  it("/cursor-usage flips the server's switch, which also hides the pill from elsewhere", async () => {
+    const realSetInterval = globalThis.setInterval
+    let tick = () => {}
+    globalThis.setInterval = ((cb: () => void) => {
+      tick = cb
+      return realSetInterval(() => {}, 60_000)
+    }) as typeof setInterval
+    let answering = false
+    const h = createHost({
+      rpc: async (_id, method, input) => {
+        if (!answering) return { ok: false, status: 404, text: "" }
+        const off = method === "setEnabled" && !(input as { enabled: boolean }).enabled
+        return { ok: true, status: 200, json: { output: off ? { snapshot: null, disabled: true } : baseState }, text: "" }
+      },
+    })
+    cleanups.push(() => h.dispose())
+    try {
+      setupDesktopUsage(h.ctx as never)
+    } finally {
+      globalThis.setInterval = realSetInterval
+    }
+    await settle()
+    // The switch is unknown until the server answers.
+    h.toggle().run()
+    expect(h.rpcCalls).toHaveLength(1)
+    answering = true
+    h.command().run()
+    await settle()
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 50% left")
+
+    h.toggle().run()
+    await settle()
+    expect(h.rpcCalls.at(-1)).toEqual({ rpcId: "cursor.usage", method: "setEnabled", input: { enabled: false }, options: REQUEST_OPTIONS })
+    expect(h.pill().show(h.pillProps)).toBeNull()
+    expect(h.pill().renderMenu!(h.view, h.pillProps)).toBeNull()
+    expect((h.command().enabled as () => boolean)()).toBe(false)
+    expect((h.toggle().enabled as () => boolean)()).toBe(true)
+    // Nothing is drawn, so the clock asks for no redraw.
+    const drawn = h.version()
+    tick()
+    expect(h.version()).toBe(drawn)
+
+    h.toggle().run()
+    await settle()
+    expect(h.rpcCalls.at(-1)!.input).toEqual({ enabled: true })
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 50% left")
+
+    h.emitChanged({ snapshot: null, disabled: true })
+    expect(h.pill().show(h.pillProps)).toBeNull()
+
+    // Another server's switch is another one, unknown until it answers.
+    h.setServer("remote")
+    const asked = h.rpcCalls.length
+    h.toggle().run()
+    expect(h.rpcCalls).toHaveLength(asked)
   })
 
   it("leaves the server to Desktop when it names none", async () => {

@@ -38,7 +38,9 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   reaches the server's own Location, where a project-only plugin has no RPC, and
   waits ten minutes without `timeout`. Its compact notation drops the fraction
   (`2m` for 1.5M). A fake host built on `Intl` hid that: copy the host's
-  behaviour from its source (`test/gui-usage.test.ts`).
+  behaviour from its source (`test/gui-usage.test.ts`). It has no environment
+  access either, so a setting both clients share belongs on the server
+  (`src/usage-ui.ts`).
 - **Published types outrank early API docs.** Hook arity, domains and the
   `aisdk:` discriminator differed. Check actual usages through the compiled
   host contract (`test/opencode2-conformance.types.ts`).

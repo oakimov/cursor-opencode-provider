@@ -99,7 +99,7 @@ Resolved in order: `createCursor({ cacheDir })` → structural host path bridge 
 | Kind | Default (OpenCode) |
 |------|--------------------|
 | Model / conversation cache | `~/.cache/opencode/` |
-| Cursor usage (one file per account, no token) | `~/.cache/opencode/cursor-usage/` |
+| Cursor usage (one file per account, no token) and its display switch | `~/.cache/opencode/cursor-usage/` |
 | Project metadata (`agent-tools`, terminals, …) | `~/.cache/opencode/projects/<slug>/` |
 | Auth (`auth.json`) | `~/.local/share/opencode/` (`$XDG_DATA_HOME/opencode/` when set) |
 | Config | `~/.config/opencode/` |
@@ -214,6 +214,7 @@ Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCod
 | `CURSOR_PROVIDER_DEBUG_ROTATE_BACKUPS` | Archives to keep (1–100, default 5) |
 | `CURSOR_PROVIDER_CACHE_TTL_MS` | Snapshot retention ms (default `86400000`). Same value in every process that shares the cache |
 | `CURSOR_AGENT_TRANSCRIPTS_FOLDER` | Existing directory advertised as past-chat transcripts; frozen per conversation |
+| `CURSOR_USAGE_UI` | OpenCode 2.x: `0` hides Cursor usage in the TUI and desktop app, `1` (default) shows it. `/cursor-usage` flips it ([guide](docs/opencode-2.md#usage-limits)) |
 | `CURSOR_OPENCODE2_DEV_ENTRY` | Absolute built entry for local 2.x (`aisdk:file://…`); set before `opencode2 service start` |
 | `CURSOR_OPENCODE2_USE_LOCAL_DIST` | Local 2.x build publishes its `dist/index.js` unless `0`; `DEV_ENTRY` wins |
 | `CURSOR_OPENCODE2_NATIVE_COMPACTION` | `1` / `true` keeps Cursor sessions on Cursor when the 2.x compaction agent uses another provider |

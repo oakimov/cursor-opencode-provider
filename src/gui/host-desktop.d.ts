@@ -107,6 +107,7 @@ declare module "@opencode/plugin" {
       readonly title: string
       readonly keywords?: string
       readonly group?: string
+      readonly slash?: { readonly name: string }
       readonly enabled?: boolean | (() => boolean)
       readonly run: (input?: string) => unknown
     }): unknown

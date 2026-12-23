@@ -8,8 +8,9 @@
  *
  * The desktop app evaluates one CommonJS bundle (`dist/gui-experimental/init.js`)
  * that requires only the host's virtual `@opencode/plugin` and `@opencode/ui`
- * modules. The app's own switch in Settings › Extensions › Plugins turns the
- * display off.
+ * modules. `/cursor-usage` flips the server's display switch (`usage-ui.ts`),
+ * which the TUI follows too; the app's own switch in Settings › Extensions ›
+ * Plugins unloads this plugin.
  */
 
 import plugin, {
@@ -314,6 +315,11 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     if (disposed) return
     followServer()
     if (!Server.IsLive() || (loading && !refresh)) return
+    call("get", refresh ? { refresh: true } : {})
+  }
+
+  /** Calls the RPC and applies its answer unless a newer call or push overtook it. */
+  const call = (method: "get" | "setEnabled", input: Readonly<Record<string, boolean>>) => {
     loading = true
     loadedAt = currentTime()
     const gen = ++requestGen
@@ -325,7 +331,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     }
     spawnAsync(async () => {
       try {
-        const res = await Server.RpcAsync(CURSOR_USAGE_RPC_ID, "get", refresh ? { refresh: true } : {}, options)
+        const res = await Server.RpcAsync(CURSOR_USAGE_RPC_ID, method, input, options)
         if (disposed || gen !== requestGen) return
         if (res && res.ok) {
           if (apply(unwrapRpcUsageState(res.json))) return
@@ -353,7 +359,8 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     })
   }
 
-  const visible = () => reached && onStateServer() && isCursorModel()
+  const enabled = () => state.disabled !== true
+  const visible = () => reached && enabled() && onStateServer() && isCursorModel()
 
   ctx.AddComposerPill({
     id: "usage",
@@ -387,9 +394,23 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     title: "Refresh Cursor usage",
     group: "Cursor",
     keywords: "cursor usage quota allowance refresh",
-    enabled: () => Server.IsLive(),
+    enabled: () => Server.IsLive() && enabled(),
     run: () => {
       load(true)
+    },
+  })
+
+  ctx.AddCommand({
+    id: "toggle",
+    title: "Show or hide Cursor usage",
+    group: "Cursor",
+    keywords: "cursor usage quota allowance toggle",
+    slash: { name: "cursor-usage" },
+    enabled: () => Server.IsLive(),
+    run: () => {
+      followServer()
+      // Until this server answered, its switch is unknown.
+      if (reached) call("setEnabled", { enabled: !enabled() })
     },
   })
 
@@ -418,7 +439,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
   const clock = setInterval(() => {
     if (disposed) return
     now = currentTime()
-    if (reached) changed.Fire()
+    if (reached && enabled()) changed.Fire()
     if (now - loadedAt >= DESKTOP_USAGE_POLL_MS) load(false)
   }, DESKTOP_USAGE_CLOCK_MS)
 

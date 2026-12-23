@@ -114,7 +114,7 @@ The executable publish surface is `dist/`; rebuild before testing a local
 | Pricing, billing, shared plain data | `src/pricing.ts`, `src/pricing-data.ts`, `src/billing.ts`, `src/process-shared.ts` |
 | HTTP/2, proxy, ordered writes | `src/transport/`, `src/stream-write.ts` |
 | Planning, image staging/save | `src/host-agent-mode.ts`, `src/host-plan-file.ts`, `src/image-staging.ts`, `src/image-save.ts` |
-| Plan usage limits (2.x): fetch, shared cache, text, RPC, TUI and desktop display | `src/usage-limits.ts`, `src/usage-fetch.ts`, `src/usage-cache.ts`, `src/usage-format.ts`, `src/usage-feed.ts`, `src/opencode2/usage.ts`, `src/opencode2/usage-rpc.ts`, `src/tui/`, `src/gui/` |
+| Plan usage limits (2.x): fetch, shared cache, text, RPC, TUI and desktop display | `src/usage-limits.ts`, `src/usage-fetch.ts`, `src/usage-cache.ts`, `src/usage-format.ts`, `src/usage-ui.ts`, `src/usage-feed.ts`, `src/opencode2/usage.ts`, `src/opencode2/usage-rpc.ts`, `src/tui/`, `src/gui/` |
 
 Package exports are defined in `package.json`. Root exports `createCursor` and
 classic `CursorPlugin`; `CursorPluginV2` stays off the root. Auxiliary APIs stay
@@ -459,6 +459,10 @@ built from those transport-free modules, requiring only Desktop's virtual
 `@opencode/plugin` and `@opencode/ui` modules (with no npm dependency on them).
 Its state belongs to one server (`Servers.Current()`), and its RPC names that
 server, the Cursor composer's directory and a timeout.
+`src/usage-ui.ts` holds the one display switch for both clients: only the server
+reads `CURSOR_USAGE_UI`, `/cursor-usage` flips it through the RPC, and a saved
+choice counts only while the variable's value is unchanged. While off, read no
+login and fetch nothing.
 
 ## HARD STOP — release / version bump / tag gate (non-optional)
 

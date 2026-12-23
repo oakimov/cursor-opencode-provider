@@ -9,8 +9,8 @@
  * `{ id, setup }`, importing no host plugin SDK.
  *
  * The `/cursor-usage` command (also in the palette) turns the display on and
- * off; it is on by default. The choice is durable TUI storage, shared live by
- * every running TUI. While off, the TUI renders nothing and calls nothing.
+ * off through the server's switch (`usage-ui.ts`), which every TUI and desktop
+ * window follows. While off, the TUI renders nothing.
  */
 
 import { createElement, spread } from "@opentui/solid"
@@ -71,7 +71,8 @@ export interface TuiContext {
 }
 
 export interface UsageSettings {
-  enabled: boolean
+  /** `false`: hidden by a version that kept the switch here; handed to the server once. */
+  enabled?: boolean
   /** The sidebar section is expanded; absent (older settings) means expanded. */
   open?: boolean
 }
@@ -81,11 +82,15 @@ export const USAGE_SETTINGS_KEY = "cursor.usage"
 const plugin = {
   id: "cursor.usage",
   setup(ctx: TuiContext): () => void {
-    const [settings, updateSettings] = ctx.storage.store<UsageSettings>(USAGE_SETTINGS_KEY, { initial: { enabled: true, open: true } })
-    const enabled = () => settings.enabled !== false
+    const [settings, updateSettings] = ctx.storage.store<UsageSettings>(USAGE_SETTINGS_KEY, { initial: { open: true } })
     const open = () => settings.open !== false
     const client = ctx.client.rpc(cursorUsageRpc)
-    const { state, reached, now, load, resume, dispose } = createUsageFeed(() => client, enabled)
+    const { state, reached, now, load, setEnabled, dispose } = createUsageFeed(client, () => {
+      if (settings.enabled !== false) return
+      setEnabled(false)
+      void updateSettings((draft) => { draft.enabled = true })
+    })
+    const enabled = () => state().disabled !== true
 
     const isCursorSession = (sessionID: string | undefined) =>
       sessionID !== undefined && ctx.data.session.get(sessionID)?.model?.providerID === CURSOR_PROVIDER_ID
@@ -239,12 +244,6 @@ const plugin = {
       },
     })
 
-    const toggle = () => {
-      void updateSettings((draft) => { draft.enabled = draft.enabled === false }).then(() => {
-        if (enabled()) resume()
-      })
-    }
-
     ctx.keymap.layer(() => ({
       commands: [
         {
@@ -253,7 +252,7 @@ const plugin = {
           group: "Cursor",
           palette: true,
           slash: { name: "cursor-usage" },
-          run: toggle,
+          run: () => setEnabled(!enabled()),
         },
         {
           id: "cursor.usage.refresh",

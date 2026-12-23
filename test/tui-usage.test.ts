@@ -52,13 +52,14 @@ const state: UsageState = {
   },
 }
 
-function host(options: { get?: () => Promise<unknown>; provider?: string } = {}) {
-  const settings: { enabled: boolean; open?: boolean } = { enabled: true }
+function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: boolean) => Promise<unknown>; provider?: string; hidden?: boolean } = {}) {
+  const settings: { enabled?: boolean; open?: boolean } = options.hidden ? { enabled: false } : {}
   const calls: unknown[] = []
   const slots = new Map<string, (input: Record<string, unknown>) => unknown>()
   let layer: (() => { commands: readonly { id: string; title: string; run: () => void }[] }) | undefined
   let changed: ((event: { data?: unknown }) => void) | undefined
   const disposed: string[] = []
+  let subscriptions = 0
   const ctx = {
     client: {
       rpc: () => ({
@@ -66,9 +67,15 @@ function host(options: { get?: () => Promise<unknown>; provider?: string } = {})
           calls.push(input)
           return options.get ? options.get() : state
         },
+        setEnabled: async ({ enabled }: { enabled: boolean }) => {
+          calls.push({ enabled })
+          if (options.setEnabled) return options.setEnabled(enabled)
+          return enabled ? state : { snapshot: null, disabled: true }
+        },
         events: {
           on: (_name: string, handler: (event: { data?: unknown }) => void) => {
             changed = handler
+            subscriptions++
             return () => { disposed.push("events") }
           },
         },
@@ -80,7 +87,7 @@ function host(options: { get?: () => Promise<unknown>; provider?: string } = {})
     storage: {
       store: (key: string, init: { initial: object }) => {
         expect(key).toBe(USAGE_SETTINGS_KEY)
-        expect(init.initial).toEqual({ enabled: true, open: true })
+        expect(init.initial).toEqual({ open: true })
         return [settings, async (mutate: (draft: typeof settings) => void) => mutate(settings)] as const
       },
     },
@@ -100,6 +107,7 @@ function host(options: { get?: () => Promise<unknown>; provider?: string } = {})
     command,
     disposed,
     subscribed: () => changed !== undefined,
+    subscriptions: () => subscriptions,
     changed: (data: unknown) => changed!({ data }),
   }
 }
@@ -230,29 +238,77 @@ describe("Cursor usage TUI plugin", () => {
     expect(colors(h.slots.get("prompt.footer.status")!({ sessionID: "s" }))).toEqual([["err", "Cursor 5% · 3P 0% left"]])
   })
 
-  it("toggles off and on, refreshes on request, and cleans up", async () => {
+  it("toggles the server's switch, refreshes on request, and cleans up", async () => {
     const h = host()
     cleanup = plugin.setup(h.ctx as never)
     await settle()
+    const refreshable = () => (h.command("cursor.usage.refresh") as unknown as { enabled: () => boolean }).enabled()
     expect(h.command("cursor.usage.toggle").title).toBe("Hide Cursor usage")
     h.command("cursor.usage.toggle").run()
     await settle()
-    expect(h.settings.enabled).toBe(false)
     expect(h.command("cursor.usage.toggle").title).toBe("Show Cursor usage")
+    expect(refreshable()).toBe(false)
     expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
     expect(text(h.slots.get("prompt.footer.status")!({ sessionID: "s" }))).toBe("")
-    h.command("cursor.usage.refresh").run()
-    expect(h.calls).toEqual([{}])
 
     h.command("cursor.usage.toggle").run()
     await settle()
-    expect(h.settings.enabled).toBe(true)
-    expect(h.calls).toEqual([{}, {}])
-    await settle()
+    expect(refreshable()).toBe(true)
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
     h.command("cursor.usage.refresh").run()
-    expect(h.calls).toEqual([{}, {}, { refresh: true }])
+    expect(h.calls).toEqual([{}, { enabled: false }, { enabled: true }, { refresh: true }])
+    await settle()
+    expect(h.subscriptions()).toBe(1)
     cleanup()
     cleanup = undefined
     expect(h.disposed.sort()).toEqual(["events", "prompt.footer.status", "sidebar.content"])
+  })
+
+  it("follows the switch another client flips", async () => {
+    const h = host()
+    cleanup = plugin.setup(h.ctx as never)
+    await settle()
+    h.changed({ snapshot: null, disabled: true })
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
+    expect(h.command("cursor.usage.toggle").title).toBe("Show Cursor usage")
+    h.changed(state)
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
+  })
+
+  it("ignores a read the switch overtook, and shows a switch that failed", async () => {
+    const reads: ((value: unknown) => void)[] = []
+    let answers = 0
+    const h = host({
+      get: () => ++answers === 1 ? Promise.resolve(state) : new Promise((resolve) => { reads.push(resolve) }),
+      setEnabled: async (enabled) => {
+        if (enabled) return state
+        return answers === 2 ? { snapshot: null, disabled: true } : Promise.reject({ message: "read-only cache" })
+      },
+    })
+    cleanup = plugin.setup(h.ctx as never)
+    await settle()
+    h.command("cursor.usage.toggle").run()
+    await settle()
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Last update failed")
+
+    h.command("cursor.usage.refresh").run()
+    h.command("cursor.usage.toggle").run()
+    await settle()
+    reads[0]!(state)
+    await settle()
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
+  })
+
+  it("hands a display hidden by an older version to the server once", async () => {
+    const h = host({ hidden: true })
+    cleanup = plugin.setup(h.ctx as never)
+    await settle()
+    expect(h.calls).toEqual([{}, { enabled: false }])
+    expect(h.settings.enabled).toBe(true)
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
+    h.command("cursor.usage.toggle").run()
+    await settle()
+    expect(h.calls).toEqual([{}, { enabled: false }, { enabled: true }])
+    expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
   })
 })

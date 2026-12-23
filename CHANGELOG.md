@@ -8,6 +8,7 @@
 
 ### Added
 
+- OpenCode 2.x: `CURSOR_USAGE_UI=0` hides Cursor usage in the TUI and the desktop app. `/cursor-usage` now flips the same switch for both, and is a desktop command too. While hidden, no usage is requested from Cursor, and the `cursor.usage` RPC answers `disabled: true` ([discussion #306](https://github.com/oakimov/cursor-opencode-provider/discussions/306), [#323](https://github.com/oakimov/cursor-opencode-provider/pull/323), [@adonm](https://github.com/adonm)).
 - Gemini Helium has token prices and context windows for its 300k and 1M entries, and accepts image input after a live Cursor probe ([#297](https://github.com/oakimov/cursor-opencode-provider/issues/297), [@lazyalex616](https://github.com/lazyalex616)).
 - OpenCode 2.x can keep native compaction for Cursor sessions while other sessions use `agents.compaction.model`. Set `CURSOR_OPENCODE2_NATIVE_COMPACTION=1` before startup ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273), [@clouddra](https://github.com/clouddra)).
 
