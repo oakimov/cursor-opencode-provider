@@ -311,4 +311,51 @@ describe("Cursor usage TUI plugin", () => {
     expect(h.calls).toEqual([{}, { enabled: false }, { enabled: true }])
     expect(text(h.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
   })
+
+  it("keeps the older hide pending when the handoff fails, retries next start, and lets the user turn usage back on", async () => {
+    let fail = true
+    const first = host({
+      hidden: true,
+      setEnabled: async (enabled) => {
+        if (fail) throw { message: "read-only cache" }
+        return enabled ? state : { snapshot: null, disabled: true }
+      },
+    })
+    cleanup = plugin.setup(first.ctx as never)
+    await settle()
+    expect(first.calls).toEqual([{}, { enabled: false }])
+    expect(first.settings.enabled).toBe(false)
+    expect(text(first.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
+    expect(text(first.slots.get("prompt.footer.status")!({ sessionID: "s" }))).toBe("")
+    expect(first.command("cursor.usage.toggle").title).toBe("Show Cursor usage")
+
+    // Next TUI start retries the handoff because settings still record enabled: false.
+    cleanup()
+    fail = false
+    const second = host({ hidden: true })
+    cleanup = plugin.setup(second.ctx as never)
+    await settle()
+    expect(second.calls).toEqual([{}, { enabled: false }])
+    expect(second.settings.enabled).toBe(true)
+    expect(text(second.slots.get("sidebar.content")!({ sessionID: "s" }))).toBe("")
+
+    // Explicitly toggling usage back on after a failed handoff also clears the older hide.
+    cleanup()
+    let calls = 0
+    const third = host({
+      hidden: true,
+      setEnabled: async (enabled) => {
+        if (++calls === 1) throw { message: "read-only cache" }
+        return enabled ? state : { snapshot: null, disabled: true }
+      },
+    })
+    cleanup = plugin.setup(third.ctx as never)
+    await settle()
+    expect(third.settings.enabled).toBe(false)
+    third.command("cursor.usage.toggle").run()
+    await settle()
+    expect(third.calls).toEqual([{}, { enabled: false }, { enabled: true }])
+    expect(third.settings.enabled).toBe(true)
+    expect(text(third.slots.get("sidebar.content")!({ sessionID: "s" }))).toContain("Total 75% left")
+  })
 })

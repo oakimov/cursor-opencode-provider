@@ -84,13 +84,13 @@ const plugin = {
   setup(ctx: TuiContext): () => void {
     const [settings, updateSettings] = ctx.storage.store<UsageSettings>(USAGE_SETTINGS_KEY, { initial: { open: true } })
     const open = () => settings.open !== false
+    const clearLegacyHide = () => { void updateSettings((draft) => { draft.enabled = true }).catch(() => {}) }
     const client = ctx.client.rpc(cursorUsageRpc)
     const { state, reached, now, load, setEnabled, dispose } = createUsageFeed(client, () => {
       if (settings.enabled !== false) return
-      setEnabled(false)
-      void updateSettings((draft) => { draft.enabled = true })
+      void setEnabled(false).then((applied) => { if (applied) clearLegacyHide() })
     })
-    const enabled = () => state().disabled !== true
+    const enabled = () => state().disabled !== true && settings.enabled !== false
 
     const isCursorSession = (sessionID: string | undefined) =>
       sessionID !== undefined && ctx.data.session.get(sessionID)?.model?.providerID === CURSOR_PROVIDER_ID
@@ -252,7 +252,9 @@ const plugin = {
           group: "Cursor",
           palette: true,
           slash: { name: "cursor-usage" },
-          run: () => setEnabled(!enabled()),
+          run: () => {
+            void setEnabled(!enabled()).then((applied) => { if (applied && settings.enabled === false) clearLegacyHide() })
+          },
         },
         {
           id: "cursor.usage.refresh",

@@ -35,8 +35,8 @@ export interface UsageFeed {
   readonly now: Accessor<number>
   /** Reads the state; `refresh` asks the server to refetch unless its data is under 30 s old. */
   readonly load: (refresh?: boolean) => void
-  /** Turns the display on or off for every client of the server. */
-  readonly setEnabled: (enabled: boolean) => void
+  /** Turns the display on or off for every client of the server; resolves `true` when applied. */
+  readonly setEnabled: (enabled: boolean) => Promise<boolean>
   readonly dispose: () => void
 }
 
@@ -80,11 +80,13 @@ export function createUsageFeed(client: UsageClient, onReached: () => void): Usa
   }
 
   const answered = (value: unknown) => {
-    if (disposed || !apply(value)) return
+    if (disposed || !apply(value)) return false
     retryDelay = FIRST_RETRY_MS
-    if (unsubscribe) return
-    unsubscribe = client.events.on("changed", (event) => { apply(event.data) })
-    onReached()
+    if (!unsubscribe) {
+      unsubscribe = client.events.on("changed", (event) => { apply(event.data) })
+      onReached()
+    }
+    return true
   }
 
   const failed = (error: unknown) => {
@@ -130,8 +132,14 @@ export function createUsageFeed(client: UsageClient, onReached: () => void): Usa
     now,
     load,
     setEnabled: (enabled) => {
-      generation++
-      void client.setEnabled({ enabled }).then(answered).catch(failed)
+      const current = ++generation
+      return client.setEnabled({ enabled }).then(
+        (value) => current === generation && answered(value),
+        (error) => {
+          if (current === generation) failed(error)
+          return false
+        },
+      )
     },
     dispose: () => {
       disposed = true
