@@ -61,4 +61,21 @@ describe("CURSOR_USAGE_UI", () => {
     expect(await setUsageUiEnabled(false, { cacheRoot, env: env(), ifUnset: true })).toBe(false)
     expect(await usageUiEnabled({ cacheRoot, env: env() })).toBe(true)
   })
+
+  it("ifUnset leaves a changed variable in charge once any choice was saved", async () => {
+    const cacheRoot = await root()
+    await setUsageUiEnabled(false, { cacheRoot, env: env(), ifUnset: true })
+    expect(await setUsageUiEnabled(false, { cacheRoot, env: env("1"), ifUnset: true })).toBe(false)
+    expect(await usageUiEnabled({ cacheRoot, env: env("1") })).toBe(true)
+  })
+
+  it("ifUnset replaces a file it cannot use", async () => {
+    const cacheRoot = await root()
+    await mkdir(path.join(cacheRoot, USAGE_CACHE_DIR))
+    for (const content of ["", '{"version":2,"variable":"","enabled":true}', '{"version":1,"variable":"","enabled":"no"}']) {
+      await writeFile(path.join(cacheRoot, USAGE_CACHE_DIR, "ui.json"), content)
+      expect([content, await setUsageUiEnabled(false, { cacheRoot, env: env(), ifUnset: true })]).toEqual([content, true])
+      expect(await usageUiEnabled({ cacheRoot, env: env() })).toBe(false)
+    }
+  })
 })

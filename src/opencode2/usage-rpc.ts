@@ -6,7 +6,8 @@
  *   client.rpc(cursorUsageRpc).get({ refresh: true }) refetches unless the
  *     snapshot is under 30 s old
  *   client.rpc(cursorUsageRpc).setEnabled({ enabled: false }) hides usage in
- *     every TUI and desktop window, as `/cursor-usage` does
+ *     every TUI and desktop window, as `/cursor-usage` does; with
+ *     `ifUnset: true` only while no choice was ever saved on that server
  *   client.rpc(cursorUsageRpc).events.on("changed", (event) => event.data)
  *
  * `UsageState` is `{ snapshot: CursorUsageSnapshot | null, error?, retryAt?, disabled? }`;

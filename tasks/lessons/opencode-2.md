@@ -42,7 +42,9 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   access either, so a setting both clients share belongs on the server
   (`src/usage-ui.ts`). Moving one there: the old client setting counts until
   the server reports it saved; clearing it when the call is sent loses it when
-  the save fails (`test/tui-usage.test.ts`).
+  the save fails. The client file may be unwritable too, so hand it over only
+  while the server has no saved choice (`ifUnset`), or the next start undoes a
+  later one (`test/tui-usage.test.ts`).
 - **Published types outrank early API docs.** Hook arity, domains and the
   `aisdk:` discriminator differed. Check actual usages through the compiled
   host contract (`test/opencode2-conformance.types.ts`).

@@ -34,12 +34,14 @@ function choiceFile(options: UsageUiOptions): string {
   return path.join(options.cacheRoot ?? opencodeGlobalCacheDir(), USAGE_CACHE_DIR, "ui.json")
 }
 
-async function readUsageUiChoice(options: UsageUiOptions): Promise<boolean | undefined> {
-  const value = variable(options)
+/** The saved choice, whatever the variable's value it was made under. */
+async function readUsageUiChoice(
+  options: UsageUiOptions,
+): Promise<{ readonly enabled: boolean; readonly variable: unknown } | undefined> {
   try {
     const choice = JSON.parse(await readFile(choiceFile(options), "utf8")) as Record<string, unknown> | null
-    if (choice?.version === CHOICE_VERSION && choice.variable === value && typeof choice.enabled === "boolean") {
-      return choice.enabled
+    if (choice?.version === CHOICE_VERSION && typeof choice.enabled === "boolean") {
+      return { enabled: choice.enabled, variable: choice.variable }
     }
   } catch {
     // Never toggled, or unreadable: the variable decides.
@@ -49,11 +51,15 @@ async function readUsageUiChoice(options: UsageUiOptions): Promise<boolean | und
 
 export async function usageUiEnabled(options: UsageUiOptions = {}): Promise<boolean> {
   const saved = await readUsageUiChoice(options)
-  if (saved !== undefined) return saved
   const value = variable(options)
+  if (saved?.variable === value) return saved.enabled
   return value !== "0" && value !== "false"
 }
 
+/**
+ * Saves the choice; false when `ifUnset` found one saved before. That includes
+ * one the variable has since overruled, or the caller would overrule it in turn.
+ */
 export async function setUsageUiEnabled(
   enabled: boolean,
   options: UsageUiOptions & { readonly ifUnset?: boolean } = {},
