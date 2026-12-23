@@ -162,7 +162,7 @@ function createHost(options: {
   const rpcCalls: Array<{ rpcId: string; method: string; input: unknown; options: unknown }> = []
   const pills: PillRegistration[] = []
   const commands: CommandRegistration[] = []
-  const events = new Map<string, FakeSignal<[{ type: string; data: unknown }]>>()
+  const events = new Map<string, FakeSignal<[{ type: string; data: unknown; serverId?: string }]>>()
   const connected = createFakeSignal<[boolean]>()
   const i18nChanged = createFakeSignal<[]>()
   const disposing = createFakeSignal<[string?]>()
@@ -185,7 +185,7 @@ function createHost(options: {
       OnEvent: (prefix: string) => {
         let sig = events.get(prefix)
         if (!sig) {
-          sig = createFakeSignal<[{ type: string; data: unknown }]>()
+          sig = createFakeSignal<[{ type: string; data: unknown; serverId?: string }]>()
           events.set(prefix, sig)
         }
         return sig
@@ -275,7 +275,8 @@ function createHost(options: {
     setLocale: (v: string) => { locale = v; i18nChanged.fire() },
     setTheme: (id: string, isDark: boolean) => { themeId = id; dark = isDark },
     setNow: (v: number) => { now = v },
-    emitChanged: (data: unknown) => events.get("rpc.cursor.usage.changed")!.fire({ type: "rpc.cursor.usage.changed", data }),
+    emitChanged: (data: unknown, serverId?: string) =>
+      events.get("rpc.cursor.usage.changed")!.fire({ type: "rpc.cursor.usage.changed", data, ...(serverId ? { serverId } : {}) }),
     emitConnected: (up: boolean) => connected.fire(up),
     dispose: () => disposing.fire("quit"),
   }
@@ -758,15 +759,49 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
 
     // A push from the server the window moved to counts for that server.
     h.setServer("third")
-    h.emitChanged(usage(30))
+    h.emitChanged(usage(30), "third")
     expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 70% left")
+
+    // A push tagged with another server's id is ignored and does not cancel the current server's poll.
+    h.command().run()
+    h.emitChanged(usage(95), "local")
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 70% left")
+    await answer(3, usage(45))
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 55% left")
 
     // `null`: a server this plugin may not use. Nothing is known to have changed.
     h.setServer(null)
     h.emitConnected(true)
     expect(pending.at(-1)!.server).toBe("third")
-    await answer(3, usage(40))
+    await answer(4, usage(40))
     expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 60% left")
+  })
+
+  it("drops the previous server's state and retries immediately when moving to an offline server", async () => {
+    const delayed: Array<{ seconds: number; cb: () => void; cancelled: boolean }> = []
+    ;(globalThis as { task?: unknown }).task = {
+      spawn: (fn: () => Promise<void>) => { void fn(); return {} },
+      delay: (seconds: number, cb: () => void) => {
+        const entry = { seconds, cb, cancelled: false }
+        delayed.push(entry)
+        return entry
+      },
+      cancel: (handle: { cancelled: boolean }) => { handle.cancelled = true },
+    }
+    const h = createHost({ rpc: async () => ({ ok: false, status: 404, text: "" }) })
+    cleanups.push(() => h.dispose())
+    setupDesktopUsage(h.ctx as never)
+    await settle()
+    expect(delayed).toHaveLength(1)
+    expect(delayed[0]!.cancelled).toBe(false)
+
+    h.setServer("remote")
+    h.setLive(false)
+    const beforeVersion = h.version()
+    h.emitConnected(false)
+    expect(delayed[0]!.cancelled).toBe(true)
+    expect(h.version()).toBe(beforeVersion + 1)
+    expect(h.rpcCalls).toHaveLength(1)
   })
 
   it("starts over on a server that is still offline", async () => {

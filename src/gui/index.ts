@@ -419,6 +419,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     const next = unwrapEventUsageState(event?.data)
     if (!next) return
     followServer()
+    if (event?.serverId && server !== null && event.serverId !== server) return
     // Supersede any in-flight poll so an older response cannot overwrite this push.
     requestGen++
     loading = false
@@ -427,7 +428,11 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
 
   // Fires as the connection drops or returns, and as the window moves to another server.
   Server.Connected?.Connect((up) => {
-    if (disposed || !up) return
+    if (disposed) return
+    if (!up) {
+      followServer()
+      return
+    }
     load(false)
   })
 

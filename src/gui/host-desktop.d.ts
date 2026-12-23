@@ -44,7 +44,7 @@ declare module "@opencode/plugin" {
       input?: TInput,
       options?: DesktopServerRequestOptions,
     ): Promise<DesktopServerResponse<T>>
-    OnEvent<T = unknown>(prefix: string): DesktopSignal<[{ readonly data: T }]>
+    OnEvent<T = unknown>(prefix: string): DesktopSignal<[{ readonly data: T; readonly serverId?: string }]>
     readonly Connected?: DesktopSignal<[boolean]>
   }
 
