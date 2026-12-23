@@ -4,7 +4,7 @@
 
 ### Breaking Changes
 
-- OpenCode 2.x: loading Cursor no longer puts MCP tools on every provider's direct list. Servers that omit `codemode` follow OpenCode's default. Set `codemode: false` on a server if you need individual tools instead of `execute` ([#284](https://github.com/oakimov/cursor-opencode-provider/issues/284)).
+- OpenCode 2.x: loading Cursor no longer puts MCP tools on every provider's direct list. Servers that omit `codemode` follow OpenCode's default. Set `codemode: false` on a server if you need individual tools instead of `execute` ([#284](https://github.com/oakimov/cursor-opencode-provider/issues/284), [@lazyalex616](https://github.com/lazyalex616)).
 
 ### Added
 
@@ -32,6 +32,7 @@
 - OpenCode 2.x no longer repeats a background shell completion when a session returns from compaction in another location or after a plugin reload. Pending host notes also survive a failed snapshot transfer within the same process ([#269](https://github.com/oakimov/cursor-opencode-provider/issues/269), [@nkoynov](https://github.com/nkoynov)).
 - Skip automatic copies of input images into cache assets when the host plan agent is active or the session denies edits. Images stay in the conversation, and explicit workspace saves use host permissions. ([#274](https://github.com/oakimov/cursor-opencode-provider/pull/274), [@clouddra](https://github.com/clouddra))
 - Preserve same-named files during image generation, including parallel generations. Ask permission again if the target changes. Saves, refusals, failures and the save tool's path name the file as Cursor staged it, also under a symlinked folder, and only a confirmed save reports success ([#289](https://github.com/oakimov/cursor-opencode-provider/pull/289), [@lazyalex616](https://github.com/lazyalex616)).
+- OpenCode 2.x: direct tools of servers under `mcp.servers` now appear to Cursor in their server's namespace. The provider read only the 1.x `mcp` form, so they were listed under `opencode` without their server's name ([#284](https://github.com/oakimov/cursor-opencode-provider/issues/284)).
 
 ## [0.10.0] - 2026-12-13
 

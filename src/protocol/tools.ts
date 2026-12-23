@@ -233,7 +233,10 @@ export function resolveToolServerIdentity(
 
   // Longest first handles configured ids where one is a prefix of another
   // (e.g. "git" and "git_hub"). OpenCode flattens with the sanitized id.
-  const servers = [...new Set([...knownMcpServers].map(sanitizeMcpServerId).filter(Boolean))]
+  // A server named like the default one keeps full tool ids: `mcpRealToolName`
+  // adds no prefix there, so a shortened name could not be resolved back.
+  const servers = [...new Set([...knownMcpServers].map(sanitizeMcpServerId))]
+    .filter((server) => server && server !== defaultServer)
     .sort((a, b) => b.length - a.length)
   for (const server of servers) {
     const prefix = `${server}_`

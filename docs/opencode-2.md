@@ -367,7 +367,7 @@ OpenCode owns [MCP tool placement](https://opencode.ai/docs/mcp-servers/#permiss
 - **Code Mode (default):** Cursor looks up `execute` under `opencode` in GetDynamicTools. It uses CallDynamicTool to run `execute` with `{ code }`. The host's Code Mode catalog and its `search` function supply the nested tool's path and signature. The full MCP definitions stay out of the direct tool list.
 - **Direct:** set `codemode: false` on a server if you need Cursor to find each tool individually, as in previous plugin releases. This is a host setting for all providers at that location, and can also change how OpenCode connects to remote servers that bundle their own Code Mode.
 
-If an agent cannot use `execute`, OpenCode lists its permitted tools directly. Neither route grants permission to call a tool. The provider follows the catalog OpenCode supplies, including after discovery or a reload.
+If an agent cannot use `execute`, OpenCode lists its permitted tools directly. Neither route grants permission to call a tool. The provider follows the catalog OpenCode supplies, including after discovery or a reload. OpenCode waits only briefly for a server that is still connecting, so a slow server's tools can be missing from the first prompt and appear on a later step.
 
 ```json
 {
@@ -387,7 +387,7 @@ Here `github` is direct. With `execute` allowed, `docs` and `executor` are in Co
 { "namespace": "opencode", "toolName": "execute", "arguments": { "code": "return search({ namespace: 'docs' })" } }
 ```
 
-Cursor uses the returned path in a subsequent `execute` call. For a direct tool, it uses the namespace, tool name and input schema from GetDynamicTools instead. OpenCode 1.x still advertises MCP tools individually. The [skill routing rules](https://github.com/oakimov/cursor-opencode-provider/issues/29) apply on both majors; skill reminders follow changes to the skill catalog.
+Cursor uses the returned path in a subsequent `execute` call. For a direct tool, it uses the namespace, tool name and input schema from GetDynamicTools instead. Both routes normalize the server name in the namespace: `my.docs` becomes `my_docs`. OpenCode 1.x still advertises MCP tools individually. The [skill routing rules](https://github.com/oakimov/cursor-opencode-provider/issues/29) apply on both majors; skill reminders follow changes to the skill catalog.
 
 ## Feature parity vs the classic plugin
 
@@ -722,7 +722,7 @@ Then `/connect` → **Cursor** if credentials are missing. Filter the picker by 
 | No Cursor usage pill in OpenCode Desktop | The pill shows only on a session whose composer uses a Cursor model, once the server answered. Check that the plugin is listed in `opencode.json(c)` (the desktop app ignores `cli.json`) and that **Settings › Extensions › Plugins** lists it as loaded and switched on. A local wrapper needs the linked `gui-experimental.cjs`, or a `"./gui-experimental"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); rebuilding the clone (`bun run build`) reloads it. |
 | Usage cards but no cost grid | The grid needs every usage event of the last 7 days. A page that fails, a count that changes while paging, or a malformed event drops the grid until the next refresh; the cards stay. |
 | The model searches files for an MCP tool | Ask it to discover `execute` and use Code Mode search. To expose that server's tools individually, set `codemode: false`; see [MCP tools](#mcp-tools). |
-| A server's tools are missing | Check that it is connected and the agent permits its tools. With Code Mode enabled, look in `execute` rather than only the direct list. |
+| A server's tools are missing | Check that it is connected and the agent permits its tools. With Code Mode enabled, look in `execute` rather than only the direct list. Right after startup a slow server may still be connecting; its tools appear on a later step. |
 | Picker / auth broke after an upgrade | You are likely still on the next-era `ctx.catalog` build or the dump-era plugin. Follow [Safe transition](#safe-transition) and restart. |
 | `opencode.json` ballooned to thousands of lines | That was the dump-era `providers.cursor.models` map. Remove `providers.cursor` as above. The current plugin will not recreate it. |
 | `401` / "sign in to Cursor again" | A browser login is renewed through Cursor's `/oauth/token` when a request needs a token and less than 1272 h of the 60-day session remain. The credential stores the JWT expiry as `expires`; the 2.x host refreshes it within five minutes of that and persists the renewal the plugin already holds in memory. A daemon that serves no request for the whole 60 days lets the session expire; reconnect (`/connect` → **Cursor**) then. API keys (`/connect` key or `CURSOR_API_KEY`) are re-exchanged within five minutes of the exchanged JWT's expiry. |

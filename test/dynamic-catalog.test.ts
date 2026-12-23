@@ -71,7 +71,20 @@ describe("buildDynamicCatalogRoutingInstruction", () => {
     expect(line).toContain("MCP servers such as `native`")
     expect(line).not.toContain("hidden")
     expect(line).toContain('"namespace":"opencode","toolName":"execute"')
-    expect(line).toContain("before Grep/Shell fallbacks")
+    expect(line).toContain("When a skill matches or project rules name one of these MCP servers, discover")
+  })
+
+  it("keeps each route's trigger beside execute", () => {
+    const route = (toolNames: string[]) =>
+      buildDynamicCatalogRoutingInstruction({ toolNames, knownMcpServers: ["native", "nested"] })!
+    const nested = "When project rules or the task name an MCP server with no directly listed tools, "
+      + "look there before Grep/Shell fallbacks."
+    expect(route(["execute"])).toContain(nested)
+    expect(route(["execute"])).not.toContain("one of these MCP servers")
+    expect(route(["execute", "skill"])).toContain("When a skill matches, discover and call those tools that way")
+    expect(route(["execute", "native_lookup"])).toContain("When project rules name one of these MCP servers, discover")
+    expect(route(["skill", "native_lookup"])).toContain("When a skill matches or project rules name an MCP server, discover")
+    expect(route(["skill", "native_lookup"])).not.toContain(nested)
   })
 
   it("reports servers beyond the listed limit", () => {

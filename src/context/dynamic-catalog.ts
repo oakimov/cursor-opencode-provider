@@ -69,15 +69,20 @@ export function buildDynamicCatalogRoutingInstruction(options: {
     extras.push(`MCP servers such as ${listWithOverflow(mcpServers, MAX_MCP_SERVERS_IN_GUIDANCE)}`)
   }
 
+  // Beside `execute`, only the servers listed here have tools to call directly.
+  const triggers = hasExecute
+    ? [hasSkill && "a skill matches", mcpServers.length > 0 && "project rules name one of these MCP servers"]
+    : ["a skill matches", "project rules name an MCP server"]
   const lines: string[] = []
   if (extras.length) {
     lines.push(
       `- OpenCode host tools that are not in Cursor's native top-level list (including ${extras.join(" and ")}) ` +
         "are reached through GetDynamicTools / CallDynamicTool (or the host's equivalent dynamic catalog). " +
-        (hasExecute
-          ? "Discover these directly listed tools "
-          : "When a skill matches or project rules name an MCP server, discover and call those tools that way ") +
+        `When ${triggers.filter(Boolean).join(" or ")}, ` +
+        "discover and call those tools that way " +
         "before Grep/Shell fallbacks. Do not narrate that they are unavailable. " +
+        // Cursor's server answers lookups and calls in its own `cursor` namespace
+        // (built-in tools such as GenerateImage) and rejects any other name there.
         `Host tools are in namespace \`${DEFAULT_TOOL_SERVER}\`` +
         (mcpServers.length > 0 ? ` and ${hasExecute ? "direct " : ""}MCP tools in their server's namespace` : "") +
         "; namespace `cursor` holds only those Cursor built-in tools that a turn does not supply directly.",
@@ -86,7 +91,8 @@ export function buildDynamicCatalogRoutingInstruction(options: {
   if (hasExecute) {
     lines.push(
       "- For MCP tools in Code Mode, discover `execute` via GetDynamicTools, not each nested tool. " +
-      "When the host offers `search`, use CallDynamicTool, e.g. " +
+      "When project rules or the task name an MCP server with no directly listed tools, look there " +
+      "before Grep/Shell fallbacks. When the host offers `search`, use CallDynamicTool, e.g. " +
       '`{"namespace":"opencode","toolName":"execute","arguments":{"code":"return search(\'lookup\')"}}` ' +
       "with your query, then call the matching path inside `execute`.",
     )

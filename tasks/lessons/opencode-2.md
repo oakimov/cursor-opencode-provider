@@ -146,6 +146,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   hook cannot put a removed direct tool back in the Code Mode snapshot. Guide
   Cursor through the advertised `execute` instead. Cover discovery replays in
   `test/plugin-opencode2.test.ts` and both routes in `test/opencode2-mcp-direct.test.ts`.
+- **Test guidance with names the config loader returns.** 2.x keeps servers
+  under `mcp.servers`, but the loader took the keys of `mcp`, so the only known
+  server was `servers`. Direct tools lost their namespace and routing text while
+  tests passed because they supplied the names themselves. Start from a config
+  file in the host's form (`test/context.test.ts`).
 - **Catalog filtering is not per-call authorization.** The public ToolContext
   has no `ask`, but the plugin context exposes `permission.assert`. Image save
   once relied on catalog `edit` gating, which leaves path-specific plan denies

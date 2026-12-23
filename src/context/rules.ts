@@ -7,7 +7,28 @@ export type OpencodeJson = {
   permission?: unknown
   plugin?: string[]
   plugins?: string[]
+  /** MCP servers by name, whichever form the file used (`mcpServers`). */
   mcp?: Record<string, unknown>
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value)
+}
+
+/**
+ * MCP servers by name. OpenCode 1.x puts them directly under `mcp`; 2.x puts
+ * them under `mcp.servers` beside `mcp.timeout`, still reads the 1.x form, and
+ * lets `mcp.servers` win on a shared name. An entry with a `type` is a server
+ * of that name (2.x `normalizeMcp`, `packages/core/src/config/normalize.ts`).
+ */
+function mcpServers(mcp: unknown): Record<string, unknown> {
+  if (!isRecord(mcp)) return {}
+  const reserved = (name: string) => (name === "servers" || name === "timeout")
+    && !(isRecord(mcp[name]) && (mcp[name].type === "local" || mcp[name].type === "remote"))
+  return {
+    ...Object.fromEntries(Object.entries(mcp).filter(([name]) => !reserved(name))),
+    ...(reserved("servers") && isRecord(mcp.servers) ? mcp.servers : {}),
+  }
 }
 
 async function exists(file: string): Promise<boolean> {
@@ -31,7 +52,8 @@ async function readJsonConfig(dir: string): Promise<OpencodeJson> {
         token => token.startsWith('"') ? token : " ")
       const stripped = uncommented.replace(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g,
         token => token.startsWith('"') ? token : "")
-      return JSON.parse(stripped) as OpencodeJson
+      const config = JSON.parse(stripped) as OpencodeJson
+      return config.mcp === undefined ? config : { ...config, mcp: mcpServers(config.mcp) }
     } catch {
       return {}
     }
