@@ -38,6 +38,8 @@ const CURSOR_USAGE_CHANGED_EVENT = "rpc.cursor.usage.changed"
 export const DESKTOP_USAGE_POLL_MS = 5 * 60_000
 /** Relative reset times and the pace move with the clock. */
 export const DESKTOP_USAGE_CLOCK_MS = 30_000
+/** Desktop waits ten minutes by default, and one hung call would hold back every poll. */
+export const DESKTOP_USAGE_TIMEOUT_S = 60
 const FIRST_RETRY_MS = 1_000
 const MAX_RETRY_MS = 30_000
 
@@ -193,10 +195,23 @@ export function renderUsagePopover(
   return ui.col({ key: "cursor-usage", w: "full", gap: 12, pt: 4, px: 8, pb: 8 }, children)
 }
 
+const COMPACT_UNITS = ["", "K", "M", "B", "T"] as const
+
+/** `1.5M`, as the TUI shows it: Desktop's own compact notation drops the fraction (`2m`). */
+function compactNumber(i18n: DesktopI18nService, value: number): string {
+  let scaled = value
+  let unit = 0
+  while (unit < COMPACT_UNITS.length - 1 && Math.round(Math.abs(scaled) * 10) >= 10_000) {
+    scaled /= 1_000
+    unit++
+  }
+  return `${i18n.Number(scaled, { maxFraction: 1 })}${COMPACT_UNITS[unit]}`
+}
+
 function desktopNumberFormat(i18n: DesktopI18nService): UsageNumberFormat {
   return {
     money: (value) => i18n.Number(value, { style: "currency", currency: "USD", maxFraction: 2 }),
-    compact: (value) => i18n.Number(value, { notation: "compact", maxFraction: 1 }),
+    compact: (value) => compactNumber(i18n, value),
     percent: (value) => i18n.Number(value, { maxFraction: 2 }),
   }
 }
@@ -211,6 +226,7 @@ function spawnAsync(fn: () => Promise<void>): void {
 
 export function setupDesktopUsage(ctx: DesktopWindowContext): void {
   const Server = ctx.GetService("Server")
+  const Servers = ctx.GetService("Servers")
   const Composer = ctx.GetService("Composer")
   const I18n = ctx.GetService("I18n")
   const Theme = ctx.GetService("Theme")
@@ -220,6 +236,10 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
   const numberFormat = desktopNumberFormat(I18n)
   const currentTime = () => (typeof System?.Now === "function" ? System.Now() : Date.now())
 
+  /** The server `state` came from; another tab can move the window to a different one. */
+  let server = Servers.Current()
+  /** A plugin listed only in a project answers only in that project's Location. */
+  let directory = ""
   let state: UsageState = { snapshot: null }
   let reached = false
   let now = currentTime()
@@ -240,6 +260,26 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
       clearTimeout(retryTimeout)
       retryTimeout = undefined
     }
+  }
+
+  const onStateServer = () => {
+    const current = Servers.Current()
+    return current === null || current === server
+  }
+
+  /** Forgets the previous server's usage and any request still out for it. */
+  const followServer = () => {
+    if (onStateServer()) return
+    server = Servers.Current()
+    directory = ""
+    state = { snapshot: null }
+    reached = false
+    loading = false
+    loadedAt = Number.NEGATIVE_INFINITY
+    requestGen++
+    retryDelay = FIRST_RETRY_MS
+    clearRetry()
+    changed.Fire()
   }
 
   const apply = (next: UsageState | undefined): boolean => {
@@ -268,14 +308,24 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     }
   }
 
+  const isCursorModel = () => Composer.Model()?.providerId === CURSOR_PROVIDER_ID
+
   const load = (refresh = false) => {
-    if (disposed || !Server.IsLive() || (loading && !refresh)) return
+    if (disposed) return
+    followServer()
+    if (!Server.IsLive() || (loading && !refresh)) return
     loading = true
     loadedAt = currentTime()
     const gen = ++requestGen
+    if (!reached || isCursorModel()) directory = Composer.Directory() || directory
+    const options = {
+      ...(server === null ? {} : { server }),
+      ...(directory ? { directory } : {}),
+      timeout: DESKTOP_USAGE_TIMEOUT_S,
+    }
     spawnAsync(async () => {
       try {
-        const res = await Server.RpcAsync(CURSOR_USAGE_RPC_ID, "get", refresh ? { refresh: true } : {})
+        const res = await Server.RpcAsync(CURSOR_USAGE_RPC_ID, "get", refresh ? { refresh: true } : {}, options)
         if (disposed || gen !== requestGen) return
         if (res && res.ok) {
           if (apply(unwrapRpcUsageState(res.json))) return
@@ -303,12 +353,12 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     })
   }
 
-  const isCursorModel = () => Composer.Model()?.providerId === CURSOR_PROVIDER_ID
+  const visible = () => reached && onStateServer() && isCursorModel()
 
   ctx.AddComposerPill({
     id: "usage",
     show() {
-      if (!reached || !isCursorModel()) return null
+      if (!visible()) return null
       const line = usageStatusLine(state)
       const tone = pillTone(line?.tone)
       return {
@@ -319,7 +369,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
       }
     },
     renderMenu(view) {
-      if (!reached || !isCursorModel()) return null
+      if (!visible()) return null
       const dir = I18n.Direction()
       const locale = I18n.Locale().id
       const theme = Theme.Current().id
@@ -347,12 +397,14 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     if (disposed) return
     const next = unwrapEventUsageState(event?.data)
     if (!next) return
+    followServer()
     // Supersede any in-flight poll so an older response cannot overwrite this push.
     requestGen++
     loading = false
     apply(next)
   })
 
+  // Fires as the connection drops or returns, and as the window moves to another server.
   Server.Connected?.Connect((up) => {
     if (disposed || !up) return
     load(false)

@@ -27,18 +27,34 @@ declare module "@opencode/plugin" {
     readonly error?: string
   }
 
+  export interface DesktopServerRequestOptions {
+    /** The window's active server when omitted. */
+    readonly server?: string
+    /** The Location whose plugins answer; the server's own directory when omitted. */
+    readonly directory?: string
+    /** Seconds, 1 to 300. */
+    readonly timeout?: number
+  }
+
   export interface DesktopServerService {
     IsLive(): boolean
     RpcAsync<T = unknown, TInput = unknown>(
       rpcId: string,
       method: string,
       input?: TInput,
+      options?: DesktopServerRequestOptions,
     ): Promise<DesktopServerResponse<T>>
     OnEvent<T = unknown>(prefix: string): DesktopSignal<[{ readonly data: T }]>
     readonly Connected?: DesktopSignal<[boolean]>
   }
 
+  export interface DesktopServersService {
+    /** The server the window works with; `null` when it is not one this plugin may use. */
+    Current(): string | null
+  }
+
   export interface DesktopComposerService {
+    Directory(): string
     Model(): { readonly providerId: string } | null | undefined
   }
 
@@ -75,6 +91,7 @@ declare module "@opencode/plugin" {
 
   export interface DesktopWindowContext {
     GetService(name: "Server"): DesktopServerService
+    GetService(name: "Servers"): DesktopServersService
     GetService(name: "Composer"): DesktopComposerService
     GetService(name: "I18n"): DesktopI18nService
     GetService(name: "Theme"): DesktopThemeService

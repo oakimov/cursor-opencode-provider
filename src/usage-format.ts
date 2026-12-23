@@ -37,7 +37,7 @@ export interface UsageMetric {
   readonly emphasis: boolean
 }
 
-/** Number formatters for hosts without `Intl` (such as OpenCode Desktop's Psychoscript VM). */
+/** Number formatters; a host without `Intl` (OpenCode Desktop's Psychoscript VM) passes its own. */
 export interface UsageNumberFormat {
   readonly money: (value: number) => string
   readonly compact: (value: number) => string
@@ -59,48 +59,21 @@ export interface UsageView {
 const LOW_LEFT_PERCENT = 10
 const DAY_MS = 24 * 60 * 60 * 1000
 
-let intlMoney: Intl.NumberFormat | undefined
-let intlCompact: Intl.NumberFormat | undefined
+let intlFormat: UsageNumberFormat | undefined
 
-function formatMoneyFallback(value: number): string {
-  const sign = value < 0 ? "-" : ""
-  const abs = Math.abs(value).toFixed(2)
-  const [whole, frac] = abs.split(".")
-  return `${sign}$${whole!.replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.${frac}`
-}
-
-function formatCompactFallback(value: number): string {
-  const abs = Math.abs(value)
-  const units: readonly (readonly [number, string])[] = [
-    [1e12, "T"],
-    [1e9, "B"],
-    [1e6, "M"],
-    [1e3, "K"],
-  ]
-  for (const [threshold, suffix] of units) {
-    if (abs >= threshold) {
-      const scaled = (value / threshold).toFixed(1).replace(/\.0$/, "")
-      return `${scaled}${suffix}`
-    }
-  }
-  return String(Math.round(value))
-}
-
-function defaultNumberFormat(): UsageNumberFormat {
-  if (typeof Intl !== "undefined" && typeof Intl.NumberFormat === "function") {
-    intlMoney ??= new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })
-    intlCompact ??= new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 })
-    return {
-      money: (value) => intlMoney!.format(value),
-      compact: (value) => intlCompact!.format(value),
+/** Created on first use: Desktop's bundle holds this module and must load without `Intl`. */
+function intlNumberFormat(): UsageNumberFormat {
+  if (!intlFormat) {
+    const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })
+    /** CodexBar's compact counts: `615M` tokens, `1.2K` requests. */
+    const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 })
+    intlFormat = {
+      money: (value) => money.format(value),
+      compact: (value) => compact.format(value),
       percent: (value) => value.toLocaleString(undefined, { maximumFractionDigits: 2 }),
     }
   }
-  return {
-    money: formatMoneyFallback,
-    compact: formatCompactFallback,
-    percent: (value) => String(Math.round(value * 100) / 100),
-  }
+  return intlFormat
 }
 
 /** CodexBar's compact countdown: `5d 2h`, `3h 20m`, `45m`. */
@@ -223,7 +196,7 @@ function spendMetrics(
 export function usageView(
   state: UsageState,
   now = Date.now(),
-  format: UsageNumberFormat = defaultNumberFormat(),
+  format: UsageNumberFormat = intlNumberFormat(),
 ): UsageView {
   const snapshot = state.snapshot
   if (!snapshot) {

@@ -49,6 +49,7 @@ const {
   default: desktopPlugin,
   DESKTOP_USAGE_CLOCK_MS,
   DESKTOP_USAGE_POLL_MS,
+  DESKTOP_USAGE_TIMEOUT_S,
   renderUsagePopover,
   setupDesktopUsage,
   unwrapEventUsageState,
@@ -124,22 +125,40 @@ interface CommandRegistration {
   readonly run: () => unknown
 }
 
+// Desktop has no `Intl` for plugins; its own number service still works without it.
+const HostIntl = globalThis.Intl
+
+/** Desktop's compact notation: whole numbers and lowercase units, whatever `maxFraction` says. */
+function hostCompact(value: number): string {
+  let scaled = Math.abs(value)
+  let unit = 0
+  while (unit < 4 && Math.round(scaled) >= 1_000) {
+    scaled /= 1_000
+    unit++
+  }
+  return `${value < 0 ? "-" : ""}${Math.round(scaled)}${["", "k", "m", "b", "t"][unit]}`
+}
+
 function createHost(options: {
   live?: boolean
+  server?: string | null
+  directory?: string
   providerId?: string | null
   dir?: "ltr" | "rtl"
   locale?: string
-  rpc?: (rpcId: string, method: string, input: unknown) => Promise<{ ok: boolean; status: number; json?: unknown; text: string; error?: string }>
+  rpc?: (rpcId: string, method: string, input: unknown, options: { server?: string }) => Promise<{ ok: boolean; status: number; json?: unknown; text: string; error?: string }>
 } = {}) {
   let live = options.live ?? true
   let providerId: string | null = options.providerId === undefined ? "cursor" : options.providerId
+  let server = options.server === undefined ? "local" : options.server
+  let directory = options.directory ?? "/workspace"
   let direction: "ltr" | "rtl" = options.dir ?? "ltr"
   let locale = options.locale ?? "en-US"
   let dark = true
   let themeId = "default"
   let now = NOW
 
-  const rpcCalls: Array<{ rpcId: string; method: string; input: unknown }> = []
+  const rpcCalls: Array<{ rpcId: string; method: string; input: unknown; options: unknown }> = []
   const pills: PillRegistration[] = []
   const commands: CommandRegistration[] = []
   const events = new Map<string, FakeSignal<[{ type: string; data: unknown }]>>()
@@ -157,9 +176,9 @@ function createHost(options: {
   const services: Record<string, unknown> = {
     Server: {
       IsLive: () => live,
-      RpcAsync: async (rpcId: string, method: string, input: unknown) => {
-        rpcCalls.push({ rpcId, method, input })
-        if (options.rpc) return options.rpc(rpcId, method, input)
+      RpcAsync: async (rpcId: string, method: string, input: unknown, requestOptions: { server?: string }) => {
+        rpcCalls.push({ rpcId, method, input, options: requestOptions })
+        if (options.rpc) return options.rpc(rpcId, method, input, requestOptions)
         return { ok: true, status: 200, json: { output: baseState }, text: "" }
       },
       OnEvent: (prefix: string) => {
@@ -172,25 +191,26 @@ function createHost(options: {
       },
       Connected: connected,
     },
+    Servers: {
+      Current: () => server,
+    },
     Composer: {
+      Directory: () => directory,
       Model: () => providerId === null ? null : { providerId, modelId: "default", name: "Auto" },
     },
     I18n: {
       Number: (value: number, fmt?: { style?: string; notation?: string; maxFraction?: number }) => {
         if (fmt?.style === "currency") {
-          return new Intl.NumberFormat("en-US", {
+          return new HostIntl.NumberFormat("en-US", {
             style: "currency",
             currency: "USD",
             maximumFractionDigits: fmt.maxFraction ?? 2,
           }).format(value)
         }
         if (fmt?.notation === "compact") {
-          return new Intl.NumberFormat("en-US", {
-            notation: "compact",
-            maximumFractionDigits: fmt.maxFraction ?? 1,
-          }).format(value)
+          return hostCompact(value)
         }
-        return new Intl.NumberFormat("en-US", { maximumFractionDigits: fmt?.maxFraction ?? 2 }).format(value)
+        return new HostIntl.NumberFormat("en-US", { maximumFractionDigits: fmt?.maxFraction ?? 2 }).format(value)
       },
       Direction: () => direction,
       Locale: () => ({ id: locale }),
@@ -246,6 +266,8 @@ function createHost(options: {
     memoMisses: () => memoMisses,
     version: () => signalVersion,
     setLive: (v: boolean) => { live = v },
+    setServer: (v: string | null) => { server = v },
+    setDirectory: (v: string) => { directory = v },
     setProvider: (v: string | null) => { providerId = v },
     setDirection: (v: "ltr" | "rtl") => { direction = v },
     setLocale: (v: string) => { locale = v; i18nChanged.fire() },
@@ -256,6 +278,8 @@ function createHost(options: {
     dispose: () => disposing.fire("quit"),
   }
 }
+
+const REQUEST_OPTIONS = { server: "local", directory: "/workspace", timeout: DESKTOP_USAGE_TIMEOUT_S }
 
 async function settle(): Promise<void> {
   for (let i = 0; i < 6; i++) await Promise.resolve()
@@ -300,7 +324,7 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
     expect((h.command().enabled as () => boolean)()).toBe(true)
     h.setLive(false)
     expect((h.command().enabled as () => boolean)()).toBe(false)
-    expect(h.rpcCalls).toEqual([{ rpcId: "cursor.usage", method: "get", input: {} }])
+    expect(h.rpcCalls).toEqual([{ rpcId: "cursor.usage", method: "get", input: {}, options: REQUEST_OPTIONS }])
   })
 
   it("retries initial RPC errors via task.delay and shows the pill on Cursor sessions only", async () => {
@@ -450,8 +474,8 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
     ;(refreshBtn.props.onPress as () => void)()
     await settle()
     expect(h.rpcCalls).toEqual([
-      { rpcId: "cursor.usage", method: "get", input: {} },
-      { rpcId: "cursor.usage", method: "get", input: { refresh: true } },
+      { rpcId: "cursor.usage", method: "get", input: {}, options: REQUEST_OPTIONS },
+      { rpcId: "cursor.usage", method: "get", input: { refresh: true }, options: REQUEST_OPTIONS },
     ])
 
     // Locale and theme changes invalidate the memo.
@@ -531,7 +555,7 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
       // Command refresh forces refresh: true.
       h.command().run()
       await settle()
-      expect(h.rpcCalls.at(-1)).toEqual({ rpcId: "cursor.usage", method: "get", input: { refresh: true } })
+      expect(h.rpcCalls.at(-1)).toEqual({ rpcId: "cursor.usage", method: "get", input: { refresh: true }, options: REQUEST_OPTIONS })
 
       // Invalid JSON, HTTP failure, and thrown error preserve the snapshot and surface error status.
       mode = "invalid"
@@ -627,38 +651,188 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
     expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 65% left")
   })
 
-  it("formats numbers without Intl (Psychoscript VM fallback)", () => {
-    const savedIntl = globalThis.Intl
-    ;(globalThis as { Intl?: unknown }).Intl = undefined
-    try {
-      const spend = {
-        days: 7,
-        since: 0,
-        meteredUsd: 1_234.5,
-        costUsd: -12.34,
-        tokens: 1_500_000,
-        requests: 42,
-        today: { day: localDay(NOW), costUsd: 70.28 },
-      }
-      const view = usageView({
-        snapshot: {
-          ...baseState.snapshot!,
-          spend,
-          extra: { usedUsd: 0, limitUsd: 34_300, pooled: true },
-        },
-      }, NOW)
-      expect(view.metrics.find((m) => m.label === "Cursor-metered")?.value).toBe("$1,234.50")
-      expect(view.metrics.find((m) => m.label === "Last 7 days Cost")?.value).toBe("-$12.34")
-      expect(view.metrics.find((m) => m.label === "Last 7 days tokens")?.value).toBe("1.5M")
-      expect(view.metrics.find((m) => m.label === "Requests")?.value).toBe("42")
-      expect(view.lines).toContainEqual({ text: "Extra usage (team): $0.00 / $34,300.00", tone: "normal" })
-      expect(view.cards[0]!.details.some((d) => d.text.includes("% / day to last until reset"))).toBe(true)
-    } finally {
-      ;(globalThis as { Intl?: unknown }).Intl = savedIntl
+  /** The texts of the popover for one snapshot's spend, as the desktop number service formats them. */
+  const spendState = (tokens: number, requests: number): UsageState => ({
+    snapshot: {
+      ...baseState.snapshot!,
+      spend: { days: 7, since: 0, meteredUsd: 1_234.5, costUsd: 12.34, tokens, requests, today: { day: localDay(NOW), costUsd: 70.28 } },
+      extra: { usedUsd: 0, limitUsd: 34_300, pooled: true },
+    },
+  })
+
+  it("keeps one decimal in counts, which Desktop's compact notation drops", async () => {
+    const h = createHost()
+    cleanups.push(() => h.dispose())
+    setupDesktopUsage(h.ctx as never)
+    await settle()
+    const cases: Array<[number, string]> = [
+      [0, "0"], [999, "999"], [1_000, "1K"], [1_500, "1.5K"], [999_949, "999.9K"], [999_950, "1M"],
+      [1_500_000, "1.5M"], [615_000_000, "615M"], [2_340_000_000, "2.3B"], [1.2e12, "1.2T"], [1.5e15, "1,500T"],
+    ]
+    for (const [value, text] of cases) {
+      h.emitChanged(spendState(value, 42))
+      const texts = allTexts(h.pill().renderMenu!(h.view, h.pillProps)!)
+      expect(texts[texts.indexOf("Last 7 days tokens") + 1]).toBe(text)
+      expect(texts[texts.indexOf("Requests") + 1]).toBe("42")
     }
   })
 
-  it("builds a valid Psychoscript plugin.toml + init.js bundle requiring only @opencode/plugin and @opencode/ui", () => {
+  it("asks in the workspace of the Cursor composer, where a plugin listed only in a project answers", async () => {
+    const h = createHost({ providerId: "anthropic", directory: "" })
+    cleanups.push(() => h.dispose())
+    setupDesktopUsage(h.ctx as never)
+    // No workspace yet: the server picks the Location.
+    expect(h.rpcCalls[0]!.options).toEqual({ server: "local", timeout: DESKTOP_USAGE_TIMEOUT_S })
+    await settle()
+
+    const next = async () => {
+      h.command().run()
+      await settle()
+      return (h.rpcCalls.at(-1)!.options as { directory?: string }).directory
+    }
+    h.setProvider("cursor")
+    h.setDirectory("/project")
+    expect(await next()).toBe("/project")
+    // A project on another provider may not have the plugin; keep the one that answered.
+    h.setProvider("anthropic")
+    h.setDirectory("/other")
+    expect(await next()).toBe("/project")
+    // A screen without a composer has no workspace.
+    h.setProvider("cursor")
+    h.setDirectory("")
+    expect(await next()).toBe("/project")
+  })
+
+  it("finds the workspace on a retry while no server plugin has answered", async () => {
+    const delayed: Array<() => void> = []
+    ;(globalThis as { task?: unknown }).task = {
+      spawn: (fn: () => Promise<void>) => { void fn(); return {} },
+      delay: (_seconds: number, cb: () => void) => { delayed.push(cb); return {} },
+      cancel: () => {},
+    }
+    const h = createHost({ providerId: "anthropic", rpc: async () => ({ ok: false, status: 404, text: "", error: "rpc.unavailable" }) })
+    cleanups.push(() => h.dispose())
+    setupDesktopUsage(h.ctx as never)
+    await settle()
+    h.setDirectory("/project")
+    delayed[0]!()
+    expect(h.rpcCalls.map((call) => (call.options as { directory?: string }).directory)).toEqual(["/workspace", "/project"])
+  })
+
+  it("never shows one server's usage on another", async () => {
+    const usage = (usedPercent: number): UsageState => ({
+      snapshot: { ...baseState.snapshot!, lanes: [{ id: "cursor", label: "Cursor", usedPercent }] },
+    })
+    type Reply = { ok: boolean; status: number; json?: unknown; text: string }
+    const pending: Array<{ server?: string; resolve: (reply: Reply) => void }> = []
+    const answer = async (index: number, state: UsageState | undefined) => {
+      pending[index]!.resolve(state ? { ok: true, status: 200, json: { output: state }, text: "" } : { ok: false, status: 404, text: "" })
+      await settle()
+    }
+    const h = createHost({
+      rpc: (_id, _method, _input, options) => new Promise((resolve) => {
+        pending.push({ ...(options.server ? { server: options.server } : {}), resolve })
+      }),
+    })
+    cleanups.push(() => h.dispose())
+    setupDesktopUsage(h.ctx as never)
+    await answer(0, usage(10))
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 90% left")
+
+    // The window moves while a read of the first server is still out: hidden at once, and read anew.
+    h.command().run()
+    h.setServer("remote")
+    expect(h.pill().show(h.pillProps)).toBeNull()
+    expect(h.pill().renderMenu!(h.view, h.pillProps)).toBeNull()
+    h.emitConnected(true)
+    expect(pending.map((call) => call.server)).toEqual(["local", "local", "remote"])
+    await answer(1, usage(20))
+    expect(h.pill().show(h.pillProps)).toBeNull()
+    // The new server has no Cursor plugin.
+    await answer(2, undefined)
+    expect(h.pill().show(h.pillProps)).toBeNull()
+
+    // A push from the server the window moved to counts for that server.
+    h.setServer("third")
+    h.emitChanged(usage(30))
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 70% left")
+
+    // `null`: a server this plugin may not use. Nothing is known to have changed.
+    h.setServer(null)
+    h.emitConnected(true)
+    expect(pending.at(-1)!.server).toBe("third")
+    await answer(3, usage(40))
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 60% left")
+  })
+
+  it("starts over on a server that is still offline", async () => {
+    const realSetInterval = globalThis.setInterval
+    let tick = () => {}
+    globalThis.setInterval = ((cb: () => void) => {
+      tick = cb
+      return realSetInterval(() => {}, 60_000)
+    }) as typeof setInterval
+    const resolvers: Array<() => void> = []
+    const h = createHost({
+      rpc: () => new Promise((resolve) => {
+        resolvers.push(() => { resolve({ ok: true, status: 200, json: { output: baseState }, text: "" }) })
+      }),
+    })
+    cleanups.push(() => h.dispose())
+    try {
+      setupDesktopUsage(h.ctx as never)
+    } finally {
+      globalThis.setInterval = realSetInterval
+    }
+    h.setServer("remote")
+    h.setLive(false)
+    h.setDirectory("")
+    h.emitConnected(true)
+    expect(h.rpcCalls).toHaveLength(1)
+    // The first server's late answer is not the second's.
+    resolvers[0]!()
+    await settle()
+    expect(h.pill().show(h.pillProps)).toBeNull()
+    // Read on the first tick it is up, without the first server's workspace.
+    h.setLive(true)
+    tick()
+    expect(h.rpcCalls).toHaveLength(2)
+    expect(h.rpcCalls[1]!.options).toEqual({ server: "remote", timeout: DESKTOP_USAGE_TIMEOUT_S })
+  })
+
+  it("drops the previous server's retry and its backoff", async () => {
+    const delayed: Array<{ seconds: number; cb: () => void; cancelled: boolean }> = []
+    ;(globalThis as { task?: unknown }).task = {
+      spawn: (fn: () => Promise<void>) => { void fn(); return {} },
+      delay: (seconds: number, cb: () => void) => {
+        const entry = { seconds, cb, cancelled: false }
+        delayed.push(entry)
+        return entry
+      },
+      cancel: (handle: { cancelled: boolean }) => { handle.cancelled = true },
+    }
+    const h = createHost({ rpc: async () => ({ ok: false, status: 404, text: "" }) })
+    cleanups.push(() => h.dispose())
+    setupDesktopUsage(h.ctx as never)
+    await settle()
+    delayed[0]!.cb()
+    await settle()
+    h.setServer("remote")
+    h.emitConnected(true)
+    await settle()
+    expect(delayed.map(({ seconds, cancelled }) => [seconds, cancelled])).toEqual([[1, false], [2, true], [1, false]])
+  })
+
+  it("leaves the server to Desktop when it names none", async () => {
+    const h = createHost({ server: null })
+    cleanups.push(() => h.dispose())
+    setupDesktopUsage(h.ctx as never)
+    await settle()
+    expect(h.rpcCalls[0]!.options).toEqual({ directory: "/workspace", timeout: DESKTOP_USAGE_TIMEOUT_S })
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 50% left")
+  })
+
+  it("builds a plugin.toml + init.js bundle that runs without Intl and requires only @opencode/plugin and @opencode/ui", async () => {
     const root = path.resolve(import.meta.dir, "..")
     const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")) as {
       version: string
@@ -691,6 +865,16 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
         if (name === "@opencode/ui") return fakeUi
         throw new Error(`unexpected require: ${name}`)
       }, module, module.exports)
+
+      const h = createHost({ rpc: async () => ({ ok: true, status: 200, json: { output: spendState(1_500_000, 42) }, text: "" }) })
+      cleanups.push(() => h.dispose())
+      ;(module.exports.__setup as (ctx: unknown) => void)(h.ctx)
+      await settle()
+      const texts = allTexts(h.pill().renderMenu!(h.view, h.pillProps)!)
+      expect(texts).toContain("$1,234.50")
+      expect(texts).toContain("1.5M")
+      expect(texts).toContain("Extra usage (team): $0.00 / $34,300.00")
+      expect(texts.some((text) => text.includes("% / day to last until reset"))).toBe(true)
     } finally {
       ;(globalThis as { Intl?: unknown }).Intl = savedIntl
     }

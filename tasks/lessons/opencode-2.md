@@ -23,7 +23,7 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   and check stream cancellation (`test/opencode2-usage.test.ts`,
   `test/usage-limits.test.ts`). Base64url subject names also collided on
   case-insensitive volumes, and raw UTF-8 replaced lone surrogates. Preserve
-  the   exact subject when deriving the filename, check distinct accounts after
+  the exact subject when deriving the filename, check distinct accounts after
   restart and leave ambiguous old records unread (`test/usage-cache.test.ts`).
 - **OpenCode 2.6+ Desktop skips legacy `.cjs` GUI bundles.** Export
   `./gui-experimental` as `dist/gui-experimental/plugin.toml` (Psychoscript
@@ -32,6 +32,13 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `verify_module_half`, keep `plugin.toml` inside the plugin root's real path,
   and avoid top-level `Intl.NumberFormat` in shared formatters so Psychoscript
   VMs use `I18n.Number` (`test/gui-usage.test.ts`, `test/architecture.test.ts`).
+- **A Desktop window outlives its server, and its defaults are not ours.** The
+  active server follows the tab, so key plugin state to `Servers.Current()` and
+  drop replies from the previous one. `Server.RpcAsync` without `directory`
+  reaches the server's own Location, where a project-only plugin has no RPC, and
+  waits ten minutes without `timeout`. Its compact notation drops the fraction
+  (`2m` for 1.5M). A fake host built on `Intl` hid that: copy the host's
+  behaviour from its source (`test/gui-usage.test.ts`).
 - **Published types outrank early API docs.** Hook arity, domains and the
   `aisdk:` discriminator differed. Check actual usages through the compiled
   host contract (`test/opencode2-conformance.types.ts`).
