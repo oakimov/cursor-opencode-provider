@@ -3444,7 +3444,7 @@ async function startSession(
   // would otherwise supersede a held Run and turn provenance would advance past
   // the host's history.
   const ephemeralRun = lifecycle || isolateHelper || sessionGenerate
-  const warmGenerateCandidate = sessionGenerate && !resuming && !isolateHelper && recovery?.kind !== "rebase"
+  const warmCandidate = sessionGenerate && !resuming && !isolateHelper && recovery?.kind !== "rebase"
     ? resolveWarmGenerateCandidate({
         sessionKey,
         cacheDir,
@@ -3452,6 +3452,12 @@ async function startSession(
         providerOptions,
       })
     : undefined
+  // A warm resume would replay an inline video to a model without video input.
+  // Such a generate Run starts cold from host history instead.
+  const warmGenerateCandidate = warmCandidate && options.nativeMedia?.videoModels?.length && !mediaAccess.video
+    && inspectConversationBlobGraph(warmCandidate.conversationId, warmCandidate.checkpoint).inlineVideo
+    ? undefined
+    : warmCandidate
   const warmGenerate = !!warmGenerateCandidate
   // v1 sets `options.workspaceRoot` correctly per invocation (`input.directory`,
   // one plugin instance per project). OpenCode 2.0 runs one daemon across many
