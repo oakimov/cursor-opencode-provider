@@ -29,14 +29,14 @@
 // listening, and stops on SIGTERM or when stdin closes.
 
 import { execFileSync } from "node:child_process"
-import { createHash, randomUUID } from "node:crypto"
+import { createHash } from "node:crypto"
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import http2 from "node:http2"
 import net from "node:net"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
-import { textDelta } from "./lib/cursor-frames.mjs"
+import { rebuiltHistoryHolds, textBlock } from "./lib/cursor-frames.mjs"
 
 export const AGENT_HOST = "agentn.standin.cursor.sh"
 export const MODEL = "composer-2.5"
@@ -174,8 +174,8 @@ function run(stream) {
   const send = (message) => stream.write(encodeFrame(0, encodeMessage("AgentServerMessage", message)))
   // One block per call, so each has its own id; Cursor times a Run's first output.
   let timed = false
-  const say = (text) => {
-    stream.write(encodeFrame(0, textDelta(text, randomUUID(), { timing: !timed })))
+  const say = (text, repeatId = false) => {
+    for (const frame of textBlock(text, { timing: !timed, repeatId })) stream.write(encodeFrame(0, frame))
     timed = true
   }
   const finish = (text) => {
@@ -208,13 +208,14 @@ function run(stream) {
             continue
           }
           log("run error")
-          if (plan.text) say(plan.text)
+          if (plan.text) say(plan.text, plan.repeatId)
           stream.end(encodeFrame(2, Buffer.from(JSON.stringify({ error: plan.error }))))
           continue
         }
         if (plan.cutAfterReads && earlierRuns(plan) > 0) {
-          const request = strings(message.run_request)
-          const held = plan.reads.every((path) => request.some((text) => text.includes(readFileSync(path, "utf8").trim())))
+          const held = rebuiltHistoryHolds(message.run_request, [
+            plan.marker, plan.text, ...plan.reads.map(path => readFileSync(path, "utf8").trim()),
+          ])
           log(`run rebuilt results=${held}`)
           finish("ok")
           continue
@@ -222,10 +223,12 @@ function run(stream) {
         log(`run reads ${plan.reads.length}`)
         if (plan.text) say(plan.text)
         pending = new Map(plan.reads.map((path, index) => [index + 1, path]))
+        pending.cut = plan.cutAfterReads
         const results = new Map()
         pending.results = results
         send({ interaction_update: { tool_requests_listed: { call_count: plan.reads.length } } })
         for (const [id, path] of pending) {
+          if (pending.cut) send({ interaction_update: { tool_call_started: readCall(id, path) } })
           send({ exec_server_message: { id, read_args: { path, tool_call_id: `standin-read-${id}` } } })
         }
         continue
@@ -233,18 +236,24 @@ function run(stream) {
       const exec = message.exec_client_message
       if (pending && exec?.read_result && pending.has(exec.id) && !pending.results.has(exec.id)) {
         pending.results.set(exec.id, summary(pending.get(exec.id), exec.read_result))
+        if (pending.cut) send({ interaction_update: { tool_call_completed: readCall(exec.id, pending.get(exec.id)) } })
         if (pending.results.size === pending.size) {
           for (const id of pending.keys()) {
             appendFileSync(join(state, "reads.jsonl"), `${JSON.stringify(pending.results.get(id))}\n`)
           }
-          pending = undefined
-          if (readPlan().cutAfterReads) stream.end()
+          if (pending.cut) stream.end()
           else finish("done")
+          pending = undefined
         }
       }
     }
   })
   stream.on("error", () => {})
+}
+
+function readCall(id, path) {
+  const call_id = `standin-read-${id}`
+  return { call_id, tool_call: { tool_call_id: call_id, read_tool_call: { args: { path } } } }
 }
 
 const { key, cert, ca } = certificates()

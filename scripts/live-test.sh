@@ -292,9 +292,9 @@ run_major() {
   stdout_file="$(mktemp "${TMPDIR:-/tmp}/cursor-live-stdout.XXXXXX")"
   stderr_file="$(mktemp "${TMPDIR:-/tmp}/cursor-live-stderr.XXXXXX")"
   owned_files+=("$stdout_file" "$stderr_file")
-  # Private, and removed with owned_tmp. Only field numbers are printed from it.
+  # Private, removed with owned_tmp. Verbose mode records whether text had #3.
   local frames_log="$owned_tmp/provider-$major.log"
-  export CURSOR_PROVIDER_DEBUG=1 CURSOR_PROVIDER_DEBUG_FILE="$frames_log"
+  export CURSOR_PROVIDER_DEBUG=2 CURSOR_PROVIDER_DEBUG_FILE="$frames_log" CURSOR_PROVIDER_DEBUG_LOG_MODE=trim
 
   set +e
   if [[ "$major" == "2" ]]; then
@@ -360,18 +360,37 @@ PY
   return 0
 }
 
-# The frame layouts live Cursor sent that the provider did not recognize, as
-# field numbers and wire types. One is protocol drift: a cut Run that received
-# it is not retried or rebuilt. It does not fail the run, because Cursor can
-# change what it sends without any diff. "unrecorded" is not "none".
+# Keep evidence even from an interrupted Run. Only a terminal pump can
+# establish "none". Print field layouts and presence flags, never values.
 report_live_frames() {
-  local major="$1" log="$2" layouts
-  if ! grep -q 'recovery: pump-complete ' "$log" 2>/dev/null; then
-    echo "LIVE_FRAMES major=$major unknown=unrecorded"
-    return 0
-  fi
-  layouts="$(sed -nE 's/.*replay frame unknown: layout=([0-9:{},?]+) bytes=.*/\1/p' "$log" | sort -u | paste -s -d ' ' -)"
-  echo "LIVE_FRAMES major=$major unknown=${layouts:-none}"
+  "$(live_python)" - "$1" "$2" <<'PY'
+import re, sys
+
+major, log = sys.argv[1:]
+unknown, ids = set(), set()
+complete = False
+try:
+    with open(log, encoding="utf-8", errors="replace") as trace:
+        for line in trace:
+            event = re.match(r"^\[[0-9T:Z.-]+\] (?:#\d+ )?(.*)", line)
+            if not event:
+                continue
+            message = event[1]
+            if message.startswith("replay frame unknown:"):
+                layout = re.fullmatch(r"replay frame unknown: layout=([0-9:{},?]+) bytes=[0-9]+", message)
+                unknown.add(layout[1] if layout else "?")
+            elif message.startswith(("decode FAILED (skipping", "gunzip FAILED (skipping")):
+                unknown.add("?")
+            elif message.startswith("recovery: pump-complete ") and "closed=true" in message.split():
+                complete = True
+            elif flag := re.fullmatch(r"replay text delta: messageId=(present|absent)", message):
+                ids.add(flag[1])
+except OSError:
+    complete = False
+layouts = " ".join(sorted(unknown)) or ("none" if complete else "unrecorded")
+print(f"LIVE_FRAMES major={major} unknown={layouts}")
+print(f"LIVE_TEXT_DELTA major={major} messageId={','.join(sorted(ids)) or 'unrecorded'}")
+PY
 }
 
 record_live_stats() {

@@ -9,7 +9,7 @@
 
 ### Changed
 
-- The live test prints `LIVE_FRAMES`, the layouts of frames from Cursor that the provider did not recognize. The local Cursor stand-in writes text in the layout live Cursor sends, and `scripts/live-error.py` also cuts a Run after a tool result, which must be rebuilt from history.
+- The live test reports unknown frames and whether text deltas carried a message id. The local Cursor stand-in checks both wire layouts, refusal to retry a repeated id, and recovery of text and read results after a cut Run.
 - `scripts/isolated-check.sh` has a local Cursor stand-in fail turns on each OpenCode major, with no key, when a trusted pull request changes the errors a host receives; `--live-error` runs it for any other. A final error must end the turn after one Run with Cursor's message. A new review rule asks for every path that delivers a value to a host.
 - The live narration check continues when the host showed the progress note, a completed read and the answer while the wire source was missing or ambiguous. That result stays `inconclusive` and leaves promotion unverified.
 - `scripts/isolated-check.sh` reads media through each OpenCode major's read tool against a local Cursor stand-in, with no key, when a trusted pull request changes how read media reaches Cursor; `--live-read` runs it for any other diff. Every live run is needed while an installed OpenCode release differs from `scripts/live-host-versions.txt`.

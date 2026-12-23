@@ -570,8 +570,11 @@ after visible output through both a thrown write and a failed drain. Verify
 the host's recorded class and whether a second Run came from the host or
 from provider recovery. A failed case names the Runs
 Cursor received, or the text or class the host showed. For a diff that changes
-which Cursor frames the provider recognizes, also record the live test's
-`LIVE_FRAMES` lines: `none` on both majors confirms it, `unrecorded` does not. See
+which Cursor frames the provider recognizes, record `LIVE_FRAMES` and
+`LIVE_TEXT_DELTA` on both majors. `unknown=none` alone cannot show that Cursor
+sent the field being tested. For text delta #3 look for `present`, and report
+missing observations separately. Verify that a repeated id still ends the
+turn and that a valid interrupted turn retains its text and tool result. See
 [the Cursor error scenario](../../../docs/review-harness.md#cursor-error-scenario).
 
 When a `LIVE_HOSTS=changed` line reports an installed OpenCode release other

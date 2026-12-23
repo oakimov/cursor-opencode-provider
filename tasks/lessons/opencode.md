@@ -22,6 +22,9 @@ These are failure lessons shared by both hosts, not a replacement for
   The live error check accepted a provider retry as a host retry because
   both sent two Runs. Match the interrupted and completed pump attempts to
   the session (`live error scenario` in `test/review-scripts.test.ts`).
+  A history rebuild also passed with a corrupt read reply and missing partial
+  answer. Match the checked Run to the reopen and verify the delivered result
+  separately from the ordered history the next Run receives.
   An interrupted certificate setup also left the stand-in's helper running
   before the caller could own it. Startup owns cleanup until it returns.
 - **Inspect the encoded payload.** A pre-encoder counter included a dropped
@@ -136,6 +139,8 @@ These are failure lessons shared by both hosts, not a replacement for
   with the provider's own encoder, which cannot send an unnamed field, so all of
   them passed. Write such frames as raw bytes (`scripts/lib/cursor-frames.mjs`)
   and read `LIVE_FRAMES` from the live test for layouts not recognized yet.
+  A clean report alone could also mean Cursor omitted the field. Check
+  `LIVE_TEXT_DELTA` for direct evidence that a valid text delta carried it.
 - **Apply protobuf defaults deliberately.** Omitted scalars may mean zero, while
   protobufjs encodes explicitly owned zero values; omission assertions need raw
   field inspection or sparse decoding. Fragmented varints also need a streaming

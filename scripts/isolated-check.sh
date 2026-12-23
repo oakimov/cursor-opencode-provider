@@ -185,7 +185,8 @@ CHECK_READ_PATHS=(
 )
 
 # Errors a host shows, classifies and retries: the module that shapes them and
-# every file that imports it.
+# every file that imports it, plus the framing, decoder and raw wire checks
+# that determine whether interrupted output is safe to retry.
 CHECK_ERROR_PATHS=(
   src/agent-url.ts
   src/auth-renewal.ts
@@ -198,6 +199,9 @@ CHECK_ERROR_PATHS=(
   src/opencode2/usage.ts
   src/plugin-opencode2.ts
   src/plugin.ts
+  src/protocol/framing.ts
+  src/protocol/messages.ts
+  src/protocol/struct.ts
   src/replay-safety.ts
   src/retry-budget.ts
   src/session.ts

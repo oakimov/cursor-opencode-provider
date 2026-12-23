@@ -80,6 +80,9 @@ FINAL = (
     escaped_policy("ESCAPED_REQUESTS", "\tOO MANY REQUESTS"),
     ("REFUSAL", {"error": REFUSAL}, 1, "refused to serve this request", "provider.content-filter"),
     ("LIMIT_AFTER_TEXT", {"error": LIMIT, "text": PARTIAL}, 1, "Usage limit reached", "provider.quota"),
+    # The second delta repeats #3. Even after ordinary text the Run must stay final.
+    ("REPEATED_ID", {"error": DROPPED, "text": PARTIAL, "repeatId": True},
+     1, "automatic retry unsafe", "provider.invalid-request"),
     ("REPLY_WRITE", {"replyFailure": "write", "reads": ["absent.txt"], "text": PARTIAL},
      1, "reply write failed", "provider.invalid-request"),
     ("REPLY_DRAIN", {"replyFailure": "drain", "reads": ["absent.txt"], "text": PARTIAL},
@@ -227,20 +230,36 @@ def transient_error(server, standin):
 
 
 def check_history_rebuild(trace, session):
-    prefix = f"hostSessionId={session} "
-    events = [line for line in trace.splitlines() if prefix in line and "recovery: " in line]
-    # Checked when the retry is decided and again when the Run is reopened.
-    reasons = {line.split(" reason=", 1)[1].split(" ", 1)[0] for line in events if "recovery: history-check " in line}
-    require(reasons == {"completed-tool-results"},
-            f"The cut Run was not rebuilt from completed results: {sorted(reasons) or 'no history check'}")
-    require(sum("recovery: reopened " in line and "kind=rebase reason=completed-tool-results" in line
-                for line in events) == 1, "The provider did not reopen the Run from host history")
+    checked, reopened = None, False
+    for line in trace.splitlines():
+        event = line.partition("recovery: ")[2].split()
+        if not event or event[0] not in ("history-check", "reopened"):
+            continue
+        fields = dict(pair.split("=", 1) for pair in event[1:] if "=" in pair)
+        if fields.get("hostSessionId") != session:
+            continue
+        require(not reopened and fields.get("reason") == "completed-tool-results",
+                "Unexpected recovery after the cut or a different recovery reason")
+        current = fields.get("sessionId")
+        if event[0] == "history-check":
+            # Checked at the retry decision and again on reopening.
+            require(current and checked in (None, current) and fields.get("execs") == "1"
+                    and fields.get("results") == "1" and fields.get("pending") == "0",
+                    "History did not cover the cut Run's single completed read")
+            checked = current
+        else:
+            require(checked and fields.get("previousSessionId") == checked and current and current != checked
+                    and fields.get("kind") == "rebase", "The provider reopened a different Run")
+            reopened = True
+    require(reopened, "The provider did not reopen the Run from host history")
 
 
 def cut_after_read(server, standin):
     """Cursor writes text, reads one file and closes the Run without a checkpoint."""
     file = server.workspace / "cut.txt"
-    file.write_text("cut fixture 4817\n", encoding="utf-8")
+    fixture = "cut fixture " + os.urandom(8).hex()
+    file.write_text(fixture + "\n", encoding="utf-8")
+    reads = len(standin.results())
     start, before = server.trace_size(), len(standin.rebuilt())
     with one_turn(server, standin, {"text": PARTIAL, "reads": [str(file)], "cutAfterReads": True}) as turn:
         answers = turn.settle(2)
@@ -249,7 +268,11 @@ def cut_after_read(server, standin):
         check_history_rebuild(server.trace_since(start), turn.session)
     require(runs == 2, f"The provider did not rebuild the cut Run: {runs} Runs, "
             f"error {shown(server.major, answers[-1]['error'] or {})!r}")
-    require(standin.rebuilt()[before:] == ["run rebuilt results=true"], "The rebuilt Run lacks the read's result")
+    delivered = standin.results()[reads:]
+    require(len(delivered) == 1 and delivered[0]["path"] == str(file) and delivered[0]["ok"]
+            and (delivered[0]["content"] or "").strip() == fixture, "Cursor did not receive the expected read result")
+    require(standin.rebuilt()[before:] == ["run rebuilt results=true"],
+            "The rebuilt history must hold the request, partial answer and read result once in order")
     require(not answers[-1]["error"] and "ok" in answers[-1]["text"], "The rebuilt turn did not finish")
     require(any(PARTIAL in answer["text"] for answer in answers), "The text shown before the cut is gone")
 

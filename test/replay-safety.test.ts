@@ -698,9 +698,14 @@ describe("Cursor CLI 2026.09.28 frame shapes", () => {
       interactionUpdate: { [field === 1 ? "text_delta" : "thinking_delta"]: { text: "hm" } },
     }).barrier
     expect(barrier(1, [...text, ...flag, ...messageId])).toBeUndefined()
+    expect(barrier(1, [...messageId, ...text])).toBeUndefined()
     for (const [name, field, body] of [
       ["repeated id", 1, [...text, ...messageId, ...messageId]],
       ["varint id", 1, [...text, ...varint(3 << 3), 1]],
+      ["truncated id", 1, [...text, ...messageId.slice(0, -1)]],
+      ["repeated text", 1, [...text, ...messageId, ...text]],
+      ["repeated notice", 1, [...text, ...flag, ...messageId, ...flag]],
+      ["mistyped notice", 1, [...text, ...lengthDelimited(2), ...messageId]],
       ["another field beside the id", 1, [...text, ...messageId, ...lengthDelimited(4, Uint8Array.of(1))]],
       ["id without text", 1, messageId],
       ["thinking delta", 4, [...text, ...messageId]],

@@ -448,6 +448,7 @@ describe("checkpoint eligibility across host results", () => {
       const delivered: number[] = []
       // Cursor announces each host call before its exec and closes it after the result.
       const lifecycle = scenario === "announced" || scenario === "announced-shell" || scenario === "cursor-run-call"
+        || scenario === "text-message-id" || scenario === "text-repeated-message-id"
         || scenario === "unannounced-completion" || scenario === "oversized"
         || scenario === "malformed-completion" || scenario === "repeated-completion-id"
       const shellVariant = scenario === "announced-shell" ? "shell_args" : "shell_stream_args"
@@ -657,7 +658,14 @@ describe("checkpoint eligibility across host results", () => {
           const parts = await read()
           const call = parts.find(part => part.type === "tool-call")
           if (!call || call.type !== "tool-call") throw new Error("Expected a host command")
-          prompt.push({ role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.parse(call.input) }] })
+          const text = parts.flatMap(part => part.type === "text-delta" ? [part.delta] : []).join("")
+          if (output === "first completed" && (scenario === "text-message-id" || scenario === "text-repeated-message-id")) {
+            expect(text).toBe("Checking first.")
+          }
+          prompt.push({ role: "assistant", content: [
+            ...(text ? [{ type: "text" as const, text }] : []),
+            { type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.parse(call.input) },
+          ] })
           prompt.push({ role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "text", value: output } }] })
         }
         if (scenario === "missing-history") prompt.splice(1, 2)
@@ -674,6 +682,10 @@ describe("checkpoint eligibility across host results", () => {
           expect(requests[1]!.action.resume_action).toBeUndefined()
           expect(requests[1]!.conversation_id).not.toBe(requests[0]!.conversation_id)
           const text = seedText(requests[1]!.action.user_message_action)
+          if (scenario === "text-message-id") {
+            expect(text.match(/Checking first\./g)).toHaveLength(1)
+            expect(text.indexOf("Checking first.")).toBeLessThan(text.indexOf("first completed"))
+          }
           expect(text.match(/first completed/g)).toHaveLength(1)
           expect(text.match(/second completed/g)).toHaveLength(1)
           expect(text).toContain("Do not repeat completed work")

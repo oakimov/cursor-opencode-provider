@@ -145,12 +145,15 @@ must reply exactly `pong`.
   `CURSOR_REVIEW_PLUGIN_INIT count=1 path=<path>` once. A missing, wrong, or
   duplicate plugin fails that major. Default model is `cursor/default`
   (`OPENCODE_LIVE_MODEL` overrides it).
-- Prints `LIVE_FRAMES major=<n> unknown=<layouts>`: the frames live Cursor sent
-  that the provider did not recognize, as field numbers and wire types, or
-  `none`. Any layout is protocol drift that keeps a cut Run from being retried
-  or rebuilt. It does not fail the run, since Cursor can change without a diff:
-  report it, as pre-existing unless the diff caused it. `unrecorded` means that
-  no provider trace was read, which is not `none`.
+- `LIVE_FRAMES major=<n> unknown=<layouts>` lists unknown frame layouts by
+  field number and wire type, even on an interrupted Run. A skipped decode
+  or unreadable layout appears as `?`. With no unknowns, a terminal pump
+  gives `none` and missing completion evidence gives `unrecorded`. Investigate
+  drift against the base. The report alone does not fail the run.
+- `LIVE_TEXT_DELTA` reports whether accepted text deltas carried field #3
+  (`present`, `absent`, or both). `unrecorded` means there was no such trace.
+  A successful reply without that field leaves its live coverage unverified.
+  Neither report prints the id or message contents.
 - Needs a deadline command: GNU `timeout` / `gtimeout`, or `LIVE_TEST_TIMEOUT`
   naming an executable that accepts `SECONDS COMMAND...`.
 
@@ -461,6 +464,7 @@ another, so the cases cover both sides of the stream's opening:
 | `ESCAPED_STATUS`, `ESCAPED_NETWORK`, `ESCAPED_RATE`, `ESCAPED_REQUESTS` | policy text whose JSON escapes create a retry or rate-limit match | preserve the decoded detail and policy classification after one Run |
 | `REFUSAL` | a content refusal sent as `unauthenticated` | show it after one Run |
 | `LIMIT_AFTER_TEXT` | a usage limit after some text | keep the text and show it after one Run |
+| `REPEATED_ID` | the second text delta has two copies of field #3, then `unavailable` | keep the text and stop after one Run with an unsafe retry error |
 | `REPLY_WRITE`, `REPLY_DRAIN` | a missing-file reply throws or fails to drain after some text | keep the text and report the specific failure after one Run |
 | `TRANSIENT` | `unavailable` after some text, once | send the turn again and finish it |
 | `CUT_AFTER_READ` | the Run closes without a checkpoint after some text, one read and its delivered result | keep the text and finish the turn: the provider rebuilds the Run once from host history, with the read's result |
@@ -473,10 +477,13 @@ session's missing-file reply. The subject's build stays unchanged.
 For `TRANSIENT`, the provider trace must show an output-only interruption
 and a fresh host call for that session. An internal reopen alone also sends
 two Runs, so counting them cannot establish a host retry. For
-`CUT_AFTER_READ` the trace must show the opposite: the provider's own history
-check passed and it reopened the Run once.
+`CUT_AFTER_READ` the provider must check the original Run's completed read
+before reopening it once. The stand-in verifies the result delivered to the
+first Run and checks the next Run's prepended history for the request,
+partial answer and result, each once and in order.
 
-The stand-in writes text as raw bytes in the layout live Cursor sends
+The stand-in splits a text block across raw deltas with the same id and
+includes timing metrics only on the first output
 (`scripts/lib/cursor-frames.mjs`). The subject's encoder drops fields its schema
 does not name, so it cannot stand in for Cursor here: a provider that takes such
 a delta for an unknown frame fails both of those cases
@@ -490,7 +497,8 @@ python3 -B scripts/live-error.py
 
 It prints `LIVE_ERROR_<major>_<CASE>` for each case and `LIVE_ERROR`.
 `scripts/isolated-check.sh` prints `LIVE_ERROR_DIFF` for each changed file in
-`CHECK_ERROR_PATHS` and runs it like the media read scenario, without
+`CHECK_ERROR_PATHS`, including framing, protobuf decoding and replay checks,
+and runs it like the media read scenario, without
 `CURSOR_API_KEY`; `--live-error` runs it for any other diff.
 
 #### Model usage
