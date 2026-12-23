@@ -110,7 +110,13 @@ describe("CURSOR_USAGE_UI", () => {
       const lost: string[] = []
       const shared = await Promise.all(Array.from({ length: 40 }, prepared))
       expect(await Promise.all([run(shared, false, true), run(shared, true, false)])).toEqual([0, 0])
-      for (const cacheRoot of shared) if (!await usageUiEnabled({ cacheRoot, env: env() })) lost.push("process")
+      for (const cacheRoot of shared) {
+        if (!await usageUiEnabled({ cacheRoot, env: env() })) lost.push("process")
+        const entries = await readdir(path.join(cacheRoot, USAGE_CACHE_DIR))
+        if (entries.includes("ui-initial.json")) lost.push("process-initial")
+        await writeFile(path.join(cacheRoot, USAGE_CACHE_DIR, "ui.json"), "")
+        if (!await usageUiEnabled({ cacheRoot, env: env() })) lost.push("process-damaged")
+      }
       for (let round = 0; round < 40; round++) {
         const cacheRoot = await prepared()
         const saves = [
@@ -119,6 +125,10 @@ describe("CURSOR_USAGE_UI", () => {
         ]
         await Promise.all((round % 2 ? saves : saves.reverse()).map((save) => save()))
         if (!await usageUiEnabled({ cacheRoot, env: env() })) lost.push("copy")
+        const entries = await readdir(path.join(cacheRoot, USAGE_CACHE_DIR))
+        if (entries.includes("ui-initial.json")) lost.push("copy-initial")
+        await writeFile(path.join(cacheRoot, USAGE_CACHE_DIR, "ui.json"), "")
+        if (!await usageUiEnabled({ cacheRoot, env: env() })) lost.push("copy-damaged")
       }
       expect([content, lost]).toEqual([content, []])
     }

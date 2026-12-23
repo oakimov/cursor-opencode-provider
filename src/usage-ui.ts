@@ -98,7 +98,16 @@ async function saveChoice(enabled: boolean, options: SaveOptions): Promise<boole
   } finally {
     await unlink(temporary).catch(() => {})
   }
-  // Overruled for good, also should `ui.json` get damaged; a leftover one changes nothing before that.
-  if (!options.ifUnset) await unlink(initial).catch(() => {})
+  if (options.ifUnset) {
+    // An explicit save in another process or package copy may have written `ui.json`
+    // and removed `ui-initial.json` before our rename; clean up the late file if so.
+    if (await readChoice(chosen)) {
+      await unlink(initial).catch(() => {})
+      return false
+    }
+    return true
+  }
+  // Overruled for good, also should `ui.json` get damaged.
+  await unlink(initial).catch(() => {})
   return true
 }
