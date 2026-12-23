@@ -8,6 +8,11 @@
  * `<host cache>/cursor-usage/ui.json`. The file names the variable's value it
  * was written under and counts only while that is unchanged, so setting the
  * variable always takes effect.
+ *
+ * A choice made only while none is saved (`ifUnset`) goes to `ui-initial.json`,
+ * which counts while `ui.json` holds no choice. The two kinds of save share no
+ * file, so neither another process nor another package copy can lose a choice
+ * the user made to one of these, whatever the order of their writes.
  */
 
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
@@ -30,23 +35,34 @@ function variable(options: UsageUiOptions): string {
   return (options.env ?? process.env)[CURSOR_USAGE_UI_ENV]?.trim().toLowerCase() ?? ""
 }
 
-function choiceFile(options: UsageUiOptions): string {
-  return path.join(options.cacheRoot ?? opencodeGlobalCacheDir(), USAGE_CACHE_DIR, "ui.json")
+interface UsageUiChoice {
+  readonly enabled: boolean
+  readonly variable: unknown
 }
 
-/** The saved choice, whatever the variable's value it was made under. */
-async function readUsageUiChoice(
-  options: UsageUiOptions,
-): Promise<{ readonly enabled: boolean; readonly variable: unknown } | undefined> {
+function choiceFiles(options: UsageUiOptions): { readonly directory: string; readonly chosen: string; readonly initial: string } {
+  const directory = path.join(options.cacheRoot ?? opencodeGlobalCacheDir(), USAGE_CACHE_DIR)
+  return { directory, chosen: path.join(directory, "ui.json"), initial: path.join(directory, "ui-initial.json") }
+}
+
+async function readChoice(file: string): Promise<UsageUiChoice | undefined> {
   try {
-    const choice = JSON.parse(await readFile(choiceFile(options), "utf8")) as Record<string, unknown> | null
+    const choice = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown> | null
     if (choice?.version === CHOICE_VERSION && typeof choice.enabled === "boolean") {
       return { enabled: choice.enabled, variable: choice.variable }
     }
   } catch {
-    // Never toggled, or unreadable: the variable decides.
+    // Never saved, or unreadable: it holds no choice.
   }
   return undefined
+}
+
+/** The choice that counts, whatever the variable's value it was made under. */
+async function readUsageUiChoice(options: UsageUiOptions): Promise<UsageUiChoice | undefined> {
+  const files = choiceFiles(options)
+  // The initial one first: a save writes `ui.json` before it removes that, so one of them is seen.
+  const initial = await readChoice(files.initial)
+  return await readChoice(files.chosen) ?? initial
 }
 
 export async function usageUiEnabled(options: UsageUiOptions = {}): Promise<boolean> {
@@ -58,7 +74,7 @@ export async function usageUiEnabled(options: UsageUiOptions = {}): Promise<bool
 
 type SaveOptions = UsageUiOptions & { readonly ifUnset?: boolean }
 
-/** The last save, which the next one waits for: `ifUnset` reads before it writes. */
+/** The last save, which the next one waits for, so quick flips of the switch land in order. */
 let saving: Promise<unknown> = Promise.resolve()
 
 /**
@@ -72,25 +88,17 @@ export function setUsageUiEnabled(enabled: boolean, options: SaveOptions = {}): 
 }
 
 async function saveChoice(enabled: boolean, options: SaveOptions): Promise<boolean> {
-  const file = choiceFile(options)
-  const content = JSON.stringify({ version: CHOICE_VERSION, enabled, variable: variable(options) })
-  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
-  if (options.ifUnset) {
-    // Exclusive, so a choice another process saves meanwhile stays.
-    try {
-      await writeFile(file, content, { mode: 0o600, flag: "wx" })
-      return true
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-    }
-    if (await readUsageUiChoice(options)) return false
-  }
-  const temporary = path.join(path.dirname(file), `.ui.json.${process.pid}.${randomUUID()}.tmp`)
+  if (options.ifUnset && await readUsageUiChoice(options)) return false
+  const { directory, chosen, initial } = choiceFiles(options)
+  await mkdir(directory, { recursive: true, mode: 0o700 })
+  const temporary = path.join(directory, `.ui.json.${process.pid}.${randomUUID()}.tmp`)
   try {
-    await writeFile(temporary, content, { mode: 0o600, flag: "wx" })
-    await rename(temporary, file)
-    return true
+    await writeFile(temporary, JSON.stringify({ version: CHOICE_VERSION, enabled, variable: variable(options) }), { mode: 0o600, flag: "wx" })
+    await rename(temporary, options.ifUnset ? initial : chosen)
   } finally {
     await unlink(temporary).catch(() => {})
   }
+  // Overruled for good, also should `ui.json` get damaged; a leftover one changes nothing before that.
+  if (!options.ifUnset) await unlink(initial).catch(() => {})
+  return true
 }

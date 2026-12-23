@@ -56,8 +56,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   also for `server.connected`. Restart a real server under open clients to test
   this (`test/tui-usage.test.ts`, `test/gui-usage.test.ts`).
 - **RPC handlers run at the same time, and events overtake answers.** A handler
-  that reads a file before writing it needs an order within the process and an
-  exclusive create across processes (`test/usage-ui.test.ts`). A client drops
+  that checks a file before replacing it loses the write that lands in between.
+  A queue or an exclusive create does not close that: each Location loads its
+  own module copy, other processes share the file, and a damaged file has to be
+  replaced. Give a write that must yield its own file, which counts only while
+  the other holds nothing (`test/usage-ui.test.ts`). A client drops
   the state of a read or switch that a `changed` event overtook, but still
   takes the answer as proof that the server saved it (`test/tui-usage.test.ts`).
 - **Published types outrank early API docs.** Hook arity, domains and the
