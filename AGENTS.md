@@ -447,7 +447,8 @@ client watches. The `./tui` entry imports only host-provided `@opentui/solid`
 and `solid-js`, the RPC definition and transport-free modules. The desktop
 `./gui-experimental` entry is one CommonJS file `bun build` bundles from those
 modules, requiring only the app's `solid-js`; it names the app's registries by
-id and exports a plain definition, never the host SDK.
+id and exports a plain definition, never the host SDK. It targets the Electron
+app: OpenCode 2.6 loads only a Psychoscript `plugin.toml` and ignores the bundle.
 
 ## HARD STOP — release / version bump / tag gate (non-optional)
 
