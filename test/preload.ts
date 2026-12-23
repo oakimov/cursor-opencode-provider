@@ -51,6 +51,8 @@ fs.mkdirSync(hostDataHome)
 process.env.XDG_DATA_HOME = hostDataHome
 delete process.env.OPENCODE_AUTH_CONTENT
 delete process.env.CURSOR_API_KEY
+// The provider reads MCP server names from the config there.
+delete process.env.OPENCODE_CONFIG_DIR
 
 /**
  * The client version sent to Cursor is fixed. Unset, it is the newest Cursor

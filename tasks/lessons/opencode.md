@@ -22,6 +22,9 @@ These are failure lessons shared by both hosts, not a replacement for
   The live error check accepted a provider retry as a host retry because
   both sent two Runs. Match the interrupted and completed pump attempts to
   the session (`live error scenario` in `test/review-scripts.test.ts`).
+  A history rebuild also passed with a corrupt read reply and missing partial
+  answer. Match the checked Run to the reopen and verify the delivered result
+  separately from the ordered history the next Run receives.
   An interrupted certificate setup also left the stand-in's helper running
   before the caller could own it. Startup owns cleanup until it returns.
 - **Inspect the encoded payload.** A pre-encoder counter included a dropped
@@ -130,6 +133,14 @@ These are failure lessons shared by both hosts, not a replacement for
   The reverse also holds: Cursor's in-turn summary frames (#9-#11) were unknown
   members, so every drop while Cursor condensed an oversized seed was final. They
   reach the conversation only through a later checkpoint (#226).
+  A new field inside a known member does the same: a message id on text deltas
+  made every Run that wrote text final when cut, while no Cursor CLI or IDE
+  descriptor named it (#330). Every fixture and the review stand-in wrote text
+  with the provider's own encoder, which cannot send an unnamed field, so all of
+  them passed. Write such frames as raw bytes (`scripts/lib/cursor-frames.mjs`)
+  and read `LIVE_FRAMES` from the live test for layouts not recognized yet.
+  A clean report alone could also mean Cursor omitted the field. Check
+  `LIVE_TEXT_DELTA` for direct evidence that a valid text delta carried it.
 - **Apply protobuf defaults deliberately.** Omitted scalars may mean zero, while
   protobufjs encodes explicitly owned zero values; omission assertions need raw
   field inspection or sparse decoding. Fragmented varints also need a streaming
@@ -622,8 +633,10 @@ These are failure lessons shared by both hosts, not a replacement for
   polluted the real turn; soft-ack it without changing mode. Do not let a title
   turn write a plan (`test/switch-mode.test.ts`).
 - **Completion can change the display channel.** Guessing from block order
-  exposed ordinary reasoning and missed marked first blocks. Preserve optional
-  field presence and check the final host order in both streaming and generated
+  exposed ordinary reasoning and missed marked first blocks. An ordinary text
+  delta ends the guess: even two complete default blocks before it can both be
+  reasoning (#287). Preserve optional field presence and check the final host
+  order in both streaming and generated
   results (`test/narration.test.ts`, `test/generate-early-row.test.ts`).
   A final transcript could pass even when the explanation was missing while
   the question waited. An early setup check also missed a second plugin

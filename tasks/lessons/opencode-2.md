@@ -191,10 +191,19 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
 - **Direct tools require both placement and shape.** Missing `codemode: false`
   hid plugin tools; missing output schemas crashed the host. Todos are an
   opt-in in-memory fallback, not native builtins (`test/todo-tools.test.ts`).
-- **MCP server config is not a placement switch.** Changing server `codemode`
-  also changed remote discovery. Set tool options through the transform and
-  retain explicit server opt-ins; async first-turn gaps need no startup delay
-  (`exposeDirectMcpTools`, `test/opencode2-mcp-direct.test.ts`).
+- **Let the host place MCP tools.** Changing server `codemode` changed remote
+  discovery (#28). Moving the override to tool options still changed the
+  catalog for every provider sharing that location (#284). A later session
+  hook cannot put a removed direct tool back in the Code Mode snapshot. Guide
+  Cursor through the advertised `execute` instead. Cover discovery replays in
+  `test/plugin-opencode2.test.ts` and both routes in `test/opencode2-mcp-direct.test.ts`.
+- **Test guidance with names the config loader returns.** 2.x keeps servers
+  under `mcp.servers`, but the loader took the keys of `mcp`, so the only known
+  server was `servers`. Direct tools lost their namespace and routing text while
+  tests passed because they supplied the names themselves. Start from a config
+  file in the host's form (`test/context.test.ts`). The next run on a real host
+  found the same loss for servers in `OPENCODE_CONFIG_DIR`, where the 2.x guide
+  tells users to put them; `scripts/live-mcp.py` configures its servers there.
 - **Catalog filtering is not per-call authorization.** The public ToolContext
   has no `ask`, but the plugin context exposes `permission.assert`. Image save
   once relied on catalog `edit` gating, which leaves path-specific plan denies

@@ -3,6 +3,7 @@ import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { decodeStructEntriesToJson } from "../src/protocol/struct.js"
 import { systemPath } from "./system-path.js"
 
 // Each case spawns Python, Bash or Git several times; Bun's 5 s default fails
@@ -106,6 +107,73 @@ function reply(stdout: string, code: string | number = 0): { status: number; out
   }
 }
 
+describe("live MCP scenario", () => {
+  it("rejects each way a provider can disagree with the host's placement", () => {
+    const result = run("python3", ["-B", "-c", `
+import copy, runpy
+scenario = runpy.run_path("scripts/live-mcp.py")
+check = scenario["check_placement"]
+servers = {"opencode": ["read", "execute"], "direct_docs": ["echo"]}
+good = {"offered": servers, "catalog": servers,
+        "rules": "servers such as \`direct_docs\` " + scenario["EXECUTE_RULE"]}
+peer = ["read", "execute", "direct_docs_echo"]
+check(good, peer, ["direct_docs"], True)
+def changed(edit):
+    run = copy.deepcopy(good)
+    edit(run)
+    return run
+flat = {"opencode": ["read", "direct_docs_echo", "execute"]}
+for case, tools in (
+        # A tool moved onto every provider's list.
+        (good, [*peer, "nested_echo"]), (good, ["read", "direct_docs_echo"]),
+        # Lost, extra or misplaced for Cursor alone.
+        (changed(lambda run: run.update(offered=flat)), peer),
+        (changed(lambda run: run.update(catalog=flat)), peer),
+        (changed(lambda run: run["offered"].update(nested=["echo"])), peer),
+        (changed(lambda run: run["offered"]["opencode"].append("denied_echo")), peer),
+        (changed(lambda run: run["catalog"]["opencode"].remove("execute")), peer),
+        # Rules that miss a route or name a server without direct tools.
+        (changed(lambda run: run.update(rules="\`direct_docs\`")), peer),
+        (changed(lambda run: run.update(rules=scenario["EXECUTE_RULE"])), peer),
+        (changed(lambda run: run.update(rules=good["rules"] + " \`nested\`")), peer)):
+    try:
+        check(case, tools, ["direct_docs"], True)
+    except scenario["Failure"]:
+        continue
+    raise AssertionError((case, tools))
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("requires every call's result from its own server", () => {
+    const result = run("python3", ["-B", "-c", `
+import runpy
+scenario = runpy.run_path("scripts/live-mcp.py")
+check = scenario["check_results"]
+ok = {"ok": True, "text": "nested received two"}
+check({"results": [ok]}, [["nested received"]])
+for results in ([], [ok, ok], [{**ok, "ok": False}], [{**ok, "text": "direct.docs received two"}]):
+    try:
+        check({"results": results}, [["nested received"]])
+    except scenario["Failure"]:
+        continue
+    raise AssertionError(results)
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("writes string arguments that the provider decodes as Cursor's", () => {
+    const result = run("node", ["--input-type=module", "-e", `
+      import { stringArgs } from "./scripts/lib/cursor-frames.mjs"
+      console.log(JSON.stringify(stringArgs({ code: "return 1", text: "é" }).map((entry) => entry.toString("hex"))))
+    `])
+    expect(result.status, result.stderr).toBe(0)
+    const entries = (JSON.parse(result.stdout) as string[]).map((entry) => new Uint8Array(Buffer.from(entry, "hex")))
+    expect(Buffer.from(entries[1]!).toString("hex")).toBe("0a047465787412041a02c3a9")
+    expect(decodeStructEntriesToJson(entries)).toEqual({ code: "return 1", text: "é" })
+  })
+})
+
 describe("live error scenario", () => {
   it("distinguishes a host retry after output from a provider reopening its Run", () => {
     const result = run("python3", ["-B", "-c", `
@@ -124,6 +192,79 @@ for events in ([done, failed], [failed, reopen, done], [failed, done.replace("at
         continue
     raise AssertionError(events)
 `])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("requires a cut Run to be rebuilt from its completed host results", () => {
+    const result = run("python3", ["-B", "-c", `
+import runpy
+scenario = runpy.run_path("scripts/live-error.py")
+check = scenario["check_history_rebuild"]
+held = "recovery: history-check hostSessionId=test sessionId=first reason=completed-tool-results execs=1 results=1 pending=0"
+opened = "recovery: reopened hostSessionId=test previousSessionId=first sessionId=second kind=rebase reason=completed-tool-results"
+other = held.replace("=test ", "=other ").replace("completed-tool-results", "opaque-activity")
+check("\\n".join([other, held, held, opened]), "test")
+for events in ([], [opened], [held], [opened, held], [held.replace("first", "other"), opened],
+               [held, opened.replace("second", "first")], [held.replace("execs=1", "execs=0"), opened],
+               [held, held.replace("completed-tool-results", "opaque-activity"), opened],
+               [held, opened, opened.replace("kind=rebase", "kind=resume")],
+               [held, opened.replace("=test ", "=other ")], [held, opened, opened],
+               [held, opened.replace("kind=rebase reason=completed-tool-results", "kind=resume reason=checkpoint")]):
+    try:
+        check("\\n".join(events), "test")
+    except scenario["Failure"]:
+        continue
+    raise AssertionError(events)
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("has the stand-in write text in the layouts live Cursor sends, which the subject decodes and accepts", () => {
+    const result = run("bun", ["--no-env-file", "-e", `
+      import assert from "node:assert/strict"
+      import { textBlock, textDelta } from "./scripts/lib/cursor-frames.mjs"
+      import { decodeMessage } from "./src/protocol/messages.ts"
+      import { analyzeReplayFrame, describeFrameLayout } from "./src/replay-safety.ts"
+      import { readAllFieldsStrict } from "./src/protocol/struct.ts"
+      const text = "Partial answer. " + "é".repeat(200)
+      for (const [timing, layout] of [[false, "1:2{1:2{1:2,3:2},25:0}"],
+                                      [true, "1:2{1:2{1:2,3:2},25:0},8:2{1:1,2:1,3:1,4:1,8:1}"]]) {
+        const frame = textDelta(text, "7f1c1d0e-5a52-4c39-9d0b-0c6f1f3f2a11", { timing })
+        assert.equal(describeFrameLayout(frame), layout)
+        const { interaction_update: interactionUpdate } = decodeMessage("AgentServerMessage", frame)
+        assert.equal(interactionUpdate.text_delta.text, text)
+        assert.equal(analyzeReplayFrame(frame, { interactionUpdate }).barrier, undefined)
+      }
+      const frames = textBlock(text)
+      assert.deepEqual(frames.map(frame => describeFrameLayout(frame)), [
+        "1:2{1:2{1:2,3:2},25:0},8:2{1:1,2:1,3:1,4:1,8:1}", "1:2{1:2{1:2,3:2},25:0}",
+      ])
+      const field = (bytes, fn) => readAllFieldsStrict(bytes).find(f => f.fn === fn).bytes
+      const ids = frames.map(frame => field(field(field(frame, 1), 1), 3))
+      assert.ok(ids[0].length)
+      assert.deepEqual(ids[0], ids[1])
+      assert.equal(frames.map(frame => decodeMessage("AgentServerMessage", frame).interaction_update.text_delta.text).join(""), text)
+      const repeated = textBlock(text, { repeatId: true })[1]
+      const update = decodeMessage("AgentServerMessage", repeated).interaction_update
+      assert.equal(analyzeReplayFrame(repeated, { interactionUpdate: update }).barrier, "unknown-or-malformed-frame")
+    `])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("checks the interrupted history in order, ignoring matches elsewhere in the request", () => {
+    const result = run("bun", ["--no-env-file", "-e", `
+      import assert from "node:assert/strict"
+      import { rebuiltHistoryHolds } from "./scripts/lib/cursor-frames.mjs"
+      const expected = ["prompt", "partial", "result"]
+      const check = parts => rebuiltHistoryHolds({ action: { user_message_action: {
+        prepend_user_messages: parts.map(text => ({ text })),
+        user_message: { text: expected.join(" ") }, request_context: { rules: expected },
+      } } }, expected)
+      assert.ok(check(expected))
+      assert.ok(check(["prompt partial", "result"]))
+      for (const bad of [[], ["prompt", "result"], ["prompt", "partial"],
+                         ["result", "partial", "prompt"], [...expected, "result"]]) assert.ok(!check(bad))
+    `])
     expect(result.status, result.stderr).toBe(0)
   })
 
@@ -1902,6 +2043,9 @@ exit 1
       const classicPath = fs.realpathSync(path.join(tree, "dist/plugin.js"))
       expect(passed.stdout).toContain(`PLUGIN_LOADED=CURSOR_REVIEW_PLUGIN=${classicPath} version=9.9.9`)
       expect(passed.stdout.match(/LIVE_TEST=passed/g)).toEqual(["LIVE_TEST=passed", "LIVE_TEST=passed"])
+      // The fake hosts load no provider, so there is no trace to read.
+      expect(passed.stdout.match(/LIVE_FRAMES .*/g)).toEqual(
+        ["LIVE_FRAMES major=2 unknown=unrecorded", "LIVE_FRAMES major=1 unknown=unrecorded"])
       expect(passed.stdout).not.toContain(secret)
       expect(passed.stdout).toContain(fs.realpathSync(path.join(reviewHome, "config", "opencode2")))
       expect(passed.stdout).toContain(fs.realpathSync(path.join(reviewHome, "config", "opencode1")))
@@ -1960,6 +2104,63 @@ exit 0
     } finally {
       if (aliasParent) fs.rmSync(aliasParent, { recursive: true, force: true })
       fs.rmSync(tree, { recursive: true, force: true })
+    }
+  })
+
+  it("reports the frame layouts a live run did not recognize, and never a missing trace as none", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-frames-"))
+    const log = path.join(directory, "provider.log")
+    const source = fs.readFileSync(path.join(root, "scripts/live-test.sh"), "utf8")
+    const body = source.slice(source.indexOf("report_live_frames() {"), source.indexOf("record_live_stats() {"))
+    const python = selectedPython()
+    const report = () => {
+      const result = bashHere(`set -euo pipefail\nlive_python() { echo "$PYTHON"; }\n${body}\nPATH="" report_live_frames 2 "$LOG"`,
+        { ...process.env, LOG: log, PYTHON: python })
+      expect(result.status, result.stderr).toBe(0)
+      return result.stdout
+    }
+    const stamp = "[2026-12-23T00:00:00.000Z] "
+    const done = stamp + "recovery: pump-complete hostSessionId=a sessionId=b attempt=0 closed=true\n"
+    const unknown = (layout: string) => `${stamp}replay frame unknown: layout=${layout} bytes=9\n`
+    const id = stamp + "#2 replay text delta: messageId=present\n"
+    const unseen = "LIVE_TEXT_DELTA major=2 messageId=unrecorded\n"
+    try {
+      expect(report()).toBe("LIVE_FRAMES major=2 unknown=unrecorded\n" + unseen)
+      const observed = run("bun", ["--no-env-file", "-e", `
+        import { textDelta } from "./scripts/lib/cursor-frames.mjs"
+        import { analyzeReplayFrame } from "./src/replay-safety.ts"
+        import { decodeMessage, encodeMessage } from "./src/protocol/messages.ts"
+        const plain = encodeMessage("AgentServerMessage", { interaction_update: { text_delta: { text: "plain" } } })
+        for (const frame of [plain, textDelta("private-text", "private-id"),
+                             textDelta("private-text", "private-id", { repeatId: true })]) {
+          const { interaction_update: interactionUpdate } = decodeMessage("AgentServerMessage", frame)
+          analyzeReplayFrame(frame, { interactionUpdate })
+        }
+      `], { env: { ...process.env, CURSOR_PROVIDER_DEBUG: "2", CURSOR_PROVIDER_DEBUG_FILE: log } })
+      expect(observed.status, observed.stderr).toBe(0)
+      const trace = fs.readFileSync(log, "utf8")
+      expect(trace).not.toMatch(/private-(text|id)/)
+      expect(trace.match(/replay text delta: messageId=\w+/g)).toEqual([
+        "replay text delta: messageId=absent", "replay text delta: messageId=present",
+      ])
+      expect(report()).toBe("LIVE_FRAMES major=2 unknown=unrecorded\nLIVE_TEXT_DELTA major=2 messageId=absent,present\n")
+      fs.writeFileSync(log, unknown("1:2{1:2{1:2,3:2},25:0}"))
+      expect(report()).toBe("LIVE_FRAMES major=2 unknown=1:2{1:2{1:2,3:2},25:0}\n" + unseen)
+      fs.writeFileSync(log, done)
+      expect(report()).toBe("LIVE_FRAMES major=2 unknown=none\n" + unseen)
+      fs.writeFileSync(log, id + done.replace("closed=true", "closed=false"))
+      expect(report()).toBe("LIVE_FRAMES major=2 unknown=unrecorded\nLIVE_TEXT_DELTA major=2 messageId=present\n")
+      for (const bad of ["decode FAILED (skipping non-request frame):", "gunzip FAILED (skipping frame):",
+                         "replay frame unknown: layout= bytes=0", "replay frame unknown: layout=private bytes=9"]) {
+        fs.writeFileSync(log, stamp + bad + "\n" + done)
+        expect(report()).toBe("LIVE_FRAMES major=2 unknown=?\n" + unseen)
+      }
+      fs.writeFileSync(log, unknown("5:2{1:2}") + unknown("1:2{1:2{1:2,3:2},25:0}") + unknown("5:2{1:2}") + done)
+      fs.appendFileSync(log, id + id.replace("present", "absent"))
+      expect(report()).toBe("LIVE_FRAMES major=2 unknown=1:2{1:2{1:2,3:2},25:0} 5:2{1:2}\n" +
+        "LIVE_TEXT_DELTA major=2 messageId=absent,present\n")
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
     }
   })
 
@@ -2131,6 +2332,7 @@ exit 0
       "--live-image": "check_run_live_image",
       "--live-read": "check_run_live_read",
       "--live-error": "check_run_live_error",
+      "--live-mcp": "check_run_live_mcp",
     } as const
     const flags = Object.keys(runners) as Array<keyof typeof runners>
 
@@ -2314,7 +2516,8 @@ exit 0
         "host-history-rewrite", "compaction-run", "compaction-hook", "host-tail-note"], []],
       ["CHECK_IMAGE_PATHS", ["image-save", "image-save-tool", "image-staging", "generate-image"], []],
       ["CHECK_READ_PATHS", ["image-input", "host-tail-note"], []],
-      ["CHECK_ERROR_PATHS", ["errors"], []],
+      ["CHECK_ERROR_PATHS", ["errors"], ["src/protocol/framing.ts", "src/protocol/messages.ts", "src/protocol/struct.ts"]],
+      ["CHECK_MCP_PATHS", ["rules", "dynamic-catalog"], ["src/context/paths.ts", "src/plugin-opencode2.ts", "src/protocol/tools.ts"]],
     ])("%s lists its modules and every file that imports one", (variable, modules, extra) => {
       const listed = bashHere(`source scripts/isolated-check.sh; printf '%s\\n' "\${${variable}[@]}"`, {})
       expect(listed.status, listed.stderr).toBe(0)
@@ -2411,6 +2614,7 @@ exit 0
     describe.each([
       { name: "read", changed: "src/image-input.ts" },
       { name: "error", changed: "src/errors.ts" },
+      { name: "mcp", changed: "src/context/dynamic-catalog.ts" },
     ])("automatic live $name against the local stand-in", ({ name, changed }) => {
       const label = `LIVE_${name.toUpperCase()}`
 
@@ -2473,7 +2677,7 @@ exit 0
         const result = checkLive([], { changed: "README.md", trust: false, hosts: { recorded, installed: { opencode: "opencode v2.6.4", opencode1: "1.20.0" } } })
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
         expect(result.stdout).toContain(
-          "live_needed=LIVE_TEST,NARRATION_EVAL,LIVE_COMPACTION,LIVE_SHELL,LIVE_SWITCH,LIVE_IMAGE,LIVE_READ,LIVE_ERROR\n")
+          "live_needed=LIVE_TEST,NARRATION_EVAL,LIVE_COMPACTION,LIVE_SHELL,LIVE_SWITCH,LIVE_IMAGE,LIVE_READ,LIVE_ERROR,LIVE_MCP\n")
         expect(result.stdout).not.toContain("key=")
       })
 

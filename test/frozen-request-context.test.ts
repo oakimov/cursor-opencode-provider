@@ -32,6 +32,7 @@ import {
   persistConversationState,
 } from "../src/protocol/conversation-state.js"
 import {
+  buildOpenCodeInteractionGuidance,
   resetTurnStateForTests,
   resolveTurnToolState,
 } from "../src/language-model.js"
@@ -282,6 +283,26 @@ describe("frozen request_context", () => {
     } finally {
       await rm(path.join(root, "opencode.json"), { force: true })
     }
+  })
+
+  it("keeps the Cursor prefix stable as nested MCP tools change behind execute", async () => {
+    const conversationId = "conv-nested-mcp"
+    const tools = [{ name: "execute" }, { name: "native_lookup" }]
+    const turn = (mcp: Record<string, unknown>) => getOrBuildRequestContext(conversationId, {
+      workspaceRoot: root,
+      tools,
+      mergedConfig: { mcp },
+      systemInstructions: {
+        text: buildOpenCodeInteractionGuidance(tools, false, root, { knownMcpServers: Object.keys(mcp) })!,
+        authoritative: true,
+      },
+    })
+    const first = await turn({ native: { codemode: false }, nested: {} })
+    const bytes = encodeRequestContext(first.context)
+    expect(slimMetaTools(first.context)).toEqual([{ tool_name: "execute" }, { tool_name: "lookup" }])
+    const next = await turn({ added: {}, native: { codemode: false } })
+    expect(next.reused).toBe(true)
+    expect(encodeRequestContext(next.context)).toEqual(bytes)
   })
 
   it("keeps existing tool descriptors when a name is appended", async () => {

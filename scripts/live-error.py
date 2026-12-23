@@ -10,7 +10,11 @@ arrive inside a stream the host is already reading. A final error must end the
 turn after its one Run with Cursor's message; on OpenCode 2.x it must also
 keep its class, which the host takes from the status, headers and body. A
 transient error after shown text is the control: the host must send that turn
-again and finish it.
+again and finish it. A Run cut after text and a delivered read is the other: the
+provider must rebuild it from host history, with the read's result.
+
+The stand-in writes text as the raw bytes live Cursor sends. A provider that
+takes such a delta for an unknown frame fails both controls.
 
 No Cursor account or model is involved, and it needs no CURSOR_API_KEY.
 """
@@ -76,6 +80,9 @@ FINAL = (
     escaped_policy("ESCAPED_REQUESTS", "\tOO MANY REQUESTS"),
     ("REFUSAL", {"error": REFUSAL}, 1, "refused to serve this request", "provider.content-filter"),
     ("LIMIT_AFTER_TEXT", {"error": LIMIT, "text": PARTIAL}, 1, "Usage limit reached", "provider.quota"),
+    # The second delta repeats #3. Even after ordinary text the Run must stay final.
+    ("REPEATED_ID", {"error": DROPPED, "text": PARTIAL, "repeatId": True},
+     1, "automatic retry unsafe", "provider.invalid-request"),
     ("REPLY_WRITE", {"replyFailure": "write", "reads": ["absent.txt"], "text": PARTIAL},
      1, "reply write failed", "provider.invalid-request"),
     ("REPLY_DRAIN", {"replyFailure": "drain", "reads": ["absent.txt"], "text": PARTIAL},
@@ -93,7 +100,13 @@ class Standin(READ["Standin"]):
         """Runs that carried this turn's request, answered with an error or not."""
         file = self.root / "standin.log"
         lines = file.read_text(encoding="utf-8").splitlines() if file.exists() else []
-        return sum(line in ("run error", "run answered") or line.startswith("run reads ") for line in lines)
+        return sum(line in ("run error", "run answered") or line.startswith(("run reads ", "run rebuilt "))
+                   for line in lines)
+
+    def rebuilt(self):
+        file = self.root / "standin.log"
+        lines = file.read_text(encoding="utf-8").splitlines() if file.exists() else []
+        return [line for line in lines if line.startswith("run rebuilt ")]
 
 
 def install_reply_faults(server, standin):
@@ -216,9 +229,58 @@ def transient_error(server, standin):
     require(not answers[-1]["error"] and "ok" in answers[-1]["text"], "The turn sent again did not finish")
 
 
+def check_history_rebuild(trace, session):
+    checked, reopened = None, False
+    for line in trace.splitlines():
+        event = line.partition("recovery: ")[2].split()
+        if not event or event[0] not in ("history-check", "reopened"):
+            continue
+        fields = dict(pair.split("=", 1) for pair in event[1:] if "=" in pair)
+        if fields.get("hostSessionId") != session:
+            continue
+        require(not reopened and fields.get("reason") == "completed-tool-results",
+                "Unexpected recovery after the cut or a different recovery reason")
+        current = fields.get("sessionId")
+        if event[0] == "history-check":
+            # Checked at the retry decision and again on reopening.
+            require(current and checked in (None, current) and fields.get("execs") == "1"
+                    and fields.get("results") == "1" and fields.get("pending") == "0",
+                    "History did not cover the cut Run's single completed read")
+            checked = current
+        else:
+            require(checked and fields.get("previousSessionId") == checked and current and current != checked
+                    and fields.get("kind") == "rebase", "The provider reopened a different Run")
+            reopened = True
+    require(reopened, "The provider did not reopen the Run from host history")
+
+
+def cut_after_read(server, standin):
+    """Cursor writes text, reads one file and closes the Run without a checkpoint."""
+    file = server.workspace / "cut.txt"
+    fixture = "cut fixture " + os.urandom(8).hex()
+    file.write_text(fixture + "\n", encoding="utf-8")
+    reads = len(standin.results())
+    start, before = server.trace_size(), len(standin.rebuilt())
+    with one_turn(server, standin, {"text": PARTIAL, "reads": [str(file)], "cutAfterReads": True}) as turn:
+        answers = turn.settle(2)
+        runs = turn.runs()
+    if runs == 2:
+        check_history_rebuild(server.trace_since(start), turn.session)
+    require(runs == 2, f"The provider did not rebuild the cut Run: {runs} Runs, "
+            f"error {shown(server.major, answers[-1]['error'] or {})!r}")
+    delivered = standin.results()[reads:]
+    require(len(delivered) == 1 and delivered[0]["path"] == str(file) and delivered[0]["ok"]
+            and (delivered[0]["content"] or "").strip() == fixture, "Cursor did not receive the expected read result")
+    require(standin.rebuilt()[before:] == ["run rebuilt results=true"],
+            "The rebuilt history must hold the request, partial answer and read result once in order")
+    require(not answers[-1]["error"] and "ok" in answers[-1]["text"], "The rebuilt turn did not finish")
+    require(any(PARTIAL in answer["text"] for answer in answers), "The text shown before the cut is gone")
+
+
 def scenarios(server, standin):
     cases = [(name, lambda case=case: final_error(server, standin, *case)) for name, *case in FINAL]
     cases.append(("TRANSIENT", lambda: transient_error(server, standin)))
+    cases.append(("CUT_AFTER_READ", lambda: cut_after_read(server, standin)))
     failed = False
     for index, (name, run) in enumerate(cases):
         label = f"LIVE_ERROR_{server.major}_{name}"

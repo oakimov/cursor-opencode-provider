@@ -569,8 +569,20 @@ as well as the decoded message for retry triggers. Trace local reply failures
 after visible output through both a thrown write and a failed drain. Verify
 the host's recorded class and whether a second Run came from the host or
 from provider recovery. A failed case names the Runs
-Cursor received, or the text or class the host showed. See
+Cursor received, or the text or class the host showed. For a diff that changes
+which Cursor frames the provider recognizes, record `LIVE_FRAMES` and
+`LIVE_TEXT_DELTA` on both majors. `unknown=none` alone cannot show that Cursor
+sent the field being tested. For text delta #3 look for `present`, and report
+missing observations separately. Verify that a repeated id still ends the
+turn and that a valid interrupted turn retains its text and tool result. See
 [the Cursor error scenario](../../../docs/review-harness.md#cursor-error-scenario).
+
+For a diff that touches how MCP tools reach Cursor, the check prints
+`LIVE_MCP_DIFF` and runs the MCP placement scenario the same way, against the
+same stand-in and without the key; `--live-mcp` runs it for any other diff.
+Record each `LIVE_MCP_<major>_<CASE>` result. A failed case names the tools
+Cursor or the other provider got, or the call that failed. See
+[the MCP placement scenario](../../../docs/review-harness.md#mcp-placement-scenario).
 
 When a `LIVE_HOSTS=changed` line reports an installed OpenCode release other
 than the recorded one, every live run is needed. Record the installed releases

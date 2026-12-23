@@ -169,10 +169,13 @@ describe("isSoleControlFrame", () => {
   const payload = (message: Record<string, unknown>) => encodeMessage("AgentServerMessage", message)
   const unknownTopLevelField = [0xe0, 0x03, 0x01]
 
-  it("accepts exactly one KV request, checkpoint update, or heartbeat-only interaction update", () => {
+  it("accepts exactly one KV request, checkpoint update, heartbeat-only update, or exact exec abort", () => {
     expect(isSoleControlFrame(missingBlobRequest(0).payload)).toBe(true)
     expect(isSoleControlFrame(payload({ conversation_checkpoint_update: Uint8Array.from([1, 2, 3]) }))).toBe(true)
     expect(isSoleControlFrame(payload({ interaction_update: { heartbeat: {} } }))).toBe(true)
+    // Independent wire bytes: 5:2{1:2} (id=0 omitted) and 5:2{1:2{1:0}} (id=3).
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x02, 0x0a, 0x00))).toBe(true)
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x08, 0x03))).toBe(true)
   })
 
   it("tolerates extra fields inside a KV request", () => {
@@ -202,5 +205,12 @@ describe("isSoleControlFrame", () => {
     expect(isSoleControlFrame(payload({ interaction_query: { id: 1 } }))).toBe(false)
     expect(isSoleControlFrame(Uint8Array.from([0x0a, 0x7f, 0x01]))).toBe(false)
     expect(isSoleControlFrame(new Uint8Array())).toBe(false)
+    // Malformed or unknown exec_server_control_message shapes stay rejected.
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x00))).toBe(false)
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x02, 0x12, 0x00))).toBe(false)
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x02, 0x10, 0x00))).toBe(false)
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x0a, 0x00))).toBe(false)
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x08, 0x0a, 0x06, 0x08, 0x80, 0x80, 0x80, 0x80, 0x10))).toBe(false)
+    expect(isSoleControlFrame(Uint8Array.from([0x2a, 0x02, 0x0a, 0x00, ...unknownTopLevelField]))).toBe(false)
   })
 })

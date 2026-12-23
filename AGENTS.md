@@ -135,8 +135,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   `test/opencode2-conformance.types.ts`.
 - 2.x direct plugin tools need `codemode: false` and an output schema. Todo
   fallbacks are off unless `CURSOR_OPENCODE2_TODOS=1`/`true` and the catalog lacks
-  them. MCP placement changes tool options, preserves explicit server opt-ins,
-  and never rewrites server config or delays startup. Web search uses the native
+  them. Leave MCP registration and placement to OpenCode: the tool editor is
+  shared across providers. Web search uses the native
   permission-gated backend; the public 2.x `ToolContext` cannot request approval.
 - Keep host hook/permission order intact: 1.x `shell.env` follows permission;
   2.x `shell.create.before` preserves the command and shell basename through an
@@ -455,7 +455,8 @@ client watches. The `./tui` entry imports only host-provided `@opentui/solid`
 and `solid-js`, the RPC definition and transport-free modules. The desktop
 `./gui-experimental` entry is one CommonJS file `bun build` bundles from those
 modules, requiring only the app's `solid-js`; it names the app's registries by
-id and exports a plain definition, never the host SDK.
+id and exports a plain definition, never the host SDK. It targets the Electron
+app: OpenCode 2.6 loads only a Psychoscript `plugin.toml` and ignores the bundle.
 
 ## HARD STOP — release / version bump / tag gate (non-optional)
 

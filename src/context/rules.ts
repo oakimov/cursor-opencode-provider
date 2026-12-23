@@ -1,13 +1,39 @@
 import { readFile, stat } from "node:fs/promises"
 import path from "node:path"
-import { opencodeConfigFileNames, opencodeGlobalConfigDirs, opencodeProjectConfigDirs } from "./paths.js"
+import {
+  opencodeConfigDirOverride,
+  opencodeConfigFileNames,
+  opencodeGlobalConfigDirs,
+  opencodeProjectConfigDirs,
+} from "./paths.js"
 
 export type OpencodeJson = {
   instructions?: string[]
   permission?: unknown
   plugin?: string[]
   plugins?: string[]
+  /** MCP servers by name, whichever form the file used (`mcpServers`). */
   mcp?: Record<string, unknown>
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value)
+}
+
+/**
+ * MCP servers by name. OpenCode 1.x puts them directly under `mcp`; 2.x puts
+ * them under `mcp.servers` beside `mcp.timeout`, still reads the 1.x form, and
+ * lets `mcp.servers` win on a shared name. An entry with a `type` is a server
+ * of that name (2.x `normalizeMcp`, `packages/core/src/config/normalize.ts`).
+ */
+function mcpServers(mcp: unknown): Record<string, unknown> {
+  if (!isRecord(mcp)) return {}
+  const reserved = (name: string) => (name === "servers" || name === "timeout")
+    && !(isRecord(mcp[name]) && (mcp[name].type === "local" || mcp[name].type === "remote"))
+  return {
+    ...Object.fromEntries(Object.entries(mcp).filter(([name]) => !reserved(name))),
+    ...(reserved("servers") && isRecord(mcp.servers) ? mcp.servers : {}),
+  }
 }
 
 async function exists(file: string): Promise<boolean> {
@@ -19,7 +45,9 @@ async function exists(file: string): Promise<boolean> {
   }
 }
 
-async function readJsonConfig(dir: string): Promise<OpencodeJson> {
+async function readJsonConfig(dir: string | undefined): Promise<OpencodeJson> {
+  // An empty path would name the process's working directory.
+  if (!dir) return {}
   for (const name of opencodeConfigFileNames()) {
     const file = path.join(dir, name)
     if (!(await exists(file))) continue
@@ -31,7 +59,8 @@ async function readJsonConfig(dir: string): Promise<OpencodeJson> {
         token => token.startsWith('"') ? token : " ")
       const stripped = uncommented.replace(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g,
         token => token.startsWith('"') ? token : "")
-      return JSON.parse(stripped) as OpencodeJson
+      const config = JSON.parse(stripped) as OpencodeJson
+      return config.mcp === undefined ? config : { ...config, mcp: mcpServers(config.mcp) }
     } catch {
       return {}
     }
@@ -62,8 +91,11 @@ function mergeConfig(base: OpencodeJson, overlay: OpencodeJson): OpencodeJson {
  * and interaction guidance. Instruction file bodies are not collected here.
  */
 export async function loadMergedConfig(workspaceRoot: string): Promise<OpencodeJson> {
-  const globalConfig = await readJsonConfig(opencodeGlobalConfigDirs()[0] ?? "")
-  if (isProjectConfigDisabled()) return mergeConfig({}, globalConfig)
+  // Only its MCP servers: a direct tool is named after one, and without the
+  // server's name it would be advertised as a host builtin.
+  const { mcp } = await readJsonConfig(opencodeConfigDirOverride())
+  const globalConfig = await readJsonConfig(opencodeGlobalConfigDirs()[0])
+  if (isProjectConfigDisabled()) return mergeConfig(globalConfig, { mcp })
 
   // The bridge supplies native project config roots for an unchanged plugin:
   // The active host's project config directories are supplied by the path bridge; OpenCode defaults to .opencode.
@@ -72,5 +104,5 @@ export async function loadMergedConfig(workspaceRoot: string): Promise<OpencodeJ
   for (const configDir of opencodeProjectConfigDirs(workspaceRoot)) {
     projectConfig = mergeConfig(projectConfig, await readJsonConfig(configDir))
   }
-  return mergeConfig(globalConfig, projectConfig)
+  return mergeConfig(mergeConfig(globalConfig, projectConfig), { mcp })
 }

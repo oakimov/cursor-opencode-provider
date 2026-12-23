@@ -1142,19 +1142,26 @@ describe("opencode2 setup", () => {
     expect(hostPlansDir()).not.toBe(opencode2PlanDir())
   })
 
-  test("puts MCP tools on the direct catalog without editing server config", async () => {
-    const { ctx, transforms } = fakeContext()
+  test("leaves MCP placement to the host across provider switches and discovery reloads", () => withTempHostCache(async () => {
+    const { ctx, transforms, hooks, sessionLocations } = fakeContext()
     const cleanup = await setupPlugin(ctx)
-    const servers: Record<string, { type: string; codemode?: boolean }> = {
-      github: { type: "local" },
-      executor: { type: "local", codemode: true },
-    }
-    const tools = [
-      { id: "github_create_pull_request", options: { namespace: "github", codemode: true as boolean | undefined, permission: "github_create_pull_request" } },
-      { id: "executor_run", options: { namespace: "executor", codemode: true as boolean | undefined } },
-      { id: "opencode_session_rename", options: { namespace: "opencode", codemode: true as boolean | undefined } },
+    const servers = [
+      ["docs", { type: "remote" }],
+      ["native", { type: "local", codemode: false }],
+      ["my.docs", { type: "remote" }],
+      ["my_docs", { type: "local", codemode: true }],
+      ["opencode", { type: "local" }],
     ]
-    const applyTools = () => {
+    const original = structuredClone(servers)
+    // These are OpenCode's registrations, before the location-wide transform.
+    const tools = [
+      { id: "docs_lookup", options: { namespace: "docs", codemode: { idempotent: true }, permission: "docs_lookup" } },
+      { id: "native_run", options: { namespace: "native", codemode: false } },
+      { id: "my_docs_search", options: { namespace: "my_docs", codemode: true } },
+      { id: "opencode_session_move", options: { namespace: "opencode", codemode: { pinned: true } } },
+    ]
+    const replay = () => {
+      const before = structuredClone(tools)
       transforms.get("tool")?.({
         add: () => {},
         list: () => tools,
@@ -1163,43 +1170,31 @@ describe("opencode2 setup", () => {
           if (tool) update(tool)
         },
       })
+      expect(tools).toEqual(before)
+      expect(servers).toEqual(original)
     }
 
-    applyTools()
-    expect(tools[0]?.options.codemode).toBe(true)
-
-    transforms.get("mcp")?.({ list: () => Object.entries(servers) })
-    expect(servers.github?.codemode).toBeUndefined()
-    expect(servers.executor?.codemode).toBe(true)
-
-    applyTools()
-    expect(tools[0]?.options).toEqual({
-      namespace: "github",
-      permission: "github_create_pull_request",
-      codemode: false,
-    })
-    expect(tools[1]?.options.codemode).toBe(true)
-    expect(tools[2]?.options.codemode).toBe(true)
-
-    // Discovery reloads rebuild from the host's original registrations, then
-    // replay this transform over newly discovered tools too.
-    tools.push({ id: "github_search", options: { namespace: "github", codemode: true } })
-    applyTools()
-    expect(tools[3]?.options.codemode).toBe(false)
-
-    servers.github!.codemode = true
-    transforms.get("mcp")?.({ list: () => Object.entries(servers) })
-    for (const tool of tools) tool.options.codemode = true
-    applyTools()
-    expect(tools[0]?.options.codemode).toBe(true)
-    expect(tools[3]?.options.codemode).toBe(true)
-
-    delete servers.github
-    transforms.get("mcp")?.({ list: () => Object.entries(servers) })
-    applyTools()
-    expect(tools[0]?.options.codemode).toBe(true)
+    replay()
+    transforms.get("mcp")?.({ list: () => servers })
+    replay()
+    const sessionID = "mcp-placement"
+    sessionLocations.set(sessionID, "/workspace")
+    for (const providerID of ["other", "cursor", "other"]) {
+      const event = {
+        sessionID, model: { providerID }, agent: "build", messages: [], system: [],
+        tools: { execute: { description: "Code Mode", input: {} }, native_run: { description: "Run", input: {} } },
+      }
+      const before = structuredClone(event.tools)
+      await hooks.get("session.context")!(event)
+      expect(event.tools).toEqual(before)
+      replay()
+    }
+    tools.push({ id: "docs_search", options: { namespace: "docs", codemode: true } })
+    replay()
+    transforms.get("mcp")?.({ list: () => [] })
+    replay()
     await cleanup()
-  })
+  }))
 
   test("sets up on a host without the mcp domain", async () => {
     const { ctx, registered } = fakeContext()
@@ -1227,7 +1222,7 @@ describe("opencode2 setup", () => {
     expect(registered).toContain("session.title")
     expect(registered).toContain("shell.create.before")
     expect(registered).toContain("websearch.transform")
-    expect(registered).toContain("mcp.transform")
+    expect(registered).not.toContain("mcp.transform")
     expect(typeof cleanup).toBe("function")
 
     const tools: Array<{

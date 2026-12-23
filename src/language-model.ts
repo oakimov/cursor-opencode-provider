@@ -257,10 +257,13 @@ import {
 import {
   carryLostRequest,
   checkpointKey,
+  clearActiveTurnRequest,
   dropLostRequest,
+  hasCompactionTurnRequest,
   hasLostRequest,
   noteCheckpoint,
   peekLostRequest,
+  rebindCompactionTurnRequest,
   rememberLostRequest,
 } from "./lost-request.js"
 import {
@@ -470,7 +473,9 @@ import {
   AttemptReplaySafety,
   describeFrameLayout,
   historyCoverage,
+  markHistoryRebaseUnsafe,
   markRunInjectionDelivered,
+  parseExecControlAbortField,
   takeAppendedInjection,
   trackRunInjection,
   type ReplayToolLifecycle,
@@ -639,13 +644,14 @@ function responseRequiredChannel(payload: Uint8Array): ResponseRequiredChannel |
 const ASM_INTERACTION_UPDATE_FIELD = 1
 const ASM_CHECKPOINT_UPDATE_FIELD = 3
 const ASM_KV_SERVER_MESSAGE_FIELD = 4
+const ASM_EXEC_SERVER_CONTROL_FIELD = 5
 const INTERACTION_UPDATE_HEARTBEAT_FIELD = 13
 
 /**
  * True when the raw frame holds exactly one control message: a KV request, a
- * checkpoint update, or an interaction update that is only a heartbeat. Extra
- * fields inside a KV request are tolerated (Cursor has sent them live); extra
- * top-level fields are not.
+ * checkpoint update, an exact exec abort, or an interaction update that is only
+ * a heartbeat. Extra fields inside a KV request are tolerated (Cursor has sent
+ * them live); extra top-level fields and unknown exec-control shapes are not.
  */
 export function isSoleControlFrame(payload: Uint8Array): boolean {
   const fields = readAllFieldsStrict(payload)
@@ -653,6 +659,7 @@ export function isSoleControlFrame(payload: Uint8Array): boolean {
   const [field] = fields
   if (field!.wt !== 2) return false
   if (field!.fn === ASM_KV_SERVER_MESSAGE_FIELD || field!.fn === ASM_CHECKPOINT_UPDATE_FIELD) return true
+  if (field!.fn === ASM_EXEC_SERVER_CONTROL_FIELD) return parseExecControlAbortField(field) !== undefined
   if (field!.fn !== ASM_INTERACTION_UPDATE_FIELD || !field!.bytes) return false
   const update = readAllFieldsStrict(field!.bytes)
   return update?.length === 1
@@ -1608,6 +1615,8 @@ async function runSummarizeAction(input: {
     if (input.unsentRequest) {
       rememberLostRequest({ sessionKey, conversationId, checkpoint: getCheckpoint(conversationId), text: input.unsentRequest, unsent: true })
       trace(`summarize: the next Run sends the request that was waiting sessionKey=${sessionKey}`)
+    } else {
+      clearActiveTurnRequest(sessionKey)
     }
     // Summarized images are no longer in Cursor's context; the host's tail resends its own.
     forgetHeldHistoryImages(sessionKey)
@@ -1812,7 +1821,7 @@ async function summarizeForHostCompactionBody(
       && lost?.conversationId === liveId && lost.checkpointKey === checkpointKey(checkpoint)
     // One that a compaction left for the next Run goes on waiting for it.
     waiting = carried && lost.unsent ? lost.text : undefined
-    const lostRequest = carried && !lost.unsent
+    const lostRequest = carried && !lost.unsent && !lost.activeTurn
     if (lostRequest) {
       lostRequestMessages = compactionRequestMessages(input.history, lost.text, input.recordStep)
       if (!lostRequestMessages) {
@@ -1895,6 +1904,9 @@ async function summarizeForHostCompactionBody(
         lostRequestMessages,
         priorSteers: historyReplaced || input.recordStep ? [] : priorSteers,
         hostMessageCount: input.history.length,
+        missingTurnRequest: !historyReplaced && previous?.lost?.activeTurn
+          ? missingCompactionTurnRequest(sessionKey, input.history)
+          : undefined,
       },
       requestedAt,
     }).catch((error: unknown) => {
@@ -3317,7 +3329,7 @@ async function replaceSavedConversation(
   deferCheckpointHostNotes(sessionKey)
   try {
     if (!serializeEarlySteers(sessionKey) && undeliveredHostNotes(sessionKey).length === 0
-      && !encodeShellCompletions(sessionKey)) {
+      && !encodeShellCompletions(sessionKey) && !hasCompactionTurnRequest(sessionKey)) {
       await clearPersistedConversationState(cacheDir, sessionKey, bound.previousId)
       return
     }
@@ -3390,6 +3402,7 @@ async function startSession(
       lostRequestMessages?: readonly number[]
       priorSteers: readonly EarlySteer[]
       hostMessageCount: number
+      missingTurnRequest?: MissingCompactionTurnRequest
     }
   },
 ): Promise<CursorSession> {
@@ -3432,6 +3445,7 @@ async function startSession(
     trace(`web tool alias: ${alias} -> ${original}`)
   }
   const allowTools = !nativeVideoTurn && toolState.allowTools
+  const currentToolNames = new Set(incomingTools.map((tool) => tool.name).filter(Boolean))
   const discoveredSubagentCatalog = extractHostSubagentCatalog(cursorTools)
   let recovery = startOptions?.recovery
   const unfinishedPriorRun = recovery?.kind === "rebase" && recovery.reason === "unfinished-prior-run"
@@ -3481,6 +3495,7 @@ async function startSession(
   const interactionGuidance = buildOpenCodeInteractionGuidance(cursorTools, false, workspaceRoot, {
     knownMcpServers,
     allowTools: allowTools || isCompaction,
+    currentToolNames: isCompaction ? undefined : currentToolNames,
   })
   // Prompt-identity diagnostics are filled after Context Epoch admission below
   // (baseline hash is the epoch baseline, not a per-turn host hash).
@@ -3527,10 +3542,37 @@ async function startSession(
       transferFrozenRequestContext(historyImport.previousId, bound.conversationId, true)
     }
   }
+  const rawLiveTurn = !isCompaction && !ephemeralRun && !resuming ? liveUserTurn(prompt) : undefined
+  const hasLiveUserMessage = !!rawLiveTurn
+    && prompt.slice(rawLiveTurn.start).some((message) => message.role === "user" && !hostTailNote(message))
+  let liveSummaryIndex = -1
+  if (rawLiveTurn) {
+    for (let i = rawLiveTurn.start; i < prompt.length; i++) {
+      if (isHostSummary(prompt[i]!)) liveSummaryIndex = i
+    }
+  }
+  const summaryAnsweredInPrompt = liveSummaryIndex === -1 && prompt.some(isHostSummary)
+  const waitingRecord = sessionKey ? peekLostRequest(sessionKey) : undefined
+  const unsentWaiting = !isCompaction && !ephemeralRun && !resuming && !sessionGenerate && waitingRecord?.unsent
+    ? waitingRecord
+    : undefined
+  const useUnsentWaiting = !!unsentWaiting && hasLiveUserMessage && !summaryAnsweredInPrompt
+  // An import retry seeds the same transcript and keeps the acknowledgment as its action.
+  const continueInterruptedTurn = recovery?.kind === "rebase"
+    && !isCompaction && !sessionGenerate && !checkpointUnusable && !unfinishedPriorRun && !useUnsentWaiting
   if (sessionKey && !ephemeralRun && !isCompaction) {
     if (bound.reset) acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
     // The host's new history replaces the conversation these steers waited in, also when this Run then fails to open.
     if (resetState.reset) clearUnansweredEarlySteers(sessionKey)
+    if (resetState.reset || foreignHistory) {
+      dropLostRequest(sessionKey)
+    } else if (!continueInterruptedTurn && !resuming) {
+      clearActiveTurnRequest(sessionKey)
+      if (summaryAnsweredInPrompt && unsentWaiting) dropLostRequest(sessionKey)
+      if (bound.reset) rebindCompactionTurnRequest(sessionKey, bound.conversationId, undefined)
+    } else if (bound.reset) {
+      rebindCompactionTurnRequest(sessionKey, bound.conversationId, undefined)
+    }
     trackTurnProvenance(sessionKey, bound.conversationId)
   }
   let conversationState = resuming
@@ -3591,7 +3633,7 @@ async function startSession(
 
   const lastUser = [...prompt].reverse().find((message) => message.role === "user")
   const computesLiveTurn = !isCompaction && !ephemeralRun && !resuming
-    && (!recovery || checkpointUnusable || unfinishedPriorRun)
+    && (!recovery || checkpointUnusable || unfinishedPriorRun || useUnsentWaiting)
   // A turn on a checkpoint this provider summarized for the host: the host's
   // copy of that summary is a user message here, and Cursor holds it.
   const answeredSummary = (computesLiveTurn || warmGenerate) && sessionKey && !recovery && conversationState?.length
@@ -3605,19 +3647,36 @@ async function startSession(
     return omittedSummary
   }
   const liveTurn = computesLiveTurn ? liveUserTurn(prompt, { omit: omitSummary }) : undefined
-  // An import retry seeds the same transcript and keeps the acknowledgment as its action.
-  const continueInterruptedTurn = recovery?.kind === "rebase" && !isCompaction && !sessionGenerate && !checkpointUnusable && !unfinishedPriorRun
+  const activeUnsentWaiting = !!sessionKey && useUnsentWaiting && !!peekLostRequest(sessionKey)?.unsent
+  const startedWithCheckpoint = !!conversationState
+  const liveTurnSeedStart = activeUnsentWaiting && !startedWithCheckpoint && liveSummaryIndex !== -1
+    ? liveSummaryIndex + 1
+    : liveTurn?.start
   let userText = continueInterruptedTurn
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
     : (liveTurn?.text || (warmGenerate && unansweredUserText(prompt, sessionKey, omitSummary)) || extractUserText(lastUser) || ".")
   if (omittedSummary) {
     trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   }
-  if (sessionKey && liveTurn && recovery?.kind !== "rebase"
-    && prompt.slice(liveTurn.start).some((message) => message.role === "user" && !hostTailNote(message))) {
+  if (activeUnsentWaiting) {
+    const rebuildFromHistory = !startedWithCheckpoint
+    const liveInput = rebuildFromHistory && liveSummaryIndex !== -1
+      ? (prompt.slice(liveSummaryIndex + 1).flatMap((message) =>
+          message.role === "user" && !hostTailNote(message)
+            ? [extractUserText(message as unknown as Record<string, unknown>)]
+            : []).join("\n\n") || ".")
+      : userText
+    userText = carryLostRequest({
+      sessionKey: sessionKey!,
+      conversationId,
+      checkpoint: conversationState,
+      text: liveInput,
+      rebuildFromHistory,
+    })
+  } else if (sessionKey && liveTurn && recovery?.kind !== "rebase" && hasLiveUserMessage) {
     // A Run without a checkpoint seeds the host history, which already holds
     // the earlier request; only a checkpoint can be missing it.
-    const rebuildFromHistory = !conversationState?.length
+    const rebuildFromHistory = !startedWithCheckpoint
     const liveText = userText
     userText = carryLostRequest({
       sessionKey,
@@ -3635,7 +3694,7 @@ async function startSession(
         latest: liveText,
       })
     }
-  } else if (sessionKey && !isCompaction && !sessionGenerate && recovery?.kind === "rebase") {
+  } else if (sessionKey && !isCompaction && !sessionGenerate && recovery?.kind === "rebase" && !hasCompactionTurnRequest(sessionKey)) {
     dropLostRequest(sessionKey)
   }
   // The turn held nothing but the summary copy. This text is the provider's
@@ -3643,7 +3702,6 @@ async function startSession(
   if (omittedSummary && !sessionGenerate && userText === ".") userText = COMPACTION_CONTINUE_TEXT
   // After an approved SwitchMode, inject the Cursor CLI-shaped mode reminder
   // (same <system_reminder> contract the CLI uses after flipping unifiedMode).
-  const startedWithCheckpoint = !!conversationState
   if (startedWithCheckpoint && !sessionGenerate) {
     userText = groundCheckpointTurnText(userText, true, workspaceRoot, cursorTools)
   }
@@ -3663,10 +3721,13 @@ async function startSession(
   // Mode reminders are chronological Mid-Conversation updates (V2), including on
   // checkpoint Turns — never folded into the frozen system baseline.
   const seeds = historyImport ? new Map<number, SeedHistoryMessage>() : undefined
+  const missingTurnRequest = continueInterruptedTurn
+    ? missingCompactionTurnRequest(sessionKey, prompt)
+    : historyImport?.missingTurnRequest
   let history = extractPromptHistory(prompt, {
     // Generate appends exactly one request. A file-only request has no seed
     // text to pop, so split by position before converting the earlier messages.
-    liveTurnStart: sessionGenerate && prompt.at(-1)?.role === "user" ? prompt.length - 1 : liveTurn?.start,
+    liveTurnStart: sessionGenerate && prompt.at(-1)?.role === "user" ? prompt.length - 1 : liveTurnSeedStart,
     preserveTrailingUser: continueInterruptedTurn,
     // A foreign-history rebase replays the other model's tool results too.
     // An isolated `session.generate` Run (e.g. `/btw` while a Run is held or
@@ -3675,6 +3736,7 @@ async function startSession(
     toolResults: resetState.reset || foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase || (sessionGenerate && !conversationState)
       ? "all" : (recovery?.kind === "rebase" ? "trailing" : "omit"),
     seeds,
+    missingTurnRequest,
   })
   const userTurnHostNotes = prepareUserTurnHostNotes({
     sessionKey,
@@ -3685,7 +3747,7 @@ async function startSession(
     resuming,
     seedHistory: history,
     ...(continueInterruptedTurn ? { seededStepNotes: liveTail(prompt).notes } : {}),
-    liveTurnStart: liveTurn?.start,
+    liveTurnStart: liveTurnSeedStart,
   })
   const editGuidance = isCompaction || lifecycle || sessionGenerate || resuming
     ? undefined
@@ -4087,9 +4149,7 @@ async function startSession(
     subagentCatalog,
     requestContext,
     allowTools,
-    permittedToolNames: new Set(
-      allowTools ? incomingTools.map((tool) => tool.name).filter((name): name is string => !!name) : [],
-    ),
+    permittedToolNames: allowTools ? currentToolNames : new Set(),
     usageEstimate,
     pumpActive: false,
     pumpOwner: null,
@@ -4479,19 +4539,21 @@ function applyExecControl(session: CursorSession, control: Record<string, unknow
   // A held exec never reached the host, so no late result will settle it.
   if (dropHeldExec(session.stepOrder, id)) {
     sessionManager.resolve(session.sessionId, id)
+    markHistoryRebaseUnsafe(session.replaySafety ??= {}, session.sessionId, `aborted-exec execId=${id}`)
     trace(`exec control: Cursor aborted held execId=${id} (${where}) sessionId=${session.sessionId} — it will not run`)
     return
   }
   const pending = session.pending.get(id)
   // Interaction answers share the pending map under their own ids, never an exec's.
   const marked = pending !== undefined && isOwedCursorExec(pending) && sessionManager.markExecAborted(session, id)
+  if (marked) {
+    markHistoryRebaseUnsafe(session.replaySafety ??= {}, session.sessionId, `aborted-exec execId=${id}`)
+  }
   trace(
     `exec control: Cursor aborted execId=${id} (${where}) sessionId=${session.sessionId} ` +
       `${marked ? "— no result will be written for it" : "— not an exec the host still owes"}`,
   )
 }
-
-const ASM_EXEC_SERVER_CONTROL_FIELD = 5
 
 const observedHeldShellWaits = new WeakSet<Frame>()
 
@@ -4524,6 +4586,10 @@ function heldControlFrame(frame: Frame, observeToolLifecycle = false): HeldContr
   const fields = readAllFieldsStrict(payload)
   if (!fields || fields.length !== 1 || fields[0]!.wt !== 2) return undefined
   const field = fields[0]!
+  if (field.fn === ASM_EXEC_SERVER_CONTROL_FIELD) {
+    const id = parseExecControlAbortField(field)
+    return id === undefined ? undefined : { kind: "exec-control", control: { abort: { id } } }
+  }
   if (field.fn === ASM_INTERACTION_UPDATE_FIELD) {
     const update = field.bytes ? readAllFieldsStrict(field.bytes) : undefined
     const heartbeat = update?.length === 1
@@ -4531,7 +4597,7 @@ function heldControlFrame(frame: Frame, observeToolLifecycle = false): HeldContr
       && update[0]!.wt === 2
     if (heartbeat) return { kind: "heartbeat" }
     if (!observeToolLifecycle || !update?.some(({ fn }) => fn === 2 || fn === 3)) return undefined
-  } else if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD && field.fn !== ASM_EXEC_SERVER_CONTROL_FIELD) return undefined
+  } else if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD) return undefined
   let asm: Record<string, unknown>
   try {
     asm = decodeMessage<Record<string, unknown>>("AgentServerMessage", payload)
@@ -4544,9 +4610,7 @@ function heldControlFrame(frame: Frame, observeToolLifecycle = false): HeldContr
     return lifecycle ? { kind: "tool-lifecycle", lifecycle } : undefined
   }
   const kv = asm.kv_server_message as Record<string, unknown> | undefined
-  if (kv) return { kind: "kv", kv }
-  const control = asm.exec_server_control_message as Record<string, unknown> | undefined
-  return control ? { kind: "exec-control", control } : undefined
+  return kv ? { kind: "kv", kv } : undefined
 }
 
 const heldRunReaders = new WeakSet<CursorSession>()
@@ -5062,6 +5126,7 @@ export async function drainSessionUntilTurnEnded(
         keepUndeliveredHostNotes(session)
         settleEarlySteers(session.openCodeSessionId, session.sessionId)
         confirmRunImagesAtTurnEnd(session)
+        if (session.openCodeSessionId && !session.readOnlyConversation) clearActiveTurnRequest(session.openCodeSessionId)
         await persistTerminalCheckpoint(session)
         // Record TurnEnded cache counters on diagnostics for the abandoned Run
         // even though no OpenCode stream consumer will see this finish.
@@ -7885,6 +7950,7 @@ export async function pump(
         // Preserve its final checkpoint without inventing aggregate billing.
         reportQuietPlanOutcome()
         if (session.openCodeSessionId) finishEmittedStep(session.openCodeSessionId, session.conversationId)
+        if (session.openCodeSessionId && !session.readOnlyConversation) clearActiveTurnRequest(session.openCodeSessionId)
         await persistTerminalCheckpoint(session)
         trace(session.planReviewDeclined
           ? "create_plan: Run cancellation acknowledged after execution was declined"
@@ -8067,11 +8133,14 @@ export async function pump(
     }
 
     const malformed = replayFrame?.barrier === "unknown-or-malformed-frame"
-    const beforeOutput = !!(iu?.partial_tool_call || iu?.tool_call_started || iu?.tool_call_delta
-      || iu?.tool_requests_listed || iu?.text_delta || iu?.turn_ended || interactionQuery || newExec)
-    if (malformed || beforeOutput || iu?.tool_call_completed || iu?.user_message_appended
+    // Ordinary text is already visible. A second thinking block before it can
+    // be more reasoning, not a progress note. Marked notes were emitted at completion.
+    if (malformed || iu?.text_delta || iu?.tool_call_completed || iu?.user_message_appended
       || iu?.step_started || iu?.step_completed || iu?.summary_started || iu?.summary || iu?.summary_completed) {
-      thinking.boundary(beforeOutput && !malformed)
+      thinking.boundary()
+    } else if (iu?.partial_tool_call || iu?.tool_call_started || iu?.tool_call_delta
+      || iu?.tool_requests_listed || iu?.turn_ended || interactionQuery || newExec) {
+      thinking.boundary(true)
     }
     if (iu?.text_delta && !session.planReviewDeclined) {
       emitText(((iu.text_delta as Record<string, unknown>).text as string) ?? "")
@@ -8123,6 +8192,7 @@ export async function pump(
       const reportedPlanOutcome = reportQuietPlanOutcome()
       if (session.openCodeSessionId) finishEmittedStep(session.openCodeSessionId, session.conversationId)
       confirmRunImagesAtTurnEnd(session)
+      if (session.openCodeSessionId && !session.readOnlyConversation) clearActiveTurnRequest(session.openCodeSessionId)
       await persistTerminalCheckpoint(session)
       const checkpoint = session.resumeCheckpoint ?? getCheckpoint(session.conversationId)
       if (steers.undelivered.length > 0 && typeof session.reopenWithUserMessage === "function") {
@@ -9464,7 +9534,11 @@ export async function pump(
         if (closeIfParallelStepComplete()) return
       }
     } else if (execControl) {
-      applyExecControl(session, execControl, "pump")
+      if (replayFrame?.barrier === "unknown-or-malformed-frame") {
+        trace(`exec control: ignored malformed control frame layout=${describeFrameLayout(payload)} (pump) sessionId=${session.sessionId}`)
+      } else {
+        applyExecControl(session, execControl, "pump")
+      }
     } else if (kv) {
       // KV blob channel: ack set_blob / answer get_blob, then keep pumping.
       // Not replying hangs the turn — see protocol/kv.ts.
@@ -9912,10 +9986,10 @@ export function groundCheckpointTurnText(
  * compaction keeps its dedicated summary prompt unchanged.
  */
 export function buildOpenCodeInteractionGuidance(
-  tools: OpencodeToolDef[],
+  advertised: OpencodeToolDef[],
   isCompaction: boolean,
   workspaceRoot: string,
-  options: { knownMcpServers?: Iterable<string>; allowTools?: boolean } = {},
+  options: { knownMcpServers?: Iterable<string>; allowTools?: boolean; currentToolNames?: ReadonlySet<string> } = {},
 ): string | undefined {
   if (options.allowTools === false) {
     return "This request permits text output only. All tools, including native tools and "
@@ -9926,6 +10000,12 @@ export function buildOpenCodeInteractionGuidance(
       + "do those things. Do not attempt tools or describe their unavailability."
   }
   if (isCompaction) return undefined
+  // A warm epoch can still advertise a formerly direct MCP tool, or `execute`
+  // after an agent switch. Guide the current route without rewriting that prefix.
+  const current = options.currentToolNames
+  const tools = current && advertised.some((tool) => tool.name === "execute")
+    ? advertised.filter((tool) => current.has(tool.sourceName ?? tool.name))
+    : advertised
   const names = new Set(tools.map((tool) => tool.name))
   if (names.size === 0) return undefined
   const patchTool = hostPatchTool(names)
@@ -10220,6 +10300,65 @@ export function liveUserTurn(
   return { start, text: texts.join("\n\n") || "." }
 }
 
+type MissingCompactionTurnRequest = {
+  index: number
+  position: "after" | "before"
+  text: string
+}
+
+/**
+ * Reinsert a compaction-held request when a Run is rebuilt mid-turn (e.g.
+ * after a lost Run or restart while a tool ran). OpenCode 2.x has that request
+ * only inside `<conversation-checkpoint>` (or not at all); OpenCode 1.x can
+ * omit it from its kept tail. Returning it here places it as a standalone user
+ * turn in the seed history right where the turn started, before any newer user
+ * messages and before the tool observations it triggered.
+ */
+function missingCompactionTurnRequest(
+  sessionKey: string | undefined,
+  prompt: LanguageModelV3CallOptions["prompt"],
+): MissingCompactionTurnRequest | undefined {
+  if (!sessionKey) return undefined
+  const record = peekLostRequest(sessionKey)
+  if (!record || (!record.unsent && !record.activeTurn)) return undefined
+  const alreadyHasText = (existing: string) =>
+    existing === record.text
+    || existing.startsWith(`${record.text}\n\n`)
+    || existing.startsWith(`${record.text}\n<system-reminder>`)
+
+  let lastSummaryIndex = -1
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    if (isHostSummary(prompt[i]!)) {
+      lastSummaryIndex = i
+      break
+    }
+  }
+  if (lastSummaryIndex !== -1) {
+    // Only check standalone user messages strictly after the summary copy —
+    // never `<recent-context>` inside `<conversation-checkpoint>`.
+    for (let i = lastSummaryIndex + 1; i < prompt.length; i++) {
+      const message = prompt[i]!
+      if (message.role === "assistant" || message.role === "tool") break
+      if (message.role !== "user" || hostTailNote(message)) continue
+      if (alreadyHasText(extractUserText(message as unknown as Record<string, unknown>))) return undefined
+    }
+    return { index: lastSummaryIndex, position: "after", text: record.text }
+  }
+
+  let suffix = prompt.length
+  while (suffix > 0 && hostTailNote(prompt[suffix - 1]!)) suffix--
+  while (suffix > 0 && (prompt[suffix - 1]!.role === "assistant" || prompt[suffix - 1]!.role === "tool")) suffix--
+  if (suffix === 0 || prompt[suffix - 1]!.role !== "user") return undefined
+  let userBlockStart = suffix - 1
+  while (userBlockStart > 0 && prompt[userBlockStart - 1]!.role === "user") userBlockStart--
+  for (let i = userBlockStart; i < suffix; i++) {
+    const message = prompt[i]!
+    if (hostTailNote(message)) continue
+    if (alreadyHasText(extractUserText(message as unknown as Record<string, unknown>))) return undefined
+  }
+  return { index: userBlockStart, position: "before", text: record.text }
+}
+
 /**
  * Prior prompt turns for a seed ConversationStateStructure. Tool results must
  * never be replayed as assistant-authored prose: that teaches the model to
@@ -10236,6 +10375,8 @@ export function extractPromptHistory(
     liveTurnStart?: number
     /** Receives the seed message each user, assistant and tool message went into, by prompt index. */
     seeds?: Map<number, SeedHistoryMessage>
+    /** Compaction-held request missing from host history during a mid-turn rebuild. */
+    missingTurnRequest?: MissingCompactionTurnRequest
   },
 ): SeedHistoryMessage[] {
   const out: SeedHistoryMessage[] = []
@@ -10253,6 +10394,9 @@ export function extractPromptHistory(
   }
   for (let messageIndex = 0; messageIndex < prompt.length; messageIndex++) {
     if (!options?.preserveTrailingUser && options?.liveTurnStart !== undefined && messageIndex >= options.liveTurnStart) break
+    if (options?.missingTurnRequest?.position === "before" && messageIndex === options.missingTurnRequest.index) {
+      out.push({ role: "user", content: options.missingTurnRequest.text })
+    }
     const m = prompt[messageIndex]!
     // System messages travel as the system-instructions rule, never as history.
     if (m.role === "user") {
@@ -10261,6 +10405,9 @@ export function extractPromptHistory(
         const seed: SeedHistoryMessage = { role: "user", content: text }
         out.push(seed)
         options?.seeds?.set(messageIndex, seed)
+      }
+      if (options?.missingTurnRequest?.position === "after" && messageIndex === options.missingTurnRequest.index) {
+        out.push({ role: "user", content: options.missingTurnRequest.text })
       }
       continue
     }
