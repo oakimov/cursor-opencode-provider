@@ -149,6 +149,15 @@ export function announcedCallsClaimed(state: ReplaySafetyState | undefined): boo
     || state?.waitCalls?.[callId]?.completed === true)
 }
 
+export function markHistoryRebaseUnsafe(
+  state: ReplaySafetyState,
+  sessionId: string,
+  cause: string,
+): void {
+  state.historyRebaseUnsafe = true
+  trace(`recovery: history-unsafe cause=${cause} sessionId=${sessionId}`)
+}
+
 export class AttemptReplaySafety {
   private barrierReason: ReplayBarrierReason | undefined
   private stateful = false
@@ -249,8 +258,7 @@ export class AttemptReplaySafety {
   }
 
   private markHistoryUnsafe(cause: string): void {
-    this.state.historyRebaseUnsafe = true
-    trace(`recovery: history-unsafe cause=${cause} sessionId=${this.sessionId}`)
+    markHistoryRebaseUnsafe(this.state, this.sessionId, cause)
   }
 
   private mark(reason: ReplayBarrierReason, historyRepresentable: boolean, detail?: string, injectionEcho = false): void {
@@ -567,6 +575,36 @@ function validInteractionQueryWire(
     && INTERACTION_QUERY_FIELDS.has(variants[0]!.fn)
 }
 
+/**
+ * Parse a strict `ExecServerControlMessage.abort` top-level field (#5) into its
+ * uint32 exec id (`0` when `ExecServerAbort.id` is omitted on the wire). Any
+ * other control member, extra or repeated field, wrong wire type, or >uint32 id
+ * returns `undefined`.
+ */
+export function parseExecControlAbortField(topLevel: StrictRawField | undefined): number | undefined {
+  if (!topLevel || topLevel.fn !== 5 || topLevel.wt !== 2) return undefined
+  const abortBytes = soleField(topLevel.bytes, 1)
+  const abortFields = onlyFields(abortBytes, { 1: 0 })
+  if (!abortFields) return undefined
+  const idVarint = abortFields[0]?.varint
+  if (idVarint === undefined) return 0
+  if (idVarint > 0xffff_ffffn) return undefined
+  return Number(idVarint)
+}
+
+function validExecControlWire(
+  topLevel: StrictRawField | undefined,
+  decoded: Record<string, unknown> | undefined,
+): boolean {
+  if (!decoded) return true
+  const wireId = parseExecControlAbortField(topLevel)
+  if (wireId === undefined) return false
+  const abort = decoded.abort as Record<string, unknown> | undefined
+  if (!abort || typeof abort !== "object") return false
+  const decodedId = abort.id === undefined ? 0 : abort.id
+  return typeof decodedId === "number" && decodedId === wireId
+}
+
 function decodedMatchesWire(topLevel: StrictRawField | undefined, decoded: DecodedReplayFrame): boolean {
   return !(
     (topLevel?.fn === 1 && !decoded.interactionUpdate)
@@ -610,8 +648,8 @@ export function analyzeReplayFrame(
     || !TOP_LEVEL_FIELDS.has(topLevel.fn)
     || !validInteractionUpdateWire(topLevel, decoded.interactionUpdate)
     || !validInteractionQueryWire(topLevel, decoded.interactionQuery)
+    || !validExecControlWire(topLevel, decoded.execControl)
     || !decodedMatchesWire(topLevel, decoded)
-    || !!decoded.execControl
 
   const started = decoded.interactionUpdate?.tool_call_started as Record<string, unknown> | undefined
   const completed = decoded.interactionUpdate?.tool_call_completed as Record<string, unknown> | undefined
