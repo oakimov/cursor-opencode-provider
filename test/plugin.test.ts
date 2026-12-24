@@ -154,6 +154,36 @@ describe("package root exports", () => {
     expect(await writer([next])).toBeUndefined()
   })
 
+  it("lists the calls the host stopped in the prompt that follows", async () => {
+    const hooks = await CursorPlugin({} as any)
+    const info = { sessionID: "ses_1", role: "assistant", providerID: "cursor" }
+    const next = { info: { sessionID: "ses_1", role: "user" }, parts: [{ type: "text", text: "Go on" }] }
+    const tool = (callID: string, state: Record<string, unknown>) => ({ type: "tool", tool: "bash", callID, state: { input: {}, ...state } })
+    const stopped = [
+      tool("cursor_a_1", { status: "error", error: "Tool execution aborted", metadata: { interrupted: true } }),
+      tool("cursor_a_2", { status: "completed", metadata: { exit: null },
+        output: "partial\n\n<shell_metadata>\nUser aborted the command\n</shell_metadata>" }),
+    ]
+    const rest = [
+      tool("cursor_a_3", { status: "completed", output: "done", metadata: { exit: 0 } }),
+      tool("cursor_a_4", { status: "error", error: "ENOENT", metadata: {} }),
+      tool("toolu_5", { status: "error", error: "Tool execution aborted", metadata: { interrupted: true } }),
+    ]
+    const listed = async (parts: unknown[] | undefined, agent = "build", sessionID = "ses_1") => {
+      if (parts) await hooks["experimental.chat.messages.transform"]!({}, { messages: [{ info, parts }, next] } as any)
+      const params = { options: { opencodeInterruptedCalls: ["earlier"] } as Record<string, unknown> }
+      await hooks["chat.params"]!({ sessionID, model: { providerID: "cursor" }, agent } as any, params as any)
+      return params.options.opencodeInterruptedCalls
+    }
+    expect(await listed([...stopped, ...rest])).toEqual(["cursor_a_1", "cursor_a_2"])
+    expect(await listed(undefined, "compaction")).toBeUndefined()
+    expect(await listed(undefined, "build", "ses_2")).toBeUndefined()
+    expect(await listed(rest)).toBeUndefined()
+    await listed(stopped)
+    await hooks.event!({ event: { type: "session.deleted", properties: { info: { id: "ses_1" } } } } as any)
+    expect(await listed(undefined)).toBeUndefined()
+  })
+
   it("leaves a switch a compaction hands over for the end of the turn the host continues", async () => {
     resetHostAgentModeSwitchForTests()
     const calls: unknown[] = []

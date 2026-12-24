@@ -28,6 +28,19 @@ export function nativeToolFailure(value: unknown, refusal?: ToolRefusal): Native
     ...(refusal ? { refusal } : type === "permission.rejected" ? { refusal: "rejected" as const } : {}) }
 }
 
+const STOPPED_SHELL =
+  /(?:^|\n)Command interrupted by the user (?:before it started|\(shell ID: [^)\n]+\)(?:; it is still being stopped)?)\.$/
+
+/**
+ * OpenCode 2 reports a shell call the user stopped as an ordinary
+ * `tool.execution` failure. Its message ends with this line; the `interrupted`
+ * metadata beside it does not reach the prompt (v2.6.7
+ * packages/core/src/shell/result.ts, tool/plugin/shell.ts).
+ */
+export function isStoppedShellFailure(toolName: string, error: string | undefined): boolean {
+  return toolName === "shell" && error !== undefined && STOPPED_SHELL.test(error)
+}
+
 /** The native tool hook preserves the underlying typed permission cause. */
 export function nativeToolRefusal(error: unknown): ToolRefusal | undefined {
   const seen = new Set<unknown>()

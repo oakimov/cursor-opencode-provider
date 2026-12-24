@@ -82,7 +82,7 @@ import {
   type HostSteer,
 } from "./host-steer.js"
 import { isDebugEnabled, trace, traceRequestContextPaths, traceToolList, traceVerbose } from "./debug.js"
-import { toolResultFailure, type ToolRefusal } from "./opencode2/tool-results.js"
+import { isStoppedShellFailure, toolResultFailure, type ToolRefusal } from "./opencode2/tool-results.js"
 import { isExchangeableApiKey } from "./auth.js"
 import { resolveBearerToken } from "./auth-renewal.js"
 import { buildRunRequest, buildHeartbeat, buildCancelAction, buildExecHeartbeat } from "./protocol/request.js"
@@ -415,6 +415,7 @@ import {
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_HISTORY_REWRITE_OPTION,
+  CURSOR_INTERRUPTED_CALLS_OPTION,
   CURSOR_LATEST_ANSWER_OPTION,
   CURSOR_HOST_AGENT_OPTION,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
@@ -1206,10 +1207,13 @@ function hasUnsavedResults(sessionKey: string): boolean {
 }
 
 /** Host history holds a finished result of a call whose Run was lost, or of a rebuild without a checkpoint yet. */
-function hasLostRunResults(sessionKey: string, results: readonly ExtractedToolResult[]): boolean {
+function hasLostRunResults(sessionKey: string, results: readonly ExtractedToolResult[], interruptedCalls: unknown): boolean {
   const conversationId = peekConversationId(sessionKey)
   // An interrupted call has no result the model misses: the checkpoint stays usable.
-  const finished = new Set(results.flatMap((result) => result.interrupted ? [] : [`${result.sessionId}:${result.execId}`]))
+  // OpenCode 2.x marks the result itself, except a stopped shell; the 1.x plugin lists the calls.
+  const interrupted = new Set(Array.isArray(interruptedCalls) ? interruptedCalls : [])
+  const finished = new Set(results.flatMap((result) =>
+    result.interrupted || interrupted.has(result.toolCallId) || isStoppedShellFailure(result.toolName, result.error) ? [] : [`${result.sessionId}:${result.execId}`]))
   return lacksLostRunResults(sessionKey, conversationId, finished, !!conversationId && !!getCheckpoint(conversationId)?.length)
 }
 
@@ -2547,7 +2551,8 @@ async function doStreamImpl(
           unfinishedPrior = true
           trace("fresh turn: the checkpoint lacks tool results of an unfinished turn — rebasing from host history")
         }
-        if (!unfinishedPrior && !lifecycleCall && sessionKey && hasLostRunResults(sessionKey, historicalResults)) {
+        if (!unfinishedPrior && !lifecycleCall && sessionKey
+          && hasLostRunResults(sessionKey, historicalResults, callOptions.providerOptions?.cursor?.[CURSOR_INTERRUPTED_CALLS_OPTION])) {
           unfinishedPrior = true
           trace("fresh turn: the checkpoint lacks results of host tools whose Run was lost — rebasing from host history")
         }
@@ -3537,9 +3542,6 @@ async function startSession(
   // Cursor could not restore the stored checkpoint (missing blobs) before this
   // turn produced anything: reseed from the full host history as a new turn.
   const checkpointUnusable = recovery?.kind === "rebase" && recovery.reason === "checkpoint-unusable"
-  // The Run dropped right after completed host results: reseed the turn from
-  // the full history, every tool result included.
-  const completedResultsRebase = recovery?.kind === "rebase" && recovery.reason === "completed-tool-results"
   // Another model (other provider or a local model) answered since this
   // conversation's last checkpoint: resuming it would hide that work from Cursor.
   // A Cursor-to-Cursor model switch resumes the same conversation, as in the CLI.
@@ -3757,12 +3759,15 @@ async function startSession(
     // text to pop, so split by position before converting the earlier messages.
     liveTurnStart: sessionGenerate && prompt.at(-1)?.role === "user" ? prompt.length - 1 : liveTurnSeedStart,
     preserveTrailingUser: continueInterruptedTurn,
-    // A foreign-history rebase replays the other model's tool results too.
+    // A rebuilt conversation holds nothing but this history, so it carries the
+    // results of every step, not only the last one. A foreign-history rebase
+    // replays the other model's tool results too.
     // An isolated `session.generate` Run (e.g. `/btw` while a Run is held or
     // after another provider answered) has no checkpoint and must retain
     // completed tool results so the side answer sees what earlier tools returned.
-    toolResults: videoHandoff || resetState.reset || foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase || (sessionGenerate && !conversationState)
-      ? "all" : (recovery?.kind === "rebase" ? "trailing" : "omit"),
+    toolResults: videoHandoff || resetState.reset || foreignHistory || unfinishedPriorRun
+      || (recovery?.kind === "rebase" && !ephemeralRun) || (sessionGenerate && !conversationState)
+      ? "all" : "omit",
     seeds,
     missingTurnRequest,
   })
@@ -10435,15 +10440,14 @@ function missingCompactionTurnRequest(
  * Prior prompt turns for a seed ConversationStateStructure. Tool results must
  * never be replayed as assistant-authored prose: that teaches the model to
  * counterfeit `Tool result (...)` text instead of emitting a real tool call.
- * Normal rebases omit old results; compaction can retain all results and
- * interrupted continuations retain only the trailing live result suffix as
- * explicit OpenCode-host observations.
+ * A Run that seeds an ordinary turn omits old results; a rebuild or a
+ * compaction retains all of them as explicit OpenCode-host observations.
  */
 export function extractPromptHistory(
   prompt: LanguageModelV3CallOptions["prompt"],
   options?: {
     preserveTrailingUser?: boolean
-    toolResults?: "omit" | "all" | "trailing"
+    toolResults?: "omit" | "all"
     liveTurnStart?: number
     /** Receives the seed message each user, assistant and tool message went into, by prompt index. */
     seeds?: Map<number, SeedHistoryMessage>
@@ -10453,17 +10457,6 @@ export function extractPromptHistory(
 ): SeedHistoryMessage[] {
   const out: SeedHistoryMessage[] = []
   const toolResults = options?.toolResults ?? "omit"
-  let trailingToolStart = prompt.length
-  if (toolResults === "trailing") {
-    // A rebased continuation may end with host notes after the step's results.
-    let notesStart = prompt.length
-    while (notesStart > 0 && hostTailNote(prompt[notesStart - 1]!)) notesStart--
-    trailingToolStart = notesStart
-    while (trailingToolStart > 0 && prompt[trailingToolStart - 1]?.role === "tool") {
-      trailingToolStart--
-    }
-    if (trailingToolStart === notesStart) trailingToolStart = prompt.length
-  }
   for (let messageIndex = 0; messageIndex < prompt.length; messageIndex++) {
     if (!options?.preserveTrailingUser && options?.liveTurnStart !== undefined && messageIndex >= options.liveTurnStart) break
     if (options?.missingTurnRequest?.position === "before" && messageIndex === options.missingTurnRequest.index) {
@@ -10489,15 +10482,9 @@ export function extractPromptHistory(
         const seed = appendSeedHistory(out, "assistant", text)
         options?.seeds?.set(messageIndex, seed)
       }
-      // Provider-executed results live inside the assistant turn. They
-      // belong in full history, never in the trailing host reply batch.
-      if (toolResults !== "all") continue
     }
-    if ((m.role === "tool" || m.role === "assistant") && Array.isArray(m.content)) {
-      if (
-        toolResults === "omit" ||
-        (toolResults === "trailing" && messageIndex < trailingToolStart)
-      ) continue
+    // Provider-executed results live inside the assistant turn.
+    if (toolResults === "all" && (m.role === "tool" || m.role === "assistant") && Array.isArray(m.content)) {
       const results: string[] = []
       for (const part of m.content) {
         const p = part as unknown as Record<string, unknown>

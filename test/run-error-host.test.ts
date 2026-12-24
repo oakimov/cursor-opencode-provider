@@ -22,7 +22,7 @@ import { peekConversationId, resetConversationBindingsForTests } from "../src/pr
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
-import { CURSOR_COMPACTION_OPTION, CURSOR_SESSION_GENERATE_OPTION } from "../src/shared.js"
+import { CURSOR_COMPACTION_OPTION, CURSOR_INTERRUPTED_CALLS_OPTION, CURSOR_SESSION_GENERATE_OPTION } from "../src/shared.js"
 import { encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
 import { TOOL_RESULT_STATUS_KEY } from "../src/opencode2/tool-results.js"
 import { seedText } from "./seed-text.js"
@@ -1420,6 +1420,36 @@ describe("a Run lost while the host ran its call", () => {
       expectWarm(requests[2], requests[0]!, checkpointOf(2))
     }))
 
+  it("resumes the checkpoint when the user stopped the lost call's OpenCode 2.x shell", () =>
+    withLostRun(async ({ model, options, prompt, requests, second, lose }) => {
+      await lose()
+      // The host reports it as an ordinary failure, not as `aborted`.
+      const text = "partial\n\nCommand interrupted by the user (shell ID: sh_1)."
+      append(prompt, second, text, "interrupted")
+      const [result] = prompt.at(-1)!.content as unknown as [{ toolCallId: string; toolName: string; providerOptions: unknown }]
+      result.toolName = "shell"
+      result.providerOptions = { cursor: { [TOOL_RESULT_STATUS_KEY]: { callID: result.toolCallId, status: "error", failure: { type: "tool.execution", text } } } }
+      prompt.push(user("Never mind"))
+      await read(model, options)
+      expectWarm(requests[1], requests[0]!, checkpointOf(1))
+    }))
+
+  it("resumes the checkpoint when OpenCode 1.x lists the lost call as interrupted", () =>
+    withLostRun(async ({ model, options, prompt, requests, second, lose }) => {
+      await lose()
+      append(prompt, second, "Tool execution aborted")
+      prompt.push(user("Never mind"))
+      const call = second.find((part) => part.type === "tool-call")!
+      const interrupted = (calls: string[]) => ({ ...options, providerOptions: { cursor: { [CURSOR_INTERRUPTED_CALLS_OPTION]: calls } } })
+      await read(model, interrupted([(call as { toolCallId: string }).toolCallId]))
+      expectWarm(requests[1], requests[0]!, checkpointOf(1))
+
+      // Another call's interruption says nothing about this one.
+      prompt.push(assistant("Cursor answer"), user("Go on"))
+      await read(model, interrupted(["cursor_other_1"]))
+      expect(requests[2]!.conversation_id).not.toBe(requests[1]!.conversation_id)
+    }))
+
   it("stays warm after a turn that ended normally", () =>
     withLostRun(async ({ model, options, prompt, requests, second }) => {
       append(prompt, second, "second completed")
@@ -1435,11 +1465,25 @@ describe("a Run lost while the host ran its call", () => {
       await lose()
       append(prompt, second, "second completed")
       await read(model, options)
-      expect(requests[1]!.conversation_id).not.toBe(requests[0]!.conversation_id)
-      expect(seedText(requests[1]!.action.user_message_action)).toContain("second completed")
+      // Every step's result, not only the lost one's.
+      expectRebuilt(requests[1], requests[0]!)
       prompt.push(assistant("Cursor answer"), user("Next"))
       await read(model, options)
       expectWarm(requests[2], requests[1]!, checkpointOf(2))
+    }))
+
+  it("keeps every result when the rebuilt Run fails before it did anything", () =>
+    withLostRun(async ({ model, options, prompt, requests, second, lose }) => {
+      await lose()
+      append(prompt, second, "second completed")
+      await read(model, options)
+      expect(requests).toHaveLength(3)
+      expectRebuilt(requests[1], requests[0]!)
+      expectRebuilt(requests[2], requests[1]!)
+    }, (request, stream) => {
+      if (request !== 2) return false
+      stream.end(frame(Buffer.from('{"error":{"code":"unavailable"}}'), 2))
+      return true
     }))
 
   it("leaves the rebuild to the user's turn when a title or session.generate call comes first", () =>

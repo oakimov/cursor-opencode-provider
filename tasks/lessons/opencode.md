@@ -468,13 +468,19 @@ These are failure lessons shared by both hosts, not a replacement for
   turn that ended apart: it resumes warm, and only a compaction imports. Do not
   stand in the host-rewrite mark for it; that drops the lost request and steers.
   `unsavedResults` covers only results Cursor received. One that finished after
-  its Run was lost reaches no Run, and the trailing-result rebase misses it once a
+  its Run was lost reaches no Run, and the continuation rebuild misses it once a
   user message follows
   ([#337](https://github.com/oakimov/cursor-opencode-provider/issues/337)).
   Remember the calls when the Run closes, by close reason. The rebuild itself can
   fail before its first checkpoint, and an ordinary turn without a checkpoint
   seeds no tool results, so mark the new conversation until one arrives
   (`src/lost-run-calls.ts`, `test/run-error-host.test.ts`).
+  A rebuild that seeded only the last step's results lost the earlier ones, since
+  a rebuilt conversation holds nothing else: seed every step's. And check a rule
+  about interrupted calls on both real hosts, with a shell: 2.x marks other tools'
+  results `aborted` but reports a stopped shell as an ordinary failure
+  (`isStoppedShellFailure`), and 1.x marks none, so its plugin names the calls
+  before the prompt hides them (`CURSOR_INTERRUPTED_CALLS_OPTION`).
 - **Predict the tool the remap will produce.** An announced edit on a new file
   becomes `write`; predicting `edit` showed a failed row beside every created
   file. An empty file has no text to replace, so it stays `write` too. A

@@ -297,12 +297,14 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   `unsavedResults` in turn provenance until a checkpoint holds it; once its Run
   is gone, the next turn rebuilds from host history and a compaction imports it.
   A turn that ended keeps its conversation (`checkpointIncomplete`), and only a
-  compaction imports. Rebuild late tool results from host history; checkpoint
-  resume would request the tool again. That includes a result that finished after
-  its Run was lost and reaches the provider before a new user message
-  (`src/lost-run-calls.ts`; process-local, only for close reasons that lose a
-  Run); an interrupted call keeps the checkpoint. Never replay side effects
-  after the replay barrier or treat EOF as successful `stop`.
+  compaction imports. Rebuild late tool results from host history, with the
+  results of every step; checkpoint resume would request the tool again. That
+  includes a result that finished after its Run was lost and reaches the
+  provider before a new user message (`src/lost-run-calls.ts`; process-local,
+  only for close reasons that lose a Run). An interrupted call keeps the
+  checkpoint: 2.x marks its result, or ends a stopped shell's error with a fixed
+  line; the 1.x plugin lists the calls. Never replay side effects after the
+  replay barrier or treat EOF as successful `stop`.
 - Retry like Cursor CLI's Run loop: an attempt without its own checkpoint
   resumes the turn's latest eligible one. Delivered tool results and follow-up
   user messages revoke earlier checkpoints; queued frames use receipt order.
