@@ -36,6 +36,11 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Observe races while active.** Completed-file checks missed transient growth;
   a shell trace disproved a lost-TERM diagnosis. Stress the producer and inspect
   its actual wait/state transitions (`test/terminal-runner.test.ts`).
+- **Keep the live failure before deleting its session.** `scripts/live-shell.py`
+  printed only a generic compaction or probe failure and then removed the
+  temporary session, so the host error and transcript were gone. Print the
+  compaction error, probe state, summarize trace, redacted transcript and
+  process tree before cleanup (`test/review-scripts.test.ts`).
 - **A provider completion trace can precede durable host state.** The compaction
   eval could stop OpenCode before it stored the summary, or read the previous
   summary after a failed second compaction. Pin the host session, require a new
