@@ -97,6 +97,12 @@
       "rule": "When a change sends a new caller or request kind through an existing mode, flag or branch, such as a text-only Run, a lifecycle or isolated call, or a compaction, list every behavior gated on that mode, unchanged code included, and check each against the new caller's contract: what the mode drops, rewrites, refuses or leaves out, and which of the requests it refuses came from the model. Compare what the new path sends with the ordinary path: every pending user message, instruction and attachment. Follow a flag decided on the first attempt into a retry, a resume and a restart. A drop or omission that suits the mode's first caller and loses something the new one needs is a finding. A test that the new caller leaves state unchanged does not show that its answer is complete."
     },
     {
+      "id": "later-outcome",
+      "severity": "medium",
+      "scope": ["src/**"],
+      "rule": "When a change records an outcome that a later notice, replay, or settlement consumes, deliver that result after a sibling result in the same step has already closed a gate, and check that the recorded outcome still comes from the later result itself. A test of the later result in isolation does not cover that order. When a reply is followed by persistence, close the remote stream during that persist and check that queued terminal frames still settle the result. A persist that throws must not leave a retained response with no owner."
+    },
+    {
       "id": "doc-links",
       "severity": "medium",
       "scope": ["**/*.md"],

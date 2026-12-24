@@ -24,6 +24,7 @@
 - `scripts/isolated-check.sh` switches live sessions between Cursor and a scripted strict model, and compacts them with either, when a trusted pull request changes what the next model receives. `--live-switch` runs it for any other diff ([#278](https://github.com/oakimov/cursor-opencode-provider/pull/278)).
 - A re-review updates the pull request's existing summary in place, including when the head changed. The summary names the head that was reviewed.
 - `scripts/isolated-check.sh` runs the live compaction check without `--live-compaction` when a trusted pull request changes compaction. It names needed live runs in `live_needed` even when checks fail, and exits 3 instead of 0 while any of them did not run.
+- `scripts/isolated-check.sh` checks that a later CreatePlan write keeps its own failure after a parallel refusal, and that a remote close during plan-receipt cleanup still settles the queued terminal frames. A new review rule asks for that later-result order.
 
 ### Fixed
 

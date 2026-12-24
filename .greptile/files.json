@@ -22,6 +22,11 @@
       "path": "docs/host-compat-acceptance.md",
       "description": "Interactive acceptance checklist for plan mode, SwitchMode, and catalog caching",
       "scope": ["src/protocol/create-plan.ts", "src/protocol/switch-mode.ts", "src/host-agent-mode.ts", "src/host-plan-file.ts", "src/context/**"]
+    },
+    {
+      "path": ".cursor/rules/later-outcome.mdc",
+      "description": "Later CreatePlan and persistence outcomes after a sibling refusal or a remote close",
+      "scope": ["src/**"]
     }
   ]
 }
