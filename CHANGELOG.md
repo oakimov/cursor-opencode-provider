@@ -26,6 +26,7 @@
 
 ### Fixed
 
+- OpenCode 2.x: a native shell that finishes before its hard deadline no longer stays open until that deadline. The deadline wrapper now confirms its timer process stopped, and kills it if the first stop left it running.
 - OpenCode 2.6+ Desktop loads the Cursor usage composer pill and popover again: `./gui-experimental` now ships a Psychoscript `plugin.toml` manifest (contract `1.22`, `server-rpc` capability) and `init.js` bundle instead of the retired legacy Electron `.cjs` bundle. It also works for a plugin listed only in a project, and with several servers connected it shows only the current server's usage ([discussion #306](https://github.com/oakimov/cursor-opencode-provider/discussions/306), [#323](https://github.com/oakimov/cursor-opencode-provider/pull/323), [@adonm](https://github.com/adonm)).
 - OpenCode 2.x TUI: `/cursor-usage` and the *Hide/Show* and *Refresh Cursor usage* palette entries appear again; OpenCode 2.6.7 left them out ([#323](https://github.com/oakimov/cursor-opencode-provider/pull/323)).
 - OpenCode 2.x: an open TUI and desktop window follow a server that restarts, for example with another `CURSOR_USAGE_UI`. Both showed the old state for up to five minutes, and the TUI no longer noticed when usage was hidden or shown elsewhere ([#323](https://github.com/oakimov/cursor-opencode-provider/pull/323)).

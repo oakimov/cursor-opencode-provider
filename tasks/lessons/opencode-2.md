@@ -337,6 +337,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
 - **The host shows raw wrapper output.** Private markers on native stdout reached
   the notice and the record. Signal through a file beside the wrapper and the
   exit code (`nativeDeadlineExpired`, `test/shell-timeout.test.ts`).
+- **Stopping the deadline sleeper is not the same as signalling it.** dash can
+  return from `kill` while `sleep` is still running, and the launcher then waits
+  for the hard deadline after the command has already finished. Confirm the
+  sleeper exited, kill it if it did not, and keep the process tree when that
+  wait fails (`test/shell-timeout.test.ts`).
 - **Take host wording from the latest release.** Code and fixtures matched text
   the host no longer prints, so tests passed while its `Exit code: N` line
   reached Cursor as stdout. Replace the old form in both
