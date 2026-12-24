@@ -560,7 +560,7 @@ discussion-comment fallback. API calls target `github.com` explicitly.
 
 ### OpenCode runtime
 
-Cloud agents install from the `install` string in `.cursor/environment.json`. That string is `scripts/cloud-agent-install.sh`, so a build of `main` does not need this branch's files. It installs Bun, zsh, Python, and OpenSSL when they are missing, installs or upgrades OpenCode to the current release with the official installer (`https://opencode.ai/v2/install`, no version argument) and links `opencode` and `opencode2` on `PATH`, installs dependencies, and builds this package. It does not write an OpenCode config.
+Cloud agents install from the `install` string in `.cursor/environment.json`. That string is `scripts/cloud-agent-install.sh`, so a build of `main` does not need this branch's files. It installs or upgrades Bun to the current release with the official installer (`https://bun.sh/install`, no version argument), installs zsh, Python, and OpenSSL when they are missing, installs or upgrades OpenCode to the current release with the official installer (`https://opencode.ai/v2/install`, no version argument) and links `opencode` and `opencode2` on `PATH`, installs dependencies, and builds this package. It does not write an OpenCode config.
 
 ```bash
 bun run build
