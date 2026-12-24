@@ -315,7 +315,16 @@ describe("Cursor shell timeout translation", () => {
         output += chunk
         if (!started) { started = true; whenStarted() }
       })
-      const exit = await new Promise<number | null>((resolve) => launcher.on("exit", resolve))
+      const exit = await new Promise<number | null>((resolve) => {
+        const timer = setTimeout(() => resolve(null), 5_000)
+        launcher.on("exit", (code) => { clearTimeout(timer); resolve(code) })
+      })
+      if (exit === null) {
+        const { spawnSync } = await import("node:child_process")
+        const tree = spawnSync("ps", ["-eo", "pid,ppid,pgid,stat,wchan:24,cmd"], { encoding: "utf8" })
+        try { process.kill(-launcher.pid!, "SIGKILL") } catch { /* already empty */ }
+        throw new Error(`native deadline wrapper stayed alive\ncommand: ${command}\noutput: ${output}\n${tree.stdout}${tree.stderr}`)
+      }
       // OpenCode signals the group after its leader failed.
       try { process.kill(-launcher.pid!, "SIGKILL") } catch { /* already empty */ }
       await new Promise((resolve) => launcher.stdout.closed ? resolve(undefined) : launcher.stdout.on("close", resolve))
@@ -329,6 +338,15 @@ describe("Cursor shell timeout translation", () => {
       expect(captureCursorShellResult(id, output, { exit: code })).toBe(expected)
       expect(consumeCursorShellResult(id, output).outcome).toEqual({ kind: "exit", code })
     }, 15_000)
+
+    it("stops the deadline sleeper after a finished command instead of waiting out the hard deadline", async () => {
+      for (let attempt = 0; attempt < 200; attempt++) {
+        const id = `cursor_native_stop_sleeper_${attempt}`
+        const { output, exit } = await runNative(id, "printf done", 20_000)
+        expect({ output, exit }).toEqual({ output: "done", exit: 0 })
+        releaseCursorShellEnv(id)
+      }
+    }, 45_000)
 
     it("reports a foreground deadline as a timeout, but not a command that prints the same line and exits 124", async () => {
       const id = "cursor_native_foreground_deadline"
