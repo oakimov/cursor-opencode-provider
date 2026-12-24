@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Idempotent Cloud Agent bootstrap. .cursor/environment.json install is this
 # file, so a build of main does not need this path to exist.
+# Bun is not pinned. Each run installs the current release when the copy on
+# disk is missing or older, matching CI's unpinned setup-bun.
 # Neither OpenCode major is pinned. Each run installs the current release
 # when the copy on disk is missing or older.
 # 2.x (@opencode/cli, https://opencode.ai/v2/install) lands in ~/.opencode
@@ -60,6 +62,20 @@ latest_opencode1_version() {
   opencode1_release_version "$metadata"
 }
 
+# The official installer follows GitHub's latest release. Read that redirect
+# so a snapshot that already has an older Bun still upgrades.
+latest_bun_version() {
+  local url version
+  url="$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/oven-sh/bun/releases/latest)"
+  version="${url##*/}"
+  version="${version#bun-v}"
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Could not read the latest Bun release." >&2
+    return 1
+  fi
+  printf '%s' "$version"
+}
+
 # The 1.x installer treats an `opencode` already on PATH as the copy to keep
 # and exits without writing this prefix. Drop those directories. curl and the
 # rest of PATH stay, so a failed download is still this command's failure.
@@ -88,8 +104,18 @@ install_main() {
   fi
   cd "$ROOT"
 
-  if [[ ! -x "$HOME/.bun/bin/bun" ]]; then
+  installed_bun="$(opencode_version_of "$HOME/.bun/bin/bun")"
+  latest_bun="$(latest_bun_version)"
+  if [[ "$installed_bun" != "$latest_bun" ]]; then
+    echo "Installing Bun ${latest_bun}"
+    # No version argument: the official installer selects the current release.
     curl -fsSL https://bun.sh/install | bash
+  else
+    echo "Bun ${installed_bun} is current"
+  fi
+  if [[ ! -x "$HOME/.bun/bin/bun" ]]; then
+    echo "Bun installer did not write $HOME/.bun/bin/bun." >&2
+    exit 1
   fi
   sudo ln -sf "$HOME/.bun/bin/bun" /usr/local/bin/bun
 
@@ -151,6 +177,7 @@ install_main() {
 
   # OpenCode config is not written here. The review harness writes it after
   # this install, including on main, where that harness is absent.
+  echo "Bun $(opencode_version_of /usr/local/bin/bun)"
   echo "OpenCode $(opencode_version_of /usr/local/bin/opencode)"
   echo "OpenCode 1.x $(opencode_version_of /usr/local/bin/opencode1)"
 }

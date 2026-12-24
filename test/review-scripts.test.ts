@@ -1553,6 +1553,9 @@ describe("cloud agent install", () => {
     expect(environment.install).toContain("bash -o pipefail -c")
     expect(environment.install).toContain("https://opencode.ai/update/api/latest/cli/npm")
     expect(environment.install).toContain("https://registry.npmjs.org/opencode-ai/latest")
+    expect(environment.install).toContain("https://github.com/oven-sh/bun/releases/latest")
+    expect(environment.install).toContain("https://bun.sh/install | bash")
+    expect(environment.install).not.toContain("bun-v1.")
     expect(environment.install).toContain('HOME="$opencode1_home"')
     expect(environment.install).not.toContain("1.19.5")
     expect(environment.install).not.toContain("2.2.6")
@@ -1570,7 +1573,22 @@ describe("cloud agent install", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "install-source-"))
     const bin = path.join(directory, "bin")
     fs.mkdirSync(bin)
-    fs.writeFileSync(path.join(bin, "curl"), "#!/bin/sh\necho called > \"$HOME/curl-called\"\nexit 1\n")
+    fs.writeFileSync(
+      path.join(bin, "curl"),
+      `#!/bin/sh
+echo called > "$HOME/curl-called"
+url=""
+for arg in "$@"; do
+  case "$arg" in
+    http*) url="$arg" ;;
+  esac
+done
+case "$url" in
+  *github.com/oven-sh/bun/releases/latest*) printf '%s' 'https://github.com/oven-sh/bun/releases/tag/bun-v9.9.9' ;;
+  *) exit 1 ;;
+esac
+`,
+    )
     fs.writeFileSync(path.join(bin, "opencode"), "#!/bin/sh\necho 'opencode v9.9.9'\n")
     fs.chmodSync(path.join(bin, "curl"), 0o755)
     fs.chmodSync(path.join(bin, "opencode"), 0o755)
@@ -1584,13 +1602,15 @@ describe("cloud agent install", () => {
         printf 'missing %s\\n' "$(opencode_version_of "$BIN/missing")"
         printf 'one %s\\n' "$(opencode1_release_version '{"version":"1.2.3"}')"
         if opencode1_release_version '{"version":"2.2.6"}' >/dev/null; then printf 'accepted\\n'; else printf 'rejected\\n'; fi
+        if [[ -f "$HOME/curl-called" ]]; then printf 'curl-during-source\\n'; else printf 'no-curl-during-source\\n'; fi
+        printf 'bun %s\\n' "$(latest_bun_version)"
         printf 'sourced\\n'
         `,
         { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}`, BIN: bin },
       )
       expect(result.status, result.stderr).toBe(0)
-      expect(result.stdout).toBe("parsed 9.9.9\nmatch 9.9.9\nmissing \none 1.2.3\nrejected\nsourced\n")
-      expect(fs.existsSync(path.join(directory, "curl-called"))).toBe(false)
+      expect(result.stdout).toBe("parsed 9.9.9\nmatch 9.9.9\nmissing \none 1.2.3\nrejected\nno-curl-during-source\nbun 9.9.9\nsourced\n")
+      expect(fs.readFileSync(path.join(directory, "curl-called"), "utf8")).toContain("called")
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
@@ -1605,7 +1625,7 @@ describe("cloud agent install", () => {
     fs.mkdirSync(path.dirname(older), { recursive: true })
     fs.mkdirSync(path.dirname(current2), { recursive: true })
     fs.mkdirSync(path.join(directory, ".bun", "bin"), { recursive: true })
-    fs.writeFileSync(path.join(directory, ".bun", "bin", "bun"), "#!/bin/sh\nexit 0\n")
+    fs.writeFileSync(path.join(directory, ".bun", "bin", "bun"), "#!/bin/sh\necho 9.9.9\n")
     fs.chmodSync(path.join(directory, ".bun", "bin", "bun"), 0o755)
     fs.writeFileSync(current2, "#!/bin/sh\necho 'opencode v9.9.9'\n")
     fs.chmodSync(current2, 0o755)
@@ -1624,6 +1644,7 @@ for arg in "$@"; do
   esac
 done
 case "$url" in
+  *github.com/oven-sh/bun/releases/latest*) printf '%s' 'https://github.com/oven-sh/bun/releases/tag/bun-v9.9.9' ;;
   *update/api/latest/cli/npm*) printf '%s\\n' '{"version":"9.9.9"}' ;;
   *opencode-ai/latest*) printf '%s\\n' '{"version":"1.2.3"}' ;;
   *) exit 1 ;;
@@ -1640,6 +1661,45 @@ esac
       // The installer runs with the private prefix as HOME, so its curl log is there.
       expect(fs.readFileSync(path.join(directory, ".opencode1", "curl.log"), "utf8")).toContain("https://opencode.ai/install")
       expect(fs.readFileSync(older, "utf8")).toContain("echo '1.0.1'")
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(posixOnly)("upgrades an older Bun and stops when that download fails", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "install-old-bun-"))
+    const bin = path.join(directory, "bin")
+    const bun = path.join(directory, ".bun", "bin", "bun")
+    fs.mkdirSync(bin)
+    fs.mkdirSync(path.dirname(bun), { recursive: true })
+    fs.writeFileSync(bun, "#!/bin/sh\necho 1.0.0\n")
+    fs.chmodSync(bun, 0o755)
+    fs.writeFileSync(
+      path.join(bin, "curl"),
+      `#!/bin/sh
+printf '%s\\n' "$*" >> "$HOME/curl.log"
+url=""
+for arg in "$@"; do
+  case "$arg" in
+    http*) url="$arg" ;;
+  esac
+done
+case "$url" in
+  *github.com/oven-sh/bun/releases/latest*) printf '%s' 'https://github.com/oven-sh/bun/releases/tag/bun-v9.9.9' ;;
+  *bun.sh/install*) exit 1 ;;
+  *) exit 1 ;;
+esac
+`,
+    )
+    fs.chmodSync(path.join(bin, "curl"), 0o755)
+    try {
+      const result = bash(["scripts/cloud-agent-install.sh"], {
+        env: without([], { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` }),
+      })
+      expect(result.status).not.toBe(0)
+      expect(result.stdout).toContain("Installing Bun 9.9.9")
+      expect(fs.readFileSync(path.join(directory, "curl.log"), "utf8")).toContain("https://bun.sh/install")
+      expect(fs.readFileSync(bun, "utf8")).toContain("echo 1.0.0")
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }

@@ -16,6 +16,7 @@
 
 ### Changed
 
+- Cloud Agent bootstrap upgrades Bun to the current release when the copy on disk is missing or older, matching CI's unpinned Bun install.
 - `scripts/isolated-check.sh` runs local MCP servers on each OpenCode major, with no key, when a trusted pull request changes how MCP tools reach Cursor; `--live-mcp` runs it for any other. Cursor and another provider must both get the placement OpenCode chose, and Cursor must be able to call the tools ([#285](https://github.com/oakimov/cursor-opencode-provider/pull/285)).
 - The live test reports unknown frames and whether text deltas carried a message id. The local Cursor stand-in checks both wire layouts, refusal to retry a repeated id, and recovery of text and read results after a cut Run, also with a stored large output, and recovery of a command's result when its Run is lost while the host runs it.
 - `scripts/isolated-check.sh` has a local Cursor stand-in fail turns on each OpenCode major, with no key, when a trusted pull request changes the errors a host receives; `--live-error` runs it for any other. A final error must end the turn after one Run with Cursor's message. A new review rule asks for every path that delivers a value to a host.
