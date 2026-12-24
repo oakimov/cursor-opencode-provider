@@ -1,5 +1,6 @@
 /** Byte-preserving agent.v1 attachment transport. No file or network I/O. */
-import { UnsupportedFunctionalityError, type LanguageModelV3CallOptions } from "@ai-sdk/provider"
+import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
+import { CursorProtocolError, hostFacingError } from "./errors.js"
 import { attachmentLimits, MAX_INLINE_VIDEO_BYTES } from "./attachment-limits.js"
 import { hostTailNote } from "./protocol/host-tail-note.js"
 import { canForwardCursorImages } from "./model-metadata.js"
@@ -37,7 +38,7 @@ export function parseNativeMedia(value: unknown): NativeMediaOptions | undefined
   const ids = (v: unknown) => Array.isArray(v)
     ? v.filter((id): id is string => typeof id === "string" && MODEL_PATTERN.test(id)) : []
   const pdfModels = ids(options.pdfModels)
-  const videoModels = ids(options.videoModels).filter(id => id.startsWith("gemini-"))
+  const videoModels = ids(options.videoModels)
   const originalImages = options.originalImages === true
   if (!originalImages && !pdfModels.length && !videoModels.length) return
   return { originalImages, pdfModels, videoModels,
@@ -48,7 +49,7 @@ export function nativeAccess(options: NativeMediaOptions | undefined, wireId: st
   const pdf = modelMatches(options?.pdfModels, wireId)
   return {
     pdf,
-    video: modelMatches(options?.videoModels, wireId) && wireId.startsWith("gemini-"),
+    video: modelMatches(options?.videoModels, wireId),
   }
 }
 
@@ -56,7 +57,11 @@ export function nativeAccess(options: NativeMediaOptions | undefined, wireId: st
 export const MEDIA_REJECTION_PREFIX = "Cursor attachment rejected: "
 
 export function rejectMedia(message: string): never {
-  throw new UnsupportedFunctionalityError({ functionality: "native attachment", message: MEDIA_REJECTION_PREFIX + message })
+  // Run setup preserves host-shaped failures. Keep the same visible marker
+  // as the context hook so the next prompt can identify a failed upload.
+  throw hostFacingError(new CursorProtocolError(MEDIA_REJECTION_PREFIX + message, {
+    code: "invalid_argument", retryable: false,
+  }))
 }
 
 const unsupported = rejectMedia

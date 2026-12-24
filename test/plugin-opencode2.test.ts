@@ -1469,6 +1469,25 @@ describe("opencode2 setup", () => {
     }
   })
 
+  test("a discarded transform cannot admit native attachments", () => withTempHostCache(async cacheDir => {
+    await writeCache(cacheDir, { models: [baseModel], fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
+    const { ctx, hooks, transforms } = fakeContext()
+    ctx.options.nativeMedia = { originalImages: true }
+    ctx.session.get = async () => ({ id: "s", model: { providerID: "cursor", id: baseModel.id } })
+    ctx.provider.reload = async () => {
+      transforms.get("provider")!(fakeProviderEditor().editor)
+      throw new Error("host discarded the inventory")
+    }
+    const cleanup = await setupPlugin(ctx)
+    try {
+      const files = [{ uri: "data:image/png;base64,iVBORw0KGgoB" }]
+      const request = { sessionID: "s", messageID: "m", delivery: "steer", prompt: { text: "inspect", files } }
+      await hooks.get("session.prompt")!(request)
+      expect(request.prompt.files).toEqual(files)
+      expect(request.delivery).toBe("steer")
+    } finally { await cleanup() }
+  }))
+
   test("a failed provider.reload after cache seed does not throw and does not publish", async () => {
     const configDir = mkdtempSync(join(tmpdir(), "cursor-oc2-plugin-reload-fail-"))
     const cacheDir = mkdtempSync(join(tmpdir(), "cursor-oc2-plugin-reload-fail-cache-"))

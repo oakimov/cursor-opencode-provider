@@ -42,6 +42,8 @@ describe("selectable catalog pricing", () => {
     const config = modelsToConfig(models)
     const entries = modelsToCatalogModelMap(models)
     for (const key of [id, id + "-1m"]) {
+      expect(config[key].modalities.input).toContain("image")
+      expect(entries[key]?.capabilities.input).toContain("image")
       expect(config[key].cost).toEqual({ input: 1.1, output: 3.3, cache_read: 0.033 })
       expect(entries[key]?.cost).toEqual([{ input: 1.1, output: 3.3, cache: { read: 0.033, write: 0 } }])
     }

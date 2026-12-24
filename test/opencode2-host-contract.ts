@@ -191,7 +191,7 @@ export type HostPluginContext = {
   readonly location: { readonly directory: string }
   readonly session: {
     readonly hook: HostModelHooks<{
-      // OpenCode v2.6.4, packages/plugin/src/promise/session.ts and schema/src/prompt-input.ts.
+      // OpenCode 2.x, packages/plugin/src/promise/session.ts and packages/schema/src/prompt-input.ts.
       prompt: {
         readonly sessionID: string
         readonly messageID: string

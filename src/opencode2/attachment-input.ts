@@ -10,7 +10,8 @@ import { CURSOR_PROVIDER_ID } from "../shared.js"
 import { asRecord } from "../values.js"
 import type { PluginContext, SessionContext, SessionPrompt } from "./types.js"
 
-// OpenCode 2.6.4 sends large desktop files as path references. Only an
+// OpenCode 2.x packages/plugin/src/promise/session.ts (SessionPrompt) and
+// packages/schema/src/prompt-input.ts (FileAttachment). Only an
 // explicit user attachment is eligible, never a path parsed from prose, an
 // @mention, a tool result, a URL supplied by a model or an old history item.
 const types = new Map([
@@ -52,7 +53,7 @@ function mediaIssue(mime: string, wire: string, options: NativeMediaOptions): st
   if (mime === "application/pdf" && !access.pdf) return "Native PDF input is unavailable on the selected Cursor model."
   if (mime.startsWith("video/")) {
     if (!supported.has(mime)) return "Only inline MP4 and WebM are supported."
-    if (!access.video) return "This Cursor model cannot receive native inline video. Select an enabled Gemini model explicitly."
+    if (!access.video) return "Video input is unavailable on the selected Cursor model."
   }
 }
 
@@ -79,23 +80,39 @@ function sizeIssue(size: number, mime: string, remaining: number, limits: Limits
   }
 }
 
-async function stamp(file: string) {
+function relativeResource(directory: string, file: string) {
+  const relative = path.relative(directory, file)
+  return path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`) ? undefined : relative
+}
+
+async function stamp(file: string, directory: string) {
   const s = await lstat(file, { bigint: true })
-  if (!s.isFile() || path.relative(path.resolve(file), await realpath(file)) !== "") {
+  // Accept an alias of the Location itself (e.g. macOS /var). A different
+  // resolution below that root would need a different permission resource.
+  const rel = relativeResource(directory, file)
+  const expected = rel === undefined ? path.resolve(file) : path.join(await realpath(directory), rel)
+  if (!s.isFile() || path.relative(expected, await realpath(file)) !== "") {
     rejectMedia("Select a regular local file directly.")
   }
   return { size: Number(s.size), stamp: `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}` }
 }
 
+// OpenCode 2.x packages/core/src/file-access.ts preserves POSIX filename
+// bytes. Only Windows resources use forward slashes in place of separators.
+function resource(file: string) {
+  return process.platform === "win32" ? file.replaceAll("\\", "/") : file
+}
+
 async function authorize(ctx: Reader, sessionID: string, agent: string | undefined, file: string) {
   if (!ctx.permission?.assert || !ctx.location || !localPath(file)) rejectMedia("Cannot authorize the selected attachment.")
-  const rel = path.relative(ctx.location.directory, file)
-  const external = path.isAbsolute(rel) || rel === ".." || rel.startsWith(`..${path.sep}`)
+  const directory = ctx.location.directory
+  const rel = relativeResource(directory, file)
   const metadata = { filepath: file, source: "cursor-attachment" }
-  if (external) await ctx.permission.assert({ sessionID, agent, action: "external_directory",
-    resources: [path.join(path.dirname(file), "*").replaceAll("\\", "/")], metadata })
+  if (rel === undefined) await ctx.permission.assert({ sessionID, agent, action: "external_directory",
+    resources: [resource(path.join(path.dirname(file), "*"))], metadata })
   await ctx.permission.assert({ sessionID, agent, action: "read",
-    resources: [(external ? file : rel).replaceAll("\\", "/")], metadata })
+    resources: [resource(rel ?? file)], metadata })
+  return directory
 }
 
 export async function admitAttachments(ctx: PluginContext, event: SessionPrompt, options: NativeMediaOptions,
@@ -139,8 +156,8 @@ export async function admitAttachments(ctx: PluginContext, event: SessionPrompt,
     rejection ??= mediaIssue(mime, wire, options)
     if (rejection) return true
     if (!fromDesktop && capturedPaths.has(file)) return true
-    await authorize(ctx, event.sessionID, session.agent, file)
-    const info = await stamp(file).catch(() => undefined)
+    const directory = await authorize(ctx, event.sessionID, session.agent, file)
+    const info = await stamp(file, directory).catch(() => undefined)
     if (!info) {
       rejection = "Cannot access the selected attachment. Select a regular local file directly."
       return true
@@ -233,10 +250,10 @@ async function readUserAttachment(ctx: Reader, event: Pick<SessionContext, "sess
   }
   const file = source.path
   if (typeof file !== "string" || !localPath(file) || !source.stamp) rejectMedia("Invalid attachment source.")
-  await authorize(ctx, event.sessionID, event.agent, file)
+  const directory = await authorize(ctx, event.sessionID, event.agent, file)
   const changed = () => rejectMedia("The selected attachment changed. Attach it again.")
-  if ((await stamp(file)).stamp !== source.stamp) return changed()
-  const h = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+  if ((await stamp(file, directory).catch(changed)).stamp !== source.stamp) return changed()
+  const h = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)).catch(changed)
   try {
     const s = await h.stat({ bigint: true })
     if (!s.isFile() || `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}` !== source.stamp || Number(s.size) !== size) return changed()
@@ -246,19 +263,25 @@ async function readUserAttachment(ctx: Reader, event: Pick<SessionContext, "sess
       if (!bytesRead) return changed()
       n += bytesRead
     }
-    if ((await stamp(file)).stamp !== source.stamp) return changed()
+    if ((await stamp(file, directory).catch(changed)).stamp !== source.stamp) return changed()
     return buf
   } finally { await h.close() }
 }
 
-export async function includeAttachments(ctx: PluginContext, event: SessionContext, options: NativeMediaOptions,
-  wire: string, limits: Limits) {
+export async function includeAttachments(ctx: PluginContext, event: SessionContext, options: NativeMediaOptions | undefined,
+  wire: string | undefined, limits: Limits = attachmentLimits()) {
+  // A queued request may outlive its catalog entry or the plugin option.
+  // Never send just its prompt text after admission removed its files.
+  if (!event.messages.slice(userBatchStart(event.messages)).some(m => m.role === "user" && m.metadata?.[USER_ATTACHMENTS])) return
   let remaining = limits.maxAttachmentBytes
   await omitRejectedRequests(event, ctx.session.context)
-  for (const m of event.messages.slice(userBatchStart(event.messages))) {
+  const messages = event.messages.slice()
+  for (let i = userBatchStart(messages); i < messages.length; i++) {
+    const m = messages[i]
     const input = asRecord(m.metadata?.[USER_ATTACHMENTS])
     if (m.role !== "user" || !input || input.session !== event.sessionID || input.message !== m.id) continue
     if (typeof input.rejection === "string") rejectMedia(input.rejection)
+    if (!options || !wire) rejectMedia("Native attachment handling changed before delivery. Attach the files again.")
     if (input.wire !== wire || !Array.isArray(input.sources)) rejectMedia("The selected model changed before delivery.")
     const content = Array.isArray(m.content) ? m.content.slice() : [{ type: "text", text: m.content }]
     const extra = []
@@ -267,6 +290,7 @@ export async function includeAttachments(ctx: PluginContext, event: SessionConte
       if (!source || typeof source.mime !== "string" || typeof source.size !== "number" || typeof source.name !== "string"
         || !supported.has(source.mime) || mediaIssue(source.mime, wire, options)) rejectMedia("Invalid attachment description.")
       const { size, mime, name } = source
+      if (mime.startsWith("image/") && !options.originalImages) rejectMedia("Original images are no longer enabled.")
       const issue = sizeIssue(size, mime, remaining, limits)
       if (issue) rejectMedia(issue)
       remaining -= size
@@ -290,8 +314,9 @@ export async function includeAttachments(ctx: PluginContext, event: SessionConte
         ? { ...part, text: part.text.split(/(\r?\n)/).map((line: string) =>
           markers.has(line) ? "[Original video attached inline]" : line).join("") }
         : part) : content
-    m.content = mergeAttachments(outgoing, extra, part => part?.type === "media")
+    messages[i] = { ...m, content: mergeAttachments(outgoing, extra, part => part?.type === "media") }
   }
+  event.messages = messages
 }
 
 

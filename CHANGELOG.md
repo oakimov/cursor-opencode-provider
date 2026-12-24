@@ -10,7 +10,8 @@
 
 - Gemini Helium has token prices and context windows for its 300k and 1M entries, and accepts image input after a live Cursor probe ([#297](https://github.com/oakimov/cursor-opencode-provider/issues/297), [@lazyalex616](https://github.com/lazyalex616)).
 - OpenCode 2.x can keep native compaction for Cursor sessions while other sessions use `agents.compaction.model`. Set `CURSOR_OPENCODE2_NATIVE_COMPACTION=1` before startup ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273), [@clouddra](https://github.com/clouddra)).
-- OpenCode 2.x can preserve original screenshots and send PDFs and short videos directly to configured Cursor models. Video turns check the returned checkpoint and warn when delivery cannot be confirmed ([#324](https://github.com/oakimov/cursor-opencode-provider/pull/324), [@lazyalex616](https://github.com/lazyalex616)).
+- Both OpenCode majors advertise image input for Amazon Ergo after a positive image probe.
+- OpenCode 2.x can preserve original screenshots and send PDFs and short videos directly to configured Cursor models. Video turns stay tool-free across reconnects and warn when the checkpoint cannot confirm delivery ([#324](https://github.com/oakimov/cursor-opencode-provider/pull/324), [@lazyalex616](https://github.com/lazyalex616)).
 
 ### Changed
 
@@ -25,9 +26,9 @@
 
 ### Fixed
 
-- Claude Opus 5.6 and Sonnet 5.6 accept images in both OpenCode versions, with prices and limits for the 300k and 1M entries. Amazon Ergo has prices for both windows. A live probe also confirmed image input for Auto Smart ([@lazyalex616](https://github.com/lazyalex616)).
 - A Run that has written text is retried or rebuilt from history again when its stream is cut. Since 2026-12-22 Cursor sends a message id with each text delta, which the provider took for an unknown frame, so the turn ended with "automatic retry unsafe" ([#330](https://github.com/oakimov/cursor-opencode-provider/issues/330), [@nkoynov](https://github.com/nkoynov)).
 - OpenCode 2.x `session.generate` calls (`warming` keep-alive pings and `/btw`) no longer overwrite the session's Cursor checkpoint, blobs, or turn provenance, so subsequent pings and real turns resume warmly without `foreign-history` / `unfinished-prior-run` resets or repeated `cursor_image_save` calls. When no matching checkpoint is usable or a Run is held open, `generate` runs isolated without touching session state. `/btw` answers keep all their text when Cursor also tries a tool or copies an attached image, and take a message Cursor has not answered yet into account ([#290](https://github.com/oakimov/cursor-opencode-provider/issues/290), [@adonm](https://github.com/adonm)).
+- Claude Opus 5.6 and Sonnet 5.6 accept images in both OpenCode versions, with prices and limits for the 300k and 1M entries. Amazon Ergo has prices for both windows. The catalog also lists Auto Smart with image input ([@lazyalex616](https://github.com/lazyalex616)).
 - Mid-Run `ExecServerControlMessage.abort` frames Cursor sends after completed tool results (such as Grep and Glob) no longer mark the Run's replay safety as `unknown-or-malformed-frame` or block post-result history recovery on either OpenCode major, while malformed control frames and aborts that withdraw a running or held exec remain non-rebuildable ([#286](https://github.com/oakimov/cursor-opencode-provider/issues/286), [@nkoynov](https://github.com/nkoynov)).
 - Escaped control characters in a terminal error can no longer trigger a retry on OpenCode 1.x or a false rate limit on 2.x.
 - A failed Cursor exec reply or an interrupted buffered reply now ends the step with a non-retryable error on both OpenCode majors.

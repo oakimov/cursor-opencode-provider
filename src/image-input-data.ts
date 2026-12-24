@@ -7,6 +7,7 @@
 
 export const CURSOR_IMAGE_INPUT = {
   "auto-smart": true,
+  "aws-bedrock-ergo-1-0": true,
   "claude-fable-5": true,
   "claude-fable-5-1": true,
   "claude-fable-5-2": true,

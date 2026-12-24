@@ -205,6 +205,7 @@ CHECK_ERROR_PATHS=(
   src/errors.ts
   src/language-model.ts
   src/models.ts
+  src/native-media.ts
   src/offline.ts
   src/opencode2/integration.ts
   src/opencode2/usage.ts

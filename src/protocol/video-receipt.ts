@@ -1,10 +1,12 @@
 import { imageContentHash } from "../image-input.js"
 import type { NativeVideo } from "../native-media.js"
+import { isBlobIdHash } from "./blob-store.js"
 import { readAllFieldsStrict } from "./struct.js"
 
 const fields = (data: Uint8Array | undefined) => data && readAllFieldsStrict(data)
 function bytes(data: Uint8Array | undefined, id: number) {
-  return fields(data)?.find(p => p.fn === id)?.bytes
+  const matches = fields(data)?.filter(p => p.fn === id)
+  return matches?.length === 1 ? matches[0]?.bytes : undefined
 }
 
 /** Verify the encoded AgentClientMessage, before compression. Keep only
@@ -32,7 +34,9 @@ export function encodedVideoHashes(request: Uint8Array, expected: readonly Nativ
  * A matching byte string elsewhere in the blob store proves nothing. */
 export function videoReceipt(checkpoint: Uint8Array | undefined, runId: string,
   expected: readonly string[], resolve: (id: Uint8Array) => Uint8Array | undefined): boolean {
-  const lookup = (id?: Uint8Array) => id?.length ? resolve(id) : undefined
+  // Match the KV channel's content-as-id convention. Never treat a missing
+  // binary hash as if it were the payload itself.
+  const lookup = (id?: Uint8Array) => id?.length ? resolve(id) ?? (isBlobIdHash(id) ? undefined : id) : undefined
   const ref = fields(checkpoint)?.filter(p => p.fn === 8).at(-1)?.bytes
   const user = lookup(bytes(bytes(lookup(ref), 1), 1))
   const message = bytes(user, 2)
@@ -41,9 +45,25 @@ export function videoReceipt(checkpoint: Uint8Array | undefined, runId: string,
   return expected.length > 0 && clips.length === expected.length && clips.every((clip, i) => {
     const parts = fields(clip.bytes)
     if (!parts || parts.some(p => p.fn === 12 && p.varint !== 0n)) return false
-    const ref = parts.find(p => p.fn === 1 || p.fn === 8 || p.fn === 9)
-    if (!ref) return false
-    const data = ref.fn === 8 ? ref.bytes : lookup(ref.fn === 1 ? ref.bytes : bytes(ref.bytes, 1))
+    // Cursor CLI selected_context_pb.js: SelectedVideo.data_or_blob_id
+    // also includes signed_url (#11) and prompt_upload_ref (#13). An
+    // ambiguous oneof cannot establish which bytes reached this turn.
+    const refs = parts.filter(p => [1, 8, 9, 11, 13].includes(p.fn))
+    const ref = refs[0]
+    if (refs.length !== 1 || !ref?.bytes) return false
+    let data: Uint8Array | undefined
+    if (ref.fn === 8) data = ref.bytes
+    if (ref.fn === 1) data = lookup(ref.bytes)
+    if (ref.fn === 9) {
+      const id = bytes(ref.bytes, 1)
+      if (!id?.length) return false
+      const stored = resolve(id)
+      const payloads = fields(ref.bytes)?.filter(p => p.fn === 2)
+      if (!payloads || payloads.length > 1 || (payloads.length && !payloads[0]?.bytes)) return false
+      const inline = payloads[0]?.bytes
+      if (stored && inline && !Buffer.from(stored).equals(inline)) return false
+      data = inline ?? stored
+    }
     return !!data && imageContentHash(data) === expected[i]
   })
 }

@@ -17,6 +17,7 @@ Run this checklist for changes to CreatePlan, SwitchMode, file-tool substitution
 
 - [ ] Check the [opt-in example](opencode-2.md#original-images-pdfs-and-videos) on a fresh session and a Desktop follow-up without a repeated model selection. Check the actual SDK entry, wire model and selected bytes. Use synthetic files with content absent from the prompt.
 - [ ] Confirm that three original images keep their order, a PDF uses selected documents and MP4/WebM uses selected videos. Check FPS on the request, no frame images or tool execution during video analysis, and the exact turn and original bytes in the checkpoint. A missing receipt must be visible.
+- [ ] Interrupt a video answer after a checkpoint. Verify the resumed Run receives no second upload, refuses tools, preserves earlier text and checks the original message ID. Switch to a model without video and verify the prior tool results survive a failed handoff and retry.
 - [ ] Reject a changed file and an unauthorized external file. A plain follow-up can use tools. Check provider switches, ordinary 1.x and 2.x requests with the option absent, and both usage sidebars.
 
 ## OpenCode 2.x model startup

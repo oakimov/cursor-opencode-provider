@@ -287,12 +287,15 @@ OpenCode attachment handling. The OpenCode 1.x entrypoints are unchanged.
 ```
 
 - Use the wire model ID for both 300k and 1M entries. A final `*` matches
-  a prefix. Only Gemini models are eligible for video. A setting does not
-  grant access to a model or guarantee the server accepts the file.
+  a nonempty prefix. Enable only models you have verified can accept the
+  format. The plugin advertises your choices to OpenCode. Cursor can still
+  refuse a file or model.
 - Attach a PNG, JPEG, WebP, GIF, PDF, MP4 or WebM explicitly. A path in
   prose does not grant read access. OpenCode checks read access and, for
   files outside the project, external directory access. A replaced file
-  must be attached again. Attachments queue behind a running turn.
+  must be attached again. Attachments queue behind a running turn. The
+  plugin checks file identity, permissions and the model settings again
+  before delivery. An inline data URL stays in the user message metadata.
 - Current attachments share 20 MiB. Each clip is limited to 15 MiB, with
   at most five clips and sixteen PDFs per turn. Context and server limits
   can make the usable budget smaller. An unprobed model may ignore an
@@ -300,7 +303,10 @@ OpenCode attachment handling. The OpenCode 1.x entrypoints are unchanged.
 - Video travels as the original bytes. `videoFps` is a server hint from
   0.25 to 20. Omit it to use the server default. The plugin does no local
   sampling, conversion or model substitution. A video question runs
-  without tools. Ask for file changes in the next message.
+  without tools, including after a reconnect. Ask for file changes in the
+  next message. When you switch to a model without video enabled, the
+  plugin rebuilds context from OpenCode history, including completed tool
+  results. Attach the clip again on an enabled model to have it analyzed again.
 - A warning means the returned checkpoint did not confirm the original
   clip for this turn. Treat the answer as unverified. A matching receipt
   confirms delivery only, not the server's internal sampling or accuracy.

@@ -1,5 +1,6 @@
 import protobuf from "protobufjs"
 import { readAllFieldsStrict } from "./struct.js"
+
 function hex(bytes: Uint8Array): string {
   let result = ""
   for (let index = 0; index < bytes.length; index++) {
@@ -52,6 +53,7 @@ export function collectReachableConversationBlobIds(
   checkpoint: Uint8Array,
   resolveBlob: ResolveBlob,
   onInlineVideo?: () => void,
+  onMissing?: (reason: string) => void,
 ): Set<string> {
   const reachable = new Set<string>()
 
@@ -59,7 +61,13 @@ export function collectReachableConversationBlobIds(
     if (id.length === 0) return undefined
     reachable.add(hex(id))
     const value = resolveBlob(id)
-    if (!value) throw new Error(`missing referenced blob ${hex(id)}`)
+    if (!value) {
+      // Inspection can still identify a clip on another turn. Compaction
+      // supplies no callback and must stop before pruning an incomplete graph.
+      const reason = `missing referenced blob ${hex(id)}`
+      if (!onMissing) throw new Error(reason)
+      onMissing(reason)
+    }
     return value
   }
 

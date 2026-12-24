@@ -34,7 +34,7 @@ export function selectTurnVideos(event: SessionContext, model: string, limits = 
       if (part?.type !== "media") continue
       const mime = part.media?.mediaType
       if (typeof mime !== "string" || !/^(?:image\/|video\/|application\/pdf$)/.test(mime)) continue
-      if (mime.startsWith("video/") && !video) rejectMedia("Video input requires an enabled Gemini model.")
+      if (mime.startsWith("video/") && !video) rejectMedia("Video input is unavailable on the selected Cursor model.")
       if (mime === "application/pdf" && !pdf) rejectMedia("PDF input is unavailable on this model.")
       const source = part.media.source
       const size = source?.type === "base64" && typeof source.data === "string"

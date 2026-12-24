@@ -306,7 +306,13 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     let sourceConnection: ConnectionInfo | undefined
     let disposed = false
     let inventoryPublished = false
-    let candidateInventory: { models: ModelInfo[]; connection?: ConnectionInfo; current: () => boolean } | undefined
+    type Inventory = {
+      models: ModelInfo[]
+      connection?: ConnectionInfo
+      current: () => boolean
+      wires?: ReadonlyMap<string, string>
+    }
+    let candidateInventory: Inventory | undefined
 
     // ── Credentials ─────────────────────────────────────────
     await track(ctx.integration.transform(applyCursorIntegration))
@@ -363,8 +369,12 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       ctx.provider.transform((editor) => {
         if (disposed) return
         const candidate = candidateInventory?.current() ? candidateInventory : undefined
-        wireModels = applyCursorProviderInventory(editor, candidate?.models ?? models,
+        const wires = applyCursorProviderInventory(editor, candidate?.models ?? models,
           candidate ? candidate.connection : sourceConnection, nativeMedia)
+        // The host can discard a transform after editor.add. Only published
+        // inventories may take ownership of an attachment from the host.
+        if (candidate) candidate.wires = wires
+        else wireModels = wires
       }),
     )
 
@@ -376,12 +386,13 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         return undefined
       })
       if (!current()) return false
-      const candidate = { models: next, connection, current }
+      const candidate: Inventory = { models: next, connection, current }
       candidateInventory = candidate
       try {
         await ctx.provider.reload()
         if (!current()) return false
         models = next
+        wireModels = candidate.wires ?? new Map()
         sourceConnection = connection
         inventoryPublished = true
         return true
@@ -650,10 +661,10 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         // Cursor's provider options are request-level; other providers'
         // protocols validate or forward them as unknown parameters.
         if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
-        if (nativeMedia && event.agent !== "compaction") {
-          const target = attachmentTarget(event.model.id)
-          if (target) {
-            await includeAttachments(ctx, event, nativeMedia, target.wire, target.limits)
+        if (event.agent !== "compaction") {
+          const target = nativeMedia && attachmentTarget(event.model.id)
+          await includeAttachments(ctx, event, nativeMedia, target?.wire, target?.limits)
+          if (nativeMedia && target) {
             const access = nativeAccess(nativeMedia, target.wire)
             selectTurnVideos(event, target.wire, target.limits, access.video, access.pdf)
           }
