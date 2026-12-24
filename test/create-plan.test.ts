@@ -6,7 +6,7 @@ import path from "node:path"
 import { execFileSync } from "node:child_process"
 import { createCursor } from "../src/index.js"
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import { pathToFileURL } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { readAllFields } from "../src/protocol/struct.js"
 import { handleInteractionQuery } from "../src/protocol/interactions.js"
@@ -589,7 +589,7 @@ describe("CreatePlan interaction #7", () => {
     expect(handled.createPlan?.toolName).toBe("write")
     expect(handled.createPlan?.persistence?.afterWrite.kind).toBe("ack")
     expect(handled.createPlan?.planUri).toMatch(/^file:\/\//)
-    const planPath = decodeURIComponent(new URL(handled.createPlan!.planUri!).pathname)
+    const planPath = fileURLToPath(handled.createPlan!.planUri!)
     expect(planPath.startsWith(path.join(hostGlobalDataDir(), "plans"))).toBe(true)
     expect(fs.existsSync(planPath)).toBe(false)
     expect(handled.createPlan!.persistence!.input.content).toContain("# Live Plan")
@@ -616,7 +616,7 @@ describe("CreatePlan interaction #7", () => {
       advertisedTools: ["write"],
     })
     expect(handled.outcome).toBe("bridged")
-    const planPath = decodeURIComponent(new URL(handled.createPlan!.planUri!).pathname)
+    const planPath = fileURLToPath(handled.createPlan!.planUri!)
     expect(planPath.startsWith(workspace + path.sep)).toBe(false)
     expect(fs.existsSync(path.join(workspace, ".opencode"))).toBe(false)
     expect(fs.readdirSync(workspace)).toEqual([".git"])
@@ -645,7 +645,7 @@ describe("CreatePlan interaction #7", () => {
     expect(handled.createPlan?.bridge.kind).toBe("approve")
     expect(handled.createPlan?.persistence?.afterWrite).toEqual({ kind: "review", toolName: "question" })
 
-    const planPath = decodeURIComponent(new URL(handled.createPlan!.planUri!).pathname)
+    const planPath = fileURLToPath(handled.createPlan!.planUri!)
     expect(fs.existsSync(planPath)).toBe(false)
     expect(handled.createPlan?.questionInput?.questions[0]?.question)
       .toBe(createPlanApprovalQuestion(planPath))
@@ -1527,7 +1527,7 @@ describe("CreatePlan through the host plan agent's plan_exit review", () => {
     const result = decodeMessage<any>("AgentClientMessage", writes[0]!)
       .interaction_response.create_plan_request_response.result
     expect(result.success).toBeDefined()
-    expect(decodeURIComponent(new URL(result.plan_uri).pathname)).toBe(hostPlanFile)
+    expect(fileURLToPath(result.plan_uri)).toBe(hostPlanFile)
     expect(getActiveCursorMode("create-plan-opencode-session")).toBe("agent")
     sessionManager.close(session, "ordinary-cleanup")
   })

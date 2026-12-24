@@ -162,7 +162,7 @@ describe("parallel tool-call pump", () => {
   })
 
   it.each([false, true])("runs a streamed edit after the call before it (patch catalog: %s)", async patch => {
-    const root = fs.mkdtempSync("/tmp/cursor-parallel-edit-")
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-parallel-edit-"))
     const target = path.join(root, "target.ts")
     fs.writeFileSync(target, "export const value = 1\n")
     const { session, reads, writes } = fixture([
@@ -221,7 +221,7 @@ describe("parallel tool-call pump", () => {
 
   it.each(fileToolCases)("%s: sends a %s edit_tool_call (%s file) to the host file tool", async (_name, model, file, host) => {
     const existing = file === "existing"
-    const root = fs.mkdtempSync("/tmp/cursor-patch-tool-")
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-patch-tool-"))
     const target = path.join(root, "target.txt")
     if (existing) fs.writeFileSync(target, "before\n")
     const { session, writes } = fixture([
@@ -277,7 +277,7 @@ describe("parallel tool-call pump", () => {
   it.each(fileToolHosts.map(host => [host.host, host] as const))(
     "%s: preserves CRLF intent when Cursor returns an LF-only correlated write",
     async (_name, host) => {
-      const root = fs.mkdtempSync("/tmp/cursor-crlf-edit-")
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-crlf-edit-"))
       const target = path.join(root, "target.txt")
       const source = "one\r\ntwo\r\nthree\r\n"
       fs.writeFileSync(target, source)
@@ -326,7 +326,7 @@ describe("parallel tool-call pump", () => {
   it.each(fileToolHosts.map(host => [host.host, host] as const))(
     "%s: completes a large private read when only edit remains permitted",
     async (_name, host) => {
-      const root = fs.mkdtempSync("/tmp/cursor-edit-only-")
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-edit-only-"))
       const target = path.join(root, "large.txt")
       const source = "original content\n".repeat(5000)
       const desired = source.replace("original content", "changed content")
@@ -370,7 +370,7 @@ describe("parallel tool-call pump", () => {
   it.each(fileToolHosts.map(host => [host.host, host] as const))(
     "%s: leaves an edit read to the host read tool when no file tool is permitted this turn",
     async (_name, host) => {
-      const root = fs.mkdtempSync("/tmp/cursor-patch-tool-")
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-patch-tool-"))
       const target = path.join(root, "target.txt")
       fs.writeFileSync(target, "before\n")
       const { session, writes } = fixture([
@@ -727,7 +727,7 @@ describe("parallel tool-call pump", () => {
         request, completed("interaction-call"),
         frame({ conversation_checkpoint_update: checkpoint }), text("after the answer"),
       ])
-      const root = fs.mkdtempSync("/tmp/cursor-interaction-checkpoint-")
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-interaction-checkpoint-"))
       session.cacheDir = root
       if (name === "cursor_plan_stage") {
         session.openCodeSessionId = "ses_stage_checkpoint"

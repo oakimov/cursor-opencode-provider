@@ -191,6 +191,20 @@ describe("provider / compatibility-layer architecture", () => {
     expect(found).toEqual([])
   })
 
+  test("only the replace module renames onto a file that may be open", () => {
+    // Windows refuses that while any reader has the file open (#296). The other
+    // renames publish or move to a name nobody reads yet: log rotation, the
+    // snapshot quarantine and the usage lease directory.
+    const owners = new Set(["fs-replace", "debug", "protocol/conversation-persistence", "usage-cache"]
+      .flatMap(name => [`src/${name}.ts`, `dist/${name}.js`, `dist/${name}.d.ts`]))
+    const files = [...SOURCE_FILES, ...DIST_FILES.filter(file => !file.endsWith(".json"))]
+    const others = files.filter(file => !owners.has(relative(file).split(path.sep).join("/")))
+    expect(violations(others, /\brename(?:Sync)?\(/)).toEqual([])
+    const renames = (name: string) => source(path.join(ROOT, `src/${name}.ts`)).match(/\brename\([^)]*\)/g)
+    expect(renames("protocol/conversation-persistence")).toEqual(["rename(filePath, quarantinePath)"])
+    expect(renames("usage-cache")).toEqual(["rename(candidate, lock)"])
+  })
+
   test("OpenCode 2.x native shell adapter never uses HTTP ShellApi or the classic supervisor", () => {
     expect(importViolations(
       [path.join(ROOT, "src/shell-native.ts")],

@@ -824,9 +824,28 @@ These are failure lessons shared by both hosts, not a replacement for
   module that spawns, and `test/architecture.test.ts` (`only the subprocess
   module starts child processes`) keeps it so; `test/subprocess.test.ts` pins
   the options and the released Windows device-id derivation (`REG_SZ<guid>`).
-  Unit tests run on Linux only, so CI's `Windows child processes` job runs it
-  natively: a detached, console-less parent checks that its hidden children
+  CI's `Windows full test suite` job runs it natively: a detached, console-less parent checks that its hidden children
   get no console window while a plain control child does.
+- **POSIX file and process rules are not Windows'.** Three reports had one
+  cause (#293, #296, #299): code that only ever ran on POSIX. Windows refuses to
+  rename onto a file any handle has open, so snapshot, model and usage saves
+  failed while another copy read them. `src/fs-replace.ts` waits for such a
+  reader for a bounded time and is the only module that renames onto a file that
+  may be open (`test/architecture.test.ts`). Waiting is useless when the reader
+  itself waits for the writer, so an inspection closes its snapshot handle right
+  after reading on Windows (`endInspection`); POSIX keeps it, because an open
+  inode's number cannot be reused before the identity check. A path through a
+  file is `ENOENT` there, not `ENOTDIR`: ask for the nearest existing ancestor
+  instead of trusting the code. A deadline nothing enforces must not be
+  reported as one: without the POSIX adapter the host's timeout moves the
+  command to the background, so the result says it still runs. Codecov measures
+  Linux only, so decide the platform when called and test it with `onPlatform`
+  and `test/windows-files.ts`. After the invalid snapshot was already gone,
+  a Windows `rmdir` failure still aborted hydration. Leave a busy empty directory
+  to the next pass (`removeEmptyQuarantine`, `test/conversation-maintenance.test.ts`).
+  Windows CI could create symlinks while a contributor's account could not.
+  Directory fixtures use junctions. Only file-link cases depend on the probe
+  in `test/platform.ts`. Register cleanup before creating links.
 - **A diagnostic cap must retain the incident.** Erasing the whole debug log
   at its cap, including on restart, lost the preceding failure (#160).
   Regression tests exercise retained line-aligned tails, startup/reload and

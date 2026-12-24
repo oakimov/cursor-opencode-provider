@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { canSymlinkFiles, directoryLinkType } from "./platform.js"
 import { decodeMessageSparse, encodeMessage } from "../src/protocol/messages.js"
 import {
   cursorEditReadAnswer,
@@ -252,6 +253,29 @@ describe("hostToolForCursorEdit", () => {
 })
 
 describe("cursorEditReadAnswer", () => {
+  it("sends a path through a file to the host when the system calls it missing, as Windows does", () => {
+    const workspace = tempDir()
+    const file = path.join(workspace, "inside.txt")
+    fs.writeFileSync(file, "one\n")
+    const answers = (...targets: string[]) => targets.map((target) => cursorEditReadAnswer(target, workspace))
+    const { lstatSync, statSync } = fs
+    const underFile = (target: unknown) => String(target).startsWith(file + path.sep)
+    const lstat = spyOn(fs, "lstatSync").mockImplementation(((target: string, options: fs.StatSyncOptions) =>
+      underFile(target) ? undefined : lstatSync(target, options)) as typeof fs.lstatSync)
+    const stat = spyOn(fs, "statSync").mockImplementation(((target: string, options: fs.StatSyncOptions) =>
+      underFile(target) ? undefined : statSync(target, options)) as typeof fs.statSync)
+    try {
+      expect(answers(path.join(file, "child"), path.join(file, "child", "nested"))).toEqual(["host", "host"])
+      expect(answers(path.join(workspace, "new.txt"), path.join(workspace, "new", "sub", "new.txt"))).toEqual(["empty", "empty"])
+      // No ancestor exists at all: a path on a drive that is not there.
+      stat.mockImplementation((() => undefined) as unknown as typeof fs.statSync)
+      expect(answers(path.join(workspace, "new.txt"))).toEqual(["host"])
+    } finally {
+      lstat.mockRestore()
+      stat.mockRestore()
+    }
+  })
+
   it("requires host authorization for existing files and answers missing targets itself", () => {
     const workspace = tempDir()
     const inside = path.join(workspace, "inside.txt")
@@ -267,31 +291,37 @@ describe("cursorEditReadAnswer", () => {
     const outsideDir = tempDir()
     const outside = path.join(outsideDir, "outside.txt")
     fs.writeFileSync(outside, "one\n")
-    const linkOut = path.join(workspace, "link-out.txt")
-    const linkIn = path.join(outsideDir, "link-in.txt")
-    const dangling = path.join(workspace, "dangling.txt")
-    fs.symlinkSync(outside, linkOut)
-    fs.symlinkSync(inside, linkIn)
-    fs.symlinkSync(path.join(outsideDir, "gone.txt"), dangling)
     const rootLink = path.join(tempDir(), "workspace-link")
-    fs.symlinkSync(workspace, rootLink)
+    fs.symlinkSync(workspace, rootLink, directoryLinkType)
 
     const cases: Array<[string, string, string, ReturnType<typeof cursorEditReadAnswer>, boolean]> = [
       ["regular workspace file", inside, workspace, "host-complete", true],
       ["empty workspace file", empty, workspace, "host-complete", true],
       ["workspace file through a symlinked root", path.join(rootLink, "inside.txt"), rootLink, "host-complete", true],
-      ["outside symlink into the workspace", linkIn, workspace, "host-complete", true],
       ["missing workspace file", path.join(workspace, "new.txt"), workspace, "empty", false],
+      ["missing workspace directories", path.join(workspace, "new", "sub", "new.txt"), workspace, "empty", false],
       ["missing outside file", path.join(outsideDir, "new.txt"), workspace, "empty", false],
       ["existing outside file", outside, workspace, "external", true],
       ["the workspace's parent", path.dirname(workspace), workspace, "external", false],
-      ["workspace symlink to an outside file", linkOut, workspace, "external", true],
-      // The handshake leaves it to the host; missing-target validation answers it first.
-      ["dangling workspace symlink", dangling, workspace, "external", false],
       ["workspace directory", subdir, workspace, "host", false],
       ["file over the edit limit", huge, workspace, "host", true],
       ["path through a file", path.join(inside, "child"), workspace, "host", false],
+      ["nested path through a file", path.join(inside, "child", "nested"), workspace, "host", false],
     ]
+    if (canSymlinkFiles) {
+      const linkOut = path.join(workspace, "link-out.txt")
+      const linkIn = path.join(outsideDir, "link-in.txt")
+      const dangling = path.join(workspace, "dangling.txt")
+      fs.symlinkSync(outside, linkOut)
+      fs.symlinkSync(inside, linkIn)
+      fs.symlinkSync(path.join(outsideDir, "gone.txt"), dangling)
+      cases.push(
+        ["outside symlink into the workspace", linkIn, workspace, "host-complete", true],
+        ["workspace symlink to an outside file", linkOut, workspace, "external", true],
+        // The handshake leaves it to the host; missing-target validation answers it first.
+        ["dangling workspace symlink", dangling, workspace, "external", false],
+      )
+    }
     expect(cases.map(([label, target, root, answer, reachesHost]) => ({
       label,
       answer: cursorEditReadAnswer(target, root),
@@ -618,6 +648,7 @@ describe("early edit rows", () => {
     },
     {
       label: "a workspace symlink to an outside file",
+      skip: !canSymlinkFiles,
       setup(workspace) {
         const outside = path.join(tempDir(), "outside.txt")
         fs.writeFileSync(outside, "one\n")
@@ -665,6 +696,7 @@ describe("early edit rows", () => {
   // Existing files require a host read; missing targets retain the early mutation row.
   const providerReadTargets: Array<{
     label: string
+    skip?: boolean
     setup(workspace: string): { root: string; file: string }
     text?: string
     tool: ExpectedTool
@@ -704,7 +736,7 @@ describe("early edit rows", () => {
       setup(workspace) {
         fs.writeFileSync(path.join(workspace, "notes.txt"), "one\n")
         const root = path.join(tempDir(), "workspace-link")
-        fs.symlinkSync(workspace, root)
+        fs.symlinkSync(workspace, root, directoryLinkType)
         return { root, file: path.join(root, "notes.txt") }
       },
       tool: replacesText,
@@ -729,6 +761,7 @@ describe("early edit rows", () => {
     {
       // Missing-target validation answers its read; Cursor then creates the file.
       label: "a dangling workspace symlink",
+      skip: !canSymlinkFiles,
       setup(workspace) {
         const file = path.join(workspace, "dangling.txt")
         fs.symlinkSync(path.join(tempDir(), "gone.txt"), file)
@@ -739,7 +772,7 @@ describe("early edit rows", () => {
   ]
   for (const target of providerReadTargets) {
     for (const catalog of catalogs) {
-      it(`routes the read and mutation of ${target.label} (${catalog.label})`, async () => {
+      it.skipIf(!!target.skip)(`routes the read and mutation of ${target.label} (${catalog.label})`, async () => {
         const { root, file } = target.setup(tempDir())
         // A refused edit keeps the step open until Cursor ends its turn.
         const { session, parts } = catalogSession(

@@ -6,6 +6,7 @@ import http2 from "node:http2"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { directoryLinkType } from "./platform.js"
 import { pathToFileURL } from "node:url"
 import { APICallError, type LanguageModelV3, type LanguageModelV3CallOptions, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { createCursor } from "../src/index.js"
@@ -1672,11 +1673,22 @@ describe("retry limits across OpenCode calls", () => {
 })
 
 describe("a session that returns to a Location", () => {
+  // Register each directory before copying or linking the second module graph.
+  const directories: string[] = []
+  function scratch(prefix: string) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+    directories.push(dir)
+    return dir
+  }
+  afterEach(() => {
+    for (const dir of directories.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
+  })
+
   it("resumes the conversation another Location advanced, without that Location's stale turn state", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-location-return-"))
-    const graph = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-location-graph-"))
+    const root = scratch("cursor-location-return-")
+    const graph = scratch("cursor-location-graph-")
     fs.cpSync(path.resolve(import.meta.dir, "../src"), path.join(graph, "src"), { recursive: true })
-    fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), "dir")
+    fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), directoryLinkType)
     const load = (file: string) => import(pathToFileURL(path.join(graph, "src", file)).href)
     const other = await load("index.ts") as typeof import("../src/index.js")
     const otherConnect = await load("transport/connect.ts") as typeof import("../src/transport/connect.js")
@@ -1738,16 +1750,14 @@ describe("a session that returns to a Location", () => {
       sessionManager.dispose()
       await settleRunSavesForTests()
       setHostCacheDirOverride(undefined)
-      fs.rmSync(root, { recursive: true, force: true })
-      fs.rmSync(graph, { recursive: true, force: true })
     }
   }, 30_000)
 
   it("leaves a Run it still holds alone when another Location advanced the conversation meanwhile", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-location-held-"))
-    const graph = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-location-graph-"))
+    const root = scratch("cursor-location-held-")
+    const graph = scratch("cursor-location-graph-")
     fs.cpSync(path.resolve(import.meta.dir, "../src"), path.join(graph, "src"), { recursive: true })
-    fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), "dir")
+    fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), directoryLinkType)
     const load = (file: string) => import(pathToFileURL(path.join(graph, "src", file)).href)
     const other = await load("index.ts") as typeof import("../src/index.js")
     const otherConnect = await load("transport/connect.ts") as typeof import("../src/transport/connect.js")
@@ -1816,8 +1826,6 @@ describe("a session that returns to a Location", () => {
       sessionManager.dispose()
       await settleRunSavesForTests()
       setHostCacheDirOverride(undefined)
-      fs.rmSync(root, { recursive: true, force: true })
-      fs.rmSync(graph, { recursive: true, force: true })
     }
   }, 30_000)
 })

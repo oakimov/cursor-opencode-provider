@@ -17,6 +17,7 @@ import re
 import runpy
 import shutil
 import signal
+import socketserver
 import subprocess
 import tempfile
 import threading
@@ -197,7 +198,14 @@ class Peer:
                     raw = gzip.decompress(raw)
                 self.answer(*peer.reply(raw))
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class LoopbackServer(http.server.ThreadingHTTPServer):
+            def server_bind(self):
+                # HTTPServer resolves a canonical hostname at bind time.
+                # The peer only serves numeric loopback and needs no DNS.
+                socketserver.TCPServer.server_bind(self)
+                self.server_name, self.server_port = self.server_address
+
+        self.server = LoopbackServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)

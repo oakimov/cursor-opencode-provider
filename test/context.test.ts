@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, spyOn
 import { mkdir, writeFile, rm } from "node:fs/promises"
 import { symlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
+import { canSymlinkFiles } from "./platform.js"
 import os from "node:os"
 import { isProjectConfigDisabled, loadMergedConfig } from "../src/context/rules.js"
 import { buildRequestContext, resetWorkspaceFactsForTests } from "../src/context/build.js"
@@ -173,7 +174,8 @@ describe("buildRequestContext", () => {
       writeFileSync(holder, "")
       const replaced = path.join(expectedProject, "terminals")
       await rm(replaced, { recursive: true, force: true })
-      symlinkSync(holder, replaced)
+      if (canSymlinkFiles) symlinkSync(holder, replaced)
+      else writeFileSync(replaced, "")
       const blocked = buildEnv(root)
       expect(blocked.terminals_folder).toBeUndefined()
       await rm(replaced, { force: true })

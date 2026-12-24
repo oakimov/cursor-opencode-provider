@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import { registerCursorImageSaveTool } from "../src/opencode2/image-save-tool.js"
 import type { PluginContext, ToolDefinition } from "../src/opencode2/types.js"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { canSymlinkFiles } from "./platform.js"
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { getHostCacheDirOverride, opencodeProjectDir, setHostCacheDirOverride } from "../src/context/paths.js"
 import { executeCursorImageSave, IMAGE_PERMISSION_DENIED_PREFIX } from "../src/image-save.js"
@@ -57,6 +58,11 @@ function tempDir(): string {
   tempDirs.push(dir)
   return dir
 }
+
+beforeEach(() => {
+  // Staged images are process-wide; start from none even if an earlier file left one.
+  clearPendingCursorImages()
+})
 
 afterEach(async () => {
   await settleRunSavesForTests()
@@ -1386,10 +1392,12 @@ describe("distinctImagePath", () => {
     fs.writeFileSync(target, PNG_A)
     expect(distinctImagePath(target, PNG_B, hash)).toBe(path.join(dir, hashedName))
     fs.rmSync(target)
-    fs.writeFileSync(path.join(dir, "real.png"), PNG_B)
-    fs.symlinkSync(path.join(dir, "real.png"), target)
-    expect(distinctImagePath(target, PNG_B, hash)).toBe(path.join(dir, hashedName))
-    fs.rmSync(target)
+    if (canSymlinkFiles) {
+      fs.writeFileSync(path.join(dir, "real.png"), PNG_B)
+      fs.symlinkSync(path.join(dir, "real.png"), target)
+      expect(distinctImagePath(target, PNG_B, hash)).toBe(path.join(dir, hashedName))
+      fs.rmSync(target)
+    }
     fs.mkdirSync(target)
     expect(distinctImagePath(target, PNG_B, hash)).toBe(path.join(dir, hashedName))
   })

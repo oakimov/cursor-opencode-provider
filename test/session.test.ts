@@ -9,9 +9,10 @@ import os from "node:os"
 import path from "node:path"
 import { createManagedTerminal } from "../src/terminal-runner.js"
 import { writeStreamMessage } from "../src/stream-write.js"
+import { posixOnly } from "./platform.js"
 
 let _seq = 0
-it("releases an unstarted shell reservation when cancellation closes its Run without a tool result", () => {
+it.skipIf(posixOnly)("releases an unstarted shell reservation when cancellation closes its Run without a tool result", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-session-terminal-"))
   try {
     const terminal = createManagedTerminal({ command: "touch denied", workingDirectory: root, timeoutMs: 0, timeoutBehavior: 0, backgroundSpawn: true }, root)
@@ -23,7 +24,7 @@ it("releases an unstarted shell reservation when cancellation closes its Run wit
     expect(fs.existsSync(terminal.file)).toBe(false)
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
-it("releases an unstarted shell reservation when a host Stop abandons its pending exec", () => {
+it.skipIf(posixOnly)("releases an unstarted shell reservation when a host Stop abandons its pending exec", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-session-terminal-"))
   try {
     const terminal = createManagedTerminal({ command: "touch stopped", workingDirectory: root, timeoutMs: 0, timeoutBehavior: 0, backgroundSpawn: true }, root)

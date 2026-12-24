@@ -43,12 +43,12 @@ import {
   queueHostAgentModeSwitch,
   resetHostAgentModeSwitchForTests,
 } from "../src/host-agent-mode.js"
-import { consumeCursorShellResult, CURSOR_TIMEOUT_BACKGROUND, CURSOR_TIMEOUT_CANCEL, registerCursorShellCall, resetCursorShellCalls } from "../src/shell-timeout.js"
+import { consumeCursorShellResult, cursorShellEnvForCall, CURSOR_TIMEOUT_BACKGROUND, CURSOR_TIMEOUT_CANCEL, registerCursorShellCall, resetCursorShellCalls } from "../src/shell-timeout.js"
 import { createManagedTerminal } from "../src/terminal-runner.js"
 import { listenForHostSteers, matchEarlySteers, recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
 import { nativeShellView, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { toolResultFailure } from "../src/opencode2/tool-results.js"
-import { stageCursorImage } from "../src/image-staging.js"
+import { discardPendingCursorImage, stageCursorImage } from "../src/image-staging.js"
 import { hostPlansDir, opencode2PlanDir, setHostCacheDirOverride, setNativePlansDir } from "../src/context/paths.js"
 import { hostSkillFiles, resetHostSkillFilesForTests } from "../src/context/skills.js"
 import { readCache, writeCache } from "../src/models.js"
@@ -1287,6 +1287,8 @@ describe("opencode2 setup", () => {
           agent: "plan", action: "edit", resources: ["assets/denied.png"],
         })
       } finally {
+        // A refused save keeps its staged bytes for a retry; do not leak them into later files.
+        discardPendingCursorImage(image_id)
         rmSync(workspace, { recursive: true, force: true })
       }
     },
@@ -2948,16 +2950,22 @@ describe("opencode2 setup", () => {
     expect(queueHostAgentModeSwitch({ sessionID: "s-reload", targetModeID: "agent" })).toBe(false)
   })
 
+  const windows = process.platform === "win32"
+
   test("shell create.before preserves the approved command and selected shell grammar", async () => {
     const { ctx, hooks } = fakeContext()
     await setupPlugin(ctx)
     const executionID = "cursor_shell_env"
+    const cwd = windows ? "C:\\work\\project" : "/tmp"
+    const shell = windows ? "pwsh.exe" : "/bin/bash"
+    // Exercise the fallback spawn adapter on POSIX and the host's own background flag on Windows.
     registerCursorShellCall(executionID, {
+      native_opencode2: windows,
       background_shell_spawn: true,
       command: "echo hello",
-      working_directory: "/tmp",
+      working_directory: cwd,
     })
-    const input = { command: "echo hello" }
+    const input = { command: "echo hello", ...(windows ? { background: true } : {}) }
     await hooks.get("tool.execute.before")!({
       tool: "shell",
       sessionID: "session",
@@ -2966,15 +2974,22 @@ describe("opencode2 setup", () => {
       id: executionID,
       input,
     })
-    const event = { command: "echo hello", cwd: "/tmp", timeout: 0, shell: "/bin/bash", env: {} as Record<string, string | undefined> }
+    const event = { command: input.command, cwd, timeout: 0, shell, env: { PRESERVED: "yes" } }
     await hooks.get("shell.create.before")!(event)
     expect(event.command).toBe("echo hello")
-    expect(event.shell.endsWith("/bash")).toBe(true)
-    expect(event.shell).not.toBe("/bin/bash")
-    // The payload shell and its options ride as wrapper arguments, never in the environment.
-    expect(readFileSync(event.shell, "utf8")).toContain("'/bin/bash' \"$@\"")
-    expect(readFileSync(event.shell, "utf8")).not.toContain("CURSOR_SHELL_EXECUTABLE")
-    expect(event.env).toEqual({})
+    expect(event.env).toEqual({ PRESERVED: "yes" })
+    if (windows) {
+      expect(input).toEqual({ command: "echo hello", background: true })
+      expect(event).toMatchObject({ shell, cwd, timeout: 0 })
+      expect(cursorShellEnvForCall(executionID)).toBeUndefined()
+    } else {
+      expect(event.shell.endsWith("/bash")).toBe(true)
+      expect(event.shell).not.toBe(shell)
+      // The payload shell and its options ride as wrapper arguments, never in the environment.
+      const adapter = readFileSync(event.shell, "utf8")
+      expect(adapter).toContain("'/bin/bash' \"$@\"")
+      expect(adapter).not.toContain("CURSOR_SHELL_EXECUTABLE")
+    }
   })
 
   test("a shell whose command a later hook rewrote does not hold back identical shells", async () => {
@@ -3046,6 +3061,27 @@ describe("opencode2 setup", () => {
     expect(result.content[0]?.text).toBe(raw)
     expect(result.metadata.output).toBe(raw)
     expect(consumeCursorShellResult(id, result.content[0]!.text)).toEqual({ output: raw, outcome: { kind: "exit", code: 0 } })
+  })
+
+  test.each([CURSOR_TIMEOUT_BACKGROUND, CURSOR_TIMEOUT_CANCEL])("native Windows 2.x keeps timeout and shell environment for behavior %i", async behavior => {
+    const { ctx, hooks } = fakeContext()
+    await setupPlugin(ctx)
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+    try {
+      for (const cwd of ["C:/work/project", "\\\\server\\share\\project"]) {
+        const id = `cursor_native_${behavior}_${cwd.length}`
+        registerCursorShellCall(id, { native_opencode2: true, command: "echo original", shell_stream: true,
+          working_directory: cwd, timeout_behavior: behavior, timeout_ms: 1234, hard_timeout_ms: 5678 })
+        const input = { command: "echo approved", timeout: 1234, workdir: cwd }
+        await hooks.get("tool.execute.before")!({ tool: "shell", id, sessionID: "s", agent: "build", messageID: "m", input })
+        const event = { command: input.command, cwd, shell: "pwsh.exe", env: { PRESERVED: "yes" } }
+        await hooks.get("shell.create.before")!(event)
+        expect(event).toEqual({ command: "echo approved", cwd, shell: "pwsh.exe", env: { PRESERVED: "yes" } })
+        expect(input).toEqual({ command: "echo approved", timeout: 1234, workdir: cwd })
+        expect(cursorShellEnvForCall(id)).toBeUndefined()
+      }
+    } finally { Object.defineProperty(process, "platform", platform) }
   })
 
   test("shell execute.after reports OpenCode 2 cancel timeout-background as timeout", async () => {
@@ -3154,52 +3190,96 @@ describe("opencode2 setup", () => {
     expect(consumeCursorShellResult(executionID, '{"error":{"type":"permission.rejected","message":"Permission denied: shell"},"content":[]}').error).toBe("Permission denied: shell")
   })
 
+  // Windows cannot create a POSIX supervisor. Reproduce only the unclaimed files
+  // that releaseUnstartedTerminal owns, without installing or running a launcher.
+  function reservationFiles(root: string, shellId: number) {
+    const job = crypto.randomUUID()
+    const jobs = join(root, "terminals", ".jobs")
+    const directory = join(jobs, job)
+    const file = join(root, "terminals", `${shellId}.txt`)
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(file, "", { flag: "wx" })
+    writeFileSync(join(directory, "owner.json"), JSON.stringify({ shellId, file, workspace: root }))
+    writeFileSync(join(jobs, `${shellId}.json`), JSON.stringify({ shellId, job }), { flag: "wx" })
+    return { shellId, directory, file }
+  }
+
+  function reserveShell(root: string, callID: string, shellId: number) {
+    const policy = { command: "true", workingDirectory: root, timeoutMs: 0, timeoutBehavior: 0, backgroundSpawn: true }
+    const terminal = windows ? reservationFiles(root, shellId) : createManagedTerminal(policy, root)
+    registerCursorShellCall(callID, {
+      background_shell_spawn: true, command: policy.command, working_directory: root,
+      managed_job_directory: terminal.directory,
+      ...("command" in terminal ? { managed_command: terminal.command } : {}),
+    })
+    return { ...terminal, index: join(root, "terminals", ".jobs", `${terminal.shellId}.json`) }
+  }
+
+  function expectReservation(terminal: ReturnType<typeof reserveShell>, present: boolean) {
+    for (const path of [terminal.file, terminal.directory, terminal.index]) expect(existsSync(path), path).toBe(present)
+  }
+
+  const setupAt = async (bus: ReturnType<typeof fakeEventBus>, directory = "/workspace", implementation = plugin) => {
+    const fake = fakeContext()
+    fake.ctx.location = { directory }
+    fake.ctx.event.subscribe = bus.subscribe
+    return { ...fake, cleanup: await setupPlugin(fake.ctx, implementation) }
+  }
+
+  const permissionAsked = (sessionID: string, id: string, callID: string) => ({
+    type: "permission.asked", data: { id, sessionID, source: { type: "tool", id: callID, messageID: "m" } },
+  })
+
   test.each(["reject", "failed", "deleted", "disconnected"])("releases unstarted reservations on %s without execute.after or a next turn", async kind => {
     const root = mkdtempSync(join(tmpdir(), "cursor-rejected-tool-"))
-    const callID = "cursor_reject_cleanup_1"
-    const terminal = createManagedTerminal({ command: "true", workingDirectory: root, timeoutMs: 0, timeoutBehavior: 0, backgroundSpawn: true }, root)
-    registerCursorShellCall(callID, { background_shell_spawn: true, command: "true", working_directory: root, managed_command: terminal.command, managed_job_directory: terminal.directory })
-    const asked = { type: "permission.asked", data: { id: "per_cleanup", sessionID: "s-cleanup", source: { type: "tool", id: callID, messageID: "m" } } }
-    const end = kind === "reject" ? { type: "permission.replied", data: { requestID: "per_cleanup", sessionID: "s-cleanup", reply: "reject" } }
-      : kind === "failed" ? { type: "session.tool.failed", data: { id: callID, sessionID: "s-cleanup", error: { type: "aborted", message: "Interrupted" } } }
-      : { type: "session.deleted", data: { sessionID: "s-cleanup" } }
     try {
-      const { ctx } = fakeContext(kind === "disconnected" ? [asked] : [asked, end])
-      await setupPlugin(ctx)
-      for (let i = 0; i < 50 && existsSync(terminal.file); i++) await Bun.sleep(1)
-      expect(existsSync(terminal.file)).toBe(false)
-      expect(existsSync(terminal.directory)).toBe(false)
-      expect(existsSync(join(root, "terminals", ".jobs", `${terminal.shellId}.json`))).toBe(false)
+      const callID = `cursor_cleanup_${kind}`
+      const sessionID = `s-cleanup-${kind}`
+      const terminal = reserveShell(root, callID, 1234)
+      const asked = permissionAsked(sessionID, "per_cleanup", callID)
+      expectReservation(terminal, true)
+      if (kind === "disconnected") {
+        await setupPlugin(fakeContext([asked]).ctx)
+        await until(() => !existsSync(terminal.file))
+      } else {
+        // Ending the stream would release every pending ask and mask a missing event handler.
+        const bus = fakeEventBus()
+        await setupAt(bus)
+        await bus.publish(asked)
+        expectReservation(terminal, true)
+        await bus.publish(kind === "reject"
+          ? { type: "permission.replied", data: { requestID: asked.data.id, sessionID, reply: "reject" } }
+          : kind === "failed"
+            ? { type: "session.tool.failed", data: { id: callID, sessionID, error: { type: "aborted", message: "Interrupted" } } }
+            : { type: "session.deleted", data: { sessionID } })
+      }
+      expectReservation(terminal, false)
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
   test("a rejected permission also releases the session's other pending shell reservations", async () => {
     const root = mkdtempSync(join(tmpdir(), "cursor-rejected-siblings-"))
-    const first = createManagedTerminal({ command: "true", workingDirectory: root, timeoutMs: 0, timeoutBehavior: 0, backgroundSpawn: true }, root)
-    const second = createManagedTerminal({ command: "true", workingDirectory: root, timeoutMs: 0, timeoutBehavior: 0, backgroundSpawn: true }, root)
-    registerCursorShellCall("cursor_reject_a", { background_shell_spawn: true, command: "true", working_directory: root, managed_command: first.command, managed_job_directory: first.directory })
-    registerCursorShellCall("cursor_reject_b", { background_shell_spawn: true, command: "true", working_directory: root, managed_command: second.command, managed_job_directory: second.directory })
-    const asked = (id: string, callID: string) => ({ type: "permission.asked", data: { id, sessionID: "s-siblings", source: { type: "tool", id: callID, messageID: "m" } } })
     try {
-      const { ctx } = fakeContext([
-        asked("per_a", "cursor_reject_a"),
-        asked("per_b", "cursor_reject_b"),
-        { type: "permission.replied", data: { requestID: "per_a", sessionID: "s-siblings", reply: "reject" } },
-      ])
-      await setupPlugin(ctx)
-      for (let i = 0; i < 50 && (existsSync(first.file) || existsSync(second.file)); i++) await Bun.sleep(1)
-      expect(existsSync(first.file)).toBe(false)
-      expect(existsSync(second.file)).toBe(false)
+      const bus = fakeEventBus()
+      const { cleanup } = await setupAt(bus)
+      const first = reserveShell(root, "cursor_reject_a", 1234)
+      const second = reserveShell(root, "cursor_reject_b", 1235)
+      const other = reserveShell(root, "cursor_other_session", 1236)
+      await bus.publish(permissionAsked("s-siblings", "per_a", "cursor_reject_a"))
+      await bus.publish(permissionAsked("s-siblings", "per_b", "cursor_reject_b"))
+      await bus.publish(permissionAsked("s-other", "per_other", "cursor_other_session"))
+      for (const terminal of [first, second, other]) expectReservation(terminal, true)
+
+      await bus.publish({ type: "permission.replied", data: { requestID: "per_a", sessionID: "s-siblings", reply: "reject" } })
+      expectReservation(first, false)
+      expectReservation(second, false)
+      expectReservation(other, true)
+      await cleanup()
+      expectReservation(other, false)
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
   describe("pending shell asks across Locations", () => {
-    const setupAt = async (bus: ReturnType<typeof fakeEventBus>, directory: string, implementation = plugin) => {
-      const fake = fakeContext()
-      fake.ctx.location = { directory }
-      fake.ctx.event.subscribe = bus.subscribe
-      return { ...fake, cleanup: await setupPlugin(fake.ctx, implementation) }
-    }
     const askShell = async (
       bus: ReturnType<typeof fakeEventBus>,
       hooks: Map<string, (input: any) => any>,
@@ -3207,17 +3287,36 @@ describe("opencode2 setup", () => {
       cwd: string,
     ) => {
       const command = `echo ran-${callID}`
+      // A native Windows shell has no disposable adapter. Attach an inert
+      // reservation to observe exactly when the permission observer releases it.
+      const reservation = windows ? reservationFiles(cwd, 1234) : undefined
       registerCursorShellCall(callID, {
-        shell_stream: true, command, working_directory: cwd, timeout_ms: 5_000, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND,
+        native_opencode2: true, shell_stream: true, command, working_directory: cwd,
+        timeout_ms: 5_000, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND, hard_timeout_ms: 10_000,
+        managed_job_directory: reservation?.directory,
       })
-      await hooks.get("tool.execute.before")!({ tool: "shell", sessionID: `ses_${callID}`, agent: "build", messageID: "m", id: callID, input: { command } })
-      const create = { command, cwd, timeout: 0, shell: "/bin/sh", env: {} as Record<string, string | undefined> }
+      const input = { command, timeout: 5_000, workdir: cwd }
+      await hooks.get("tool.execute.before")!({ tool: "shell", sessionID: `ses_${callID}`, agent: "build", messageID: "m", id: callID, input })
+      expect(input).toEqual({ command, timeout: 5_000, workdir: cwd })
+      const shell = windows ? "powershell.exe" : "/bin/sh"
+      const create = { command: input.command, cwd, timeout: input.timeout, shell, env: { PRESERVED: "yes" } }
       await hooks.get("shell.create.before")!(create)
-      expect(create.shell).not.toBe("/bin/sh")
-      await bus.publish({ type: "permission.asked", data: { id: `per_${callID}`, sessionID: `ses_${callID}`, source: { type: "tool", id: callID, messageID: "m" } } })
-      return { command, shell: create.shell, sessionID: `ses_${callID}`, requestID: `per_${callID}` }
+      expect(create).toMatchObject({ command, cwd, timeout: 5_000 })
+      expect(create.env).toEqual({ PRESERVED: "yes" })
+      if (windows) {
+        expect(create.shell).toBe(shell)
+        expect(cursorShellEnvForCall(callID)).toBeUndefined()
+      } else {
+        expect(create.shell).not.toBe(shell)
+        expect(create.shell.endsWith("/sh")).toBe(true)
+      }
+      const resource = reservation?.directory ?? create.shell
+      await bus.publish(permissionAsked(`ses_${callID}`, `per_${callID}`, callID))
+      expect(existsSync(resource)).toBe(true)
+      return { command: create.command, shell: create.shell, resource, sessionID: `ses_${callID}`, requestID: `per_${callID}` }
     }
 
+    // Cold PowerShell startup can exceed Bun's default timeout on a hosted Windows runner.
     test("disposing another Location's setup keeps a pending ask's shell, which runs once approved", async () => {
       const cwd = mkdtempSync(join(tmpdir(), "cursor-pending-ask-"))
       try {
@@ -3227,16 +3326,18 @@ describe("opencode2 setup", () => {
         const ask = await askShell(bus, a.hooks, "cursor_pending_a", cwd)
 
         await b.cleanup()
+        expect(existsSync(ask.resource)).toBe(true)
         await bus.publish({ type: "permission.replied", data: { requestID: ask.requestID, sessionID: ask.sessionID, reply: "once" } })
 
-        expect(existsSync(ask.shell)).toBe(true)
-        const ran = Bun.spawnSync([ask.shell, "-c", ask.command], { cwd })
+        expect(existsSync(ask.resource)).toBe(true)
+        const args = windows ? ["-NoProfile", "-NonInteractive", "-Command"] : ["-c"]
+        const ran = Bun.spawnSync([ask.shell, ...args, ask.command], { cwd, windowsHide: true })
         expect(ran.exitCode).toBe(0)
-        expect(ran.stdout.toString()).toContain("ran-cursor_pending_a")
+        expect(ran.stdout.toString().trim()).toBe("ran-cursor_pending_a")
         await a.hooks.get("tool.execute.after")!({ tool: "shell", id: "cursor_pending_a", status: "completed", input: { command: ask.command }, result: { output: ran.stdout.toString(), metadata: {} } })
-        expect(existsSync(ask.shell)).toBe(false)
+        expect(existsSync(ask.resource)).toBe(false)
       } finally { rmSync(cwd, { recursive: true, force: true }) }
-    })
+    }, windows ? 20_000 : undefined)
 
     test("a setup reloaded while another Location stays open takes over pending asks, and the last setup to go releases them", async () => {
       const cwd = mkdtempSync(join(tmpdir(), "cursor-pending-reload-"))
@@ -3248,10 +3349,10 @@ describe("opencode2 setup", () => {
         // OpenCode closes the old activation before it loads the replacement.
         await first.cleanup()
         const reloaded = await setupAt(bus, "/project")
-        expect(existsSync(rejected.shell)).toBe(true)
+        expect(existsSync(rejected.resource)).toBe(true)
 
         await bus.publish({ type: "permission.replied", data: { requestID: rejected.requestID, sessionID: rejected.sessionID, reply: "reject" } })
-        expect(existsSync(rejected.shell)).toBe(false)
+        expect(existsSync(rejected.resource)).toBe(false)
         const event: any = { sessionID: rejected.sessionID, agent: "build", model: { providerID: "cursor" }, options: {}, messages: [{ role: "tool", content: [{ type: "tool-result", id: "cursor_reload_rejected", name: "shell", result: { type: "error", value: { error: { type: "aborted", message: "Interrupted" }, content: [] } } }] }] }
         reloaded.sessionLocations.set(rejected.sessionID, "/project")
         await reloaded.hooks.get("session.context")!(event)
@@ -3259,9 +3360,9 @@ describe("opencode2 setup", () => {
 
         const abandoned = await askShell(bus, reloaded.hooks, "cursor_reload_abandoned", cwd)
         await other.cleanup()
-        expect(existsSync(abandoned.shell)).toBe(true)
+        expect(existsSync(abandoned.resource)).toBe(true)
         await reloaded.cleanup()
-        expect(existsSync(abandoned.shell)).toBe(false)
+        expect(existsSync(abandoned.resource)).toBe(false)
       } finally { rmSync(cwd, { recursive: true, force: true }) }
     })
 
@@ -3274,10 +3375,12 @@ describe("opencode2 setup", () => {
         await setupAt(bus, "/project-other")
         const ask = await askShell(bus, first.hooks, "cursor_reload_gap", cwd)
         await first.cleanup()
+        expect(existsSync(ask.resource)).toBe(true)
         await bus.publish({ type: "permission.replied", data: { requestID: ask.requestID, sessionID: ask.sessionID, reply: "reject" } })
+        expect(existsSync(ask.resource)).toBe(false)
         const graph = mkdtempSync(join(cwd, "cursor-module-graph-"))
         cpSync(resolve(import.meta.dir, "../src"), join(graph, "src"), { recursive: true })
-        symlinkSync(resolve(import.meta.dir, "../node_modules"), join(graph, "node_modules"), "dir")
+        symlinkSync(resolve(import.meta.dir, "../node_modules"), join(graph, "node_modules"), windows ? "junction" : "dir")
         const copy: typeof import("../src/plugin-opencode2.js") = await import(pathToFileURL(join(graph, "src/plugin-opencode2.ts")).href)
         expect(copy.default.setup).not.toBe(plugin.setup)
         const replacement = await setupAt(bus, "/project", copy.default)
@@ -3307,7 +3410,7 @@ describe("opencode2 setup", () => {
         const active = await setupAt(bus, "/project")
         const ask = await askShell(bus, active.hooks, "cursor_failed_observer", cwd)
         await active.cleanup()
-        expect(existsSync(ask.shell)).toBe(false)
+        expect(existsSync(ask.resource)).toBe(false)
       } finally { rmSync(cwd, { recursive: true, force: true }) }
     })
   })

@@ -7,6 +7,7 @@ import { createManagedTerminal, releaseUnstartedTerminal, type ManagedTerminal }
 import { runtimeExecMessages, runtimeLayout } from "../src/runtime-files.js"
 import { decodeMessageSparse } from "../src/protocol/messages.js"
 import { processTable, stopProcessesUsing } from "./process-cleanup.js"
+import { posixOnly } from "./platform.js"
 import { CURSOR_TIMEOUT_BACKGROUND, captureCursorShellResult, consumeCursorShellResult, registerCursorShellCall, resetCursorShellCalls } from "../src/shell-timeout.js"
 
 let root: string
@@ -90,7 +91,7 @@ async function waitDone(terminal: ManagedTerminal) {
   return fs.readFileSync(terminal.file, "utf8")
 }
 
-describe("managed terminal supervisor", () => {
+describe.skipIf(posixOnly)("managed terminal supervisor", () => {
   it("reaps a deadline sleep when TERM arrives before its PID assignment", async () => {
     const terminal = job("true", { timeoutMs: 30_000 })
     // Force the signal into the actual generated deadline's fork/assignment
@@ -937,7 +938,7 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
 
 // OpenCode 2.3.0's process daemon keeps an exited command's process group reserved and SIGKILLs it
 // once 25 later commands have exited (#191). Both majors TERM that group on Stop or their timeout.
-describe("managed terminal and the launcher's process group", () => {
+describe.skipIf(posixOnly)("managed terminal and the launcher's process group", () => {
   it.each(["spawn", "soft handoff"].flatMap(kind => ["/bin/sh", "/bin/dash", "/bin/bash", "/bin/zsh"].map(shell => [kind, shell] as const)))(
     "keeps a %s job running to its real exit when the host kills the exited launcher's group under %s",
     async (kind, shell) => {

@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from "bun:test"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { sessionManager, type CursorSession } from "../src/session.js"
@@ -164,7 +165,7 @@ async function hostNoteAfterRestart(root: string, sessionKey: string): Promise<s
 }
 
 function tempRoot(): string {
-  return fs.mkdtempSync(path.join("/tmp", "cursor-host-notes-"))
+  return fs.mkdtempSync(path.join(os.tmpdir(), "cursor-host-notes-"))
 }
 
 afterEach(() => {

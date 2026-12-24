@@ -837,11 +837,24 @@ const MAX_EDIT_SOURCE_BYTES = 50 * 1024 * 1024
  */
 export type CursorEditReadAnswer = "empty" | "host-complete" | "external" | "host"
 
+/**
+ * Whether a file could be created at a path that does not exist: its nearest
+ * existing ancestor is a directory. Windows reports a path through a regular
+ * file as ENOENT, where POSIX reports ENOTDIR.
+ */
+function belowDirectory(absolutePath: string): boolean {
+  for (let parent = path.dirname(absolutePath); ; parent = path.dirname(parent)) {
+    const stat = fs.statSync(parent, { throwIfNoEntry: false })
+    if (stat) return stat.isDirectory()
+    if (parent === path.dirname(parent)) return false
+  }
+}
+
 export function cursorEditReadAnswer(absolutePath: string, workspaceRoot: string): CursorEditReadAnswer {
   try {
-    fs.lstatSync(absolutePath)
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "empty" : "host"
+    if (!fs.lstatSync(absolutePath, { throwIfNoEntry: false })) return belowDirectory(absolutePath) ? "empty" : "host"
+  } catch {
+    return "host"
   }
   // Do not bypass OpenCode's external-directory permission boundary.
   let relative: string

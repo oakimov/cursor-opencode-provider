@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test"
 import { cpSync, mkdtempSync, rmSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { directoryLinkType } from "./platform.js"
 import { pathToFileURL } from "node:url"
 import * as agentUrlA from "../src/agent-url.js"
 import * as renewalA from "../src/auth-renewal.js"
@@ -19,7 +20,7 @@ function secondGraph() {
   const dir = mkdtempSync(path.join(tmpdir(), "cursor-module-graph-"))
   graphDirs.push(dir)
   cpSync(path.join(import.meta.dir, "../src"), path.join(dir, "src"), { recursive: true })
-  symlinkSync(path.join(import.meta.dir, "../node_modules"), path.join(dir, "node_modules"), "dir")
+  symlinkSync(path.join(import.meta.dir, "../node_modules"), path.join(dir, "node_modules"), directoryLinkType)
   return {
     load: <T>(file: string): Promise<T> => import(pathToFileURL(path.join(dir, "src", file)).href) as Promise<T>,
   }

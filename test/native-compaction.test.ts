@@ -11,6 +11,7 @@ import http2 from "node:http2"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { directoryLinkType } from "./platform.js"
 import { pathToFileURL } from "node:url"
 import { APICallError, type JSONValue, type LanguageModelV3CallOptions, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { billingLedger } from "../src/billing.js"
@@ -4507,7 +4508,7 @@ async function withEarlierCopy(body: (copy: {
   const ownStops = new Set(stops)
   const graph = path.join(root, "earlier-copy")
   fs.cpSync(path.resolve(import.meta.dir, "../src"), path.join(graph, "src"), { recursive: true })
-  fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), "dir")
+  fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), directoryLinkType)
   const load = (file: string) => import(pathToFileURL(path.join(graph, "src", file)).href)
   const earlier = await load("index.ts") as typeof import("../src/index.js")
   const earlierConnect = await load("transport/connect.ts") as typeof import("../src/transport/connect.js")

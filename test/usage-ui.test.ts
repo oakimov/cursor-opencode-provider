@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it } from "bun:test"
+import { afterEach, describe, expect, it, spyOn } from "bun:test"
+import * as files from "node:fs/promises"
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { USAGE_CACHE_DIR } from "../src/shared.js"
 import { setUsageUiEnabled, usageUiEnabled } from "../src/usage-ui.js"
+import { onPlatform } from "./platform.js"
 
 const roots: string[] = []
 
@@ -84,6 +86,19 @@ describe("CURSOR_USAGE_UI", () => {
         expect(await readdir(path.join(cacheRoot, USAGE_CACHE_DIR))).toEqual(["ui.json"])
       }
     }
+  })
+
+  it.each([true, false])("waits on Windows while another client reads the saved choice (ifUnset %p)", async (ifUnset) => {
+    const cacheRoot = await root()
+    const { rename } = files
+    const busy = spyOn(files, "rename").mockImplementationOnce(async () => {
+      throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" })
+    }).mockImplementation(rename)
+    try {
+      expect(await onPlatform("win32", () => setUsageUiEnabled(false, { cacheRoot, env: env(), ifUnset }))).toBe(true)
+      expect(busy).toHaveBeenCalledTimes(2)
+    } finally { busy.mockRestore() }
+    expect(await usageUiEnabled({ cacheRoot, env: env() })).toBe(false)
   })
 
   it("ifUnset yields to a choice another process or package copy saves at the same time", async () => {

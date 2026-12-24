@@ -4,6 +4,7 @@ import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { encodeMessage } from "./protocol/messages.js"
 import { trace } from "./debug.js"
+import { replaceFileSync } from "./fs-replace.js"
 import { processShared } from "./process-shared.js"
 import { processAlive } from "./process-alive.js"
 import { refreshNativeTerminalIfMapped } from "./shell-native.js"
@@ -368,7 +369,7 @@ async function writeSpillLocked(layout: RuntimeLayout, target: string, content: 
       runtimeLayout(layout.root)
       const currentParent = fs.lstatSync(layout.agentTools)
       if (currentParent.ino !== parent.ino || currentParent.dev !== parent.dev) throw new Error("Runtime directory changed during write")
-      fs.renameSync(temporary, target)
+      replaceFileSync(temporary, target)
     } finally {
       await handle.close().catch(() => {})
       await unlink(temporary).catch(() => {})

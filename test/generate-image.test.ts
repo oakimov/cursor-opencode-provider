@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { canSymlinkFiles, directoryLinkType } from "./platform.js"
 import { pathToFileURL } from "node:url"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { handleInteractionQuery } from "../src/protocol/interactions.js"
@@ -170,7 +171,7 @@ describe("write target remapping", () => {
 
   it("rebases an unknown absolute target into the project assets folder", () => {
     expect(remapCursorImageWritePath("/somewhere/else/icon.png", roots()))
-      .toBe(path.join("/cache/projects/slug", "assets", "icon.png"))
+      .toBe(path.resolve("/cache/projects/slug/assets/icon.png"))
   })
 
   it("resolves a relative target against the project folder", () => {
@@ -180,9 +181,9 @@ describe("write target remapping", () => {
 
   it("gives an empty or escaping target a real home instead of failing", () => {
     expect(remapCursorImageWritePath("", roots()))
-      .toBe(path.join("/cache/projects/slug", "assets", "generated-image.png"))
+      .toBe(path.resolve("/cache/projects/slug/assets/generated-image.png"))
     expect(remapCursorImageWritePath("../../etc/passwd", roots()))
-      .toBe(path.join("/cache/projects/slug", "assets", "passwd"))
+      .toBe(path.resolve("/cache/projects/slug/assets/passwd"))
   })
 })
 
@@ -450,10 +451,11 @@ describe("containment across both write roots", () => {
   it("refuses an escape through a symlinked directory", () => {
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-image-outside-"))
     try {
-      fs.symlinkSync(outside, path.join(projectDir, "link"))
+      fs.symlinkSync(outside, path.join(projectDir, "link"), directoryLinkType)
       expect(resolveContainedImagePath(
         path.join(projectDir, "link", "a.png"), [projectDir, workspace],
       )).toEqual({ error: "target path resolves outside the workspace and project folder" })
+      if (!canSymlinkFiles) return
       const dangling = path.join(projectDir, "dangling.png")
       fs.symlinkSync(path.join(outside, "escaped.png"), dangling)
       expect(resolveContainedImagePath(dangling, [projectDir, workspace]))
@@ -483,7 +485,8 @@ describe("committing a staged image", () => {
     // OpenCode's external-directory gate applies first — exactly as its own
     // `write` tool does before asking for `edit`.
     expect(calls.map((c) => c.permission)).toEqual(["external_directory", "edit"])
-    expect(calls[0]!.patterns).toEqual([path.join(fs.realpathSync(path.dirname(target)), "*")])
+    // OpenCode uses slash-separated resource globs even on Windows.
+    expect(calls[0]!.patterns).toEqual([`${fs.realpathSync(path.dirname(target)).replaceAll("\\", "/")}/*`])
     expect((calls[1]!.metadata as any).bytes).toBe(PNG.length)
     expect(new Uint8Array(fs.readFileSync(target))).toEqual(PNG)
     // test/preload.ts reaches TMPDIR through a symlink, so the realpath differs
@@ -498,10 +501,10 @@ describe("committing a staged image", () => {
       // A cache reached through a link while the workspace is not, and a
       // workspace whose link adds path components the cache does not share.
       fs.mkdirSync(path.join(base, "real", "cache"), { recursive: true })
-      fs.symlinkSync(path.join(base, "real"), path.join(base, "link"), "dir")
+      fs.symlinkSync(path.join(base, "real"), path.join(base, "link"), directoryLinkType)
       fs.mkdirSync(path.join(base, "ws"))
       fs.mkdirSync(path.join(base, "deep", "a", "b", "ws"), { recursive: true })
-      fs.symlinkSync(path.join(base, "deep", "a", "b", "ws"), path.join(base, "wslink"), "dir")
+      fs.symlinkSync(path.join(base, "deep", "a", "b", "ws"), path.join(base, "wslink"), directoryLinkType)
       fs.mkdirSync(path.join(base, "home", "cache"), { recursive: true })
       const cases = [
         { workspace: path.join(base, "ws"), target: path.join(base, "link", "cache", "assets", "a.png") },
@@ -562,7 +565,7 @@ describe("committing a staged image", () => {
         ask: async request => {
           if (request.permission !== "edit") return
           fs.rmdirSync(assets)
-          fs.symlinkSync(redirected, assets)
+          fs.symlinkSync(redirected, assets, directoryLinkType)
         },
       })).rejects.toThrow("target changed")
       expect(fs.existsSync(path.join(redirected, "image.png"))).toBe(false)

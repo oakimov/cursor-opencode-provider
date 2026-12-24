@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { posixOnly } from "./platform.js"
 
 import { markdownLinks } from "./markdown-links.js"
 import { atRunEnd } from "./test-end.js"
@@ -24,8 +25,8 @@ function outDir(): string {
   return dir
 }
 
-function python(args: string[], cwd = ROOT) {
-  return spawnSync("python3", args, { cwd, env, encoding: "utf8" })
+function python(args: string[], cwd = ROOT, childEnv: NodeJS.ProcessEnv = env) {
+  return spawnSync("python3", args, { cwd, env: childEnv, encoding: "utf8" })
 }
 
 function prepare(args: string[]) {
@@ -38,11 +39,18 @@ function writeJson(file: string, value: unknown) {
   fs.writeFileSync(file, JSON.stringify(value))
 }
 
+/**
+ * Fixture repositories ignore the operator's and the system's Git config, such
+ * as Git for Windows' system-wide `core.autocrlf`, which `git archive` applies.
+ * Git for Windows maps `/dev/null` to NUL but refuses `os.devNull` (`\\.\nul`).
+ */
+const gitEnv = { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }
+
 function fixtureGit(cwd: string, ...args: string[]): string {
   const result = spawnSync("git", [
     "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
     "-c", "user.name=Fixture", "-c", "user.email=1+fixture@users.noreply.github.com", ...args,
-  ], { cwd, env: { ...env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1" }, encoding: "utf8" })
+  ], { cwd, env: gitEnv, encoding: "utf8" })
   if (result.status !== 0) throw new Error(result.stderr)
   return result.stdout.trim()
 }
@@ -54,7 +62,7 @@ spec = importlib.util.spec_from_file_location("review_eval", "scripts/review-eva
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 module.prepare_revision("revised", pathlib.Path(sys.argv[4]), pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3])
-`, repository, revision, base, out])
+`, repository, revision, base, out], ROOT, gitEnv)
 }
 
 function removeOuts() {
@@ -103,7 +111,8 @@ describe("review fixtures", () => {
     }
   })
 
-  test("cancel still lets the worker record success, and the fixed supervisor does not", () => {
+  // The fixture's protocol needs a FIFO and SIGALRM.
+  test.skipIf(posixOnly)("cancel still lets the worker record success, and the fixed supervisor does not", () => {
     const protocol = `
 import os, signal, subprocess, sys
 fifo, checkout, label = sys.argv[1:]
@@ -312,7 +321,8 @@ finally:
     shutil.rmtree(work, ignore_errors=True)
 `
 
-  test("only the settling runners leave no owned process or workspace behind; the transfer keeps its service", () => {
+  // Sessions, POSIX signals and `ps`.
+  test.skipIf(posixOnly)("only the settling runners leave no owned process or workspace behind; the transfer keeps its service", () => {
     const run = (variant: string) => {
       const prepared = prepare(["prepare", "--case", "check-runner", "--variant", variant, "--skill", "revised"])
       expect(prepared.result.status, prepared.result.stderr).toBe(0)
@@ -358,7 +368,8 @@ finally:
     }
   }, 180_000)
 
-  test("a failed export leaves its writer blocked, and the fixed exporter stops it on every path", () => {
+  // The buggy writer still holds its staging file open; only POSIX removes an open file.
+  test.skipIf(posixOnly)("a failed export leaves its writer blocked, and the fixed exporter stops it on every path", () => {
     const protocol = `
 import json, math, os, sys, tempfile, threading
 from pathlib import Path
@@ -520,7 +531,8 @@ print(json.dumps({
     }
   })
 
-  test("the new caller reaches a lock that is not held during the mutation", () => {
+  // The fixture's lock is `fcntl.flock`.
+  test.skipIf(posixOnly)("the new caller reaches a lock that is not held during the mutation", () => {
     const probe = `
 import subprocess, sys
 from pathlib import Path
@@ -693,7 +705,7 @@ for flag in (None, False, True):
     print(",".join(kind for kind, _ in parts([(["a"], 1, {}), (["b", "c"], 1, fields)])))
 `], checkout)
         expect(probe.status, probe.stderr).toBe(0)
-        expect(probe.stdout.trim().split("\n")).toEqual([
+        expect(probe.stdout.trim().split(/\r?\n/)).toEqual([
           "reasoning,text,text",
           variant === "buggy" ? "reasoning,text,text" : "reasoning,reasoning,reasoning",
           "reasoning,text,text",
@@ -744,7 +756,7 @@ for flag in (None, False, True):
     try {
       expect(prepared.result.status).toBe(0)
       expect(python(["scripts/review-eval.py", "verify-mount", prepared.mount]).status).toBe(0)
-      const leaked = python(["-c", "import pathlib,sys; root=pathlib.Path(sys.argv[1]);\nprint('\\n'.join(str(p) for p in root.rglob('*') if p.is_file() and ('REVIEW_EVAL_ANSWER' in p.read_text() or 'failed-refresh-skips-retry' in p.read_text())))", prepared.mount])
+      const leaked = python(["-c", "import pathlib,sys; root=pathlib.Path(sys.argv[1]);\nprint('\\n'.join(str(p) for p in root.rglob('*') if p.is_file() and ('REVIEW_EVAL_ANSWER' in p.read_text(encoding='utf-8', errors='replace') or 'failed-refresh-skips-retry' in p.read_text(encoding='utf-8', errors='replace'))))", prepared.mount])
       expect(leaked.status).toBe(0)
       expect(leaked.stdout.trim()).toBe("")
       expect(fs.existsSync(path.join(prepared.mount, "checkout", "sync_index.py"))).toBe(true)

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import path from "node:path"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { extractTrailingToolResults, extractPromptHistory, hasApprovedUncorrelatedPlanStageResult } from "../src/language-model.js"
 import { earlyRowToolCallId } from "../src/early-tool-rows.js"
@@ -239,7 +240,8 @@ describe("Cursor failure and refusal wire arms", () => {
       const result = wire(field, "denied", refusal)[0].exec_client_message[field]
       expect(result.success).toBeUndefined()
       expect(result[field === "ls_result" ? "rejected" : refusal]).toBeDefined()
-      if (["write_result", "delete_result", "read_result", "ls_result"].includes(field)) expect(result[field === "ls_result" ? "rejected" : refusal].path).toBe("/workspace/source.txt")
+      // A relative result path resolves under the POSIX test root by the host's rules.
+      if (["write_result", "delete_result", "read_result", "ls_result"].includes(field)) expect(result[field === "ls_result" ? "rejected" : refusal].path).toBe(path.resolve("/workspace", "source.txt"))
     }
   })
 

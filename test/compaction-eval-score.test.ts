@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { posixOnly } from "./platform.js"
 
 const root = path.resolve(import.meta.dir, "..")
 const scorer = path.join(root, "scripts/compaction-eval-score.py")
@@ -292,7 +293,7 @@ test("a compact turn that never summarizes is a harness failure", () => {
   }
 })
 
-test("the grader is rejected only when it is the model under test", () => {
+test.skipIf(posixOnly)("the grader is rejected only when it is the model under test", () => {
   // The import model is held at cursor/gpt-5.5. The default import model is
   // cursor/composer-2.5, which is the live model in several of these cases.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-grader-"))
@@ -352,7 +353,7 @@ test("the grader is rejected only when it is the model under test", () => {
   }
 })
 
-test("the import model is rejected when it is the model under test", () => {
+test.skipIf(posixOnly)("the import model is rejected when it is the model under test", () => {
   // Provider prefix and a # or @ variant are the same id. -fast stays a
   // different id. cursor/auto is not cursor/default.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-other-"))
@@ -392,7 +393,7 @@ test("the import model is rejected when it is the model under test", () => {
   }
 })
 
-test("the default model ids are distinct spellings", () => {
+test.skipIf(posixOnly)("the default model ids are distinct spellings", () => {
   // cursor/default, cursor/composer-2.5, and cursor/grok-4.7 differ as ids.
   // The check does not ask what cursor/default routes to. Another setup is
   // selected with the three env overrides.
@@ -635,7 +636,7 @@ function fakeHost(tmp: string, names: string[]): string {
   return `${bin}:${pathWithoutOpenCode()}`
 }
 
-test.each(["1", "2"])("the OpenCode %s eval imports a durable summary and grades without tools", (major) => {
+test.skipIf(posixOnly).each(["1", "2"])("the OpenCode %s eval imports a durable summary and grades without tools", (major) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-driver-"))
   try {
     const calls = path.join(tmp, "calls")
@@ -667,7 +668,7 @@ test.each(["1", "2"])("the OpenCode %s eval imports a durable summary and grades
   }
 }, 65_000)
 
-test("the live harness requires two durable summaries and recall on the planted conversation on both majors", () => {
+test.skipIf(posixOnly)("the live harness requires two durable summaries and recall on the planted conversation on both majors", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-live-driver-"))
   try {
     const result = spawnSync("bash", ["scripts/live-compaction.sh"], {
@@ -699,7 +700,7 @@ test("the live harness requires two durable summaries and recall on the planted 
   }
 }, 65_000)
 
-test("an empty new compaction cannot reuse a previous summary or another session's summary", () => {
+test.skipIf(posixOnly)("an empty new compaction cannot reuse a previous summary or another session's summary", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-state-"))
   try {
     const db = path.join(tmp, "session?#.db")
@@ -730,7 +731,7 @@ test("an empty new compaction cannot reuse a previous summary or another session
   }
 })
 
-test("EVAL_COMPACTION_RUNS other than 3 exits before a home or a model call", () => {
+test.skipIf(posixOnly)("EVAL_COMPACTION_RUNS other than 3 exits before a home or a model call", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-runs-"))
   try {
     const result = spawnSync("bash", [path.join(root, "scripts/compaction-eval.sh")], {
@@ -759,7 +760,7 @@ test("EVAL_COMPACTION_RUNS other than 3 exits before a home or a model call", ()
   }
 })
 
-test("default compaction homes are removed and a supplied home stays", () => {
+test.skipIf(posixOnly)("default compaction homes are removed and a supplied home stays", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-home-"))
   const supplied = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-supplied-"))
   const hostless = pathWithoutOpenCode()
@@ -841,7 +842,7 @@ test("default compaction homes are removed and a supplied home stays", () => {
   }
 })
 
-test("the live plugin check matches configure-opencode.sh's marker", () => {
+test.skipIf(posixOnly)("the live plugin check matches configure-opencode.sh's marker", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-marker-"))
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-marker-src-"))
   fs.mkdirSync(path.join(project, "dist"), { recursive: true })
