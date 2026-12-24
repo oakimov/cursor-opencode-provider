@@ -5492,6 +5492,7 @@ async function deliverContinuationResultsNow(
     let deliveredSwitchMode: { target: string; bridgeKind?: unknown } | undefined
     let endTurnAfterDelivery = false
     let deliveredCreatePlan: { approved: boolean; emulated: boolean; endTurn: boolean } | undefined
+    let planWrite: CursorSession["planWrite"]
     let deliveredImageHashes: string[] = []
     let resultHasImages = false
     let completedPlanOperation: string | undefined
@@ -5541,16 +5542,15 @@ async function deliverContinuationResultsNow(
           const receiptHostCallId = `cursor_${session.sessionId}_${r.execId}`
           if (reviewResult.error !== undefined || r.interrupted || r.refusal) {
             completedPlanOperation = receiptHostCallId
+            const reason = reviewResult.error?.trim() || r.refusal
+            planWrite = { saved: false, reason }
             frames = [buildCreatePlanInteractionReply(interactionId, {
-              error: {
-                error: reviewResult.error?.trim()
-                  || (typeof r.refusal === "string" ? r.refusal : "")
-                  || "Failed to write plan file",
-              },
+              error: { error: reason || "Failed to write plan file" },
               plan_uri: "",
             })]
             deliveredCreatePlan = { approved: false, emulated: false, endTurn: true }
           } else {
+            planWrite = { saved: true }
             const afterWrite = metadata.createPlanAfterWrite
             const planReview = typeof metadata.planReview === "string" ? metadata.planReview : undefined
             const markdown = typeof metadata.planMarkdown === "string" ? metadata.planMarkdown : undefined
@@ -5794,10 +5794,8 @@ async function deliverContinuationResultsNow(
       return undefined
     }
     deliveredResults++
-    const planWrite = pending.resultField === CREATE_PLAN_RESULT_FIELD && pending.resultMetadata?.createPlanPhase === "write"
-    if (planWrite && reviewResult.error === undefined && !reviewResult.interrupted && !reviewResult.refusal) {
-      session.planSaved = true
-    }
+    // A prior decline supplies its own error above, even for a successful write.
+    if (planWrite && !session.planReviewDeclined) session.planWrite = planWrite
     if (noteExecResult(session.stepOrder, r.execId, r.refusal || r.interrupted ? "refused" : "done")) {
       trace(`step-order: result execId=${r.execId} refused=${!!(r.refusal || r.interrupted)} held=${session.stepOrder?.held.length ?? 0}`)
     }
@@ -7528,8 +7526,14 @@ export async function pump(
     safeEnqueue({ type: "tool-input-start", id: row.toolCallId, toolName } as V3Part)
     closeEarlyRow(row, { kind: "outcome", text, isError: true })
   }
-  const planOutcomeNotice = () => session.planReviewDeclined ? "Plan execution was not approved."
-    : session.planSaved ? "Plan saved." : undefined
+  const planOutcomeNotice = () => {
+    const write = session.planWrite
+    if (write && !write.saved) {
+      return write.reason ? `The plan file was not saved: ${write.reason}` : "The plan file was not saved."
+    }
+    if (session.planReviewDeclined) return "Plan execution was not approved."
+    return write?.saved ? "Plan saved." : undefined
+  }
 
   const reportQuietPlanOutcome = (): boolean => {
     const notice = planOutcomeNotice()

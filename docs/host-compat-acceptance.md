@@ -172,6 +172,11 @@ Install and leftover-dump cleanup: [OpenCode 2.x setup](./opencode-2.md) ([safe 
 
 ## Session edit deny
 
+On each major, fail the plan file write before review. With no final assistant
+text, verify the transcript reports the failed save and any host reason. No
+implementation question or build switch should follow. Compare with a successful
+save followed by No: only that case should report a declined review.
+
 Run on stock OpenCode 1.x and stock OpenCode 2.x after the plan-approval checks above.
 
 1. With no session edit rule, a plan-agent catalog that omits edit still asks whether to implement, and Yes switches to the build agent and uses the normal edit or patch tool.
