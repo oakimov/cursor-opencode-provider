@@ -215,9 +215,9 @@ These are failure lessons shared by both hosts, not a replacement for
   history recovery because `resume_action` re-requests that tool
   (`pumpWithRecovery`, `test/parallel-pump.test.ts`).
   A checkpoint resume also repeated an entire streamed answer across
-  different delta boundaries. Test a complete replay, a diverging prefix
-  and a continuation, including the no-progress guard when only repeated
-  text arrives (`test/session-generate.test.ts`, `test/run-interruption.test.ts`).
+  different delta boundaries. Flushing a matching prefix on disconnect
+  corrupted the next resume's comparison. Test a second drop, a normal
+  turn end with a shorter reply, divergence and the no-progress guard (`test/session-generate.test.ts`, `test/run-interruption.test.ts`).
 - **A replay the provider must refuse can still be the host's to retry.**
   Making every suppressed replay final ended a turn whose Run dropped after
   only reasoning; its request reached Cursor only with the next message

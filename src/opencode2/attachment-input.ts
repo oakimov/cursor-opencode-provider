@@ -12,8 +12,8 @@ import type { PluginContext, SessionContext, SessionPrompt } from "./types.js"
 
 // OpenCode 2.x packages/plugin/src/promise/session.ts (SessionPrompt) and
 // packages/schema/src/prompt-input.ts (FileAttachment). Only an
-// explicit user attachment is eligible, never a path parsed from prose, an
-// @mention, a tool result, a URL supplied by a model or an old history item.
+// explicit user attachment is eligible, never a path parsed from prose, a
+// file reference, a tool result, a URL supplied by a model or an old history item.
 const types = new Map([
   [".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"],
   [".webp", "image/webp"], [".gif", "image/gif"], [".pdf", "application/pdf"],
@@ -183,13 +183,15 @@ export async function admitAttachments(ctx: PluginContext, event: SessionPrompt,
   }
   let before = 0
   for (const input of files) {
-    // OpenCode 2.x packages/tui/src/prompt/attachment.ts also uses mention
-    // for attachment labels. As in packages/core/src/session/runner/to-llm-message.ts,
-    // a leading @ distinguishes a reference. Never resolve a path from the label.
+    // OpenCode 2.x packages/tui/src/prompt/attachment.ts uses [Image 1].
+    // Desktop (packages/desktop/crates/opencode-kit/src/prompt.rs,
+    // attachment_inputs_with_mentions) labels pasted bytes @filename.
+    // Only the URI supplies bytes. Leave @ path references to the host.
+    const inline = input.uri.startsWith("data:")
     const label = asRecord(input.mention)?.text
-    if (input.mention && (typeof label !== "string" || label.startsWith("@"))) {
+    if (!inline && input.mention && (typeof label !== "string" || label.startsWith("@"))) {
       keep.push(input)
-      if (mimeOf(input.uri) || /^data:(?:image\/|video\/|application\/pdf;)/.test(input.uri)) before++
+      if (mimeOf(input.uri)) before++
       continue
     }
     if (input.uri.startsWith("file:")) {
@@ -211,7 +213,7 @@ export async function admitAttachments(ctx: PluginContext, event: SessionPrompt,
     // Only an explicitly submitted data URL without a backing path needs
     // inline storage. Its single copy belongs to this user message. It is
     // never put in text, a config, a provider header or a global cache.
-    if (input.uri.startsWith("data:")) {
+    if (inline) {
       const mime = /^data:([^;,]{1,48})[;,]/.exec(input.uri)?.[1]?.toLowerCase()
       if (mime?.startsWith("image/") && !options.originalImages) {
         keep.push(input)

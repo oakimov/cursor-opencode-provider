@@ -291,10 +291,10 @@ OpenCode attachment handling. The OpenCode 1.x entrypoints are unchanged.
   format. The plugin advertises your choices to OpenCode. Cursor can still
   refuse a file or model.
 - Attach a PNG, JPEG, WebP, GIF, PDF, MP4 or WebM explicitly. A path in
-  prose does not grant read access. Composer labels such as `[Image 1]`
-  keep the attachment eligible. OpenCode handles `@file` references.
-  OpenCode checks read access and, for
-  files outside the project, external directory access. A replaced file
+  prose does not grant read access. Pasted images can have a TUI label
+  like `[Image 1]` or a Desktop label like `@shot.png`. OpenCode handles
+  `@file` path references. For local attachments, OpenCode checks read
+  access and, outside the project, external directory access. A replaced file
   must be attached again. Attachments queue behind a running turn. The
   plugin checks file identity, permissions and the model settings again
   before delivery. An inline data URL stays in the user message metadata.

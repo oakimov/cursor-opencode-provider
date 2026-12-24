@@ -286,7 +286,7 @@ Trust model and reporting: [SECURITY.md](SECURITY.md). Disclaimer: [DISCLAIMER.m
 - Title / compaction helper turns (`allowTools=false`) do not continue that way
 - Auto stays unpriced when billing can vary by route; priced catalog rows use Cursor's published rates (including Fast and long-context)
 - Conversation bindings survive restarts via private snapshots; a failed save invalidates the prior snapshot for that session
-- Direct PDF / audio / video attachments are unsupported; tool-result images use Cursor's image fields within a 20 MiB continuation budget
+- Direct PDFs and videos require [native media on OpenCode 2.x](docs/opencode-2.md#original-images-pdfs-and-videos). Standalone audio is unsupported. Tool-result images share a 20 MiB continuation budget.
 
 ## Changelog
 

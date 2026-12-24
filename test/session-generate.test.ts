@@ -499,6 +499,35 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     expect(getTurnProvenance(id)?.text).toBe(result.text.replace(/\s/g, ""))
   })
 
+  it.each(["plain", "video"])("keeps a single %s answer when a prefix replay disconnects again", async kind => {
+    const checkpoint = makeCheckpoint(100, 1000, "partial")
+    const video = kind === "video"
+    handler = (run, stream) => {
+      const send = (text: string) => stream.write(serverFrame({ interaction_update: { text_delta: { text } } }))
+      if (run.index === 1) {
+        send("Blue. Yellow.")
+        stream.end(serverFrame({ conversation_checkpoint_update: checkpoint }))
+      } else if (run.index === 2) {
+        send("Bl")
+        send("ue.")
+        if (video) stream.end(endStreamError("unavailable", "drop"))
+        else stream.end()
+      } else {
+        send("Blue. Y")
+        send("ellow. Green.")
+        stream.end(serverFrame({ interaction_update: { turn_ended: { input_tokens: 110, output_tokens: 4 } } }))
+      }
+    }
+    const id = "ses_interrupted_replay"
+    const result = await runModel(id, video ? [clip] : [userMsg("Colors?")], videoOptions)
+    expect(runs.map(run => run.videos)).toEqual([video ? 1 : 0, 0, 0])
+    expect(runs.slice(1).map(run => run.checkpoint)).toEqual([checkpoint, checkpoint])
+    expect(result.finish?.finishReason.unified).toBe("stop")
+    expect(result.text).toBe("Blue. Yellow. Green." +
+      (video ? "\n\nCursor did not confirm the original video in this turn. Treat this analysis as unverified." : ""))
+    expect(getTurnProvenance(id)?.text).toBe(result.text.replace(/\s/g, ""))
+  })
+
   it("refuses a shell after video resume and allows tools again on a plain follow-up", async () => {
     handler = async (run, stream, waitClientMessage) => {
       if (run.index === 1) {

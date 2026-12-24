@@ -461,6 +461,28 @@ describe("native attachments", () => {
         expect.objectContaining({ media: expect.objectContaining({ source: { type: "bytes", data } }) }))])
     }))
 
+  it("captures Desktop @filename inline bytes only with original images enabled", async () => {
+    const host = { session: { get: async () => ({ id: "s", model: { providerID: "cursor", id: videoModel } }) } } as unknown as PluginContext
+    const bytes = Buffer.from("89504e470d0a1a0a01", "hex")
+    const file = { uri: "data:image/png;base64," + bytes.toString("base64"), name: "shot.png",
+      mention: { start: 0, end: 9, text: "@shot.png" } }
+    const prompt: SessionPrompt = { sessionID: "s", messageID: "m", delivery: "steer",
+      prompt: { text: "@shot.png inspect", files: [file] } }
+    const resolve = () => ({ wire: videoModel, limits: attachmentLimits() })
+    await admitAttachments(host, prompt, { ...config, originalImages: false }, resolve)
+    expect(prompt.prompt.files).toEqual([file])
+    expect(prompt.delivery).toBe("steer")
+    await admitAttachments(host, prompt, config, resolve)
+    expect(prompt.prompt.files).toEqual([])
+    expect(prompt.delivery).toBe("queue")
+    const turn = event([{ role: "user", id: "m", metadata: prompt.metadata, content: prompt.prompt.text }])
+    await includeAttachments(host, turn, config, videoModel)
+    expect(turn.messages[0]?.content).toEqual([
+      { type: "text", text: prompt.prompt.text },
+      { type: "media", filename: "shot.png", media: { mediaType: "image/png", source: { type: "bytes", data: bytes } } },
+    ])
+  })
+
   it("preserves data URL order around a host-managed image without reading a path", async () => {
     const host = { session: { get: async () => ({ id: "s", model: { providerID: "cursor", id: videoModel } }) } } as unknown as PluginContext
     const opts = { ...config, originalImages: false }

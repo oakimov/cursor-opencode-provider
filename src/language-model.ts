@@ -7349,17 +7349,13 @@ export async function pump(
   const bufferForTitle = !session.allowTools && !session.readOnlyConversation && !session.videoTurn && !!controller
   let previous = answer.text
   let matched = 0
-  const flushMatch = () => {
-    if (matched) {
-      const prefix = previous.slice(0, matched)
-      answer.text += prefix
-      emitText(prefix)
-    }
+  // A normal answer boundary proves a shorter match is new text. A lost
+  // stream proves nothing. Leave the visible answer intact for the next
+  // resume, without publishing the interrupted attempt's matching prefix.
+  const answerBoundary = () => {
+    if (matched) emitText(previous.slice(0, matched))
     previous = ""
     matched = 0
-  }
-  const answerBoundary = () => {
-    flushMatch()
     answer.text = ""
   }
   const streamAnswer = (text: string) => {
@@ -7384,7 +7380,6 @@ export async function pump(
 
   /** AI SDK V3 requires text-end / reasoning-end before finish or tool-call. */
   const closeOpenSpans = () => {
-    flushMatch()
     thinking.boundary()
     for (const part of spanEndParts({ textStarted, reasoningStarted, textId, reasoningId })) {
       safeEnqueue(part as V3Part)
