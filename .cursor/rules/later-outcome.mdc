@@ -1,0 +1,11 @@
+---
+description: Medium. A later result keeps its own outcome after a sibling closes a gate, including a remote close during persistence.
+globs: src/**
+alwaysApply: false
+---
+
+Greptile id: later-outcome
+Severity: medium
+Scope: src/**
+
+When a change records an outcome that a later notice, replay, or settlement consumes, deliver that result after a sibling result in the same step has already closed a gate, and check that the recorded outcome still comes from the later result itself. A test of the later result in isolation does not cover that order. When a reply is followed by persistence, close the remote stream during that persist and check that queued terminal frames still settle the result. A persist that throws must not leave a retained response with no owner.

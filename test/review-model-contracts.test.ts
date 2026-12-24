@@ -156,6 +156,7 @@ test("a harness contract failure preserves independent test results and closes t
     expect(result.stdout).toContain("RETENTION_CONTRACTS=passed")
     expect(result.stdout).toContain("MODEL_CACHE_CONTRACTS=passed")
     expect(result.stdout).toContain("SUPERVISOR_CONTRACTS=passed")
+    expect(result.stdout).toContain("CREATE_PLAN_CONTRACTS=passed")
     expect(result.stdout).toContain("UNIT_TESTS=passed")
     const commands = fs.readFileSync(log, "utf8")
     expect(commands).toContain("bun /opt/harness/scripts/review-model-contracts.mjs /src")
