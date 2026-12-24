@@ -5660,7 +5660,11 @@ async function deliverContinuationResultsNow(
         }
       }
     } else if (pending.aborted) {
-      if (isShellResultField(pending.resultField)) consumeCursorShellResult(r.toolCallId, r.output)
+      // A tracked direct MCP background shell replies through mcp_result, not a
+      // native shell field: still release its tracking state when its result lands.
+      if (isShellResultField(pending.resultField) || pending.resultMetadata?.mcp_shell === true) {
+        consumeCursorShellResult(r.toolCallId, r.output)
+      }
       trace(`continuation: dropped the result of execId=${r.execId}, which Cursor aborted`)
     } else if (pending.answered) {
       trace(`continuation: Cursor already has the reply for execId=${r.execId} tool=${pending.toolName}; ` +
@@ -5675,6 +5679,12 @@ async function deliverContinuationResultsNow(
         const shellResult = isShellResultField(pending.resultField)
           ? consumeCursorShellResult(r.toolCallId, r.output)
           : undefined
+        if (shellResult === undefined && pending.resultMetadata?.mcp_shell === true) {
+          // Release a finished direct MCP background shell's tracking state. Its
+          // reply keeps the mcp_result format, so the consumed value stays out of
+          // frame building below.
+          consumeCursorShellResult(r.toolCallId, r.output)
+        }
         const workspaceRoot = workspaceRootFromRequestContext(session.requestContext)
         const correlatedEditCallId = pending.resultMetadata?.correlatedEditCallId
         const requestedPath = pending.resultMetadata?.path
