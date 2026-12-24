@@ -14,5 +14,6 @@ These files are review context, including the paths recorded in `.greptile/files
 - `AGENTS.md` — when the diff touches `src/**`, `test/**`, `package.json`, or `scripts/**`. Provider architecture, protocol constraints, and release gates.
 - `docs/cache-log-runbook.md` — when the diff touches `src/context/**`, `src/session.ts`, `src/language-model.ts`, `src/protocol/**`, `src/billing.ts`, `src/usage.ts`, `src/compaction-run.ts`, `src/host-history-rewrite.ts`, `src/host-steer.ts`, `src/lost-request.ts`, `src/lost-run-calls.ts`, `src/shell-completion.ts`, `src/shell-native.ts`, `src/shell-timeout.ts`, or `src/terminal-runner.ts`.
 - `docs/host-compat-acceptance.md` — when the diff touches `src/protocol/create-plan.ts`, `src/protocol/switch-mode.ts`, `src/host-agent-mode.ts`, `src/host-plan-file.ts`, or `src/context/**`.
+- `.cursor/rules/later-outcome.mdc` — when the diff touches `src/**`. Later CreatePlan and persistence outcomes after a sibling refusal or a remote close.
 
 There is no `.greptile/rules.md` and no root `greptile.json` in this repository. `.greptile/config.json` is the rule source.

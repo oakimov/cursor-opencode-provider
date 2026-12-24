@@ -14,6 +14,7 @@ A finding needs a cited contract, a reachable trigger, the causal path, and a co
 - `src/**`, `test/**`, `package.json`, or `scripts/**`: `AGENTS.md`.
 - `src/context/**`, `src/session.ts`, `src/language-model.ts`, `src/protocol/**`, `src/billing.ts`, `src/usage.ts`, `src/compaction-run.ts`, `src/host-history-rewrite.ts`, `src/host-steer.ts`, `src/lost-request.ts`, `src/lost-run-calls.ts`, `src/shell-completion.ts`, `src/shell-native.ts`, `src/shell-timeout.ts`, or `src/terminal-runner.ts`: `docs/cache-log-runbook.md`.
 - `src/protocol/create-plan.ts`, `src/protocol/switch-mode.ts`, `src/host-agent-mode.ts`, `src/host-plan-file.ts`, or `src/context/**`: `docs/host-compat-acceptance.md`.
+- `src/**`: `.cursor/rules/later-outcome.mdc`.
 
 ## High
 
@@ -53,6 +54,8 @@ Flag these. The Greptile id is the rule id.
 
 `mode-reuse` (`src/**`). When a change sends a new caller or request kind through an existing mode, flag or branch, such as a text-only Run, a lifecycle or isolated call, or a compaction, list every behavior gated on that mode, unchanged code included, and check each against the new caller's contract: what the mode drops, rewrites, refuses or leaves out, and which of the requests it refuses came from the model. Compare what the new path sends with the ordinary path: every pending user message, instruction and attachment. Follow a flag decided on the first attempt into a retry, a resume and a restart. A drop or omission that suits the mode's first caller and loses something the new one needs is a finding. A test that the new caller leaves state unchanged does not show that its answer is complete.
 
+`later-outcome` (`src/**`). When a change records an outcome that a later notice, replay, or settlement consumes, deliver that result after a sibling result in the same step has already closed a gate, and check that the recorded outcome still comes from the later result itself. A test of the later result in isolation does not cover that order. When a reply is followed by persistence, close the remote stream during that persist and check that queued terminal frames still settle the result. A persist that throws must not leave a retained response with no owner.
+
 `doc-links` (`**/*.md`). A Markdown link sends the reader to text that supports the sentence that links it. When a change adds or re-points a link to a section, read that section's body on the head, not only its heading: an anchor that resolves to a section that does not cover the linked topic is a finding, even when the link check passes. When a change removes or rewrites a section of README.md or a host guide (docs/opencode-1.md, docs/opencode-2.md), the operator behavior it described stays documented in one of them; compare the base section with the head. A link to removed content is repaired by restoring the content or dropping the link, not by pointing it at the nearest remaining heading.
 
 ## Review rubric
@@ -70,6 +73,7 @@ Important:
 - `any` or a cast is added to silence the compiler.
 - A public API or config surface changes with no README update.
 - The pull-request description does not match the diff.
+- A later notice, replay, or settlement uses an outcome recorded earlier in the same step. Deliver that later result after a sibling result has already closed a gate, and check that the recorded outcome still comes from the later result itself. When a reply is followed by persistence, close the remote stream during that persist and check that queued terminal frames still settle the result. A persist that throws must not leave a retained response with no owner.
 - A version bump, tag, or publish is present without a successful pricing generation and changelog finalization in the same change.
 - Unrelated reformatting, renames, or dependency bumps. One problem per pull request.
 

@@ -411,8 +411,12 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   before asking; Yes starts build, No/dismissal ends the owning turn and keeps
   the plan agent until a new user message, and typed freeform feedback continues
   the same turn in plan mode with that text as the CreatePlan reply. Treat
-  failure as unapproved. Use the advertised host review channel; without one
-  the user switches agents.
+  failure as unapproved. A failed plan-file write keeps its own save error in
+  the Cursor reply, the quiet notice, and a replay of the same tool result,
+  including when a sibling result in the same step already refused execution.
+  A remote close while the plan receipt is being persisted still settles the
+  queued terminal frames. A persist that throws closes the session. Use the
+  advertised host review channel; without one the user switches agents.
 - SwitchMode never spawns a subagent. Apply native primary-agent switches only
   after the owning Run is terminal; lifecycle turns soft-ack without mutating
   mode. A compaction that ends the owning Run applies that turn's permission

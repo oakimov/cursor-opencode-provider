@@ -1210,13 +1210,48 @@ assert compacted(1, summary) and not finished(1, summary)
 assert finished(1, reply) and not compacted(1, reply)
 assert not compacted(2, {"type": "compaction", "status": "running"})
 assert compacted(2, {"type": "compaction", "status": "completed"})
-for major, failed in ((1, {"info": {"role": "assistant", "summary": True, "error": {"name": "APIError"}}}),
-                      (2, {"type": "compaction", "status": "failed"})):
+for major, failed, detail in ((1, {"info": {"role": "assistant", "summary": True, "error": {"name": "APIError"}}}, "APIError"),
+                      (2, {"type": "compaction", "status": "failed", "error": {"message": "summary stream closed"}}, "summary stream closed")):
     try:
         compacted(major, failed)
-    except Failure:
+    except Failure as error:
+        assert detail in str(error), error
         continue
     raise AssertionError("a failed compaction passed")
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it.skipIf(posixOnly)("keeps a failed live shell run's probe state, summary trace and transcript after redacting secrets", () => {
+    const result = run("python3", ["-B", "-c", `
+from pathlib import Path
+from runpy import run_path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+harness = run_path("scripts/live-shell.py")
+with TemporaryDirectory() as root:
+    root = Path(root)
+    probe = harness["Probe"](root, "stop")
+    (root / "provider.log").write_text("summarize: conversationId=abc\\nsummarize: started\\n", encoding="utf-8")
+    (root / "server-1.err").write_text("token=secret-live-key\\ncompaction failed\\n", encoding="utf-8")
+    server = SimpleNamespace(
+        major=2, root=root, password="server-password", env={"CURSOR_API_KEY": "secret-live-key"},
+        probes={"stop": probe}, deadline=None, trace=root / "provider.log",
+        sessions=[("stop", "ses_secret")],
+        messages=lambda session: [
+            {"type": "assistant", "text": "starting secret-live-key"},
+            {"type": "compaction", "status": "failed", "error": {"message": "summary stream closed"}},
+        ],
+    )
+    evidence = harness["failure_evidence"](server, harness["Failure"]("Cursor did not start the exact background probe"))
+    assert "LIVE_SHELL_EVIDENCE" in evidence
+    assert "stop started=False" in evidence
+    assert "summarize: started" in evidence
+    assert "summary stream closed" in evidence
+    assert "secret-live-key" not in evidence
+    assert "<redacted>" in evidence
+    assert "process-tree:" in evidence
 `], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status, result.stderr).toBe(0)
   })

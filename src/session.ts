@@ -247,7 +247,7 @@ export type CursorSession = {
   resumeCheckpoint?: Uint8Array
   /** History images `resumeCheckpoint` holds: the Run's own and those sent before it arrived. */
   resumeCheckpointImages?: string[]
-  /** An answered step's result was delivered; the next pump plays what Cursor queued meanwhile. */
+  /** Cursor has the reply (input copy or completed plan operation). The next pump drains its queued frames. */
   answeredContinuation?: boolean
   /**
    * This Run sent a user message or tool result after its last checkpoint:
@@ -268,8 +268,8 @@ export type CursorSession = {
   injections?: RunInjection[]
   /** A delivered plan result refused execution; terminate this Run without continuing. */
   planReviewDeclined?: boolean
-  /** The host completed the CreatePlan write during this turn. */
-  planSaved?: boolean
+  /** Delivered CreatePlan write outcome, separate from approval to implement. */
+  planWrite?: { saved: true } | { saved: false; reason?: string }
   /** Execs delivered by the host, promoted only on a terminal finish. */
   deliveredExecIds?: Set<number>
   /** Fingerprints of host notes already handled beside this Run's tool results. */
@@ -1006,11 +1006,9 @@ export class SessionManager {
   }
 
   /**
-   * Cursor can finish its turn and close the Run cleanly while the host still
-   * runs steps whose replies Cursor already has (copies of input images, which
-   * Cursor never waits for). Its last frames are queued for the next pump, so
-   * keep the Run: the step's result then plays them instead of rebuilding a Run
-   * from host history, which would send the images again.
+   * Cursor can close the Run cleanly while the host finishes an input copy
+   * or clears a plan receipt after replying. Keep its final frames for the
+   * next pump so the host need not rebuild the Run and repeat the work.
    */
   private holdsOnlyAnsweredWork(session: CursorSession): boolean {
     if (session.hostInterrupted) return false

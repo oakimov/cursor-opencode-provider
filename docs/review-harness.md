@@ -61,6 +61,7 @@ That path is not the untrusted-PR boundary.
 | `scripts/review-supervisor-contracts.mjs` | idle wait cleanup, record finalization and payload shutdown after supervisor or group-leader death on Linux |
 | `scripts/review-compaction-contracts.mjs` | summarize wire shape, history cap, persistence, host hook registration, and Cursor's edit rows in another model's request |
 | `scripts/review-compaction-retry.mjs` | history-import replay, shared retry budget, native Stop during backoff, usage settlement, checkpoint preservation, and model switches in repeated words or after a summary, in Node against the archived build |
+| `scripts/review-plan-contracts.mjs` | a later CreatePlan write keeps its own failure after a parallel refusal, and a remote close during receipt cleanup still settles the queued terminal frames |
 | `scripts/complete-resolutions.py` | finish approved thread resolves after a confirmed review |
 | `scripts/cloud-agent-install.sh` | Cloud Agent bootstrap |
 | `eval/review/` | offline detection fixtures and scorer |
@@ -75,7 +76,7 @@ Cursor. Passing tests do **not** mean the review skill finds real defects.
 |-------|------|-------|
 | Publication | `test/review-publish.test.ts` | App/PAT auth, preview approval, native inline re-review anchors and recovery, privacy refusals, artifact retention, thread resolve, evidence/ledger gate |
 | Isolation / live scripts | `test/review-scripts.test.ts` | Cloud install string, isolated-check targets, sandbox PATH/secrets, live-test skip/deadline/cleanup, pid-targeted cancel |
-| Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts`, `test/review-compaction-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, compaction retry, independent phase results and broken controls |
+| Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts`, `test/review-compaction-contracts.test.ts`, `test/review-plan-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, compaction retry, later CreatePlan outcomes, independent phase results and broken controls |
 | Eval fixtures / scorer | `test/review-eval.test.ts` | Case orchestration fixtures, mount excludes answer keys, ledger compare, score detection vs false positives |
 | Documentation links | `test/doc-links.test.ts` | Every in-repository Markdown link opens an existing file and GitHub heading anchor; whether the section supports the link is the review's documentation check |
 
@@ -86,7 +87,7 @@ fails that test and is cleared before the next one. Subprocess regressions in
 `test/test-isolation.test.ts` exercise inherited settings and that recovery.
 
 After build and typecheck, isolated PR checks run the harness's catalog,
-model-cache, retention, supervisor, compaction, and compaction-retry probes and the subject unit suite independently. A contract failure
+model-cache, retention, supervisor, compaction, compaction-retry, and CreatePlan probes and the subject unit suite independently. A contract failure
 stays visible while the other checks run; an unavailable boundary stops them.
 Each contract also runs on the merge base. A failure with the same scenario
 and diagnostic on a completed base run is reported as pre-existing and leaves
@@ -346,6 +347,9 @@ files. A diff that cannot be read fails the check.
 
 The run ends with [`MODEL_STATS`](#model-usage) lines, one record for each model
 call in the session transcripts plus subtotals, also after a failed scenario.
+A failed scenario prints the compaction error, probe state, summarize trace,
+redacted transcript, server log tail and process tree before the session
+directory is removed.
 
 Record the `LIVE_SHELL` results separately from the reply smoke test and
 supervisor contract probes. These checks use the native APIs that back job

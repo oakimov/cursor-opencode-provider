@@ -54,6 +54,14 @@ outside `src/`.
    attempt can be false on the next. "The new caller changes no state" and
    "its result is complete" are separate claims, each needing its own
    experiment.
+   Where the change records an outcome that a later notice, replay, or
+   settlement consumes, deliver that result after a sibling result in the
+   same step has already closed a gate, and check that the recorded outcome
+   still comes from the later result itself. A test of the later result in
+   isolation does not cover that order. When a reply is followed by
+   persistence, close the remote stream during that persist and check that
+   queued terminal frames still settle the result. A persist that throws
+   must not leave a retained response with no owner.
    Where the change acquires, starts, delegates, or cleans up a resource (a
    process and the work it starts, a worker, a lock, a file or directory, a
    connection, a listener), state its ownership postconditions: the owner, all
@@ -448,6 +456,14 @@ on Linux. It checks supervisor death during an active idle wait and reports
 record finalization and payload shutdown separately after group-leader death.
 It observes only processes in the test job's session. A platform skip leaves
 these failure paths unverified on that run.
+
+`CREATE_PLAN_CONTRACTS` runs the harness-owned
+`scripts/review-plan-contracts.mjs` against the archived subject. It delivers a
+failed plan write after a parallel refusal has already closed the execution
+gate, and it closes the remote stream while a completed plan receipt is still
+being persisted. The later result must keep its own error, and queued terminal
+frames must still settle that result. Read each scenario's head result. The
+subject's isolated write-failure tests do not cover those orders.
 
 `COMPACTION_RETRY_CONTRACTS` opens the archived subject's built provider in Node
 against a synthetic Cursor peer. It checks the classic transcript and 2.x hook
