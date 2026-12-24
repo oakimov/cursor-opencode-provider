@@ -5477,17 +5477,20 @@ async function deliverContinuationResultsNow(
             throw new CursorProtocolError("Bridged CreatePlan write lost its interaction identity")
           }
           const receiptHostCallId = `cursor_${session.sessionId}_${r.execId}`
-          if (reviewResult.error !== undefined || r.interrupted || r.refusal) {
+          // A parallel refusal can close the execution gate while the host
+          // is still writing. Only the writer knows whether the save failed.
+          planWrite = r.error !== undefined || r.interrupted || r.refusal
+            ? { saved: false, reason: r.error?.trim() || r.refusal }
+            : { saved: true }
+          if (!planWrite.saved || session.planReviewDeclined) {
             completedPlanOperation = receiptHostCallId
-            const reason = reviewResult.error?.trim() || r.refusal
-            planWrite = { saved: false, reason }
+            const reason = planWrite.saved ? CREATE_PLAN_NOT_APPROVED_REASON : planWrite.reason || "Failed to write plan file"
             frames = [buildCreatePlanInteractionReply(interactionId, {
-              error: { error: reason || "Failed to write plan file" },
+              error: { error: reason },
               plan_uri: "",
             })]
             deliveredCreatePlan = { approved: false, emulated: false, endTurn: true }
           } else {
-            planWrite = { saved: true }
             const afterWrite = metadata.createPlanAfterWrite
             const planReview = typeof metadata.planReview === "string" ? metadata.planReview : undefined
             const markdown = typeof metadata.planMarkdown === "string" ? metadata.planMarkdown : undefined
@@ -5731,15 +5734,23 @@ async function deliverContinuationResultsNow(
       return undefined
     }
     deliveredResults++
-    // A prior decline supplies its own error above, even for a successful write.
-    if (planWrite && !session.planReviewDeclined) session.planWrite = planWrite
+    if (planWrite) session.planWrite = planWrite
     if (noteExecResult(session.stepOrder, r.execId, r.refusal || r.interrupted ? "refused" : "done")) {
       trace(`step-order: result execId=${r.execId} refused=${!!(r.refusal || r.interrupted)} held=${session.stepOrder?.held.length ?? 0}`)
     }
     if (resultHasImages) session.occupancyMediaAfterFrame = beforeResultWrite
     if (completedPlanOperation) {
+      // Cursor can finish and close the response while the receipt is being
+      // removed on disk. Keep its final frames for the continuation pump.
+      session.answeredContinuation = true
       clearPlanOperation(session.openCodeSessionId, completedPlanOperation)
-      await persistPlanOperations(session)
+      try {
+        await persistPlanOperations(session)
+      } catch (error) {
+        // No pump will take ownership of the retained response.
+        sessionManager.close(session, "ordinary-cleanup")
+        throw error
+      }
     }
     if (endTurnAfterDelivery) session.planReviewDeclined = true
     if (outcome.framesWritten > 0 || replyDeferred || (pending.bridged && !pending.aborted)) {
@@ -7806,20 +7817,20 @@ export async function pump(
     let next: IteratorResult<Frame>
     try {
       if (!planTurnCancellationRequested && session.pending.size === 0
-        && (session.planReviewDeclined || isHostAgentHandoffPending(session.openCodeSessionId, session.sessionId))) {
+        && (session.planReviewDeclined || isHostAgentHandoffPending(session.openCodeSessionId, session.sessionId))
+        && !session.stream.isClosed()) {
         // Approval is delivered before cancellation. The replacement agent
         // starts only after Cursor acknowledges the old Run's termination.
         session.heartbeatCancel?.()
         replaySafety.markBarrier("stateful-interaction")
         invalidateResumeCheckpoint(session)
         clearParallelStep()
-        await writeWithBackpressure(session.stream, encodeMessage("AgentClientMessage", {
+        planTurnCancellationRequested = await writeWithBackpressure(session.stream, encodeMessage("AgentClientMessage", {
           conversation_action: { cancel_action: {
             reason: session.planReviewDeclined ? "plan_execution_declined" : "host_plan_agent_handoff",
           } },
-        }), "plan agent handoff")
-        planTurnCancellationRequested = true
-        trace(session.planReviewDeclined
+        }), "plan agent handoff", () => !session.stream.isClosed())
+        if (planTurnCancellationRequested) trace(session.planReviewDeclined
           ? "create_plan: cancelling Run after execution was declined"
           : "host-agent-mode: cancelling Run for plan handoff")
       }
