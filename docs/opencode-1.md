@@ -192,7 +192,9 @@ plan mode and sends that text back as the CreatePlan reply so the model can revi
 Host-owned `plan_exit` and plan-stage reviews retain their native outcomes.
 
 CreatePlan persists the plan through an advertised host `write` or patch tool,
-shows it, then asks whether to implement. When a plan-file exception permits
+shows it, then asks whether to implement. If the save fails, no review opens.
+When Cursor gives no final text, the provider reports the save failure and any
+reason the tool supplied. When a plan-file exception permits
 saving, a session-wide edit deny keeps the saved plan without an implementation approval
 or a build-agent handoff; allowing only the plan file does not lift that deny.
 Host file permission may still prompt for the save.

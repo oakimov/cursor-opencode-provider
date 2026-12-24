@@ -640,6 +640,11 @@ wait and helpers exit, that the terminal publishes the leader's status, and
 that the payload stops. Each job runs in a private POSIX session, so unrelated
 processes with the same command do not satisfy or fail the probe. The probe
 uses Linux procfs and reports a platform skip on other systems.
+`CREATE_PLAN_CONTRACTS` runs the harness-owned `scripts/review-plan-contracts.mjs`
+against the archived subject. It delivers a failed plan write after a parallel
+SwitchMode refusal, and closes the remote stream while a completed plan receipt
+is persisted. The later write must keep its own error, and the next pump must
+still settle the queued terminal frames.
 Each contract also runs on the merge base of the archived head and the pull
 request's base. That base tree is installed and built inside the same
 secret-free boundary. A head failure whose diagnostic signatures already fail

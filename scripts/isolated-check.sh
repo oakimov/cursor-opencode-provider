@@ -110,6 +110,7 @@ CHECK_CONTRACTS=(
   "SUPERVISOR_CONTRACTS:bun:review-supervisor-contracts.mjs"
   "COMPACTION_CONTRACTS:bun:review-compaction-contracts.mjs"
   "COMPACTION_RETRY_CONTRACTS:node:review-compaction-retry.mjs"
+  "CREATE_PLAN_CONTRACTS:bun:review-plan-contracts.mjs"
 )
 
 # The shell modules, every source file that imports one, and the parser of the
@@ -900,7 +901,7 @@ check_write_signatures() {
       next
     }
     /^MODEL_CONTRACT_CASE=/ { print $0; next }
-    /^(MODEL_CACHE_CONTRACT|MODEL_ALIAS_CONTRACT|RETENTION_CONTRACT|RETENTION_TEMP|RETENTION_ENV|RETENTION_QUARANTINE|SUPERVISOR_CONTRACT|COMPACTION_CONTRACT|COMPACTION_RETRY_CONTRACT)=[^[:space:]]+:failed([[:space:]]|$)/ { print $0; next }
+    /^(MODEL_CACHE_CONTRACT|MODEL_ALIAS_CONTRACT|RETENTION_CONTRACT|RETENTION_TEMP|RETENTION_ENV|RETENTION_QUARANTINE|SUPERVISOR_CONTRACT|COMPACTION_CONTRACT|COMPACTION_RETRY_CONTRACT|CREATE_PLAN_CONTRACT)=[^[:space:]]+:failed([[:space:]]|$)/ { print $0; next }
     /^RETENTION_CLEANUP=failed([[:space:]]|$)/ { print $0; next }
     /; count=/ {
       line = $0

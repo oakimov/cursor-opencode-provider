@@ -679,6 +679,9 @@ route is chosen per turn: SwitchMode can be dynamic while the following plan
 turn supplies CreatePlan directly, so the model looks up a tool only in the
 turn that invokes it and never looks up a supplied function.
 
+If OpenCode cannot save a CreatePlan file, no review opens. When Cursor gives
+no final text, the provider reports the save failure and any reason the tool supplied.
+
 An approved CreatePlan review ends the old plan Run before the host switches
 to its build agent and continues implementation. Declining leaves it in plan.
 Selecting the already active native agent keeps the current Run and adds no
