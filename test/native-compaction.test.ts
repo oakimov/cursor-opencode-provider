@@ -53,6 +53,7 @@ import {
 import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
 import {
+  CURSOR_COMPACTION_CODE_OPTION,
   CURSOR_COMPACTION_FAILURE_OPTION,
   CURSOR_COMPACTION_HOOK_OPTION,
   CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
@@ -491,7 +492,7 @@ describe("native compaction", () => {
       await compact(failed)
       expect(failed.options?.[CURSOR_COMPACTION_FAILURE_OPTION]).toBe("summary-run")
       await expect(compaction([user("Summarize")], failed.options)).rejects.toMatchObject({
-        message: "Cursor compaction could not complete its summary Run",
+        message: "Cursor compaction could not complete its summary Run (invalid_argument)",
         isRetryable: false,
         responseHeaders: { "x-should-retry": "false" },
       })
@@ -575,6 +576,118 @@ describe("native compaction", () => {
     expect(error.responseHeaders?.["x-should-retry"]).toBe("false")
     expect(error.message).not.toMatch(/too long|too large|context/i)
     expect(runs).toHaveLength(1)
+  })
+
+  it("names a refused history import in the saved 2.x compaction error, without the provider's detail", async () => {
+    // Independent ErrorDetails wire bytes: { error: 13, details { title, detail, is_retryable: false } }.
+    const title = Buffer.from("Request blocked by Anthropic")
+    const detail = Buffer.from("private provider detail")
+    const body = [10, title.length, ...title, 18, detail.length, ...detail, 32, 0]
+    const value = Buffer.from([8, 13, 18, body.length, ...body]).toString("base64")
+    script = (run, message) => {
+      if (!message.run_request) return
+      const end = frame(Buffer.from(JSON.stringify({ error: { code: "invalid_argument", message: "Error",
+        details: [{ type: "aiserver.v1.ErrorDetails", value }] } })))
+      end[0] = 2
+      run.raw(end)
+      run.end()
+    }
+    const registration = async () => ({ dispose: async () => {} })
+    const reload = async () => {}
+    let compact: ((event: SessionCompaction) => void | Promise<void>) | undefined
+    let connected = false
+    const ctx = {
+      aisdk: {
+        hook: async () => registration(),
+      },
+      event: { subscribe: () => undefined },
+      location: { directory: root },
+      integration: {
+        transform: registration,
+        reload,
+        connection: {
+          active: async () => connected ? { type: "credential", id: "fake-account", label: "Cursor" } : undefined,
+          resolve: async () => ({ type: "key", key: "fake-compaction-token" }),
+        },
+      },
+      provider: {
+        transform: registration,
+        reload,
+        get: async ({ providerID }) => {
+          expect(providerID).toBe("cursor")
+          return { data: {
+            settings: { agentBaseURL: ORIGIN },
+            headers: { authorization: "Bearer stale-token", "x-model-route": "provider" },
+          } }
+        },
+      },
+      model: {
+        list: async () => ({ data: [{
+          id: "composer-long",
+          providerID: "cursor",
+          modelID: "composer-2.5",
+          limit: { context: 1_000_000, output: 32_000 },
+          settings: { reasoningEffort: "low" },
+          headers: { "X-Model-Route": "model" },
+          variants: [{
+            id: "high",
+            settings: { reasoningEffort: "high", maxMode: true },
+            headers: { "x-model-route": "variant" },
+          }],
+        }] }),
+      },
+      session: {
+        hook: async (name, callback) => {
+          if (name === "compaction") compact = callback as typeof compact
+          return registration()
+        },
+        get: async ({ sessionID }) => ({ id: sessionID, location: { directory: root } }),
+      },
+      tool: { transform: registration, hook: registration, reload },
+    } satisfies PluginContext
+    // The plugin resolves the host cache root at setup: point it at this test's
+    // dir first, the way `read` does through `createCursor({ cacheDir })`.
+    model()
+    const cleanup = await plugin.setup(ctx)
+    const sessionId = "ses_import_refusal"
+    try {
+      connected = true
+      if (!compact) throw new Error("Missing plugin compaction hook")
+      // Synthetic history from another provider; this session has no Cursor checkpoint.
+      const event: SessionCompaction = {
+        sessionID: sessionId,
+        agent: "compaction",
+        model: { id: "composer-long", providerID: "cursor", variant: "high" },
+        system: [],
+        messages: [user("Earlier request"), assistant("Another model's answer")],
+        tools: {},
+      }
+      await compact(event)
+      expect(event.result).toBeUndefined()
+      expect(event.options?.[CURSOR_COMPACTION_HOOK_OPTION]).toBe("failed")
+      expect(event.options?.[CURSOR_COMPACTION_FAILURE_OPTION]).toBe("history-import")
+      expect(event.options?.[CURSOR_COMPACTION_CODE_OPTION]).toBe("anthropic-policy")
+      // Only the fixed refusal crosses the hook boundary: never the provider's raw detail.
+      expect(JSON.stringify(event.options)).not.toContain("private provider detail")
+      // The host records the failed step and the refusal; OpenCode neither shrinks nor retries.
+      const failure = await compaction([user("Summarize.")], event.options ?? {}, sessionId)
+        .then(() => undefined, (error: unknown) => error)
+      expect(APICallError.isInstance(failure)).toBe(true)
+      const error = failure as APICallError
+      expect(error.statusCode).toBe(400)
+      expect(error.isRetryable).toBe(false)
+      expect(error.responseHeaders?.["x-should-retry"]).toBe("false")
+      expect(JSON.parse(String(error.responseBody))).toEqual({ error: {
+        message: "Cursor compaction could not import the session history (invalid_argument). Request blocked by Anthropic under its usage policy.",
+      } })
+      expect(String(error.responseBody)).not.toContain("private provider detail")
+      // One import attempt, no summary Run and no retry of the refused request.
+      expect(runs).toHaveLength(1)
+      expect(runs[0]!.request.action.summarize_action).toBeUndefined()
+    } finally {
+      markCompactionSession(sessionId, false)
+      await cleanup?.()
+    }
   })
 
   it.each([

@@ -287,6 +287,7 @@ import {
 } from "./protocol/blob-store.js"
 import {
   compactionFailureMessages,
+  compactionReason,
   CursorSummarizeError,
   CursorUnusableSummaryError,
   markCompactionFailure,
@@ -408,6 +409,7 @@ import {
 import { resolveAgentUrl } from "./agent-url.js"
 import {
   CURSOR_API_HOST,
+  CURSOR_COMPACTION_CODE_OPTION,
   CURSOR_COMPACTION_FAILURE_OPTION,
   CURSOR_COMPACTION_HOOK_OPTION,
   CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
@@ -2254,7 +2256,7 @@ async function compactionStream(
       ? reason as CompactionFailure
       : undefined
     const message = failure
-      ? compactionFailureMessages[failure]
+      ? compactionFailureMessages[failure] + compactionReason(cursorOptions?.[CURSOR_COMPACTION_CODE_OPTION])
       : hookMark === "declined" ? "Cursor compaction declined" : "Cursor compaction failed"
     trace(`compaction: host model call after hook=${hookMark} reason=${failure ?? "-"} — failing without a Run`)
     throw new CursorSummarizeError(message, { failure })
