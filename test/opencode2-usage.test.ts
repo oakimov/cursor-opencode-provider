@@ -194,12 +194,13 @@ describe("cursor.usage RPC", () => {
       const services = [(await registerCursorUsage(a.ctx, { cacheRoot }))!, (await registerCursorUsage(b.ctx, { cacheRoot }))!]
       await get(a)
       await get(b)
-      a.emitted.length = b.emitted.length = 0
 
+      // File events arrive late or twice on some systems: the last state counts, and no usage follows it.
       expect(await setEnabled(a, false)).toEqual(OFF)
-      expect(a.emitted).toEqual([OFF])
-      await until(() => b.emitted.length > 0)
-      expect(b.emitted).toEqual([OFF])
+      expect(a.emitted.at(-1)).toEqual(OFF)
+      await until(() => b.emitted.at(-1)?.disabled === true)
+      expect(b.emitted.at(-1)).toEqual(OFF)
+      a.emitted.length = b.emitted.length = 0
       expect(await get(b)).toEqual(OFF)
 
       // Another process stores newer usage: not news while off.
