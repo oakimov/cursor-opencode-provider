@@ -31,31 +31,66 @@ async function listLocalPlugins(dir: string): Promise<CollectedPlugin[]> {
   return out
 }
 
+function configuredTarget(entry: unknown): string | undefined {
+  if (typeof entry === "string") return entry
+  if (Array.isArray(entry)) return typeof entry[0] === "string" ? entry[0] : undefined
+  if (entry && typeof entry === "object") {
+    const target = (entry as { package?: unknown }).package
+    return typeof target === "string" ? target : undefined
+  }
+  return undefined
+}
+
+// OpenCode's own plugin selectors: `*`, `<prefix>.*` and its built-in `opencode.*` ids.
+function isSelector(target: string): boolean {
+  return target === "*" || target.endsWith(".*") || target.startsWith("opencode.")
+}
+
+function selects(selector: string, id: string): boolean {
+  return selector === "*" || (selector.endsWith(".*") ? id.startsWith(selector.slice(0, -1)) : selector === id)
+}
+
+/** Ids still enabled after replaying the config's add/`-` remove operations in OpenCode's order. */
+function enabledIds(targets: readonly string[], local: readonly CollectedPlugin[]): Set<string> {
+  const known = new Set(local.map((plugin) => plugin.id))
+  const enabled = new Set(known)
+  for (const target of targets) {
+    if (target.startsWith("-")) {
+      for (const id of enabled) if (selects(target.slice(1), id)) enabled.delete(id)
+    } else if (isSelector(target) || known.has(target)) {
+      for (const id of known) if (selects(target, id)) enabled.add(id)
+    } else {
+      known.add(target)
+      enabled.add(target)
+    }
+  }
+  return enabled
+}
+
 /** OpenCode plugins from config + local plugin directories (metadata only). */
 export async function collectPlugins(
   workspaceRoot: string,
   config: OpencodeJson,
 ): Promise<CollectedPlugin[]> {
+  const targets = [...(config.plugin ?? []), ...(config.plugins ?? [])]
+    .map(configuredTarget)
+    .filter((target): target is string => !!target)
   const out: CollectedPlugin[] = []
   const seen = new Set<string>()
-  for (const id of [...(config.plugin ?? []), ...(config.plugins ?? [])]) {
-    if (!id || seen.has(id)) continue
+  for (const id of targets) {
+    if (id.startsWith("-") || isSelector(id) || seen.has(id)) continue
     seen.add(id)
     out.push({ id, source: "npm" })
   }
-  for (const configDir of opencodeProjectConfigDirs(workspaceRoot)) {
+  const local: CollectedPlugin[] = []
+  for (const configDir of [...opencodeProjectConfigDirs(workspaceRoot), ...opencodeGlobalConfigDirs()]) {
     for (const p of await listLocalPlugins(path.join(configDir, "plugins"))) {
+      local.push(p)
       if (seen.has(p.id)) continue
       seen.add(p.id)
       out.push(p)
     }
   }
-  for (const configDir of opencodeGlobalConfigDirs()) {
-    for (const p of await listLocalPlugins(path.join(configDir, "plugins"))) {
-      if (seen.has(p.id)) continue
-      seen.add(p.id)
-      out.push(p)
-    }
-  }
-  return out
+  const enabled = enabledIds(targets, local)
+  return out.filter((plugin) => enabled.has(plugin.id))
 }

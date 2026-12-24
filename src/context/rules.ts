@@ -10,8 +10,8 @@ import {
 export type OpencodeJson = {
   instructions?: string[]
   permission?: unknown
-  plugin?: string[]
-  plugins?: string[]
+  plugin?: unknown[]
+  plugins?: unknown[]
   /** MCP servers by name, whichever form the file used (`mcpServers`). */
   mcp?: Record<string, unknown>
 }
@@ -79,8 +79,9 @@ function mergeConfig(base: OpencodeJson, overlay: OpencodeJson): OpencodeJson {
     ...base,
     ...overlay,
     instructions: [...(base.instructions ?? []), ...(overlay.instructions ?? [])],
-    plugin: [...new Set([...(base.plugin ?? []), ...(overlay.plugin ?? [])])],
-    plugins: [...new Set([...(base.plugins ?? []), ...(overlay.plugins ?? [])])],
+    // No dedupe: OpenCode applies plugin entries in order, so a repeat after an opt-out re-enables.
+    plugin: [...(base.plugin ?? []), ...(overlay.plugin ?? [])],
+    plugins: [...(base.plugins ?? []), ...(overlay.plugins ?? [])],
     mcp: { ...(base.mcp ?? {}), ...(overlay.mcp ?? {}) },
     permission: overlay.permission ?? base.permission,
   }
