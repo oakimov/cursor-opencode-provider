@@ -99,7 +99,7 @@ test("separate module graphs share committed receipts and fence late saves", asy
   const cache = root()
   const graph = root()
   cpSync(resolve(import.meta.dir, "../src"), join(graph, "src"), { recursive: true })
-  symlinkSync(resolve(import.meta.dir, "../node_modules"), join(graph, "node_modules"), "dir")
+  symlinkSync(resolve(import.meta.dir, "../node_modules"), join(graph, "node_modules"), process.platform === "win32" ? "junction" : "dir")
   const other = await import(pathToFileURL(join(graph, "src/host-history-rewrite.ts")).href) as typeof import("../src/host-history-rewrite.js")
   const otherState = await import(pathToFileURL(join(graph, "src/protocol/conversation-state.ts")).href) as typeof import("../src/protocol/conversation-state.js")
   const otherBinding = await import(pathToFileURL(join(graph, "src/protocol/conversation-bind.ts")).href) as typeof import("../src/protocol/conversation-bind.js")
@@ -138,7 +138,7 @@ test("separate module graphs share committed receipts and fence late saves", asy
 const otherGraph = async () => {
   const graph = root()
   cpSync(resolve(import.meta.dir, "../src"), join(graph, "src"), { recursive: true })
-  symlinkSync(resolve(import.meta.dir, "../node_modules"), join(graph, "node_modules"), "dir")
+  symlinkSync(resolve(import.meta.dir, "../node_modules"), join(graph, "node_modules"), process.platform === "win32" ? "junction" : "dir")
   const load = (file: string) => import(pathToFileURL(join(graph, "src", file)).href)
   return {
     state: await load("protocol/conversation-state.ts") as typeof import("../src/protocol/conversation-state.js"),

@@ -66,8 +66,9 @@ describe("opencodeGlobalCacheDir", () => {
     process.env.HOME = "/tmp/fake-home"
     delete process.env.XDG_CACHE_HOME
     setHostCacheDirOverride("/tmp/host-path-cache")
-    expect(opencodeGlobalCacheDir()).toBe("/tmp/host-path-cache")
-    expect(getHostCacheDirOverride()).toBe("/tmp/host-path-cache")
+    const expected = path.resolve("/tmp/host-path-cache")
+    expect(opencodeGlobalCacheDir()).toBe(expected)
+    expect(getHostCacheDirOverride()).toBe(expected)
   })
 })
 
@@ -91,7 +92,7 @@ describe("resolveHostCacheDir", () => {
       globalCacheDir: () => "/tmp/bridge-cache",
     }
     try {
-      expect(resolveHostCacheDir({ HOME: "/tmp/fake-home" })).toBe("/tmp/bridge-cache")
+      expect(resolveHostCacheDir({ HOME: "/tmp/fake-home" })).toBe(path.resolve("/tmp/bridge-cache"))
     } finally {
       if (previous === undefined) delete (globalThis as Record<PropertyKey, unknown>)[key]
       else (globalThis as Record<PropertyKey, unknown>)[key] = previous
@@ -108,7 +109,7 @@ describe("hostPlansDir", () => {
     expect(hostPlansDir(undefined, env)).toBe(path.join("/tmp/xdg-data", "opencode", "plans"))
     expect(opencode2PlanDir({ OPENCODE_TEST_HOME: "/tmp/oc-home" })).toBe(path.join("/tmp/oc-home", ".opencode", "plan"))
     setNativePlansDir(opencode2PlanDir({ OPENCODE_TEST_HOME: "/tmp/oc-home" }))
-    expect(hostPlansDir(undefined, env)).toBe(path.join("/tmp/oc-home", ".opencode", "plan"))
+    expect(hostPlansDir(undefined, env)).toBe(path.resolve("/tmp/oc-home", ".opencode", "plan"))
   })
 
   it("lets an installed bridge own host paths", () => {
@@ -121,7 +122,7 @@ describe("hostPlansDir", () => {
       globalDataDir: () => "/tmp/bridge-data",
     }
     try {
-      expect(hostPlansDir()).toBe(path.join("/tmp/bridge-data", "plans"))
+      expect(hostPlansDir()).toBe(path.resolve("/tmp/bridge-data", "plans"))
     } finally {
       if (previous === undefined) delete (globalThis as Record<PropertyKey, unknown>)[key]
       else (globalThis as Record<PropertyKey, unknown>)[key] = previous
@@ -135,7 +136,7 @@ describe("hostPlanFilePath", () => {
 
   it("follows OpenCode's Session.plan location without a bridge", () => {
     const env = { HOME: "/tmp/fake-home", XDG_DATA_HOME: "/tmp/xdg-data" }
-    expect(hostPlanFilePath(input, env)).toBe(path.join("/repo", ".opencode", "plans", "17-calm-wizard.md"))
+    expect(hostPlanFilePath(input, env)).toBe(path.resolve("/repo", ".opencode", "plans", "17-calm-wizard.md"))
     expect(hostPlanFilePath({ ...input, vcs: false }, env))
       .toBe(path.join("/tmp/xdg-data", "opencode", "plans", "17-calm-wizard.md"))
     expect(hostPlanFilePath({ ...input, slug: "../x" }, env)).toBeUndefined()
@@ -194,22 +195,27 @@ describe("opencodeGlobalDataDir", () => {
 })
 
 describe("opencodeProjectDir", () => {
+  // A local workspace's drive is part of its cache key. Pin it independently of the checkout drive.
+  const [drive, prefix] = process.platform === "win32" ? ["C:", "C-"] : ["", ""]
+  const workspacePath = `${drive}/Users/a/b`
+  const projectSlug = `${prefix}Users-a-b`
+
   it("slugifies workspace paths like Cursor", () => {
-    expect(slugifyWorkspacePath("/Users/a/b")).toBe("Users-a-b")
-    expect(slugifyWorkspacePath("/tmp/foo_bar/baz")).toBe("tmp-foo-bar-baz")
-    expect(slugifyWorkspacePath("/Users/foo_bar//baz--qux")).toBe("Users-foo-bar-baz-qux")
+    expect(slugifyWorkspacePath(workspacePath)).toBe(projectSlug)
+    expect(slugifyWorkspacePath(`${drive}/tmp/foo_bar/baz`)).toBe(`${prefix}tmp-foo-bar-baz`)
+    expect(slugifyWorkspacePath(`${drive}/Users/foo_bar//baz--qux`)).toBe(`${prefix}Users-foo-bar-baz-qux`)
   })
 
   it("collapses long separator runs without backtracking", () => {
-    expect(slugifyWorkspacePath(`/${"-".repeat(50_000)}`)).toBe("")
+    expect(slugifyWorkspacePath(`${drive}/${"-".repeat(50_000)}`)).toBe(drive ? "C" : "")
   })
 
   it("lives under ~/.cache/opencode/projects/<slug>", () => {
     process.env.HOME = "/tmp/fake-home"
     delete process.env.XDG_CACHE_HOME
     delete process.env.XDG_CONFIG_HOME
-    expect(opencodeProjectDir("/Users/a/b")).toBe(
-      path.join("/tmp/fake-home", ".cache", "opencode", "projects", "Users-a-b"),
+    expect(opencodeProjectDir(workspacePath)).toBe(
+      path.join("/tmp/fake-home", ".cache", "opencode", "projects", projectSlug),
     )
   })
 
@@ -217,8 +223,8 @@ describe("opencodeProjectDir", () => {
     process.env.HOME = "/tmp/fake-home"
     process.env.XDG_CACHE_HOME = "/tmp/xdg-cache"
     process.env.XDG_CONFIG_HOME = "/tmp/xdg-config-empty"
-    expect(opencodeProjectDir("/Users/a/b")).toBe(
-      path.join("/tmp/xdg-cache", "opencode", "projects", "Users-a-b"),
+    expect(opencodeProjectDir(workspacePath)).toBe(
+      path.join("/tmp/xdg-cache", "opencode", "projects", projectSlug),
     )
   })
 

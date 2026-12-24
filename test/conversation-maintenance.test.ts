@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
+import * as files from "node:fs/promises"
 import { chmod, mkdir, mkdtemp, open, opendir, readFile, rename, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -26,6 +27,8 @@ import {
 } from "../src/protocol/conversation-persistence.js"
 import { encodeMessage } from "../src/protocol/messages.js"
 import { CONVERSATION_CACHE_SCHEMA_VERSION, CONVERSATION_CACHE_TTL_MS } from "../src/shared.js"
+import { canSymlinkFiles, onPlatform, posixOnly } from "./platform.js"
+import { refuseReplacingOpenFiles } from "./windows-files.js"
 
 const roots: string[] = []
 const sessionKey = "ses_maintenance"
@@ -75,13 +78,19 @@ async function child(script: string, input: unknown): Promise<string> {
   return output
 }
 
-async function publishFromChild(filePath: string, bytes: Uint8Array) {
+async function publishFromChild(filePath: string, bytes: Uint8Array, waitForRelease = false) {
+  // `waitForRelease` publishes through the provider's own replace helper, as
+  // another provider process saves: on Windows it waits for open handles.
   await child(`
     const fs = await import("node:fs/promises")
-    const { filePath, bytes } = JSON.parse(await Bun.stdin.text())
+    const { filePath, bytes, helper } = JSON.parse(await Bun.stdin.text())
     await fs.writeFile(filePath + ".writer", Buffer.from(bytes, "base64"))
-    await fs.rename(filePath + ".writer", filePath)
-  `, { filePath, bytes: Buffer.from(bytes).toString("base64") })
+    if (helper) await (await import(helper)).replaceFile(filePath + ".writer", filePath)
+    else await fs.rename(filePath + ".writer", filePath)
+  `, {
+    filePath, bytes: Buffer.from(bytes).toString("base64"),
+    helper: waitForRelease ? new URL("../src/fs-replace.ts", import.meta.url).href : undefined,
+  })
 }
 
 afterAll(async () => {
@@ -202,6 +211,113 @@ describe("bounded conversation maintenance", () => {
     expect((await loadPersistedConversation(cacheDir, sessionKey, now)).status).toBe("invalid")
     expect(decodes).toBe(0)
   })
+
+  describe("while another provider copy saves the snapshot this one inspects", () => {
+    const expired = () => gzipSync(protobufSnapshot(now - CONVERSATION_CACHE_TTL_MS - 1))
+    const load = (cacheDir: string) => loadPersistedConversation(cacheDir, sessionKey, now)
+    // Every point where a reader waits for something other than its own read of the file.
+    const inspections: { name: string, phase: string, bytes: () => Buffer<ArrayBuffer>, act: (cacheDir: string) => Promise<unknown> }[] = [
+      { name: "a load decodes it", phase: "full-decode", bytes: () => gzipSync(protobufSnapshot()), act: load },
+      { name: "a load discards an expired one", phase: "before-quarantine", bytes: expired, act: load },
+      { name: "a load discards an undecodable one", phase: "before-quarantine",
+        bytes: () => gzipSync(Buffer.concat([protobufSnapshot(), Buffer.from([0])])), act: load },
+      { name: "maintenance collects it", phase: "before-quarantine", bytes: expired,
+        act: (cacheDir: string) => waitForConversationMaintenanceForTests(cacheDir, now) },
+      { name: "its conversation is deleted", phase: "before-quarantine", bytes: () => gzipSync(protobufSnapshot(Date.now())),
+        act: (cacheDir: string) => deletePersistedConversation(cacheDir, sessionKey) },
+      { name: "a failed save invalidates it", phase: "before-invalidate", bytes: () => gzipSync(protobufSnapshot(Date.now())),
+        act: (cacheDir: string) => discardPersistedConversation(cacheDir, sessionKey) },
+    ]
+
+    it.each(inspections)("holds no handle on Windows when $name", async ({ phase, bytes, act }) => {
+      const cacheDir = await root()
+      const filePath = await snapshot(cacheDir, bytes())
+      const other = path.join(cacheDir, "other-copy")
+      await writeFile(other, gzipSync(protobufSnapshot(Date.now(), "other-copy")))
+      const system = refuseReplacingOpenFiles()
+      const held: number[] = []
+      try {
+        await onPlatform("win32", async () => {
+          setConversationPersistenceHookForTests(async (current, target) => {
+            if (current !== phase || target !== filePath || held.length > 0) return
+            held.push(system.held(filePath))
+            await files.rename(other, filePath)
+          })
+          await act(cacheDir)
+        })
+        expect(held).toEqual([0])
+        expect(system.refused).toEqual([])
+      } finally { system.restore() }
+      // The save survives the inspection it raced with.
+      resetConversationPersistenceForTests()
+      expect((await getPersistedConversation(cacheDir, sessionKey))?.conversationId).toBe("other-copy")
+    })
+
+    it.skipIf(posixOnly).each(inspections.filter(({ phase }) => phase !== "full-decode"))(
+      "keeps the inspected inode open on POSIX when $name", async ({ phase, bytes, act }) => {
+        const cacheDir = await root()
+        const filePath = await snapshot(cacheDir, bytes())
+        const system = refuseReplacingOpenFiles()
+        const held: number[] = []
+        try {
+          setConversationPersistenceHookForTests((current, target) => {
+            if (current === phase && target === filePath) held.push(system.held(filePath))
+          })
+          await act(cacheDir)
+          expect(held).toEqual([1])
+          expect(system.held(filePath)).toBe(0)
+        } finally { system.restore() }
+      })
+
+    it("waits on Windows for a reader in another process instead of losing the save", async () => {
+      const cacheDir = await root()
+      const filePath = await snapshot(cacheDir)
+      const system = refuseReplacingOpenFiles()
+      try {
+        await onPlatform("win32", async () => {
+          const reader = await files.open(filePath)
+          const released = Bun.sleep(30).then(() => reader.close())
+          await persistConversation(cacheDir, {
+            sessionKey, conversationId: "saved", blobs: [], requestContext: { rules_info_complete: true },
+          }, now)
+          await released
+        })
+        expect(system.refused.length).toBeGreaterThan(0)
+      } finally { system.restore() }
+      resetConversationPersistenceForTests()
+      expect((await getPersistedConversation(cacheDir, sessionKey, now))?.conversationId).toBe("saved")
+    })
+  })
+
+  it.each(["EPERM", "EACCES", "EBUSY"])("leaves a busy Windows quarantine directory for the next pass (%s)", async code => {
+    const cacheDir = await root()
+    await waitForConversationMaintenanceForTests(cacheDir, now)
+    const file = await snapshot(cacheDir, Buffer.from("not a snapshot"))
+    const directory = path.join(path.dirname(file), ".gc", path.basename(file))
+    const remove = spyOn(files, "rmdir").mockRejectedValue(Object.assign(new Error("busy"), { code }))
+    try {
+      await onPlatform("win32", async () => {
+        expect((await loadPersistedConversation(cacheDir, sessionKey, now)).status).toBe("invalid")
+      })
+      expect(remove).toHaveBeenCalledWith(directory)
+      await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" })
+      expect(await files.readdir(directory)).toEqual([])
+    } finally { remove.mockRestore() }
+    await waitForConversationMaintenanceForTests(cacheDir, now)
+    await expect(stat(directory)).rejects.toMatchObject({ code: "ENOENT" })
+  })
+
+  it.each([["win32", "EIO"], ["linux", "EPERM"]] as const)(
+    "reports other quarantine removal failures (%s %s)", async (platform, code) => {
+      const cacheDir = await root()
+      await waitForConversationMaintenanceForTests(cacheDir, now)
+      await snapshot(cacheDir, Buffer.from("not a snapshot"))
+      const failure = Object.assign(new Error("rmdir failed"), { code })
+      const remove = spyOn(files, "rmdir").mockRejectedValue(failure)
+      try {
+        await expect(onPlatform(platform, () => loadPersistedConversation(cacheDir, sessionKey, now))).rejects.toBe(failure)
+      } finally { remove.mockRestore() }
+    })
 
   it("preserves a fresh atomic replacement made before quarantine", async () => {
     const cacheDir = await root()
@@ -349,10 +465,18 @@ describe("bounded conversation maintenance", () => {
         sessionKey, conversationId: "owned", blobs: [], requestContext: { rules_info_complete: true },
       }, now)
       const filePath = conversationCacheFilePath(cacheDir, sessionKey)
+      // Windows cannot replace a name while the invalidation descriptor is
+      // open; a writer waits for it to close instead, so its replacement lands
+      // after the truncation. Publish concurrently there rather than inside it.
+      const waits = process.platform === "win32" && barrier === "after-invalidate-open"
+      let published: Promise<void> | undefined
       setConversationPersistenceHookForTests(async phase => {
-        if (phase === barrier) await publishFromChild(filePath, gzipSync(protobufSnapshot(now, "replacement")))
+        if (phase !== barrier) return
+        published = publishFromChild(filePath, gzipSync(protobufSnapshot(now, "replacement")), waits)
+        if (!waits) await published
       })
       await discardPersistedConversation(cacheDir, sessionKey)
+      await published
       resetConversationPersistenceForTests()
       expect((await getPersistedConversation(cacheDir, sessionKey, now))?.conversationId).toBe("replacement")
     }
@@ -371,7 +495,7 @@ describe("bounded conversation maintenance", () => {
     expect(await getPersistedConversation(cacheDir, sessionKey, now)).toBeUndefined()
   })
 
-  it("failed-save invalidation refuses symlinks both before inspection and before its writable open", async () => {
+  it.skipIf(!canSymlinkFiles)("failed-save invalidation refuses symlinks both before inspection and before its writable open", async () => {
     for (const beforeInspection of [true, false]) {
       const cacheDir = await root()
       await persistConversation(cacheDir, {
@@ -388,7 +512,10 @@ describe("bounded conversation maintenance", () => {
       else setConversationPersistenceHookForTests(async phase => {
         if (phase === "before-invalidate") await replace()
       })
-      await expect(discardPersistedConversation(cacheDir, sessionKey)).rejects.toMatchObject({ code: "ELOOP" })
+      // Windows has no O_NOFOLLOW, so the open follows the link there; the
+      // identity check still refuses to truncate the file it points to.
+      if (process.platform === "win32") await discardPersistedConversation(cacheDir, sessionKey)
+      else await expect(discardPersistedConversation(cacheDir, sessionKey)).rejects.toMatchObject({ code: "ELOOP" })
       expect(await readFile(unrelated, "utf8")).toBe("preserve these bytes")
       resetConversationPersistenceForTests()
     }
@@ -399,7 +526,10 @@ describe("bounded conversation maintenance", () => {
     const filePath = await snapshot(cacheDir)
     expect(await getPersistedConversation(cacheDir, sessionKey, now)).toBeDefined()
     await writeFile(path.join(conversationCacheDirectoryPath(cacheDir), ".gc"), "not a directory")
-    await expect(discardPersistedConversation(cacheDir, sessionKey)).rejects.toMatchObject({ code: "ENOTDIR" })
+    // Windows reports a path through a regular file as missing (ENOENT), not
+    // ENOTDIR, so there quarantine inspection finds nothing instead of failing.
+    if (process.platform === "win32") await discardPersistedConversation(cacheDir, sessionKey)
+    else await expect(discardPersistedConversation(cacheDir, sessionKey)).rejects.toMatchObject({ code: "ENOTDIR" })
     expect((await stat(filePath)).size).toBe(0)
   })
 
@@ -427,14 +557,20 @@ describe("bounded conversation maintenance", () => {
     const cacheDir = await root()
     const filePath = await snapshot(cacheDir)
     expect(await getPersistedConversation(cacheDir, sessionKey, now)).toBeDefined()
+    // The initial read starts a collector that can remove an empty quarantine directory.
+    await waitForConversationMaintenanceForTests(cacheDir, now)
     const directory = path.join(conversationCacheDirectoryPath(cacheDir), ".gc", path.basename(filePath))
     await mkdir(directory, { recursive: true })
     const moved = path.join(directory, "moved.snapshot")
     await rename(filePath, moved)
+    let restored = false
     setConversationPersistenceHookForTests(async (phase, candidate) => {
-      if (phase === "before-invalidate" && candidate === moved) await rename(moved, filePath)
+      if (phase !== "before-invalidate" || candidate !== moved) return
+      await rename(moved, filePath)
+      restored = true
     })
     await discardPersistedConversation(cacheDir, sessionKey)
+    expect(restored).toBe(true)
     resetConversationPersistenceForTests()
     expect(await getPersistedConversation(cacheDir, sessionKey, now)).toBeUndefined()
   })

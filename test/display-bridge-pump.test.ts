@@ -1,6 +1,8 @@
 import { describe, expect, it, afterEach } from "bun:test"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
+import { canSymlinkFiles } from "./platform.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
 import { hostToolDialectFromTools, toolsToDescriptors, toolsToMcpDescriptors } from "../src/protocol/tools.js"
@@ -458,7 +460,7 @@ describe("display-only ToolCall pump bridge", () => {
     const parts: any[] = []
     const callId = "edit-existing-file"
     const target = path.join(
-      "/tmp",
+      os.tmpdir(),
       `cursor-opencode-edit-${process.pid}-${Date.now()}.txt`,
     )
     fs.writeFileSync(target, "line one\nline two\nline three\nline four\n")
@@ -547,7 +549,7 @@ describe("display-only ToolCall pump bridge", () => {
     const writes: Uint8Array[] = []
     const parts: any[] = []
     const callId = "edit-large-file"
-    const root = fs.mkdtempSync(path.join("/tmp", "cursor-opencode-large-edit-"))
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-opencode-large-edit-"))
     const target = path.join(root, "large.ts")
     const prefix = Array.from(
       { length: 1800 },
@@ -625,39 +627,39 @@ describe("display-only ToolCall pump bridge", () => {
     }
   })
 
-  it("keeps a correlated edit read on OpenCode's permission path when a workspace symlink escapes", async () => {
+  it.skipIf(!canSymlinkFiles)("keeps a correlated edit read on OpenCode's permission path when a workspace symlink escapes", async () => {
     const writes: Uint8Array[] = []
     const parts: any[] = []
     const callId = "edit-external-symlink"
-    const root = fs.mkdtempSync(path.join("/tmp", "cursor-opencode-edit-root-"))
-    const externalRoot = fs.mkdtempSync(path.join("/tmp", "cursor-opencode-edit-external-"))
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-opencode-edit-root-"))
+    const externalRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-opencode-edit-external-"))
     const external = path.join(externalRoot, "external.ts")
-    const target = path.join(root, "linked.ts")
-    fs.writeFileSync(external, "export const external = true\n")
-    fs.symlinkSync(external, target)
-
-    const session = fakeSession(
-      [
-        displayPayload("started", callId, {
-          edit_tool_call: { args: { path: target } },
-        }),
-        encodeMessage("AgentServerMessage", {
-          exec_server_message: {
-            id: 27,
-            read_args: { path: target, tool_call_id: callId },
-          },
-        }),
-      ],
-      writes,
-      [
-        { name: "read", description: "Read" },
-        { name: "edit", description: "Edit" },
-        { name: "write", description: "Write" },
-      ],
-    )
-    session.requestContext.env = { workspace_paths: [root] }
-
     try {
+      const target = path.join(root, "linked.ts")
+      fs.writeFileSync(external, "export const external = true\n")
+      fs.symlinkSync(external, target)
+
+      const session = fakeSession(
+        [
+          displayPayload("started", callId, {
+            edit_tool_call: { args: { path: target } },
+          }),
+          encodeMessage("AgentServerMessage", {
+            exec_server_message: {
+              id: 27,
+              read_args: { path: target, tool_call_id: callId },
+            },
+          }),
+        ],
+        writes,
+        [
+          { name: "read", description: "Read" },
+          { name: "edit", description: "Edit" },
+          { name: "write", description: "Write" },
+        ],
+      )
+      session.requestContext.env = { workspace_paths: [root] }
+
       await pump(session, {
         enqueue(part: unknown) { parts.push(part) },
         error(error: Error) { throw error },
@@ -682,7 +684,7 @@ describe("display-only ToolCall pump bridge", () => {
   it("rejects a read of a missing path with a typed file_not_found before OpenCode sees it", async () => {
     const writes: Uint8Array[] = []
     const parts: any[] = []
-    const target = `/tmp/cursor-opencode-hallucinated-${process.pid}-${Date.now()}.ts`
+    const target = path.join(os.tmpdir(), `cursor-opencode-hallucinated-${process.pid}-${Date.now()}.ts`)
     const session = fakeSession(
       [
         encodeMessage("AgentServerMessage", {
@@ -721,7 +723,7 @@ describe("display-only ToolCall pump bridge", () => {
   })
 
   it("leaves MCP missing-file and directory reads to the advertised host executor", async () => {
-    const root = fs.mkdtempSync("/tmp/cursor-mcp-read-")
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-mcp-read-"))
     try {
       for (const target of [path.join(root, "missing.txt"), root]) {
         const writes: Uint8Array[] = []
@@ -753,7 +755,8 @@ describe("display-only ToolCall pump bridge", () => {
         }])
         const reply = decodeMessage<any>("AgentClientMessage", writes[0]!).exec_client_message
         expect(reply.read_result).toBeUndefined()
-        expect(JSON.stringify(reply.mcp_result)).toContain(output)
+        // A Windows path's backslashes appear escaped in the serialized result.
+        expect(JSON.stringify(reply.mcp_result)).toContain(JSON.stringify(output).slice(1, -1))
         expect(missing ? reply.mcp_result.error : reply.mcp_result.success).toBeDefined()
       }
     } finally { fs.rmSync(root, { recursive: true, force: true }) }
@@ -1772,7 +1775,7 @@ describe("display-only ToolCall pump bridge", () => {
     expect(toolCalls).toHaveLength(1)
     expect(toolCalls[0].toolName).toBe("bash")
     const input = JSON.parse(toolCalls[0].input)
-    expect(input.workdir).toBe("/tmp")
+    expect(input.workdir).toBe(path.resolve("/tmp"))
     expect(input.command).toContain("cursor_own_group \"$bg_log\" \"$cursor_payload_shell\" \"$@\" -c 'zig translate-c /tmp/tiny.c -lc'")
     expect(input.command).toContain("__CURSOR_BACKGROUND_SHELL__")
     expect(session.displayToolCalls.has(callId)).toBe(false)
@@ -1781,7 +1784,7 @@ describe("display-only ToolCall pump bridge", () => {
       resultMetadata: {
         background_shell_spawn: true,
         command: "zig translate-c /tmp/tiny.c -lc",
-        working_directory: "/tmp",
+        working_directory: path.resolve("/tmp"),
       },
     })
     sessionManager.resolve(session.sessionId, 49)

@@ -55,12 +55,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 -B test/test_harness_test.py
 
-  # The full suite does not pass on Windows yet (#299). These run natively
-  # there: hidden, shell-free child processes (no console window under a
-  # console-less host) and the released Windows device-id derivation from the
-  # real registry.
+  # The full suite on native Windows: file replacement and path rules, hidden
+  # child processes under a console-less host, and the device id from the real
+  # registry. Only tests of POSIX-only features skip themselves there
+  # (`test/platform.ts`).
   windows:
-    name: Windows child processes
+    name: Windows full test suite
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -72,8 +72,11 @@ jobs:
       - name: Install
         run: bun install --frozen-lockfile
 
+      - name: Build
+        run: bun run build
+
       - name: Test
-        run: bun test ./test/subprocess.test.ts ./test/device-id.test.ts
+        run: bun test
 
   # Required check. On a pull request it tests the merge with main (the
   # checkout default), so a PR that no longer works on current main fails here.

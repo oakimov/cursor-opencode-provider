@@ -495,8 +495,11 @@ See [shared early-row behavior](../README.md#known-limitations).
 Native soft-background and spawn results come from the host shell tool. Cursor
 cancel-on-timeout still wraps the command so the process is killed at Cursor's
 deadline (the host otherwise moves a foreground timeout to the background and
-would report exit 0). A host notice that the user moved a command to the
-background is reported as backgrounded, not as success. The native final
+would report exit 0). On Windows there is no such wrapper: OpenCode keeps its own
+shell, command and timeout, so a command that reaches the timeout keeps running
+in the background and is reported to Cursor that way, with its job handle. A
+host notice that the user moved a command to the background is reported as
+backgrounded, not as success. The native final
 `Exit code: N` block remains in history on its own line and is removed
 from live stdout when it matches the captured outcome, including when a
 command printed nothing and the notice is the whole result. Native signal and

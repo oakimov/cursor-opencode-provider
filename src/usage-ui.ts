@@ -15,10 +15,11 @@
  * the user made to one of these, whatever the order of their writes.
  */
 
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { opencodeGlobalCacheDir } from "./context/paths.js"
+import { replaceFile } from "./fs-replace.js"
 import { USAGE_CACHE_DIR } from "./shared.js"
 
 export const CURSOR_USAGE_UI_ENV = "CURSOR_USAGE_UI"
@@ -94,7 +95,7 @@ async function saveChoice(enabled: boolean, options: SaveOptions): Promise<boole
   const temporary = path.join(directory, `.ui.json.${process.pid}.${randomUUID()}.tmp`)
   try {
     await writeFile(temporary, JSON.stringify({ version: CHOICE_VERSION, enabled, variable: variable(options) }), { mode: 0o600, flag: "wx" })
-    await rename(temporary, options.ifUnset ? initial : chosen)
+    await replaceFile(temporary, options.ifUnset ? initial : chosen)
   } finally {
     await unlink(temporary).catch(() => {})
   }

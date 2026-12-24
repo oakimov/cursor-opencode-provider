@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { posixOnly } from "./platform.js"
 
 const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/review-model-contracts.mjs")
@@ -15,7 +16,7 @@ test("the harness model contract accepts the current catalogs", () => {
   expect(result.stdout.match(/MODEL_ALIAS_CONTRACT=.*:passed/g)).toHaveLength(9)
 })
 
-test("the isolated contract uses the trusted harness file and the subject's implementation", () => {
+test.skipIf(posixOnly)("the isolated contract uses the trusted harness file and the subject's implementation", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-model-contract-"))
   const subject = path.join(directory, "subject")
   const trusted = path.join(directory, "trusted")
@@ -119,7 +120,7 @@ const contractProcessAdapter = `
   }
 `
 
-test("a harness contract failure preserves independent test results and closes the live credential gate", () => {
+test.skipIf(posixOnly)("a harness contract failure preserves independent test results and closes the live credential gate", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-contract-gate-"))
   const log = path.join(directory, "commands")
   const live = path.join(directory, "live")
@@ -169,7 +170,7 @@ test("a harness contract failure preserves independent test results and closes t
   }
 })
 
-test.each([
+test.skipIf(posixOnly).each([
   { model: 0, retention: 1, units: 0, exit: 1, ranUnits: true },
   { model: 1, retention: 0, units: 1, exit: 1, ranUnits: true },
   { model: 2, retention: 0, units: 0, exit: 2, ranUnits: false },
@@ -241,7 +242,7 @@ function gateScript(body: string) {
   `
 }
 
-test("a contract failure that already fails on the merge base opens the live credential gate", () => {
+test.skipIf(posixOnly)("a contract failure that already fails on the merge base opens the live credential gate", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-contract-inherited-"))
   const live = path.join(directory, "live")
   try {
@@ -298,7 +299,7 @@ test("a contract failure that already fails on the merge base opens the live cre
   }
 })
 
-test("a pricing diff checks the archived generator and a failed refresh blocks the live credential", () => {
+test.skipIf(posixOnly)("a pricing diff checks the archived generator and a failed refresh blocks the live credential", () => {
   const result = spawnSync("bash", ["-c", gateScript(`
     check_prepare_base() { return 1; }
     fixture_run_isolated() {
@@ -324,7 +325,7 @@ test("a pricing diff checks the archived generator and a failed refresh blocks t
   expect(result.stdout).not.toContain("UNEXPECTED_LIVE")
 })
 
-test("an unavailable pricing diff is visible and withholds the live credential", () => {
+test.skipIf(posixOnly)("an unavailable pricing diff is visible and withholds the live credential", () => {
   const result = spawnSync("bash", ["-c", gateScript(`
     check_base_commit=""
     check_prepare_base() { return 1; }
@@ -341,7 +342,7 @@ test("an unavailable pricing diff is visible and withholds the live credential",
   expect(result.stdout).not.toContain("UNEXPECTED_LIVE")
 })
 
-test("a contract failure the merge base does not have still blocks the live credential", () => {
+test.skipIf(posixOnly)("a contract failure the merge base does not have still blocks the live credential", () => {
   const result = spawnSync("bash", ["-c", gateScript(`
     check_prepare_base() {
       if [[ "\${base_ready:-0}" -eq 1 ]]; then return 0; fi
@@ -382,7 +383,7 @@ test("a contract failure the merge base does not have still blocks the live cred
   expect(fs.existsSync(archive!)).toBe(false)
 })
 
-test("supervisor failures compare by scenario and a new one closes the live gate", () => {
+test.skipIf(posixOnly)("supervisor failures compare by scenario and a new one closes the live gate", () => {
   const result = spawnSync("bash", ["-c", gateScript(`
     check_prepare_base() {
       if [[ "$base_ready" -eq 1 ]]; then return 0; fi
@@ -414,7 +415,7 @@ test("supervisor failures compare by scenario and a new one closes the live gate
   expect(result.stdout).not.toContain("UNEXPECTED_LIVE")
 })
 
-test("an unrecognized catalog failure still blocks when older signatures match the base", () => {
+test.skipIf(posixOnly)("an unrecognized catalog failure still blocks when older signatures match the base", () => {
   const result = spawnSync("bash", ["-c", gateScript(`
     check_prepare_base() {
       if [[ "\${base_ready:-0}" -eq 1 ]]; then return 0; fi
@@ -448,7 +449,7 @@ test("an unrecognized catalog failure still blocks when older signatures match t
   expect(result.stdout).not.toContain("test-only-no-credential")
 })
 
-test("an unrecognized error blocks when the named failures already exist on the base", () => {
+test.skipIf(posixOnly)("an unrecognized error blocks when the named failures already exist on the base", () => {
   const result = spawnSync("bash", ["-c", gateScript(`
     check_prepare_base() {
       if [[ "\${base_ready:-0}" -eq 1 ]]; then return 0; fi
@@ -480,7 +481,7 @@ test("an unrecognized error blocks when the named failures already exist on the 
   expect(result.stdout).not.toContain("UNEXPECTED_LIVE")
 })
 
-test.each([
+test.skipIf(posixOnly).each([
   { mode: "incomplete-head", headCode: 1, baseCode: 1, incomplete: "head/MODEL_CONTRACTS" },
   { mode: "early-success", headCode: 0, baseCode: 1, incomplete: "head/MODEL_CONTRACTS" },
   { mode: "incomplete-base", headCode: 1, baseCode: 1, incomplete: "base/MODEL_CONTRACTS" },
@@ -539,7 +540,7 @@ test.each([
   expect(result.stdout).not.toContain("MODEL_CONTRACTS=pre-existing")
 })
 
-test.each(["bun run build", "bun run typecheck", "bun test"])("%s failure still blocks the live credential", (command) => {
+test.skipIf(posixOnly).each(["bun run build", "bun run typecheck", "bun test"])("%s failure still blocks the live credential", (command) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-contract-block-"))
   const prepared = path.join(directory, "prepared")
   try {
@@ -570,7 +571,7 @@ test.each(["bun run build", "bun run typecheck", "bun test"])("%s failure still 
   }
 })
 
-test("compaction retry failures compare by scenario and registered contracts need no adapter list", () => {
+test.skipIf(posixOnly)("compaction retry failures compare by scenario and registered contracts need no adapter list", () => {
   const result = spawnSync("bash", ["-c", gateScript(`
     CHECK_CONTRACTS+=("CUSTOM_PROBE_CONTRACTS:node:review-custom-probe.mjs")
     check_prepare_base() {

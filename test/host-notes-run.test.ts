@@ -9,6 +9,7 @@ import http2 from "node:http2"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { directoryLinkType } from "./platform.js"
 import { pathToFileURL } from "node:url"
 import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { createCursor } from "../src/index.js"
@@ -1394,7 +1395,7 @@ describe("host notes through a full provider Run", () => {
       if (anotherCopy) {
         const graph = path.join(root, "copy")
         fs.cpSync(path.resolve(import.meta.dir, "../src"), path.join(graph, "src"), { recursive: true })
-        fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), "dir")
+        fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), directoryLinkType)
         const load = (file: string) => import(pathToFileURL(path.join(graph, "src/protocol", file)).href)
         const otherState: typeof import("../src/protocol/conversation-state.js") = await load("conversation-state.ts")
         const otherCheckpoint: typeof import("../src/protocol/checkpoint.js") = await load("checkpoint.ts")

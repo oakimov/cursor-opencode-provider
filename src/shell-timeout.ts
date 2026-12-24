@@ -506,10 +506,21 @@ function openCode2WrapPath(options: { preferWrapperCommand?: boolean; deferToShe
   return options.deferToShellHook === true || options.preferWrapperCommand === true
 }
 
+/**
+ * On Windows OpenCode 2.x keeps its own shell, command, timeout and
+ * environment: the deadline adapter is a POSIX script, so nothing here can
+ * enforce Cursor's deadline. The host's timeout is the only one, and it moves
+ * a running command to the background instead of ending it.
+ */
+function hostOwnsDeadline(policy: CursorShellPolicy | undefined): boolean {
+  return policy?.nativeOpenCode2 === true && process.platform === "win32"
+}
+
 function needsShellWrap(
   policy: CursorShellPolicy,
   options: { preferWrapperCommand?: boolean; deferToShellHook?: boolean },
 ): boolean {
+  if (hostOwnsDeadline(policy)) return false
   if (policy.nativeOpenCode2) return openCode2WrapPath(options) && nativeDeadlineMs(policy) !== undefined
   if (policy.backgroundSpawn) return true
   if (policy.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND) return true
@@ -949,7 +960,8 @@ function hostBackgroundTimeoutMs(text: string, policy?: CursorShellPolicy): numb
 
 /**
  * OpenCode 2.x moved a command to the background. Cancel policies that hit
- * the host deadline become timeouts. Explicit
+ * the host deadline become timeouts, except where the host's deadline is the
+ * only one: that command still runs, so it keeps its job handle. Explicit
  * user / `background: true` moves stay backgrounded — never exit 0.
  */
 function parseHostBackgroundOutcome(
@@ -962,7 +974,8 @@ function parseHostBackgroundOutcome(
   if (!runningMeta && !hasHostBackgroundNotice(output)) return undefined
 
   const timeoutMs = hostBackgroundTimeoutMs(output, policy)
-  if (policy?.timeoutBehavior === CURSOR_TIMEOUT_CANCEL && timeoutMs !== undefined) {
+  const handedOff = hostOwnsDeadline(policy)
+  if (!handedOff && policy?.timeoutBehavior === CURSOR_TIMEOUT_CANCEL && timeoutMs !== undefined) {
     return {
       // Keep host text so the model sees why the call ended; display adds the timeout notice.
       output,
@@ -974,7 +987,8 @@ function parseHostBackgroundOutcome(
   if (shellId === undefined) return undefined
   const pid = finiteNonNegative(metadata?.pid) ?? 0
   const outputFile = hostBackgroundOutputFile(metadata)
-  const softMs = policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND ? policy.timeoutMs : 0
+  const softMs = policy?.timeoutBehavior === CURSOR_TIMEOUT_BACKGROUND ? policy.timeoutMs
+    : handedOff ? timeoutMs ?? 0 : 0
   return {
     output,
     outcome: {

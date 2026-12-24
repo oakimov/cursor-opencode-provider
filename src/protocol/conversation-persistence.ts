@@ -17,6 +17,7 @@ import { decodeMessageSparse, encodeMessage } from "./messages.js"
 import type { ConversationBlobSnapshot } from "./blob-store.js"
 import type { OpencodeToolDef } from "./tools.js"
 import { trace } from "../debug.js"
+import { isWindowsSharingError, replaceFile } from "../fs-replace.js"
 import { readConversationCacheHeader } from "./conversation-cache-header.js"
 
 export type PersistedConversation = {
@@ -101,7 +102,7 @@ type FileIdentity = { dev: bigint, ino: bigint }
 type LoadedCandidate = PersistedConversationLoad & {
   identity?: FileIdentity
   sourcePath?: string
-  /** Keep the inspected inode alive until quarantine comparison is complete. */
+  /** Keep the inspected inode alive until quarantine comparison is complete; already closed on Windows. */
   pin?: FileHandle
 }
 type MaintenanceState = {
@@ -170,6 +171,17 @@ async function* removableDirectoryEntries(directory: string): AsyncGenerator<Dir
 
 function openSnapshot(filePath: string): Promise<FileHandle> {
   return open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0))
+}
+
+/**
+ * End the inspection of a snapshot before anything else is awaited. POSIX keeps
+ * the handle: an open inode's number cannot be reused before the identity
+ * comparison. Windows refuses to replace a file while any handle has it open,
+ * so a held snapshot fails every other copy's save; its file ids carry a reuse
+ * sequence number and need no pin. The owner's own later close is a no-op.
+ */
+async function endInspection(handle: FileHandle): Promise<void> {
+  if (process.platform === "win32") await handle.close()
 }
 
 function recordStartupDiscard(
@@ -618,6 +630,7 @@ async function readConversationFileWithStatus(
       if (header.value.schemaVersion !== CONVERSATION_CACHE_SCHEMA_VERSION) return discarded("invalid")
     }
     const compressed = await handle.readFile()
+    await endInspection(handle)
     if (compressed.length > MAX_CONVERSATION_CACHE_BYTES) return discarded("invalid")
     await testHook?.("full-decode", filePath)
     let value: PersistedConversation
@@ -632,7 +645,20 @@ async function readConversationFileWithStatus(
       ? { status: "restored", value, identity, sourcePath }
       : discarded("expired")
   } finally {
-    if (!keepOpen) await handle.close()
+    await (keepOpen ? endInspection(handle) : handle.close())
+  }
+}
+
+/** Only housekeeping remains after the snapshot itself has been handled.
+ * A Windows reader can still have the directory open. The next maintenance
+ * pass visits it again, so hydration need not wait for that reader. */
+async function removeEmptyQuarantine(directory: string): Promise<void> {
+  try {
+    await rmdir(directory)
+  } catch (error) {
+    if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTEMPTY") return
+    if (!isWindowsSharingError(error)) throw error
+    trace(`conversation persistence: deferred quarantine cleanup: ${String(error)}`)
   }
 }
 
@@ -696,9 +722,7 @@ async function discardCacheCandidate(
     await unlink(quarantinePath).catch((error) => {
       if (errorCode(error) !== "ENOENT") throw error
     })
-    await rmdir(directory).catch((error) => {
-      if (errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTEMPTY") throw error
-    })
+    await removeEmptyQuarantine(directory)
   }
   return removable ? "removed" : "preserved"
 }
@@ -716,7 +740,7 @@ async function writeConversationFile(cacheDir: string, value: PersistedConversat
   await ensureCacheDirectory(directory)
   try {
     await writeFile(tempPath, compressed, { mode: 0o600 })
-    await rename(tempPath, filePath)
+    await replaceFile(tempPath, filePath)
     trace(
       `conversation persistence: snapshot written sessionKey=${value.sessionKey} ` +
         `fileBytes=${compressed.length} protobufBytes=${protobufBytes.length} ` +
@@ -794,6 +818,7 @@ async function invalidateSessionSnapshots(store: ConversationStore, filePath: st
       const stat = await handle.stat({ bigint: true })
       const header = await readConversationCacheHeader(handle)
       if (header.status === "metadata" && header.value.sessionKey === store.sessionKey) {
+        await endInspection(handle)
         await invalidateCacheCandidate(candidate, stat)
       }
     } finally {
@@ -825,6 +850,7 @@ function queueDelete(store: ConversationStore, expectedConversationId?: string):
         const header = await readConversationCacheHeader(opened.handle)
         if (header.status !== "metadata" || header.value.sessionKey !== store.sessionKey ||
             header.value.conversationId !== expectedConversationId) return
+        await endInspection(opened.handle)
         if (opened.sourcePath === filePath) await discardCacheCandidate(filePath, stat)
         else await unlink(opened.sourcePath).catch((error) => {
           if (errorCode(error) !== "ENOENT") throw error
@@ -892,9 +918,7 @@ async function recoverQuarantine(filePath: string, now: number, signal: AbortSig
     })
   }
 
-  await rmdir(directory).catch((error) => {
-    if (errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTEMPTY") throw error
-  })
+  await removeEmptyQuarantine(directory)
 }
 
 async function pruneConversationDirectory(cacheDir: string, now: number, signal: AbortSignal): Promise<void> {
@@ -945,6 +969,7 @@ async function pruneConversationDirectory(cacheDir: string, now: number, signal:
         else if (header.status === "metadata" && !isFresh(header.value, now)) status = "expired"
         if (!status) return
         signal.throwIfAborted()
+        await endInspection(handle)
         if (await discardCacheCandidate(filePath, identity, signal) === "removed") {
           recordStartupDiscard(cacheDir, entry.name, status)
           trace(`conversation persistence: maintenance discarded ${status} snapshot file=${entry.name}`)

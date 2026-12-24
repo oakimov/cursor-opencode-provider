@@ -4,8 +4,9 @@ import os from "node:os"
 import path from "node:path"
 import { buildBackgroundShellCommand } from "../src/shell-timeout.js"
 import { reapBackgroundSpawn } from "./background-spawn.js"
+import { posixOnly } from "./platform.js"
 
-it("reaps a background shell's descendants before removing its log", async () => {
+it.skipIf(posixOnly)("reaps a background shell's descendants before removing its log", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-bg-reap-"))
   let child: number | undefined
   let stdout = ""

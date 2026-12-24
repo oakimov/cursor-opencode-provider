@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { directoryLinkType } from "./platform.js"
 import { buildRequestContext } from "../src/context/build.js"
 import { getOrBuildRequestContext, resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
@@ -121,7 +122,7 @@ for (const [host, tools] of [
 
     it("accepts directory symlinks and omits broken symlinks", async () => {
       const link = path.join(root, "linked")
-      symlinkSync(folder, link, "dir")
+      symlinkSync(folder, link, directoryLinkType)
       process.env.CURSOR_AGENT_TRANSCRIPTS_FOLDER = link
       expectFolder(await buildRequestContext(input()), link)
       rmSync(folder, { recursive: true })

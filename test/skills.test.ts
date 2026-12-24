@@ -18,6 +18,7 @@ import {
 } from "../src/context/skills-bridge.js"
 import { buildRequestContext } from "../src/context/build.js"
 import { getOrBuildRequestContext, resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
+import { canCreateFileName } from "./platform.js"
 import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { encodeMessage, decodeMessage } from "../src/protocol/messages.js"
 
@@ -134,8 +135,9 @@ describe("path-desc skill contract", () => {
     ])
   })
 
-  it("decodes OpenCode 1 HTML-escaped locations exactly once", () => {
-    const special = join(root, `a&<b>"'&amp;.md`)
+  const escapedSkillName = `a&<b>"'&amp;.md`
+  it.skipIf(!canCreateFileName(escapedSkillName))("decodes OpenCode 1 HTML-escaped locations exactly once", () => {
+    const special = join(root, escapedSkillName)
     writeFileSync(special, "Skill body")
     const escaped = special.replaceAll("&", "&amp;").replaceAll("<", "&lt;")
       .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;")

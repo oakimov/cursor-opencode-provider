@@ -4,6 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { decodeStructEntriesToJson } from "../src/protocol/struct.js"
+import { posixOnly } from "./platform.js"
 import { systemPath } from "./system-path.js"
 
 // Each case spawns Python, Bash or Git several times; Bun's 5 s default fails
@@ -268,7 +269,7 @@ for events in ([], [opened], [held], [opened, held], [held.replace("first", "oth
     expect(result.status, result.stderr).toBe(0)
   })
 
-  it.each(["invalid", "exit", "interrupt"])("stops stand-in helpers during startup (%s)", (mode) => {
+  it.skipIf(posixOnly).each(["invalid", "exit", "interrupt"])("stops stand-in helpers during startup (%s)", (mode) => {
     const result = run("python3", ["-B", "-c", `
 import json, os, runpy, signal, sys, tempfile
 from pathlib import Path
@@ -394,7 +395,7 @@ describe("live narration eval", () => {
     expect(result.status, result.stderr).toBe(0)
   })
 
-  it("checks pending question visibility and reaps server groups on shutdown failures", () => {
+  it.skipIf(posixOnly)("checks pending question visibility and reaps server groups on shutdown failures", () => {
     const result = run("python3", ["-B", "-W", "error", "test/live_question_test.py"], {
       env: without(["CURSOR_API_KEY"]),
     })
@@ -419,7 +420,7 @@ describe("live narration eval", () => {
     expect(result.status, result.stderr).toBe(0)
   })
 
-  it("installs a question observer whose digests the Python grader reproduces", () => {
+  it.skipIf(posixOnly)("installs a question observer whose digests the Python grader reproduces", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "question-wire-"))
     try {
       const config = path.join(directory, "config")
@@ -460,7 +461,7 @@ assert harness["digest"]("${body}") == wire[0][1]
     }
   })
 
-  it("grades where the explanation before a native question landed", () => {
+  it.skipIf(posixOnly)("grades where the explanation before a native question landed", () => {
     const result = run("python3", ["-B", "-c", `
 from runpy import run_path
 harness = run_path("scripts/live-question.py")
@@ -533,7 +534,7 @@ assert score(good[:6] + [tool("question", answers=[["Again"]])] + good[6:]) == (
     expect(result.status, result.stderr).toBe(0)
   })
 
-  it("creates, prompts and answers through each major's native API", () => {
+  it.skipIf(posixOnly)("creates, prompts and answers through each major's native API", () => {
     const result = run("python3", ["-B", "-c", `
 from pathlib import Path
 from runpy import run_path
@@ -593,7 +594,7 @@ fails(lambda: classic.answer("ses_b", {"id": "que_c", "questions": []}), "The qu
     })
   }
 
-  it("rejects a non-Cursor model or an unusable run count before starting a host", () => {
+  it.skipIf(posixOnly)("rejects a non-Cursor model or an unusable run count before starting a host", () => {
     for (const [name, value, message] of [
       ["OPENCODE_LIVE_MODEL", "openai/gpt", "NARRATION_QUESTION=failed (select a Cursor model)"],
       ["NARRATION_QUESTION_RUNS", "0", "NARRATION_QUESTION=failed (NARRATION_QUESTION_RUNS must be a positive integer)"],
@@ -605,7 +606,7 @@ fails(lambda: classic.answer("ses_b", {"id": "que_c", "questions": []}), "The qu
     }
   })
 
-  it("reads both majors' transcripts and turn ends for the question eval", () => {
+  it.skipIf(posixOnly)("reads both majors' transcripts and turn ends for the question eval", () => {
     const result = run("python3", ["-B", "-c", `
 from runpy import run_path
 harness = run_path("scripts/live-question.py")
@@ -643,13 +644,13 @@ for major, failed in ((2, native[:4] + [{"type": "idle", "outcome": "failed"}]),
     expect(result.status, result.stderr).toBe(0)
   })
 
-  it("skips the question eval before starting either host without a key", () => {
+  it.skipIf(posixOnly)("skips the question eval before starting either host without a key", () => {
     const result = run("python3", ["-B", "scripts/live-question.py"], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status).toBe(0)
     expect(result.stdout.trim()).toBe("NARRATION_QUESTION=skipped (no credential)")
   })
 
-  it("refuses an output directory that already holds runs before starting a host", () => {
+  it.skipIf(posixOnly)("refuses an output directory that already holds runs before starting a host", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "question-out-"))
     try {
       fs.writeFileSync(path.join(directory, "earlier"), "")
@@ -661,7 +662,7 @@ for major, failed in ((2, native[:4] + [{"type": "idle", "outcome": "failed"}]),
     }
   })
 
-  it("keeps the transcript and wire record of a run that fails before the question", () => {
+  it.skipIf(posixOnly)("keeps the transcript and wire record of a run that fails before the question", () => {
     const result = run("python3", ["-B", "-c", `
 from pathlib import Path
 from runpy import run_path
@@ -906,7 +907,7 @@ describe("prompt injection classifier", () => {
   })
 })
 
-describe("configure opencode", () => {
+describe.skipIf(posixOnly)("configure opencode", () => {
   it("fails when the build output is missing", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "configure-missing-"))
     fs.mkdirSync(path.join(directory, "scripts"))
@@ -1079,7 +1080,7 @@ describe("configure opencode", () => {
 })
 
 describe("live test script", () => {
-  it("skips the shell lifecycle scenario before starting either host without a key", () => {
+  it.skipIf(posixOnly)("skips the shell lifecycle scenario before starting either host without a key", () => {
     const result = run("python3", ["-B", "scripts/live-shell.py"], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status).toBe(0)
     expect(result.stdout).toContain("LIVE_SHELL=skipped")
@@ -1212,7 +1213,7 @@ for major, failed in ((1, {"info": {"role": "assistant", "summary": True, "error
     expect(result.status, result.stderr).toBe(0)
   })
 
-  it("keeps a second shell call from rewriting the Stop probe's PID or completion marker", () => {
+  it.skipIf(posixOnly)("keeps a second shell call from rewriting the Stop probe's PID or completion marker", () => {
     const result = run("python3", ["-B", "-c", `
 from pathlib import Path
 from runpy import run_path
@@ -1231,7 +1232,7 @@ with TemporaryDirectory() as root:
     expect(result.status, result.stderr).toBe(0)
   })
 
-  it("skips the model switch scenario without a key and refuses a name it does not have", () => {
+  it.skipIf(posixOnly)("skips the model switch scenario without a key and refuses a name it does not have", () => {
     const skipped = run("python3", ["-B", "scripts/live-switch.py"], { env: without(["CURSOR_API_KEY"]) })
     expect(skipped.status, skipped.stderr).toBe(0)
     expect(skipped.stdout).toContain("LIVE_SWITCH=skipped")
@@ -1248,7 +1249,7 @@ with TemporaryDirectory() as root:
     }
   })
 
-  it("skips the image scenario without a key and refuses a model that is not Cursor's", () => {
+  it.skipIf(posixOnly)("skips the image scenario without a key and refuses a model that is not Cursor's", () => {
     const skipped = run("python3", ["-B", "scripts/live-image.py"], { env: without(["CURSOR_API_KEY"]) })
     expect(skipped.status, skipped.stderr).toBe(0)
     expect(skipped.stdout).toContain("LIVE_IMAGE=skipped")
@@ -1260,7 +1261,7 @@ with TemporaryDirectory() as root:
     expect(refused.stdout, refused.stderr).toContain("LIVE_IMAGE=failed (select a Cursor model)")
   })
 
-  it("matches the image receipt to either form of the write trace, and logs the proven plugin once", () => {
+  it.skipIf(posixOnly)("matches the image receipt to either form of the write trace, and logs the proven plugin once", () => {
     const result = run("python3", ["-B", "-c", `
 import io, os, contextlib
 from pathlib import Path
@@ -1311,8 +1312,8 @@ with TemporaryDirectory() as scratch:
   })
 
   it("plays a strict other model in the switch scenario", () => {
-    const result = run("python3", ["-B", "-c", `
-import json, urllib.error, urllib.request
+    const result = run(process.platform === "win32" ? "python" : "python3", ["-B", "-c", `
+import json, socket, urllib.error, urllib.request
 from runpy import run_path
 
 harness = run_path("scripts/live-switch.py")
@@ -1343,11 +1344,16 @@ assert "4217" in summary
 summary, _ = reply({"input": [{"role": "user", "content": "The meeting code is 2750. The door number is 6402."}, {"role": "user", "content": "<template>"}]})
 assert "meeting code is 2750" in summary and "door number is 6402" in summary
 
+def unexpected_lookup(*args):
+    raise AssertionError("The loopback fixture must not require reverse DNS")
+
+socket.getfqdn = unexpected_lookup
+client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 peer = harness["Peer"]()
 try:
     def post(path, body):
         request = urllib.request.Request(peer.base + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with client.open(request, timeout=10) as response:
             return response.read().decode()
     assert '"content": "ok"' in post("/chat/completions", {"messages": [user]})
     events = post("/responses", {"input": [user]})
@@ -1366,7 +1372,7 @@ finally:
     expect(result.status, result.stderr).toBe(0)
   })
 
-  it("reads edit rows, summaries and Runs of both majors in the switch scenario", () => {
+  it.skipIf(posixOnly)("reads edit rows, summaries and Runs of both majors in the switch scenario", () => {
     const result = run("python3", ["-B", "-c", `
 from runpy import run_path
 from types import SimpleNamespace
@@ -1432,13 +1438,13 @@ for lost in (lambda: recalled([("ok", "No code here."), ("UNKNOWN", "")]),
     expect(result.status, result.stderr).toBe(0)
   })
 
-  it("skips before configure when the key is unset", () => {
+  it.skipIf(posixOnly)("skips before configure when the key is unset", () => {
     const result = bash(["scripts/live-test.sh"], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status).toBe(0)
     expect(result.stdout).toContain("LIVE_TEST=skipped")
   })
 
-  it("fails when opencode is not on PATH", () => {
+  it.skipIf(posixOnly)("fails when opencode is not on PATH", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "live-no-opencode-"))
     fs.mkdirSync(path.join(directory, "dist"), { recursive: true })
     fs.mkdirSync(path.join(directory, "scripts"), { recursive: true })
@@ -1459,7 +1465,7 @@ for lost in (lambda: recalled([("ok", "No code here."), ("UNKNOWN", "")]),
     }
   })
 
-  it("fails when OpenCode 1.x is missing and does not skip", () => {
+  it.skipIf(posixOnly)("fails when OpenCode 1.x is missing and does not skip", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "live-no-opencode1-"))
     const bin = path.join(directory, "bin")
     fs.mkdirSync(bin)
@@ -1517,7 +1523,7 @@ describe("cloud agent install", () => {
     expect(configure).toContain("cursor-review.mjs")
   })
 
-  it("does not install when sourced, and reads a reported version", () => {
+  it.skipIf(posixOnly)("does not install when sourced, and reads a reported version", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "install-source-"))
     const bin = path.join(directory, "bin")
     fs.mkdirSync(bin)
@@ -1547,7 +1553,7 @@ describe("cloud agent install", () => {
     }
   })
 
-  it("stops when an older OpenCode 1.x download fails", () => {
+  it.skipIf(posixOnly)("stops when an older OpenCode 1.x download fails", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "install-old1-"))
     const bin = path.join(directory, "bin")
     const older = path.join(directory, ".opencode1", ".opencode", "bin", "opencode")
@@ -1596,7 +1602,7 @@ esac
     }
   })
 
-  it("stops when the OpenCode installer cannot be downloaded", () => {
+  it.skipIf(posixOnly)("stops when the OpenCode installer cannot be downloaded", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "install-fail-"))
     const bin = path.join(directory, "bin")
     fs.mkdirSync(bin)
@@ -1621,7 +1627,7 @@ function bashHere(script: string, env?: NodeJS.ProcessEnv): { status: number; st
 }
 
 describe("isolated check", () => {
-  it("rejects missing, injected, and non-GitHub targets before git runs", () => {
+  it.skipIf(posixOnly)("rejects missing, injected, and non-GitHub targets before git runs", () => {
     expect(bash(["scripts/isolated-check.sh"]).status).toBe(2)
     expect(bash(["scripts/isolated-check.sh", "--live"]).status).toBe(2)
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-git-"))
@@ -1641,7 +1647,7 @@ describe("isolated check", () => {
     }
   })
 
-  it("parses a pull number and a canonical pull URL", () => {
+  it.skipIf(posixOnly)("parses a pull number and a canonical pull URL", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-origin-"))
     try {
       expect(run("git", ["init", "--quiet", directory]).status).toBe(0)
@@ -1680,7 +1686,7 @@ describe("isolated check", () => {
     }
   })
 
-  it("does not fetch when the pull URL names a different repository", () => {
+  it.skipIf(posixOnly)("does not fetch when the pull URL names a different repository", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-foreign-"))
     const log = path.join(directory, "git.log")
     try {
@@ -1714,7 +1720,7 @@ describe("isolated check", () => {
     }
   })
 
-  it("places a tool linked from outside /usr/bin on the boundary PATH", () => {
+  it.skipIf(posixOnly)("places a tool linked from outside /usr/bin on the boundary PATH", () => {
     // macOS's default temp directory is a symlink; the tool file is reported resolved.
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-tool-link-"))
     const src = path.join(directory, "src")
@@ -1757,7 +1763,7 @@ describe("isolated check", () => {
 
   // bash expands a leading ~ in a PATH entry and finds the profile's tools there.
   for (const [spelling, entry] of [["absolute", (profile: string) => profile], ["~", () => "~/profile"]] as const) {
-    it(`links the system tools by their store path on NixOS, with the profile on PATH as ${spelling}`, () => {
+    it.skipIf(posixOnly)(`links the system tools by their store path on NixOS, with the profile on PATH as ${spelling}`, () => {
       const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-nix-tools-")))
       const store = path.join(directory, "store")
       const wrappers = path.join(directory, "wrappers")
@@ -1802,7 +1808,7 @@ describe("isolated check", () => {
 
   // A relative PATH entry stops resolving after a cd, so the shell that runs
   // isolate-run.sh can miss a python3 its caller found.
-  it("isolate-run.sh refuses before staging when its shell cannot find python3", () => {
+  it.skipIf(posixOnly)("isolate-run.sh refuses before staging when its shell cannot find python3", () => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-no-python-")))
     const bin = path.join(directory, "bin")
     const src = path.join(directory, "src")
@@ -1852,7 +1858,7 @@ describe("isolated check", () => {
   })
 
   // Needs its own sandbox profile, which cannot be applied inside another.
-  it.skipIf(process.env.CURSOR_ISOLATE_SANDBOX === "1")("runs a native runtime binary without exposing its install directory", () => {
+  it.skipIf(posixOnly || process.env.CURSOR_ISOLATE_SANDBOX === "1")("runs a native runtime binary without exposing its install directory", () => {
     const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "review-native-runtime-"))
     const src = path.join(directory, "src")
     const bin = path.join(directory, "bin")
@@ -1879,7 +1885,7 @@ describe("isolated check", () => {
     }
   })
 
-  it("does not run the live script when checks fail, and adds only opencode to its PATH", () => {
+  it.skipIf(posixOnly)("does not run the live script when checks fail, and adds only opencode to its PATH", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-live-path-"))
     const bin = path.join(directory, "bin")
     fs.mkdirSync(bin)
@@ -1937,7 +1943,7 @@ describe("isolated check", () => {
     }
   })
 
-  it("loads the worktree plugin from a private config and stops when OpenCode does not", () => {
+  it.skipIf(posixOnly)("loads the worktree plugin from a private config and stops when OpenCode does not", () => {
     const tree = fs.mkdtempSync(path.join(os.tmpdir(), "review-builtin-live-"))
     const bin = path.join(tree, "bin")
     const reviewHome = path.join(tree, "review-home")
@@ -2107,7 +2113,7 @@ exit 0
     }
   })
 
-  it("reports the frame layouts a live run did not recognize, and never a missing trace as none", () => {
+  it.skipIf(posixOnly)("reports the frame layouts a live run did not recognize, and never a missing trace as none", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-frames-"))
     const log = path.join(directory, "provider.log")
     const source = fs.readFileSync(path.join(root, "scripts/live-test.sh"), "utf8")
@@ -2164,7 +2170,7 @@ exit 0
     }
   })
 
-  it("drops reviewer secrets and removes the sandbox on exit", () => {
+  it.skipIf(posixOnly)("drops reviewer secrets and removes the sandbox on exit", () => {
     const src = fs.mkdtempSync(path.join(os.tmpdir(), "review-isolate-src-"))
     const result = bashHere(`
       set -euo pipefail
@@ -2194,7 +2200,7 @@ exit 0
     expect(fs.existsSync(home!)).toBe(false)
   })
 
-  it("does not archive a commit other than the trusted one", () => {
+  it.skipIf(posixOnly)("does not archive a commit other than the trusted one", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-trust-"))
     const log = path.join(directory, "git.log")
     const trusted = "a".repeat(40)
@@ -2251,7 +2257,7 @@ exit 0
     }
   })
 
-  it.each([
+  it.skipIf(posixOnly).each([
     ["--live", "check_run_live"],
     ["--live-shell", "check_run_live_shell"],
     ["--live-switch", "check_run_live_switch"],
@@ -2321,7 +2327,7 @@ exit 0
     }
   })
 
-  describe("live re-fetch from the extracted archive", () => {
+  describe.skipIf(posixOnly)("live re-fetch from the extracted archive", () => {
     // Real git: a stubbed one answers from any directory, and the archive has no .git.
     const runners = {
       "--live": "check_run_live",
@@ -2748,7 +2754,7 @@ exit 0
     })
   })
 
-  it("translates darwin virtual paths and does not allow every file read", () => {
+  it.skipIf(posixOnly)("translates darwin virtual paths and does not allow every file read", () => {
     // On macOS the default temp directory is a symlink into /private. Seatbelt
     // matches resolved paths, so the profile must name them, never the link.
     const linked = fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-"))
@@ -2862,7 +2868,7 @@ exit 0
     }
   })
 
-  it("allows the resolved library file and not the symlink or its directory", () => {
+  it.skipIf(posixOnly)("allows the resolved library file and not the symlink or its directory", () => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-lib-")))
     const src = path.join(directory, "src")
     const bin = path.join(directory, "bin")
@@ -2923,7 +2929,7 @@ exit 0
     }
   })
 
-  it("allows Python's standard library without its install prefix", () => {
+  it.skipIf(posixOnly)("allows Python's standard library without its install prefix", () => {
     // The host's own Python can be under /usr, which the profile always allows.
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-py-")))
     const src = path.join(directory, "src")
@@ -2979,7 +2985,7 @@ exit 0
     }
   })
 
-  it("resolves the Xcode Git launcher before entering the macOS sandbox", () => {
+  it.skipIf(posixOnly)("resolves the Xcode Git launcher before entering the macOS sandbox", () => {
     const result = bashHere(`
       source scripts/isolate-run.sh
       command() { [[ "$*" == "-v git" ]] && echo /usr/bin/git; }
@@ -2990,7 +2996,7 @@ exit 0
     expect(result.stdout.trim()).toBe("selected-git")
   })
 
-  it("links the interpreter a system python3 launches and writes ps for it", () => {
+  it.skipIf(posixOnly)("links the interpreter a system python3 launches and writes ps for it", () => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-syspy-")))
     const src = path.join(directory, "src")
     const bin = path.join(directory, "bin")
@@ -3029,7 +3035,7 @@ exit 0
     }
   })
 
-  it("runs the macOS temp preload from the harness and writes nothing into the subject's tree", () => {
+  it.skipIf(posixOnly)("runs the macOS temp preload from the harness and writes nothing into the subject's tree", () => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-preload-")))
     const tree = path.join(directory, "tree")
     const victim = path.join(directory, "victim")
@@ -3062,7 +3068,7 @@ exit 0
     }
   })
 
-  it("probes the temp directory without following a planted symlink", () => {
+  it.skipIf(posixOnly)("probes the temp directory without following a planted symlink", () => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-tmp-probe-")))
     const victim = path.join(directory, "victim")
     const temp = path.join(directory, "temp")
@@ -3085,7 +3091,7 @@ exit 0
     }
   })
 
-  it("replaces a temp directory it cannot write to", () => {
+  it.skipIf(posixOnly)("replaces a temp directory it cannot write to", () => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-tmp-missing-")))
     try {
       const result = bash(["-c", `
@@ -3102,7 +3108,7 @@ exit 0
     }
   })
 
-  it("redirects shared /tmp paths but not the sandbox's own directories under it", () => {
+  it.skipIf(posixOnly)("redirects shared /tmp paths but not the sandbox's own directories under it", () => {
     const inputs = [
       "/tmp", "/tmp/a", "/private/tmp/a", "/tmpfile", "/var/a",
       "/private/tmp/own-tmp", "/private/tmp/own-tmp/a", "/tmp/own-tmp/a", "/private/tmp/own-tmp-other",
@@ -3220,7 +3226,7 @@ exit 0
     }
   }, 20_000)
 
-  it("allows only the root directory inode and the selected tool file", () => {
+  it.skipIf(posixOnly)("allows only the root directory inode and the selected tool file", () => {
     // The default temp directory is a symlink on macOS; rules name the resolved file.
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-root-"))
     const src = path.join(directory, "src")
@@ -3415,7 +3421,7 @@ print("SAW=" + str(found))
     }
   })
 
-  it("fails closed when the isolation mechanism is unavailable", () => {
+  it.skipIf(posixOnly)("fails closed when the isolation mechanism is unavailable", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-no-unshare-"))
     const bin = path.join(directory, "bin")
     const src = path.join(directory, "src")
@@ -3439,7 +3445,7 @@ print("SAW=" + str(found))
     }
   })
 
-  it("removes the worktree when the check exits early", () => {
+  it.skipIf(posixOnly)("removes the worktree when the check exits early", () => {
     const result = bashHere(`
       set -euo pipefail
       source scripts/isolated-check.sh
@@ -3467,7 +3473,7 @@ print("SAW=" + str(found))
     expect(publish).toContain("Allow user namespaces")
   })
 
-  it("shares independent signed Ubuntu mirrors between tests and coverage and stops on update failure", () => {
+  it.skipIf(posixOnly)("shares independent signed Ubuntu mirrors between tests and coverage and stops on update failure", () => {
     const yaml = fs.readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8")
     const body = yaml.match(/- &zsh-step\n +name: Install zsh\n +run: \|\n((?: {10}[^\n]*\n|\n)+)/)?.[1]
     expect(body).toBeDefined()
@@ -3512,7 +3518,7 @@ print("SAW=" + str(found))
     }
   })
 
-  it("runs a command when no tools or environment names are passed", () => {
+  it.skipIf(posixOnly)("runs a command when no tools or environment names are passed", () => {
     const src = fs.mkdtempSync(path.join(os.tmpdir(), "review-empty-arrays-"))
     try {
       const result = bash(["scripts/isolate-run.sh", "--src", src, "--", "/usr/bin/true"])
@@ -3522,7 +3528,7 @@ print("SAW=" + str(found))
     }
   })
 
-  it("lets the command write its source, home, temp directory and /dev/null from the default temp root", () => {
+  it.skipIf(posixOnly)("lets the command write its source, home, temp directory and /dev/null from the default temp root", () => {
     // os.tmpdir() is a symlink on macOS. A profile naming the link denied every
     // write and the working directory while the run still exited 0.
     const src = fs.mkdtempSync(path.join(os.tmpdir(), "review-writable-"))
@@ -3719,7 +3725,7 @@ else:
   })
 })
 
-describe("effective opencode permissions", () => {
+describe.skipIf(posixOnly)("effective opencode permissions", () => {
   it("denies env files, sibling temp directories, and symlink targets", () => {
     const parent = fs.mkdtempSync(path.join(os.tmpdir(), "permission-order-"))
     const directory = path.join(parent, "checkout")
@@ -3791,7 +3797,7 @@ describe("effective opencode permissions", () => {
   })
 })
 
-describe("live test deadlines and cleanup", () => {
+describe.skipIf(posixOnly)("live test deadlines and cleanup", () => {
   it("reports a missing deadline command instead of a command-not-found failure", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "live-no-timeout-"))
     const bin = path.join(directory, "bin")
@@ -4104,7 +4110,7 @@ wait
 // kill(pid) or subprocess.terminate() does. A process-group signal also
 // reaches the boundary directly and does not show whether the script passes
 // the cancellation on before its cleanup runs.
-describe("pid-targeted cancellation", () => {
+describe.skipIf(posixOnly)("pid-targeted cancellation", () => {
   const pause = () => new Promise((resolve) => setTimeout(resolve, 50))
 
   // Visible to ps on the host for both the Linux namespace and macOS sandbox.

@@ -20,6 +20,13 @@ const originalDebugFile = process.env.CURSOR_PROVIDER_DEBUG_FILE
 
 let traceModule = 0
 
+// Windows has no POSIX permission bits (every file reports 0o666), so only the
+// mode assertion is skipped there; the rest of each test still runs.
+function expectMode(target: string, mode: number): void {
+  if (process.platform === "win32") return
+  expect(fs.statSync(target).mode & 0o777).toBe(mode)
+}
+
 // Subprocess regressions exercise fresh hosts, but their coverage is not part
 // of Bun's parent LCOV. Load a fresh, instrumented module for policy coverage.
 async function withTrace(
@@ -62,6 +69,9 @@ async function traceInChild(script: string, env: Record<string, string> = {}): P
       import { trace, DEBUG_LOG_MAX_BYTES, DEBUG_LOG_TRIM_INTERVAL_MS }
         from ${JSON.stringify(path.resolve(import.meta.dir, "../src/debug.ts"))};
       const file = process.env.CURSOR_PROVIDER_DEBUG_FILE;
+      function assertMode(target, mode) {
+        if (process.platform !== "win32") assert.equal(fs.statSync(target).mode & 0o777, mode);
+      }
       function oversize() {
         fs.writeFileSync(file, "expired-record\\n");
         fs.truncateSync(file, DEBUG_LOG_MAX_BYTES + 1);
@@ -289,7 +299,7 @@ describe("numbered debug log rotation", () => {
           second.trace(prefix + "retry-rotated")
           expect(fs.readFileSync(`${file}.1`, "utf8")).toContain(prefix + "rotation-failed-but-appended")
           expect(fs.readFileSync(file, "utf8")).toContain(prefix + "retry-rotated")
-          expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+          expectMode(file, 0o600)
           expect(warnings.mock.calls.some(([message]) => String(message).includes("using 5"))).toBe(true)
           expect(warnings.mock.calls.some(([message]) => String(message).includes("invalid-backup-count"))).toBe(false)
         })
@@ -324,8 +334,8 @@ describe("numbered debug log rotation", () => {
         const active = fs.readFileSync(file, "utf8")
         expect(active).toContain("debug: size-cap rotate")
         expect(active).not.toContain(`incident-${index}`)
-        expect(fs.statSync(file).mode & 0o777).toBe(0o600)
-        expect(fs.statSync(`${file}.1`).mode & 0o777).toBe(0o600)
+        expectMode(file, 0o600)
+        expectMode(`${file}.1`, 0o600)
       }
       expect(fs.readFileSync(`${file}.1`, "utf8")).toBe("incident-4\n")
       expect(fs.readFileSync(`${file}.2`, "utf8")).toBe("incident-3\n")
@@ -412,7 +422,7 @@ describe("numbered debug log rotation", () => {
         assert(fs.readFileSync(file + ".2", "utf8").startsWith("earlier incident\\n"));
         assert(fs.readFileSync(file + ".1", "utf8").includes(prefix + "first"));
         assert(fs.readFileSync(file, "utf8").includes(prefix + "second"));
-        assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+        assertMode(file, 0o600);
       `, { CURSOR_PROVIDER_DEBUG_LOG_MODE: "rotate", CURSOR_PROVIDER_DEBUG_ROTATE_MAX_BYTES: "1024",
         CURSOR_PROVIDER_DEBUG_ROTATE_BACKUPS: "2", CURSOR_PROVIDER_DEBUG: recoveryOnly ? "0" : "1",
         CURSOR_PROVIDER_RECOVERY_DEBUG: recoveryOnly ? "1" : "0" })
@@ -462,7 +472,7 @@ describe("numbered debug log rotation", () => {
       trace("after-header-failure");
       assert(fs.readFileSync(file + ".1", "utf8").includes("before-rotation"));
       assert(fs.readFileSync(file, "utf8").includes("after-header-failure"));
-      assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+      assertMode(file, 0o600);
       assert(!fs.existsSync(file + ".trim"));
     `, { CURSOR_PROVIDER_DEBUG_LOG_MODE: "rotate", CURSOR_PROVIDER_DEBUG_ROTATE_MAX_BYTES: "1024" })
   })
@@ -483,7 +493,7 @@ describe("numbered debug log rotation", () => {
       trace("first-message-survived");
       assert.equal(fs.readFileSync(file + ".1", "utf8"), "prior incident\\n");
       assert(fs.readFileSync(file, "utf8").includes("first-message-survived"));
-      assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+      assertMode(file, 0o600);
     `, { CURSOR_PROVIDER_DEBUG_LOG_MODE: "rotate" })
   })
 
@@ -519,7 +529,7 @@ describe("numbered debug log rotation", () => {
       const messages = records.match(/writer-[ab]-\d{3}/g) ?? []
       expect(messages).toHaveLength(200)
       expect(new Set(messages).size).toBe(200)
-      for (const name of files) expect(fs.statSync(path.join(root, name)).mode & 0o777).toBe(0o600)
+      for (const name of files) expectMode(path.join(root, name), 0o600)
     } finally {
       for (const child of children) if (child.exitCode === null) child.kill()
       await Promise.all(children.map(child => child.exited))
@@ -586,7 +596,7 @@ describe("debug log paths / modes (F9)", () => {
       assert(log.includes("after-restart"));
       assert(log.includes("reinit=append"));
       assert(!fs.existsSync(file + ".trim"));
-      assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+      assertMode(file, 0o600);
     `)
   })
 
@@ -657,7 +667,7 @@ describe("debug log paths / modes (F9)", () => {
       const log = fs.readFileSync(file, "utf8")
       expect(log).toContain("recovery: interrupted sessionId=test pending=0")
       expect(log).not.toContain("wire payload")
-      expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+      expectMode(file, 0o600)
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -682,10 +692,8 @@ describe("debug log paths / modes (F9)", () => {
     const file = path.join(dir, "debug.log")
     try {
       ensureSecureDebugLog(file)
-      const dirMode = fs.statSync(dir).mode & 0o777
-      const fileMode = fs.statSync(file).mode & 0o777
-      expect(dirMode).toBe(0o700)
-      expect(fileMode).toBe(0o600)
+      expectMode(dir, 0o700)
+      expectMode(file, 0o600)
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -697,8 +705,8 @@ describe("debug log paths / modes (F9)", () => {
     try {
       fs.chmodSync(root, 0o755)
       ensureSecureDebugLog(file, { secureParent: false })
-      expect(fs.statSync(root).mode & 0o777).toBe(0o755)
-      expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+      expectMode(root, 0o755)
+      expectMode(file, 0o600)
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -727,7 +735,7 @@ describe("debug log paths / modes (F9)", () => {
       fs.writeFileSync(file, "prior EMITTED tool-call\n", { mode: 0o600 })
       ensureSecureDebugLog(file, { secureParent: false })
       expect(fs.readFileSync(file, "utf8")).toBe("prior EMITTED tool-call\n")
-      expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+      expectMode(file, 0o600)
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -914,7 +922,7 @@ describe("debug log paths / modes (F9)", () => {
       expect(body).toContain(`keptBytes=${Buffer.byteLength(tail)}`)
       expect(body.endsWith("held appender\n")).toBe(true)
       expect(fs.statSync(file).ino).toBe(inode)
-      expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+      expectMode(file, 0o600)
       expect(fs.readdirSync(root)).toEqual(["debug.log"])
     } finally {
       if (appender !== undefined) fs.closeSync(appender)

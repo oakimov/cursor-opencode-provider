@@ -932,7 +932,7 @@ describe("cacheFilePath", () => {
   it("appends file name to config dir", () => {
     const result = cacheFilePath("/home/user/.config/cursor")
     expect(result).toContain("cursor-models.json")
-    expect(result).toContain("/home/user/.config/cursor")
+    expect(result).toContain(path.normalize("/home/user/.config/cursor"))
   })
 })
 

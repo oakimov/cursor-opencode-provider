@@ -1,5 +1,6 @@
 // Run by test/test-isolation.test.ts in a child `bun test`; the first three tests must fail.
 import { expect, it } from "bun:test"
+import path from "node:path"
 import { readStoredAuth } from "../../../src/context/auth-store.js"
 import { hostGlobalDataDir } from "../../../src/context/paths.js"
 
@@ -18,6 +19,6 @@ it("leaves a Cursor API key behind", () => {
 it("still reads the run's own empty store", async () => {
   expect(process.env.CURSOR_API_KEY).toBeUndefined()
   // The directory first: were it the operator's, the store must not be read.
-  expect(hostGlobalDataDir().startsWith(`${process.env.TMPDIR}/`)).toBe(true)
+  expect(hostGlobalDataDir().startsWith(`${process.env.TMPDIR}${path.sep}`)).toBe(true)
   expect(await readStoredAuth("cursor")).toBeUndefined()
 })
