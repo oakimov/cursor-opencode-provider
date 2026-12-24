@@ -197,13 +197,15 @@ CHECK_READ_PATHS=(
 
 # Errors a host shows, classifies and retries: the module that shapes them and
 # every file that imports it, plus the framing, decoder and raw wire checks
-# that determine whether interrupted output is safe to retry.
+# that determine whether interrupted output is safe to retry, the provider's own
+# file replies a rebuild may leave out, and the calls a lost Run leaves behind.
 CHECK_ERROR_PATHS=(
   src/agent-url.ts
   src/auth-renewal.ts
   src/compaction-run.ts
   src/errors.ts
   src/language-model.ts
+  src/lost-run-calls.ts
   src/models.ts
   src/native-media.ts
   src/offline.ts
@@ -216,6 +218,7 @@ CHECK_ERROR_PATHS=(
   src/protocol/struct.ts
   src/replay-safety.ts
   src/retry-budget.ts
+  src/runtime-files.ts
   src/session.ts
   src/stream-write.ts
   src/transport/connect.ts

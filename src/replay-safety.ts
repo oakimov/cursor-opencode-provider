@@ -74,11 +74,15 @@ export function takeAppendedInjection(
  * - `edit-handshake`: the empty read before an edit creates a new file;
  * - `task-attachment`: the placeholder read of a Task's attachment;
  * - `force-background`: the bare `NOT_FOUND` status refusing Cursor's request to move a call it
- *   already sent to the background. It names no new call and tells the model nothing.
+ *   already sent to the background. It names no new call and tells the model nothing;
+ * - `spill-write`: Cursor storing tool output it already holds in an `agent-tools/` file. The model
+ *   gets only the file's path, and only from that call's own completion, so the write never claims
+ *   its call. A later read of the file is not such an answer: history does not hold those bytes.
  * `edit-handshake` and `task-attachment` are only complete with their call's host result: the
  * edit's write, the Task.
  */
 export type ProviderAnswer = "terminal-read" | "missing-read" | "edit-handshake" | "task-attachment" | "force-background"
+  | "spill-write"
 
 const OWNED_ANSWERS: ReadonlySet<ProviderAnswer> = new Set(["edit-handshake", "task-attachment"])
 
@@ -138,13 +142,17 @@ export function historyCoverage(state: ReplaySafetyState | undefined, completed:
   return { hostExecs: hostExecs.length, answers, complete }
 }
 
+/** Whether an exec stands for its display call. A spill write only stores output of a call that ran elsewhere. */
+function claimsCall(exec: { callId?: string; answer?: ProviderAnswer }, callId: string): boolean {
+  return exec.callId === callId && exec.answer !== "spill-write"
+}
+
 /**
  * Every display call must be represented by a host exec, a completed inline catalog lookup, or a
  * Cursor-side wait that ended telling the model nothing history lacks.
  */
 export function announcedCallsClaimed(state: ReplaySafetyState | undefined): boolean {
-  const claimed = new Set(state?.execs?.flatMap((exec) => exec.callId ? [exec.callId] : []))
-  return (state?.announcedCalls ?? []).every((callId) => claimed.has(callId)
+  return (state?.announcedCalls ?? []).every((callId) => state?.execs?.some((exec) => claimsCall(exec, callId))
     || state?.catalogCalls?.[callId] === "completed"
     || state?.waitCalls?.[callId]?.completed === true)
 }
@@ -161,8 +169,10 @@ export function markHistoryRebaseUnsafe(
 export class AttemptReplaySafety {
   private barrierReason: ReplayBarrierReason | undefined
   private stateful = false
-  /** A barrier of this attempt other than an echo of the Run's own injection. */
+  /** A barrier of this attempt that a history rebuild cannot look past. */
   private otherBarrier = false
+  /** This attempt's execs, each such a barrier until it proves to be a spill write. */
+  private readonly barrierExecs = new Set<unknown>()
 
   constructor(
     private readonly sessionId: string,
@@ -171,8 +181,11 @@ export class AttemptReplaySafety {
     this.stateful = state.statefulBarrier !== undefined
   }
 
-  markBarrier(reason: ReplayBarrierReason): void {
-    this.mark(reason, reason === "non-control-exec")
+  /** `execId` names the exec of a `non-control-exec` barrier. */
+  markBarrier(reason: ReplayBarrierReason, execId?: unknown): void {
+    const exec = reason === "non-control-exec"
+    if (exec) this.barrierExecs.add(execId)
+    this.mark(reason, exec, undefined, exec)
   }
 
   /**
@@ -190,7 +203,7 @@ export class AttemptReplaySafety {
       trace(`recovery: inline-catalog-completed callId=${lifecycle.callId} sessionId=${this.sessionId}`)
       return
     }
-    const claimed = !!lifecycle && !!this.state.execs?.some((exec) => exec.callId === lifecycle.callId)
+    const claimed = !!lifecycle && !!this.state.execs?.some((exec) => claimsCall(exec, lifecycle.callId))
     if (lifecycle?.kind === "completed" && claimed) {
       trace(`replay: display completion of claimed callId=${lifecycle.callId} sessionId=${this.sessionId}`)
       return
@@ -240,6 +253,8 @@ export class AttemptReplaySafety {
   recordProviderAnswer(id: number, answer: ProviderAnswer): void {
     const exec = this.state.execs?.find(exec => exec.sessionId === this.sessionId && exec.id === id)
     if (exec) exec.answer = answer
+    // The model learns nothing from a spill write, so one after the last host result loses nothing.
+    if (answer === "spill-write") this.barrierExecs.delete(id)
   }
 
   /**
@@ -261,8 +276,8 @@ export class AttemptReplaySafety {
     markHistoryRebaseUnsafe(this.state, this.sessionId, cause)
   }
 
-  private mark(reason: ReplayBarrierReason, historyRepresentable: boolean, detail?: string, injectionEcho = false): void {
-    if (!injectionEcho) this.otherBarrier = true
+  private mark(reason: ReplayBarrierReason, historyRepresentable: boolean, detail?: string, checkedAtRebuild = false): void {
+    if (!checkedAtRebuild) this.otherBarrier = true
     if (!OUTPUT_ONLY_BARRIERS.has(reason)) {
       this.stateful = true
       this.state.statefulBarrier ??= reason
@@ -277,7 +292,7 @@ export class AttemptReplaySafety {
     failure.replaySafe = this.barrierReason === undefined && !this.stateful && failure.replaySafe
     if (this.barrierReason) {
       failure.replayBarrier = this.stateful ? "stateful" : "output-only"
-      if (!this.otherBarrier) failure.replayBarrierEchoesOnly = true
+      if (!this.otherBarrier && this.barrierExecs.size === 0) failure.replayBarrierRebuildable = true
       trace(
         `replay suppressed: reason=${this.barrierReason} barrier=${failure.replayBarrier} ` +
           `sessionId=${this.sessionId}`,

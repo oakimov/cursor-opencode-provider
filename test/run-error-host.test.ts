@@ -18,11 +18,13 @@ import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { sessionManager } from "../src/session.js"
 import { resetTurnStateForTests, restorePersistedHostNotes, settleRunSavesForTests } from "../src/language-model.js"
 import { encodePersistedHostNotes } from "../src/protocol/host-notes.js"
-import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
+import { peekConversationId, resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
-import { CURSOR_COMPACTION_OPTION } from "../src/shared.js"
+import { CURSOR_COMPACTION_OPTION, CURSOR_SESSION_GENERATE_OPTION } from "../src/shared.js"
+import { encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
+import { TOOL_RESULT_STATUS_KEY } from "../src/opencode2/tool-results.js"
 import { seedText } from "./seed-text.js"
 import { withTempHostCache } from "./host-cache.js"
 import { hostReader } from "./host-reader.js"
@@ -50,6 +52,12 @@ function frame(payload: Uint8Array, flags = 0): Buffer {
   header[0] = flags
   header.writeUInt32BE(payload.length, 1)
   return Buffer.concat([header, Buffer.from(payload)])
+}
+
+/** `mcp_args.args` map entries, as raw protobuf bytes. */
+function mcpArgs(args: Record<string, unknown>): Uint8Array[] {
+  const struct = readAllFields(encodeJsonAsValue(args)).find((field) => field.fn === 5)!.bytes!
+  return readAllFields(struct).map((field) => field.bytes!)
 }
 
 /**
@@ -442,6 +450,9 @@ describe("checkpoint eligibility across host results", () => {
     "await-sleep", "await-timed-out", "await-named-poll", "await-finished", "await-woken", "await-short-sleep",
     "await-mismatched-task", "await-mismatched-duration",
     "web-fetch", "summarized", "text-message-id", "text-repeated-message-id",
+    "spill-write", "spill-write-failed", "spill-write-after-result", "spill-write-cut", "spill-write-then-poll",
+    "spill-read", "spill-mcp-read", "spill-read-after-result",
+    "spill-write-cursor-call", "spill-write-cursor-call-completed",
   ] as const) {
     it(`recovers a post-result drop only from represented completed work (${scenario})`, async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-result-history-"))
@@ -457,8 +468,13 @@ describe("checkpoint eligibility across host results", () => {
       const postResultAbort = scenario === "post-result-abort" || withAbortText
       const shellVariant = scenario === "announced-shell" ? "shell_args" : "shell_stream_args"
       const newFileEdit = scenario === "new-file-edit"
-      const fileReads = newFileEdit || scenario === "missing-read" || scenario === "missing-read-after-result"
+      const fileReads = newFileEdit || scenario === "spill-mcp-read" || scenario === "missing-read" || scenario === "missing-read-after-result"
       const softDenied: number[] = []
+      const spilled: Array<"success" | "error" | "read"> = []
+      const spillFile = () => {
+        const env = sessionManager.findOpenByOpenCodeSessionId(`ses_result_history_${scenario}`)!.requestContext.env as { project_folder: string }
+        return path.join(env.project_folder, "agent-tools", "12345678-1234-1234-1234-123456789abc.txt")
+      }
       scripted = (stream, message) => {
         const send = (value: Record<string, unknown>) => stream.write(frame(encodeMessage("AgentServerMessage", value)))
         const shell = (callId: string, command: string) => ({ shell_tool_call: { args: { command, tool_call_id: callId } } })
@@ -482,6 +498,10 @@ describe("checkpoint eligibility across host results", () => {
         const completed = (callId: string, command: string) => {
           if (lifecycle) send({ interaction_update: { tool_call_completed: { call_id: callId, tool_call: shell(callId, command) } } })
         }
+        // Cursor stores a large output it already holds in its own agent-tools file.
+        const spillWrite = (callId: string, content = "large output\n") =>
+          send({ exec_server_message: { id: 80, write_args: { path: spillFile(), file_text: content, tool_call_id: callId } } })
+        const spillRead = (id: number) => send({ exec_server_message: { id, read_args: { path: spillFile(), tool_call_id: `read-${id}` } } })
         if (message.run_request) {
           requests.push(message.run_request as RunRequest)
           if (requests.length > (scenario === "followup-before-result" ? 2 : 1)) {
@@ -520,6 +540,15 @@ describe("checkpoint eligibility across host results", () => {
           send({ exec_server_message: { id: 1, [shellVariant]: { command: "echo first", tool_call_id: "first" } } })
         } else if (message.exec_client_message) {
           const id = (message.exec_client_message as { id: number }).id
+          if (id >= 80) {
+            const { write_result: write } = message.exec_client_message as { write_result?: { success?: unknown } }
+            spilled.push(!write ? "read" : write.success ? "success" : "error")
+            if (scenario === "spill-write-then-poll" && write) {
+              send({ exec_server_message: { id: 82, read_args: { path: path.join(path.dirname(spillFile()), "..", "terminals", "7.txt") } } })
+            }
+            if (scenario === "spill-write-after-result" || scenario === "spill-write-then-poll") stream.end()
+            return
+          }
           const reply = message.exec_client_message as { force_background_shell_result?: unknown; fetch_result?: unknown }
           if (reply.force_background_shell_result || reply.fetch_result) softDenied.push(id)
           // A result is complete with its exit; a large stdout arrives first.
@@ -555,6 +584,23 @@ describe("checkpoint eligibility across host results", () => {
             // The refusal of a request about a call already sent ran nothing and told the model nothing.
             // A refused model call (`soft-denied-fetch`) showed the model text history lacks.
             if (scenario === "soft-denied-background") unsupportedExec(70, 30, "first")
+            if (scenario === "spill-write" || scenario === "spill-read" || scenario === "spill-mcp-read") spillWrite("first")
+            if (scenario === "spill-write-failed") spillWrite("first", "binary\0output")
+            // The model read the spilled bytes, and history does not hold them.
+            if (scenario === "spill-read") spillRead(81)
+            if (scenario === "spill-mcp-read") {
+              send({ exec_server_message: { id: 81, mcp_args: { name: "opencode-read", tool_name: "read", provider_identifier: "opencode",
+                args: mcpArgs({ filePath: spillFile() }) } } })
+            }
+            // The spilled output belongs to a call Cursor ran itself: history has neither the call nor its result.
+            if (scenario === "spill-write-cursor-call" || scenario === "spill-write-cursor-call-completed") {
+              const fetch = { web_fetch_tool_call: { args: { url: "https://example.com/status" } } }
+              send({ interaction_update: { tool_call_started: { call_id: "fetch", tool_call: fetch } } })
+              spillWrite("fetch")
+              if (scenario === "spill-write-cursor-call-completed") {
+                send({ interaction_update: { tool_call_completed: { call_id: "fetch", tool_call: fetch } } })
+              }
+            }
             if (scenario === "soft-denied-fetch") unsupportedExec(70, 20, "https://example.com/status")
             // AwaitShell runs in Cursor; only its lifecycle reaches the provider. ToolCall #2 holds
             // await_tool_call #42 {args #1 {task_id #1, block_until_ms #2}, result #2 = AwaitResult
@@ -621,6 +667,12 @@ describe("checkpoint eligibility across host results", () => {
               send({ exec_server_message: { id: 60, read_args: { path: path.join(root, "absent.txt"), tool_call_id: "absent" } } })
             }
             if (scenario === "soft-denied-background-after-result") unsupportedExec(71, 30, "second")
+            // A spill write tells the model nothing, wherever the cut falls; any other answer still does.
+            if (scenario === "spill-write-after-result" || scenario === "spill-write-cut" || scenario === "spill-write-then-poll") {
+              spillWrite("second")
+            }
+            if (scenario === "spill-write-after-result" || scenario === "spill-write-then-poll") return
+            if (scenario === "spill-read-after-result") spillRead(81)
             if (scenario === "malformed-completion" || scenario === "repeated-completion-id") {
               // Independent lifecycle wire: completion #3, call_id #1.
               // The decoder discards the unknown field or duplicate call id.
@@ -693,7 +745,9 @@ describe("checkpoint eligibility across host results", () => {
           || scenario === "missing-read" || scenario === "new-file-edit" || scenario === "soft-denied-background"
           // A wait that timed out, or a sleep that ran its whole length, told the model nothing history lacks.
           || scenario === "await-sleep" || scenario === "await-timed-out" || scenario === "await-named-poll"
-          || scenario === "summarized" || scenario === "text-message-id") {
+          || scenario === "summarized" || scenario === "text-message-id"
+          || scenario === "spill-write" || scenario === "spill-write-failed"
+          || scenario === "spill-write-after-result" || scenario === "spill-write-cut") {
           const parts = await read()
           expect(parts.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
           expect(parts.some(part => part.type === "tool-call")).toBe(false)
@@ -728,6 +782,12 @@ describe("checkpoint eligibility across host results", () => {
           expect(requests).toHaveLength(scenario === "followup-before-result" ? 2 : 1)
         }
         expect(delivered).toEqual([1, 2])
+        // The provider stored each spill itself, or refused it. A reply after the cut may not arrive.
+        if (scenario === "spill-write-failed") expect(spilled).toEqual(["error"])
+        else if (scenario === "spill-read" || scenario === "spill-mcp-read") expect(spilled).toEqual(["success", "read"])
+        else if (scenario === "spill-write" || scenario === "spill-write-after-result" || scenario.startsWith("spill-write-cursor-call")) {
+          expect(spilled).toEqual(["success"])
+        }
         // The provider answered each unsupported request itself; nothing reached the host. A request
         // sent just before the cut may be answered after the stream ended.
         if (scenario !== "soft-denied-background-after-result") {
@@ -1200,6 +1260,247 @@ describe("checkpoint eligibility across host results", () => {
       }
     }, 30_000)
   }
+})
+
+describe("a Run lost while the host ran its call", () => {
+  type Request = { conversation_id: string; conversation_state?: Uint8Array
+    action: { resume_action?: unknown; summarize_action?: unknown; user_message_action?: { user_message: { text: string } } } }
+  type Prompt = LanguageModelV3CallOptions["prompt"]
+  const user = (value: string) => ({ role: "user" as const, content: [{ type: "text" as const, text: value }] })
+  const assistant = (value: string) => ({ role: "assistant" as const, content: [{ type: "text" as const, text: value }] })
+  const read = async (model: LanguageModelV3, options: LanguageModelV3CallOptions) => {
+    const parts: LanguageModelV3StreamPart[] = []
+    const reader = hostReader((await model.doStream(options)).stream)
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return parts
+      parts.push(value)
+    }
+  }
+  const append = (prompt: Prompt, parts: LanguageModelV3StreamPart[], output: string, outcome: "finished" | "interrupted" = "finished") => {
+    const call = parts.find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected a host tool call")
+    const { toolCallId, toolName } = call
+    prompt.push({ role: "assistant", content: [{ type: "tool-call", toolCallId, toolName, input: JSON.parse(call.input) }] })
+    prompt.push({ role: "tool", content: [outcome === "finished"
+      ? { type: "tool-result", toolCallId, toolName, output: { type: "text", value: output } }
+      : { type: "tool-result", toolCallId, toolName, output: { type: "error-text", value: output },
+          // What the 2.x plugin attaches to a call the host stopped.
+          providerOptions: { cursor: { [TOOL_RESULT_STATUS_KEY]: { callID: toolCallId, status: "error", failure: { type: "aborted", text: output } } } } }] })
+  }
+  const checkpointOf = (run: number) => Uint8Array.of(0x2a, 5, 8, 42, 16, 0x80, run)
+
+  /**
+   * Run 1 checkpoints its first command's result and asks for a second one; `lose` then drops it
+   * while the host still runs that command. Later Runs answer and end their turn unless `later` takes them.
+   */
+  const withLostRun = async (
+    test: (run: {
+      model: LanguageModelV3; options: LanguageModelV3CallOptions; prompt: Prompt; requests: Request[]; key: string
+      second: LanguageModelV3StreamPart[]; lose: (how?: "error" | "eof") => Promise<void>
+    }) => Promise<void>,
+    later?: (request: number, stream: http2.ServerHttp2Stream, send: (value: Record<string, unknown>) => void) => boolean,
+  ) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-lost-run-"))
+    const key = "ses_lost_run"
+    const requests: Request[] = []
+    // Its own connection: one of the losses below is a dropped connection.
+    const { port } = server.address() as net.AddressInfo
+    const connect = () => {
+      const connection = http2.connect(`http://127.0.0.1:${port}`)
+      connection.on("error", () => {})
+      cacheHttp2SessionForTests(ORIGIN, connection)
+      return connection
+    }
+    let connection = connect()
+    let first!: http2.ServerHttp2Stream
+    let asked = false
+    scripted = (stream, message) => {
+      const send = (value: Record<string, unknown>) => { stream.write(frame(encodeMessage("AgentServerMessage", value))) }
+      if (message.run_request) {
+        requests.push(message.run_request as Request)
+        const { action } = message.run_request as Request
+        if (requests.length === 1) {
+          first = stream
+          send({ exec_server_message: { id: 1, shell_args: { command: "echo first", tool_call_id: "first" } } })
+          return
+        }
+        if (later?.(requests.length, stream, send)) return
+        if (action.summarize_action) send({ interaction_update: { summary: { summary: "CURSOR_SUMMARY" } } })
+        send({ conversation_checkpoint_update: checkpointOf(requests.length) })
+        send({ interaction_update: { text_delta: { text: "Cursor answer" } } })
+        send({ interaction_update: { turn_ended: {} } })
+        stream.end()
+        return
+      }
+      if (stream !== first || !(message.exec_client_message as { shell_result?: unknown } | undefined)?.shell_result) return
+      if (asked) {
+        // The second result reached the Run it belongs to.
+        send({ interaction_update: { tool_call_completed: { call_id: "second" } } })
+        send({ conversation_checkpoint_update: checkpointOf(9) })
+        send({ interaction_update: { text_delta: { text: "Cursor answer" } } })
+        send({ interaction_update: { turn_ended: {} } })
+        stream.end()
+      } else {
+        asked = true
+        send({ interaction_update: { tool_call_completed: { call_id: "first" } } })
+        send({ conversation_checkpoint_update: checkpointOf(1) })
+        send({ exec_server_message: { id: 2, shell_args: { command: "echo second", tool_call_id: "second" } } })
+      }
+    }
+    try {
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
+        workspaceRoot: root, retry: { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
+      const prompt: Prompt = [user("Run both commands")]
+      const options: LanguageModelV3CallOptions = { prompt, headers: { "x-opencode-session-id": key },
+        tools: [{ type: "function", name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }] }
+      append(prompt, await read(model, options), "first completed")
+      const second = await read(model, options)
+      const lose = async (how: "error" | "eof" = "eof") => {
+        const held = sessionManager.findOpenByOpenCodeSessionId(key)!
+        expect(held.pending.size).toBe(1)
+        if (how === "error") {
+          connection.destroy()
+          connection = connect()
+        } else first.end()
+        for (let i = 0; i < 500 && !held.closed; i++) await new Promise((resolve) => setTimeout(resolve, 2))
+        expect(held.closed).toBe(true)
+        expect(sessionManager.classify(held.sessionId, 2)).toEqual({ kind: "terminal", reason: how === "error" ? "remote-error" : "remote-clean-close" })
+      }
+      await test({ model, options, prompt, requests, key, second, lose })
+    } finally {
+      sessionManager.dispose()
+      await settleRunSavesForTests()
+      connection.destroy()
+      setHostCacheDirOverride(undefined)
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }
+
+  const expectRebuilt = (request: Request | undefined, previous: Request) => {
+    expect(request!.conversation_id).not.toBe(previous.conversation_id)
+    expect(request!.conversation_state?.length ?? 0).toBe(0)
+    const seed = seedText(request!.action.user_message_action)
+    expect(seed.match(/first completed/g)).toHaveLength(1)
+    expect(seed.match(/second completed/g)).toHaveLength(1)
+    return seed
+  }
+  const expectWarm = (request: Request | undefined, previous: Request, checkpoint: Uint8Array) => {
+    expect(request!.conversation_id).toBe(previous.conversation_id)
+    expect(request!.conversation_state).toEqual(checkpoint)
+  }
+
+  for (const how of ["error", "eof"] as const) {
+    it(`rebuilds the next prompt once with the result that finished after the Run was lost (${how})`, () =>
+      withLostRun(async ({ model, options, prompt, requests, second, lose }) => {
+        await lose(how)
+        append(prompt, second, "second completed")
+        prompt.push(user("What did they print?"))
+        await read(model, options)
+        expect(requests).toHaveLength(2)
+        expect(expectRebuilt(requests[1], requests[0]!)).toContain("What did they print?")
+
+        prompt.push(assistant("Cursor answer"), user("And now?"))
+        await read(model, options)
+        expect(requests).toHaveLength(3)
+        expectWarm(requests[2], requests[1]!, checkpointOf(2))
+      }))
+  }
+
+  it("resumes the checkpoint when the host interrupted the lost call, or history has no result for it", () =>
+    withLostRun(async ({ model, options, prompt, requests, second, lose }) => {
+      await lose()
+      const withoutResult: Prompt = [...prompt, user("Never mind")]
+      append(prompt, second, "Tool execution aborted", "interrupted")
+      prompt.push(user("Never mind"))
+      await read(model, options)
+      expectWarm(requests[1], requests[0]!, checkpointOf(1))
+
+      await read(model, { ...options, prompt: [...withoutResult, assistant("Cursor answer"), user("Go on")] })
+      expectWarm(requests[2], requests[0]!, checkpointOf(2))
+    }))
+
+  it("stays warm after a turn that ended normally", () =>
+    withLostRun(async ({ model, options, prompt, requests, second }) => {
+      append(prompt, second, "second completed")
+      await read(model, options)
+      prompt.push(assistant("Cursor answer"), user("Next"))
+      await read(model, options)
+      expect(requests).toHaveLength(2)
+      expectWarm(requests[1], requests[0]!, checkpointOf(9))
+    }))
+
+  it("stays warm after the same turn already took the lost call's result", () =>
+    withLostRun(async ({ model, options, prompt, requests, second, lose }) => {
+      await lose()
+      append(prompt, second, "second completed")
+      await read(model, options)
+      expect(requests[1]!.conversation_id).not.toBe(requests[0]!.conversation_id)
+      expect(seedText(requests[1]!.action.user_message_action)).toContain("second completed")
+      prompt.push(assistant("Cursor answer"), user("Next"))
+      await read(model, options)
+      expectWarm(requests[2], requests[1]!, checkpointOf(2))
+    }))
+
+  it("leaves the rebuild to the user's turn when a title or session.generate call comes first", () =>
+    withLostRun(async ({ model, options, prompt, requests, key, second, lose }) => {
+      await lose()
+      append(prompt, second, "second completed")
+      await read(model, { ...options, tools: [], prompt: [...prompt, user("Generate a title")] })
+      await read(model, { ...options, prompt: [...prompt, user("Side question")],
+        providerOptions: { cursor: { [CURSOR_SESSION_GENERATE_OPTION]: true } } })
+      expect(requests).toHaveLength(3)
+      // The title keeps its ordinary seed, without tool results.
+      expect(seedText(requests[1]!.action.user_message_action)).not.toContain("second completed")
+      expect(peekConversationId(key)).toBe(requests[0]!.conversation_id)
+
+      prompt.push(user("What did they print?"))
+      await read(model, options)
+      expectRebuilt(requests[3], requests[0]!)
+    }))
+
+  for (const failure of ["before a checkpoint", "after a checkpoint"] as const) {
+    it(`handles a rebuilt Run that fails ${failure}`, () =>
+      withLostRun(async ({ model, options, prompt, requests, second, lose }) => {
+        await lose()
+        append(prompt, second, "second completed")
+        prompt.push(user("What did they print?"))
+        await read(model, options).catch(() => {})
+        expectRebuilt(requests[1], requests[0]!)
+
+        // The host keeps what the failed Run showed.
+        prompt.push(assistant("Partial answer"), user("Please answer"))
+        await read(model, options)
+        expect(requests).toHaveLength(3)
+        // The failed rebuild never saved the results, so only host history has them.
+        if (failure === "before a checkpoint") expectRebuilt(requests[2], requests[1]!)
+        else expectWarm(requests[2], requests[1]!, checkpointOf(2))
+      }, (request, stream, send) => {
+        if (request !== 2) return false
+        if (failure === "after a checkpoint") send({ conversation_checkpoint_update: checkpointOf(2) })
+        send({ interaction_update: { text_delta: { text: "Partial answer" } } })
+        stream.end(frame(Buffer.from('{"error":{"code":"permission_denied"}}'), 2))
+        return true
+      }))
+  }
+
+  it("imports host history when the session is compacted after the loss, and stays warm afterwards", () =>
+    withLostRun(async ({ model, options, prompt, requests, second, lose }) => {
+      await lose()
+      append(prompt, second, "second completed")
+      await read(model, { ...options, tools: [], prompt: [...prompt, user("Summarize the conversation")],
+        providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true } } })
+      // The import holds the lost result; the summary then runs on it.
+      const seeded = expectRebuilt(requests[1], requests[0]!)
+      expect(seeded).toContain("Run both commands")
+      const summarized = requests.findIndex((request) => request.action.summarize_action)
+      expect(summarized).toBe(2)
+      expect(requests[2]!.conversation_id).toBe(requests[1]!.conversation_id)
+
+      await read(model, { ...options, prompt: [user("What did we do so far?"), assistant("CURSOR_SUMMARY"), user("Go on")] })
+      expect(requests).toHaveLength(4)
+      expectWarm(requests[3], requests[1]!, checkpointOf(3))
+    }))
 })
 
 describe("follow-up checkpoint arrival", () => {

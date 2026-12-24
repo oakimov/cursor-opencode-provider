@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { isTerminalRecordRead, runtimeExecMessages, runtimeLayout, sweepRuntimeFiles, RUNTIME_FILE_TTL_MS, MAX_RUNTIME_READ_BYTES, MAX_RUNTIME_WRITE_BYTES, MAX_RUNTIME_SPILL_BYTES, MAX_RUNTIME_SPILL_FILES } from "../src/runtime-files.js"
+import { isSpillWrite, isTerminalRecordRead, runtimeExecMessages, runtimeLayout, sweepRuntimeFiles, RUNTIME_FILE_TTL_MS, MAX_RUNTIME_READ_BYTES, MAX_RUNTIME_WRITE_BYTES, MAX_RUNTIME_SPILL_BYTES, MAX_RUNTIME_SPILL_FILES } from "../src/runtime-files.js"
 import { decodeMessageSparse } from "../src/protocol/messages.js"
 import { canSymlinkFiles, directoryLinkType, posixModes } from "./platform.js"
 
@@ -262,6 +262,24 @@ describe("provider-owned runtime files", () => {
     expect(isTerminalRecordRead({ id: 4, read_args: { path: path.join(root, "terminals", "notes.txt") } }, ctx)).toBe(false)
     expect(isTerminalRecordRead({ id: 5, read_args: { path: path.join(root, "src.txt") } }, ctx)).toBe(false)
     expect(isTerminalRecordRead({ id: 6, read_args: { path: terminal } }, { env: {} })).toBe(false)
+  })
+
+  it("tells a spill write, which history needs no result for, from spill reads and every other write", () => {
+    const spill = path.join(root, "agent-tools", name)
+    expect(isSpillWrite({ id: 1, write_args: { path: spill, file_text: "output" } }, ctx)).toBe(true)
+    // The model reads the spilled bytes, and history does not hold them.
+    expect(isSpillWrite({ id: 2, read_args: { path: spill } }, ctx)).toBe(false)
+    for (const other of [
+      path.join(root, "agent-tools"),
+      path.join(root, "agent-tools", "notes.txt"),
+      path.join(root, "agent-tools", "nested", name),
+      path.join(root, "agent-tools", "..", name),
+      path.join(root, "terminals", "1234.txt"),
+      path.join("agent-tools", name),
+      undefined,
+    ]) expect(isSpillWrite({ id: 3, write_args: { path: other } }, ctx)).toBe(false)
+    expect(isSpillWrite({ id: 4, write_args: { path: spill } }, { env: {} })).toBe(false)
+    expect(isSpillWrite({ id: 5, write_args: { path: spill } }, undefined)).toBe(false)
   })
 
   it("returns missing metadata locally without a host permission call", async () => {

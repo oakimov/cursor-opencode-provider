@@ -205,6 +205,14 @@ held = "recovery: history-check hostSessionId=test sessionId=first reason=comple
 opened = "recovery: reopened hostSessionId=test previousSessionId=first sessionId=second kind=rebase reason=completed-tool-results"
 other = held.replace("=test ", "=other ").replace("completed-tool-results", "opaque-activity")
 check("\\n".join([other, held, held, opened]), "test")
+spilled = held.replace("results=1", "spillWrites=1 results=1")
+check("\\n".join([spilled, opened]), "test", 1)
+for events, spills in (([spilled, opened], 0), ([held, opened], 1)):
+    try:
+        check("\\n".join(events), "test", spills)
+    except scenario["Failure"]:
+        continue
+    raise AssertionError((events, spills))
 for events in ([], [opened], [held], [opened, held], [held.replace("first", "other"), opened],
                [held, opened.replace("second", "first")], [held.replace("execs=1", "execs=0"), opened],
                [held, held.replace("completed-tool-results", "opaque-activity"), opened],
@@ -2522,7 +2530,8 @@ exit 0
         "host-history-rewrite", "compaction-run", "compaction-hook", "host-tail-note"], []],
       ["CHECK_IMAGE_PATHS", ["image-save", "image-save-tool", "image-staging", "generate-image"], []],
       ["CHECK_READ_PATHS", ["image-input", "host-tail-note"], []],
-      ["CHECK_ERROR_PATHS", ["errors"], ["src/protocol/framing.ts", "src/protocol/messages.ts", "src/protocol/struct.ts"]],
+      ["CHECK_ERROR_PATHS", ["errors", "lost-run-calls"], ["src/protocol/framing.ts", "src/protocol/messages.ts",
+        "src/protocol/struct.ts", "src/runtime-files.ts"]],
       ["CHECK_MCP_PATHS", ["rules", "dynamic-catalog"], ["src/context/paths.ts", "src/plugin-opencode2.ts", "src/protocol/tools.ts"]],
     ])("%s lists its modules and every file that imports one", (variable, modules, extra) => {
       const listed = bashHere(`source scripts/isolated-check.sh; printf '%s\\n' "\${${variable}[@]}"`, {})

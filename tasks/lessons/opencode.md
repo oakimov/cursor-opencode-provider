@@ -265,7 +265,7 @@ These are failure lessons shared by both hosts, not a replacement for
   read the frame's `message_id` before attributing it. Match the echo to the
   Run's own injection and check at rebuild time that the seeded prompt holds
   it; also exempt a failed attempt whose only barriers were such echoes
-  (`replayBarrierEchoesOnly`, `test/early-steer.test.ts`,
+  (`replayBarrierRebuildable`, `test/early-steer.test.ts`,
   `test/run-error-host.test.ts`).
   That fix's tests had no Cursor-side wait, so the live AwaitShell case still
   failed (`missing-host-results`): the history check required a host result for
@@ -291,6 +291,12 @@ These are failure lessons shared by both hosts, not a replacement for
   the result must belong to the requested task (`cursorWaitArgs`;
   `test/replay-safety.test.ts`, `soft-denied-*` and `await-*` in
   `test/run-error-host.test.ts`).
+  Cursor's writes of large output to `agent-tools/` were the next such exec
+  ([#336](https://github.com/oakimov/cursor-opencode-provider/issues/336)). They
+  carry the call id of the call whose output they store, so an exempted write
+  must not count as that call's owner: it would pass off a call Cursor ran itself
+  as held by history. Check the claim in both places that read it
+  (`claimsCall`), and keep reads of the file refused.
   A failed replacement open moves a Run's injected notes into the deferred
   store before retrying. The rebuild guard must recognize that retained copy
   too: recomputing recovery from the emptied injection registry otherwise
@@ -461,6 +467,14 @@ These are failure lessons shared by both hosts, not a replacement for
   delivered and clear it when a checkpoint holds it (`unsavedResults`). Keep a
   turn that ended apart: it resumes warm, and only a compaction imports. Do not
   stand in the host-rewrite mark for it; that drops the lost request and steers.
+  `unsavedResults` covers only results Cursor received. One that finished after
+  its Run was lost reaches no Run, and the trailing-result rebase misses it once a
+  user message follows
+  ([#337](https://github.com/oakimov/cursor-opencode-provider/issues/337)).
+  Remember the calls when the Run closes, by close reason. The rebuild itself can
+  fail before its first checkpoint, and an ordinary turn without a checkpoint
+  seeds no tool results, so mark the new conversation until one arrives
+  (`src/lost-run-calls.ts`, `test/run-error-host.test.ts`).
 - **Predict the tool the remap will produce.** An announced edit on a new file
   becomes `write`; predicting `edit` showed a failed row beside every created
   file. An empty file has no text to replace, so it stays `write` too. A
