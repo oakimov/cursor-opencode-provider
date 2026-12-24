@@ -64,6 +64,7 @@ import {
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
 import { hostReader } from "./host-reader.js"
+import { preserveNativeToolResults } from "../src/opencode2/tool-results.js"
 import { restoreConversationBinding } from "../src/protocol/conversation-bind.js"
 import { setConversationPersistenceHookForTests, waitForConversationMaintenanceForTests } from "../src/protocol/conversation-persistence.js"
 import {
@@ -1161,20 +1162,61 @@ describe("CreatePlan full-pump host write and patch matrix", () => {
     }
   })
 
-  it.each(["refusal", "interrupted"] as const)("reports a %s writer without offering implementation review", async failure => {
+  it.each([
+    { failure: "refusal", toolName: "write", reason: "permission_denied" },
+    { failure: "interrupted", toolName: "write", reason: "" },
+    { failure: "1.x", toolName: "apply_patch", reason: "EACCES: permission denied" },
+    { failure: "2.x", toolName: "patch", reason: "Cannot use patch to modify files outside the Plan directory: /plans" },
+  ])("reports a failed plan save without offering implementation review: $failure", async ({ failure, toolName, reason }) => {
     resetPlanOperationsForTests()
     setActiveCursorMode("create-plan-opencode-session", "plan")
-    const { session, writes, parts } = await runCreatePlan([createPlanPayload({ name: "Refused", plan: "Wait." })], ["write", "question"])
-    const call = parts.find(part => part.type === "tool-call")
+    const { session, writes, parts } = await runCreatePlan([
+      createPlanPayload({ name: "Refused", plan: "Wait." }),
+      encodeMessage("AgentServerMessage", { interaction_update: { turn_ended: {} } }),
+    ], [toolName, "question"])
     try {
-      await deliverContinuationResults(session, [{
-        toolCallId: call.toolCallId, sessionId: session.sessionId, execId: Number(call.toolCallId.split("_").pop()), toolName: "write", output: "",
-        ...(failure === "refusal" ? { refusal: "permission_denied" as const } : { interrupted: true }),
-      }])
+      const call = parts.find(part => part.type === "tool-call")
+      expect(call.toolName).toBe(toolName)
+      const toolCallId: string = call.toolCallId
+      const result = { toolCallId, toolName, sessionId: session.sessionId, execId: Number(toolCallId.split("_").pop()), output: "" }
+      if (toolName === "patch") {
+        // OpenCode 2.6.7: plugin/plan.ts, session/hook-message.ts and aisdk.ts (toolResultPart).
+        const value = { error: { type: "tool.execution", message: reason }, content: [] }
+        const [message] = preserveNativeToolResults([{ role: "tool", content: [{
+          type: "tool-result", id: toolCallId, name: toolName, result: { type: "error", value },
+        }] }])
+        await deliverContinuationResults(session, extractTrailingToolResults([{ role: "tool", content: [{
+          type: "tool-result", toolCallId, toolName, output: { type: "text", value: JSON.stringify(value) },
+          providerOptions: message.content[0].providerMetadata,
+        }] }]))
+      } else if (toolName === "apply_patch") {
+        // OpenCode 1.19.6: session/message-v2.ts passes output-error to the AI SDK.
+        await deliverContinuationResults(session, extractTrailingToolResults([{ role: "tool", content: [{
+          type: "tool-result", toolCallId, toolName, output: { type: "error-text", value: reason },
+        }] }]))
+      } else {
+        await deliverContinuationResults(session, [failure === "refusal"
+          ? { ...result, refusal: "permission_denied" } : { ...result, interrupted: true }])
+      }
       const reply = decodeMessage<any>("AgentClientMessage", writes.at(-1)!).interaction_response.create_plan_request_response.result
-      expect(reply.error.error).toBe(failure === "refusal" ? "permission_denied" : "Failed to write plan file")
+      expect(reply.error.error).toBe(reason || "Failed to write plan file")
       expect(session.queuedCreatePlanAction).toBeUndefined()
       expect(planOperationsFor(session.openCodeSessionId)).toHaveLength(0)
+      if (toolName === "patch") {
+        session.frames = (async function* () {
+          yield { flags: 2, payload: new TextEncoder().encode('{"error":{"code":"canceled"}}') }
+        })()
+      }
+      const final: LanguageModelV3StreamPart[] = []
+      await pump(session, {
+        desiredSize: null, close() {}, error(error) { throw error }, enqueue(part) { if (part) final.push(part) },
+      }, { textId: "text", reasoningId: "reasoning" })
+      const notice = reason ? `The plan file was not saved: ${reason}` : "The plan file was not saved."
+      expect(final.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual([notice])
+      expect(final.some(part => part.type === "tool-call")).toBe(false)
+      expect(final.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+      expect(sessionManager.settledResult(session.openCodeSessionId, result)?.notice).toBe(notice)
+      expect(isCursorPlanModeActive(session.openCodeSessionId)).toBe(true)
     } finally {
       sessionManager.close(session, "ordinary-cleanup")
       resetPlanOperationsForTests()
@@ -1326,6 +1368,10 @@ describe("CreatePlan full-pump host write and patch matrix", () => {
         }], { sessionEditsDenied: policy === "deny" })
         await pump(session, controller as ReadableStreamDefaultController<LanguageModelV3StreamPart>, { textId: "second", reasoningId: "r2" })
         expect(parts.filter(part => part.type === "tool-call" && part.toolName === reviewTool)).toHaveLength(0)
+        if (policy === "declined") {
+          expect(parts.filter(part => part.type === "text-delta").map(part => part.delta))
+            .toEqual(["Plan execution was not approved."])
+        }
         const replies = writes.map(bytes => decodeMessage<any>("AgentClientMessage", bytes))
           .flatMap(message => message.interaction_response?.create_plan_request_response ? [message.interaction_response.create_plan_request_response.result] : [])
         expect(replies).toHaveLength(1)

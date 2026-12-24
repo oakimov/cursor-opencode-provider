@@ -250,8 +250,8 @@ export type CursorSession = {
   injections?: RunInjection[]
   /** A delivered plan result refused execution; terminate this Run without continuing. */
   planReviewDeclined?: boolean
-  /** The host completed the CreatePlan write during this turn. */
-  planSaved?: boolean
+  /** Delivered CreatePlan write outcome, separate from approval to implement. */
+  planWrite?: { saved: true } | { saved: false; reason?: string }
   /** Execs delivered by the host, promoted only on a terminal finish. */
   deliveredExecIds?: Set<number>
   /** Fingerprints of host notes already handled beside this Run's tool results. */
