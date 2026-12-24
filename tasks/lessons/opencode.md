@@ -757,6 +757,13 @@ These are failure lessons shared by both hosts, not a replacement for
   ended the Run. Give quiet plan completions their terminal outcome, and
   distinguish a settled result from a transport write that never reached
   terminal completion (`SessionManager.settleTurn`, `test/create-plan.test.ts`).
+  A parallel SwitchMode refusal hid a later plan write error behind the
+  execution decision. Take the save outcome from the writer itself, even
+  when the turn is already ending (`parallel SwitchMode` in the same suite).
+  Cursor also closed after the reply while receipt cleanup was still writing
+  to disk. Keep the final frames for the pump and skip cancellation on an
+  ended stream. Only a terminal frame can settle the result (`plan receipt
+  cleanup`).
 - **Empty tools are not compaction evidence.** Waiting for a sibling catalog
   stalled standalone titles. Tool-less Runs advertise empty tools; explicit
   compaction metadata controls reset (`resolveTurnToolState`).
