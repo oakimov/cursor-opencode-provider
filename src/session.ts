@@ -218,6 +218,8 @@ export type CursorSession = {
   sessionId: string
   /** AgentRunRequest.run_id, for context injections bound to this Run. */
   runId?: string
+  /** Bound to the user action, whose id survives resume Runs. */
+  videoTurn?: { messageId: string; hashes: readonly string[] }
   /**
    * Cursor conversation_id for this Run — used to store/echo
    * conversation_checkpoint_update (CLI parity).

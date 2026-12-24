@@ -133,7 +133,7 @@ Context limits prefer live `AvailableModels`, then the generated Cursor docs tab
 
 #### Image input and Max mode
 
-Image input is advertised only for models with a positive probe in [`src/image-input-data.ts`](src/image-input-data.ts). Probe with `bun run generate:images`; check coverage with `bun run generate:images:check`. Attachments go through Cursor's selected-images path; generated / copied images save via `cursor_image_save` under host write permissions.
+Image input is advertised only for models with a positive probe in [`src/image-input-data.ts`](src/image-input-data.ts). Probe with `bun run generate:images`; check coverage with `bun run generate:images:check`. For optional [original images, PDFs and videos on OpenCode 2.x](docs/opencode-2.md#original-images-pdfs-and-videos), configure the plugin entry. Video questions run without tools, including after a reconnect. Ordinary image attachments go through Cursor's selected-images path; generated / copied images save via `cursor_image_save` under host write permissions.
 
 While one or more GenerateImage calls are open, an image write without a call id is protected even if its bytes match an attachment. For example, if two different images target `assets/sample.png`:
 
@@ -292,7 +292,7 @@ Trust model and reporting: [SECURITY.md](SECURITY.md). Disclaimer: [DISCLAIMER.m
 - Title / compaction helper turns (`allowTools=false`) do not continue that way
 - Auto stays unpriced when billing can vary by route; priced catalog rows use Cursor's published rates (including Fast and long-context)
 - Conversation bindings survive restarts via private snapshots; a failed save invalidates the prior snapshot for that session
-- Direct PDF / audio / video attachments are unsupported; tool-result images use Cursor's image fields within a 20 MiB continuation budget
+- Direct PDFs and videos require [native media on OpenCode 2.x](docs/opencode-2.md#original-images-pdfs-and-videos). Standalone audio is unsupported. Tool-result images share a 20 MiB continuation budget.
 
 ## Changelog
 

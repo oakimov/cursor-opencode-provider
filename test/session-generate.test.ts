@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import http2 from "node:http2"
 import net from "node:net"
 import type {
@@ -19,7 +19,9 @@ import {
   settleRunSavesForTests,
 } from "../src/language-model.js"
 import { peekLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
-import { getConversationBlob, resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
+import { getConversationBlob, resetConversationBlobsForTests, setConversationBlob } from "../src/protocol/blob-store.js"
+import * as limits from "../src/attachment-limits.js"
+import type { NativeMediaOptions } from "../src/native-media.js"
 import { getCheckpoint, resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import {
   boundConversationId,
@@ -72,6 +74,8 @@ type CapturedRun = {
   conversationId: string
   checkpoint: Uint8Array | undefined
   requestContextBytes: Uint8Array
+  messageId: string
+  videos: number
   images: number
   userText: string
   prependedHistory: string[]
@@ -180,6 +184,8 @@ beforeAll(async () => {
             conversationId: String(rr.conversation_id ?? ""),
             checkpoint: state && state.length > 0 ? Uint8Array.from(state) : undefined,
             requestContextBytes: encodeMessage("RequestContext", rc),
+            messageId: String(userMsg?.message_id ?? ""),
+            videos: Array.isArray(selected?.selected_videos) ? selected.selected_videos.length : 0,
             images: selectedImages.length,
             userText: String(userMsg?.text ?? ""),
             prependedHistory: prepended,
@@ -272,6 +278,7 @@ async function runModel(
     tools?: LanguageModelV3FunctionTool[]
     modelId?: string
     abortSignal?: AbortSignal
+    nativeMedia?: NativeMediaOptions
   },
 ): Promise<{ parts: LanguageModelV3StreamPart[]; text: string; finish?: Extract<LanguageModelV3StreamPart, { type: "finish" }> }> {
   const cacheDir = getHostCacheDirOverride()!
@@ -283,6 +290,7 @@ async function runModel(
     cacheDir,
     workspaceRoot: cacheDir,
     retry: { baseDelayMs: 1, maxDelayMs: 5 },
+    ...(opts?.nativeMedia ? { nativeMedia: opts.nativeMedia } : {}),
   }).languageModel(opts?.modelId ?? "claude-fable-5-2")
   const { stream } = await model.doStream({
     prompt,
@@ -426,6 +434,239 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     expect(Buffer.compare(runs[3]!.checkpoint!, p1)).toBe(0)
     expect(Buffer.compare(getCheckpoint(convId)!, p2)).toBe(0)
     expect(getTurnProvenance(sessionID)?.text).toBe("done")
+  })
+
+  const videoOptions = { modelId: "gemini-4-neon", nativeMedia: { videoModels: ["gemini-*"] } }
+  const webm = Buffer.from("1a45dfa3874282847765626d", "hex")
+  const clip: LanguageModelV3Prompt[number] = { role: "user", content: [
+    { type: "text", text: "Describe the clip" },
+    { type: "file", mediaType: "video/webm", data: webm },
+  ] }
+
+  it.each([true, false])("preserves video text, tools policy and original receipt on resume (receipt %p)", async confirmed => {
+    const field = (tag: number, data: Uint8Array | string) =>
+      protobuf.Writer.create().uint32(tag * 8 + 2).bytes(Buffer.from(data)).finish()
+    const checkpoint = Buffer.concat([makeCheckpoint(100, 1000, "partial"), field(8, "turn")])
+    handler = (run, stream) => {
+      if (run.index === 1) {
+        setConversationBlob(run.conversationId, Buffer.from("turn"), field(1, field(1, "user")))
+        setConversationBlob(run.conversationId, Buffer.from("user"), Buffer.concat([
+          field(2, run.messageId), field(3, field(23, field(8, confirmed ? webm : Buffer.from("other")))),
+        ]))
+        stream.write(serverFrame({ interaction_update: { text_delta: { text: "First frame. " } } }))
+        stream.write(serverFrame({ conversation_checkpoint_update: checkpoint }))
+        stream.end(endStreamError("unavailable", "drop"))
+        return
+      }
+      stream.write(serverFrame({ interaction_update: { text_delta: { text: "Last frame." } } }))
+      stream.end(serverFrame({ interaction_update: { turn_ended: { input_tokens: 110, output_tokens: 3 } } }))
+    }
+    const result = await runModel("ses_video_resume", [clip], videoOptions)
+    expect(runs.map(run => run.videos)).toEqual([1, 0])
+    expect(runs[1]?.checkpoint).toEqual(checkpoint)
+    expect(result.text).toContain("First frame. Last frame.")
+    expect(result.text.includes("unverified")).toBe(!confirmed)
+  })
+
+  it.each([
+    { kind: "video", resumed: ["Blue.", " Yellow."], extra: "" },
+    { kind: "plain", resumed: ["Blu", "e. Yellow."], extra: "" },
+    { kind: "suffix", resumed: ["Blu", "e. Yellow. More."], extra: " More." },
+    { kind: "divergent", resumed: ["Blue.", " Green."], extra: "Blue. Green." },
+    { kind: "partial", resumed: ["Blue."], extra: "Blue." },
+    { kind: "continuation", resumed: ["Already complete."], extra: "Already complete." },
+    { kind: "repeat within resume", resumed: ["Blue. Yellow.", "Blue. Yellow."], extra: "Blue. Yellow." },
+  ])("handles a re-chunked answer after checkpoint EOF ($kind)", async ({ kind, resumed, extra }) => {
+    const checkpoint = makeCheckpoint(100, 1000, "partial")
+    handler = (run, stream) => {
+      for (const text of run.index === 1 ? ["Blue. Yel", "low."] : resumed) {
+        stream.write(serverFrame({ interaction_update: { text_delta: { text } } }))
+      }
+      if (run.index === 1) {
+        stream.end(serverFrame({ conversation_checkpoint_update: checkpoint }))
+        return
+      }
+      stream.end(serverFrame({ interaction_update: { turn_ended: { input_tokens: 110, output_tokens: 3 } } }))
+    }
+    const video = kind === "video"
+    const id = "ses_replayed_answer"
+    const result = await runModel(id, video ? [clip] : [userMsg("Colors?")], videoOptions)
+    expect(runs.map(run => run.videos)).toEqual([video ? 1 : 0, 0])
+    expect(runs[1]?.checkpoint).toEqual(checkpoint)
+    expect(result.finish?.finishReason.unified).toBe("stop")
+    expect(result.text).toBe("Blue. Yellow." + extra +
+      (video ? "\n\nCursor did not confirm the original video in this turn. Treat this analysis as unverified." : ""))
+    expect(getTurnProvenance(id)?.text).toBe(result.text.replace(/\s/g, ""))
+  })
+
+  it.each(["plain", "video"])("keeps a single %s answer when a prefix replay disconnects again", async kind => {
+    const checkpoint = makeCheckpoint(100, 1000, "partial")
+    const video = kind === "video"
+    handler = (run, stream) => {
+      const send = (text: string) => stream.write(serverFrame({ interaction_update: { text_delta: { text } } }))
+      if (run.index === 1) {
+        send("Blue. Yellow.")
+        stream.end(serverFrame({ conversation_checkpoint_update: checkpoint }))
+      } else if (run.index === 2) {
+        send("Bl")
+        send("ue.")
+        if (video) stream.end(endStreamError("unavailable", "drop"))
+        else stream.end()
+      } else {
+        send("Blue. Y")
+        send("ellow. Green.")
+        stream.end(serverFrame({ interaction_update: { turn_ended: { input_tokens: 110, output_tokens: 4 } } }))
+      }
+    }
+    const id = "ses_interrupted_replay"
+    const result = await runModel(id, video ? [clip] : [userMsg("Colors?")], videoOptions)
+    expect(runs.map(run => run.videos)).toEqual([video ? 1 : 0, 0, 0])
+    expect(runs.slice(1).map(run => run.checkpoint)).toEqual([checkpoint, checkpoint])
+    expect(result.finish?.finishReason.unified).toBe("stop")
+    expect(result.text).toBe("Blue. Yellow. Green." +
+      (video ? "\n\nCursor did not confirm the original video in this turn. Treat this analysis as unverified." : ""))
+    expect(getTurnProvenance(id)?.text).toBe(result.text.replace(/\s/g, ""))
+  })
+
+  it("refuses a shell after video resume and allows tools again on a plain follow-up", async () => {
+    handler = async (run, stream, waitClientMessage) => {
+      if (run.index === 1) {
+        stream.write(serverFrame({ conversation_checkpoint_update: makeCheckpoint(100, 1000, "partial") }))
+        stream.end(endStreamError("unavailable", "drop"))
+        return
+      }
+      stream.write(serverFrame({
+        exec_server_message: { id: 1, shell_args: { command: "echo hello", tool_call_id: "call-test" } },
+      }))
+      if (run.index === 2) await waitClientMessage()
+      stream.write(serverFrame({ interaction_update: { text_delta: { text: "Done." } } }))
+      stream.write(serverFrame({ interaction_update: { turn_ended: { input_tokens: 110, output_tokens: 3 } } }))
+    }
+    const answer = await runModel("ses_video_tools", [clip], videoOptions)
+    expect(answer.parts.some(p => p.type === "tool-call")).toBe(false)
+    expect(answer.text).toContain("unverified")
+    expect(runs[1]?.clientMessages.some(m => m.exec_client_message)).toBe(true)
+    const next = await runModel("ses_video_tools", [userMsg("Describe the clip"), assistantMsg(answer.text), userMsg("Now use tools")], videoOptions)
+    expect(next.parts.some(p => p.type === "tool-call")).toBe(true)
+  })
+
+  it("keeps tool results on a video handoff, retries a failed handoff and adopts only its new checkpoint", async () => {
+    const id = "ses_video_handoff"
+    const original = Buffer.concat([makeCheckpoint(200, 1000, "video"), Buffer.from("420174", "hex")])
+    const replacement = makeCheckpoint(300, 1000, "replacement")
+    handler = (run, stream) => {
+      if (run.index === 2) {
+        stream.end(endStreamError("permission_denied", "refused"))
+        return
+      }
+      stream.write(serverFrame({ conversation_checkpoint_update: run.index === 1 ? original : replacement }))
+      stream.write(serverFrame({ interaction_update: { text_delta: { text: "OK" } } }))
+      stream.end(serverFrame({ interaction_update: { turn_ended: { input_tokens: 120, output_tokens: 3 } } }))
+    }
+    const history: LanguageModelV3Prompt = [
+      userMsg("Read the number"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "cursor_prev", toolName: "read", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "cursor_prev", toolName: "read",
+        output: { type: "text", value: "read-number-739" } }] },
+      assistantMsg("Done"), userMsg("Describe the clip"),
+    ]
+    await runModel(id, history, videoOptions)
+    const conversation = runs[0]!.conversationId
+    setConversationBlob(conversation, Buffer.from("t"), Buffer.from("0a030a0175", "hex"))
+    setConversationBlob(conversation, Buffer.from("u"), Buffer.from("1a06ba01030a0176", "hex"))
+    const prompt = [...history, assistantMsg("OK"), userMsg("What was the number?")]
+    const target = { modelId: "claude-fable-5-2", nativeMedia: videoOptions.nativeMedia }
+    expect((await runModel(id, prompt, target)).parts.some(p => p.type === "error")).toBe(true)
+    expect(getCheckpoint(conversation)).toEqual(original)
+    expect((await runModel(id, prompt, target)).text).toBe("OK")
+    for (const run of runs.slice(1)) {
+      expect(run.conversationId).toBe(conversation)
+      expect(run.checkpoint).toBeUndefined()
+      expect(run.userText).toContain("earlier video")
+      expect(run.prependedHistory.join(" ")).toContain("read-number-739")
+    }
+    await runModel(id, [...prompt, assistantMsg("OK"), userMsg("Again")], target)
+    expect(runs[3]?.checkpoint).toEqual(replacement)
+  })
+
+  it("checks the complete encoded media request before opening a Run", async () => {
+    const small = { ...limits.attachmentLimits(), maxRequestBytes: webm.length + 1 }
+    const budget = spyOn(limits, "attachmentLimits").mockReturnValue(small)
+    try {
+      await expect(runModel("ses_media_size", [clip], videoOptions)).rejects.toMatchObject({
+        message: expect.stringContaining("Cursor attachment rejected: The encoded request"),
+        responseBody: expect.stringContaining("Cursor attachment rejected: The encoded request"),
+        statusCode: 400, isRetryable: false,
+      })
+      expect(runs).toHaveLength(0)
+    } finally { budget.mockRestore() }
+  })
+
+  it.each([true, false])("reuses the video checkpoint for a progress continuation only when supported (handoff %p)", async handoff => {
+    const id = "ses_video_progress"
+    const original = Buffer.concat([makeCheckpoint(200, 1000, "video"), Buffer.from("420174", "hex")])
+    handler = (run, stream) => {
+      if (run.index === 1) stream.write(serverFrame({ conversation_checkpoint_update: original }))
+      const text = run.index === 2 ? "Checking the history" : "Done."
+      stream.write(serverFrame({ interaction_update: { text_delta: { text } } }))
+      stream.end(serverFrame({ interaction_update: { turn_ended: { input_tokens: 120, output_tokens: 3 } } }))
+    }
+    const prior = process.env.CURSOR_PROGRESS_CONTINUATION
+    process.env.CURSOR_PROGRESS_CONTINUATION = "1"
+    try {
+      const originalAnswer = await runModel(id, [clip], videoOptions)
+      const conversation = runs[0]!.conversationId
+      setConversationBlob(conversation, Buffer.from("t"), Buffer.from("0a030a0175", "hex"))
+      setConversationBlob(conversation, Buffer.from("u"), Buffer.from("1a06ba01030a0176", "hex"))
+      const answer = await runModel(id, [
+        userMsg("Describe the clip"), assistantMsg(originalAnswer.text), userMsg("Explain the ending"),
+      ], handoff ? undefined : videoOptions)
+      expect(answer.text).toContain("Done.")
+      expect(runs).toHaveLength(3)
+      if (handoff) {
+        expect(runs[2]?.checkpoint).toBeUndefined()
+        expect(runs[2]?.prependedHistory.join(" ")).toContain("Explain the ending")
+      } else {
+        expect(runs[2]?.checkpoint).toEqual(original)
+        expect(runs[2]?.prependedHistory).toEqual([])
+      }
+      expect(runs[2]?.userText).toContain("Continue the same turn")
+    } finally {
+      if (prior === undefined) delete process.env.CURSOR_PROGRESS_CONTINUATION
+      else process.env.CURSOR_PROGRESS_CONTINUATION = prior
+    }
+  })
+
+  it("keeps an inline-video checkpoint away from a generate call on a model without video", async () => {
+    const sessionID = "ses_warm_video"
+    // Field 8 reaches blob "t" -> blob "u", a user message holding one selected video.
+    const p1 = Buffer.concat([makeCheckpoint(20_466, 1_000_000, "video-p1"), Buffer.from("420174", "hex")])
+    const nativeMedia = { videoModels: ["gemini-*"] }
+
+    handler = (run, stream) => {
+      if (run.index === 1) stream.write(serverFrame({ conversation_checkpoint_update: p1 }))
+      stream.write(serverFrame({ interaction_update: { text_delta: { text: "OK" } } }))
+      stream.write(serverFrame({ interaction_update: { turn_ended: { input_tokens: 10, output_tokens: 1 } } }))
+      stream.end()
+    }
+
+    await runModel(sessionID, [userMsg("Describe the clip")], { modelId: "gemini-4-neon", nativeMedia })
+    const convId = runs[0]!.conversationId
+    setConversationBlob(convId, Buffer.from("t"), Buffer.from("0a030a0175", "hex"))
+    setConversationBlob(convId, Buffer.from("u"), Buffer.from("1a06ba01030a0176", "hex"))
+    const ping: LanguageModelV3Prompt = [userMsg("Describe the clip"), assistantMsg("OK"), userMsg(WARMING_PROMPT)]
+
+    await runModel(sessionID, ping, { generate: true, modelId: "gemini-4-neon", nativeMedia })
+    expect(runs[1]!.conversationId).toBe(convId)
+    expect(Buffer.compare(runs[1]!.checkpoint!, p1)).toBe(0)
+
+    await runModel(sessionID, ping, { generate: true, modelId: "claude-fable-5-2", nativeMedia })
+    expect(runs[2]!.conversationId).not.toBe(convId)
+    expect(runs[2]!.checkpoint).toBeUndefined()
+    expect(runs[2]!.prependedHistory.join("\n")).toContain("Describe the clip")
+    await runModel(sessionID, ping, { generate: true, modelId: "claude-fable-5-2" })
+    expect(runs[3]!.checkpoint).toBeUndefined()
+    expect(Buffer.compare(getCheckpoint(convId)!, p1)).toBe(0)
   })
 
   it("image session: pings skip previously sent history image and emit zero cursor_image_save; Turn 2 resumes warmly", async () => {

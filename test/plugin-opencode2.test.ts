@@ -1003,6 +1003,39 @@ describe("opencode2 setup", () => {
     resetCursorShellCalls()
   })
 
+  test("native input hooks forward only the selected Cursor session's current attachments", async () => {
+    await withTempHostCache(async cacheDir => {
+      const id = "gemini-4-neon"
+      await writeCache(cacheDir, { models: [{ ...baseModel, id }], fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
+      const { ctx, hooks, inventory } = fakeContext()
+      ctx.options.nativeMedia = { originalImages: true, videoModels: ["gemini-*"], videoFps: 2 }
+      const model = { providerID: "cursor", id }
+      ctx.session.get = async () => ({ id: "media", model, location: { directory: cacheDir } })
+      const cleanup = await setupPlugin(ctx)
+      try {
+        expect(inventory.models.get("cursor/" + id)?.capabilities.input).toContain("video")
+        const data = "iVBORw0KGgoB"
+        const request = { sessionID: "media", messageID: "m", delivery: "steer",
+          prompt: { text: "inspect", files: [{ name: "item.png", uri: "data:image/png;base64," + data }] },
+          metadata: {} }
+        await hooks.get("session.prompt")!(request)
+        expect(request.prompt.files).toEqual([])
+        expect(request.delivery).toBe("queue")
+        const turn = (providerID: string) => ({ sessionID: "media", agent: "build", model: { ...model, providerID },
+          tools: {}, system: [], options: {}, messages: [{ id: "m", role: "user", metadata: request.metadata,
+            content: [{ type: "text", text: "inspect" }] }] })
+        const other = turn("other")
+        await hooks.get("session.context")!(other)
+        expect(other.options).toEqual({})
+        expect(other.messages[0]?.content).toHaveLength(1)
+        const current = turn("cursor")
+        await hooks.get("session.context")!(current)
+        expect(current.options).toMatchObject({ cursorSelectedVideos: { model: id, files: [{ data }] } })
+        expect(JSON.stringify(current.messages[0]?.content)).not.toContain(data)
+      } finally { await cleanup() }
+    })
+  })
+
   test("reloads the provider inventory from cache without writing opencode.json", async () => {
     const configDir = mkdtempSync(join(tmpdir(), "cursor-oc2-plugin-config-"))
     const cacheDir = mkdtempSync(join(tmpdir(), "cursor-oc2-plugin-cache-"))
@@ -1435,6 +1468,25 @@ describe("opencode2 setup", () => {
       rmSync(cacheDir, { recursive: true, force: true })
     }
   })
+
+  test("a discarded transform cannot admit native attachments", () => withTempHostCache(async cacheDir => {
+    await writeCache(cacheDir, { models: [baseModel], fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
+    const { ctx, hooks, transforms } = fakeContext()
+    ctx.options.nativeMedia = { originalImages: true }
+    ctx.session.get = async () => ({ id: "s", model: { providerID: "cursor", id: baseModel.id } })
+    ctx.provider.reload = async () => {
+      transforms.get("provider")!(fakeProviderEditor().editor)
+      throw new Error("host discarded the inventory")
+    }
+    const cleanup = await setupPlugin(ctx)
+    try {
+      const files = [{ uri: "data:image/png;base64,iVBORw0KGgoB" }]
+      const request = { sessionID: "s", messageID: "m", delivery: "steer", prompt: { text: "inspect", files } }
+      await hooks.get("session.prompt")!(request)
+      expect(request.prompt.files).toEqual(files)
+      expect(request.delivery).toBe("steer")
+    } finally { await cleanup() }
+  }))
 
   test("a failed provider.reload after cache seed does not throw and does not publish", async () => {
     const configDir = mkdtempSync(join(tmpdir(), "cursor-oc2-plugin-reload-fail-"))

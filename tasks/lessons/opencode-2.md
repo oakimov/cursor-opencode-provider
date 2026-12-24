@@ -203,13 +203,22 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   changing their receipts. A resumed Run stays on the frozen instructions: base
   that on having a checkpoint, not on the first attempt being warm. A resume
   replaces the pump and loses any text buffered for title filtering. Send side
-  text as it arrives. Preview live instructions without admitting them, keep
+  text as it arrives. Video answers lost that text too. Their tool restriction
+  and receipt belong to the user action, even when a resume sends no clip.
+  Switching away from a video checkpoint also lost completed tool results
+  when the history builder omitted them. Exercise both transitions in
+  `test/session-generate.test.ts`. Preview live instructions without admitting them, keep
   the last request literal, and split it from history before text extraction.
   Otherwise a file-only request can cost the preceding tool result
   (`test/session-generate.test.ts`, `test/native-compaction.test.ts`, `test/input-image-write.test.ts`).
 
 ## Catalog and permissions
 
+- **A composer label also uses `mention`.** Rejecting every labeled file
+  skipped explicit file and data attachments. Checking for a leading
+  `@` alone still skipped Desktop pastes. Exercise the same label on
+  inline bytes and a path reference and check which paths receive permission requests
+  (`test/native-media.test.ts`).
 - **A loaded catalog is not a fresh one.** The `modelsLoaded` latch let
   long-lived Locations serve the same models past the cache's 24-hour TTL
   (#194). Recheck the published snapshot's original `fetchedAt` on activity
@@ -218,7 +227,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   The turn context hook also checks expiry when the event stream is unavailable.
   Reject empty discovery before replacing the disk cache. Retain the last good
   catalog and back off failures, including readiness timeouts outside the
-  discovery loop. Credential switches clear the backoff
+  discovery loop. A discarded transform also left a model eligible to take
+  ownership of attachments. Publish its wire IDs with the accepted inventory
+  and recheck queued sources before delivery (`test/plugin-opencode2.test.ts`,
+  `test/native-media.test.ts`). Credential switches clear the backoff
   (`discoverModelCache`, `test/models.test.ts`, and the stale catalog recheck tests).
 - **Name aliases from the catalog's own tier.** The smallest explicit context
   can differ from the declared base. Count omitted context with that base

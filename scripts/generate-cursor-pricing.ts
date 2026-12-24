@@ -115,6 +115,7 @@ const GPT_6_IDS = Object.values(GPT_6_DISPLAY_NAMES)
  * Fast-mode-only rows and models we do not expose are omitted (see SKIP_DISPLAY_NAMES).
  */
 const DISPLAY_NAME_TO_MODEL_ID: Record<string, string> = {
+  "Amazon Ergo": "aws-bedrock-ergo-1-0",
   "Auto Cost": "default",
   "Claude 4 Sonnet": "claude-sonnet-4",
   "Claude 4 Sonnet 1M": "claude-sonnet-4",
@@ -131,8 +132,10 @@ const DISPLAY_NAME_TO_MODEL_ID: Record<string, string> = {
   "Claude Opus 4.8": "claude-opus-4-8",
   "Claude Opus 5": "claude-opus-5",
   "Claude Opus 5.5": "claude-opus-5-5",
+  "Claude Opus 5.6": "claude-opus-5-6",
   "Claude Sonnet 5": "claude-sonnet-5",
   "Claude Sonnet 5.5": "claude-sonnet-5-5",
+  "Claude Sonnet 5.6": "claude-sonnet-5-6",
   "Composer 2.5": "composer-2.5",
   "DeepSeek V4.1 Flash 1017": "deepseek-v41-flash-1017",
   "Gemini 2.5 Flash": "gemini-2.5-flash",
@@ -203,6 +206,7 @@ const GEMINI_PRO_ID = "gemini-3.1-pro"
  * pages use a different order (`claude-4-sonnet`, `cursor-composer-2-5`).
  */
 const MODEL_PAGE_SLUG: Record<string, string> = {
+  "aws-bedrock-ergo-1-0": "aws-bedrock-ergo-1-0",
   "claude-fable-5": "claude-fable-5",
   "claude-fable-5-1": "claude-fable-5-1",
   "claude-fable-5-2": "claude-fable-5-2",
@@ -214,11 +218,13 @@ const MODEL_PAGE_SLUG: Record<string, string> = {
   "claude-opus-4-8": "claude-opus-4-8",
   "claude-opus-5": "claude-opus-5",
   "claude-opus-5-5": "claude-opus-5-5",
+  "claude-opus-5-6": "claude-opus-5-6",
   "claude-sonnet-4": "claude-4-sonnet",
   "claude-sonnet-4-5": "claude-4-5-sonnet",
   "claude-sonnet-4-6": "claude-4-6-sonnet",
   "claude-sonnet-5": "claude-sonnet-5",
   "claude-sonnet-5-5": "claude-sonnet-5-5",
+  "claude-sonnet-5-6": "claude-sonnet-5-6",
   "composer-2.5": "cursor-composer-2-5",
   "deepseek-v41-flash-1017": "deepseek-v4-1-flash-1017",
   "gemini-2.5-flash": "gemini-2-5-flash",

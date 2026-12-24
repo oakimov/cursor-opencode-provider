@@ -1095,6 +1095,26 @@ describe("interrupted Cursor Run handling", () => {
     expect(parts.filter((part) => part.type === "finish")).toHaveLength(1)
   })
 
+  it.each(["full", "prefix"])("counts %s replays as streaming without opening duplicate text spans", async kind => {
+    const delta = (text: string) => serverFrame({ interaction_update: { text_delta: { text } } })
+    const parts: { type: string; delta?: string }[] = []
+    let resumes = 0
+    const failure = await pumpWithRecovery({
+      initialSession: fakeSession("answered", [
+        delta("Already done."),
+        serverFrame({ conversation_checkpoint_update: Uint8Array.of(10, 1, 5) }),
+      ]),
+      controller: controller(parts),
+      retryPolicy: { maxAttempts: 5, baseDelayMs: 0, maxDelayMs: 0 },
+      recover: async () => fakeSession("repeat-" + ++resumes,
+        kind === "prefix" ? [delta("Already")] : [delta("Already"), delta(" done.")]),
+    }).catch((error: unknown) => error)
+    expect((failure as Error).message).toContain("2 resume attempts made no progress")
+    expect(resumes).toBe(2)
+    expect(parts.map(part => part.type)).toEqual(["text-start", "text-delta", "text-end"])
+    expect(parts[1]?.delta).toBe("Already done.")
+  })
+
   it("does not count a prior tool-step barrier as streaming from a silent resumed attempt", async () => {
     const checkpoint = Uint8Array.from([0x0a, 0x01, 0x08])
     const initial = fakeSession("prior-tool-checkpoint", [

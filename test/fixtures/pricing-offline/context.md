@@ -1864,3 +1864,33 @@ Muse Wonder runs under Grok Build's standard provider terms. See Meta's [zero da
 # GPT-6 Sol
 * Context window: 272k
 * Max context: 1M
+
+#### Models
+
+# Amazon Ergo
+
+* Model ID: aws-bedrock-ergo-1-0
+
+* Context window: 300k
+
+* Max context: 1M
+
+#### Models
+
+# Claude Opus 5.6
+
+* Model ID: claude-opus-5-6
+
+* Context window: 300k
+
+* Max context: 1M
+
+#### Models
+
+# Claude Sonnet 5.6
+
+* Model ID: claude-sonnet-5-6
+
+* Context window: 300k
+
+* Max context: 1M

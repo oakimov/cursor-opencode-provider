@@ -1,3 +1,7 @@
+import { attachmentLimits } from "./attachment-limits.js"
+import { nativeAccess, parseNativeMedia } from "./native-media.js"
+import { admitAttachments, includeAttachments } from "./opencode2/attachment-input.js"
+import { selectTurnVideos } from "./opencode2/native-video.js"
 import {
   CURSOR_PROVIDER_ID,
   CURSOR_COMPACTION_FAILURE_OPTION,
@@ -293,10 +297,22 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     }
 
     let models: ModelInfo[] = []
+    const nativeMedia = parseNativeMedia(ctx.options?.nativeMedia)
+    let wireModels: ReadonlyMap<string, string> = new Map()
+    const attachmentTarget = (id: string) => {
+      const wire = wireModels.get(id)
+      if (wire) return { wire, limits: attachmentLimits() }
+    }
     let sourceConnection: ConnectionInfo | undefined
     let disposed = false
     let inventoryPublished = false
-    let candidateInventory: { models: ModelInfo[]; connection?: ConnectionInfo; current: () => boolean } | undefined
+    type Inventory = {
+      models: ModelInfo[]
+      connection?: ConnectionInfo
+      current: () => boolean
+      wires?: ReadonlyMap<string, string>
+    }
+    let candidateInventory: Inventory | undefined
 
     // ── Credentials ─────────────────────────────────────────
     await track(ctx.integration.transform(applyCursorIntegration))
@@ -353,7 +369,12 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       ctx.provider.transform((editor) => {
         if (disposed) return
         const candidate = candidateInventory?.current() ? candidateInventory : undefined
-        applyCursorProviderInventory(editor, candidate?.models ?? models, candidate ? candidate.connection : sourceConnection)
+        const wires = applyCursorProviderInventory(editor, candidate?.models ?? models,
+          candidate ? candidate.connection : sourceConnection, nativeMedia)
+        // The host can discard a transform after editor.add. Only published
+        // inventories may take ownership of an attachment from the host.
+        if (candidate) candidate.wires = wires
+        else wireModels = wires
       }),
     )
 
@@ -365,12 +386,13 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         return undefined
       })
       if (!current()) return false
-      const candidate = { models: next, connection, current }
+      const candidate: Inventory = { models: next, connection, current }
       candidateInventory = candidate
       try {
         await ctx.provider.reload()
         if (!current()) return false
         models = next
+        wireModels = candidate.wires ?? new Map()
         sourceConnection = connection
         inventoryPublished = true
         return true
@@ -400,6 +422,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       workspaceRoot,
       cacheDir,
       ...hostOptions,
+      nativeMedia: providerID === CURSOR_PROVIDER_ID ? nativeMedia : undefined,
       // Resolve the current login for every Run, including during compaction.
       getAccessToken: (request) => requireCursorAccessToken(ctx.integration, request),
       defaultDialect: OPENCODE_2_TOOL_DIALECT,
@@ -626,6 +649,9 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       }
     }
 
+    if (nativeMedia) {
+      await track(ctx.session.hook("prompt", event => admitAttachments(ctx, event, nativeMedia, attachmentTarget)))
+    }
     let refreshModelsOnContext: (() => void) | undefined
     await track(
       ctx.session.hook("context", async (event) => {
@@ -635,6 +661,14 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         // Cursor's provider options are request-level; other providers'
         // protocols validate or forward them as unknown parameters.
         if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
+        if (event.agent !== "compaction") {
+          const target = nativeMedia && attachmentTarget(event.model.id)
+          await includeAttachments(ctx, event, nativeMedia, target?.wire, target?.limits)
+          if (nativeMedia && target) {
+            const access = nativeAccess(nativeMedia, target.wire)
+            selectTurnVideos(event, target.wire, target.limits, access.video, access.pdf)
+          }
+        }
         markCompactionAndOptions(event, event.agent === "compaction")
         event.options ??= {}
         event.options[CURSOR_HOST_AGENT_OPTION] = event.agent

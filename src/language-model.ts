@@ -1,3 +1,6 @@
+import { encodedVideoHashes, videoReceipt } from "./protocol/video-receipt.js"
+import { attachmentLimits } from "./attachment-limits.js"
+import { isPdfPart, nativeAccess, nativeSelection, rejectMedia, restoreSelectedVideos } from "./native-media.js"
 import { acknowledgeHostHistoryRewrite, awaitHostHistoryRewrite, pendingHostHistoryRewrite } from "./host-history-rewrite.js"
 import { processShared } from "./process-shared.js"
 import fs from "node:fs"
@@ -272,6 +275,7 @@ import {
 } from "./protocol/token-details.js"
 import {
   clearConversationBlobs,
+  getConversationBlob,
   conversationBlobCount,
   inspectConversationBlobGraph,
   type ConversationBlobGraphStats,
@@ -1246,6 +1250,10 @@ export function createCursorLanguageModel(
   // Credential resolution and session setup can fail before a stream exists.
   // Both public entrypoints must project those failures just like pump errors.
   const doStream = async (callOptions: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> => {
+    if (options.nativeMedia) {
+      callOptions = restoreSelectedVideos(callOptions,
+        resolveCursorWireModelId(callOptions.providerOptions?.cursor, modelId), options.nativeMedia)
+    }
     const retryPolicy = resolveRetryPolicy(options.retry)
     const sessionGenerate = isSessionGenerateCall(callOptions)
     const budgetSessionKey = sessionGenerate ? undefined : opencodeSessionKey(callOptions)
@@ -2718,6 +2726,9 @@ export async function pumpWithRecovery(input: {
   // Ephemeral blobs written during a read-only `session.generate` turn, carried
   // across in-turn resumes because they are never written to the shared store.
   let turnReadOnlyBlobs: Map<string, Uint8Array> | undefined
+  // Only raw text from this host step can be replayed by an in-turn resume.
+  // Never carry it into the next tool step, a fresh action or a history import.
+  const answer = { text: "" }
   let resumedAttempt = false
   let noProgressResumes = 0
   let openingFailure: CursorProviderError | undefined
@@ -2736,11 +2747,13 @@ export async function pumpWithRecovery(input: {
             kind: "resume",
             conversationId: pumpedSession.conversationId,
             checkpoint: Uint8Array.from(checkpoint),
+            ...(pumpedSession.videoTurn ? { videoTurn: pumpedSession.videoTurn } : {}),
           }
         : { kind: "rebase", ...(input.canRebaseFromHistory?.(pumpedSession) ? { reason: "completed-tool-results" as const } : {}) }
     resumedAttempt = recovery.kind === "resume"
     // A rebase opens another conversation; its checkpoints start over.
     if (!resumedAttempt) {
+      answer.text = ""
       turnCheckpoint = undefined
       turnCheckpointImages = undefined
       turnReadOnlyBlobs = undefined
@@ -2875,6 +2888,7 @@ export async function pumpWithRecovery(input: {
           reasoningId: crypto.randomUUID(),
         },
         input.abortSignal,
+        input.controller ? answer : undefined,
       )
       try {
         await pumpPass()
@@ -3047,7 +3061,7 @@ async function resendRefusedGzipRun(session: CursorSession, error: unknown, sign
 
 export type CursorRunRecovery =
   | { kind: "rebase"; reason?: "checkpoint-unusable" | "unfinished-prior-run" | "completed-tool-results" }
-  | { kind: "resume"; conversationId: string; checkpoint: Uint8Array }
+  | { kind: "resume"; conversationId: string; checkpoint: Uint8Array; videoTurn?: CursorSession["videoTurn"] }
 
 const heartbeatWritePendingBySession = new WeakMap<CursorSession, boolean>()
 /** Runs whose first current category breakdown was checked for missing rules. */
@@ -3411,6 +3425,14 @@ async function startSession(
   // the provider's own history-import turn takes these branches.
   const historyImport = startOptions?.importHistory
   const isCompaction = historyImport !== undefined
+  const cursorModelId = resolveCursorWireModelId(providerOptions, modelId)
+  const mediaAccess = nativeAccess(options.nativeMedia, cursorModelId)
+  const limits = attachmentLimits()
+  const selection = options.nativeMedia && !isCompaction && startOptions?.recovery?.kind !== "resume"
+    ? nativeSelection(prompt, mediaAccess, limits, options.nativeMedia.videoFps)
+    : undefined
+  const resumedVideo = startOptions?.recovery?.kind === "resume" ? startOptions.recovery.videoTurn : undefined
+  const nativeVideoTurn = !!selection?.videos.length || !!resumedVideo
   const sessionGenerate = !isCompaction && isSessionGenerateCall(callOptions)
   const toolState = await resolveTurnToolState({
     sessionKey,
@@ -3420,7 +3442,7 @@ async function startSession(
     readOnly: sessionGenerate,
     abortSignal: callOptions.abortSignal,
   })
-  const tools = toolState.advertisedTools
+  const tools = nativeVideoTurn ? [] : toolState.advertisedTools
   const webToolAliases = buildCustomWebToolAliases(tools)
   const cursorTools = webToolAliases.advertisedTools
   for (const [alias, candidates] of webToolAliases.ambiguous) {
@@ -3429,20 +3451,21 @@ async function startSession(
   for (const [alias, original] of webToolAliases.aliases) {
     trace(`web tool alias: ${alias} -> ${original}`)
   }
-  const allowTools = toolState.allowTools
+  const allowTools = !nativeVideoTurn && toolState.allowTools
   const currentToolNames = new Set(incomingTools.map((tool) => tool.name).filter(Boolean))
   const discoveredSubagentCatalog = extractHostSubagentCatalog(cursorTools)
   let recovery = startOptions?.recovery
   const unfinishedPriorRun = recovery?.kind === "rebase" && recovery.reason === "unfinished-prior-run"
   let resumeRecovery = recovery?.kind === "resume" ? recovery : undefined
   let resuming = !!resumeRecovery
-  const lifecycle = !allowTools && !isCompaction && !sessionGenerate && (!recovery || unfinishedPriorRun)
+  const lifecycle = !toolState.allowTools && !isCompaction && !sessionGenerate
+    && (!recovery || unfinishedPriorRun)
   // Isolated helpers and non-mutating `session.generate` Runs must not own the
   // parent's openCodeSessionId or mutate its sticky conversation: registerSession
   // would otherwise supersede a held Run and turn provenance would advance past
   // the host's history.
   const ephemeralRun = lifecycle || isolateHelper || sessionGenerate
-  const warmGenerateCandidate = sessionGenerate && !resuming && !isolateHelper && recovery?.kind !== "rebase"
+  const warmCandidate = sessionGenerate && !resuming && !isolateHelper && recovery?.kind !== "rebase"
     ? resolveWarmGenerateCandidate({
         sessionKey,
         cacheDir,
@@ -3450,6 +3473,12 @@ async function startSession(
         providerOptions,
       })
     : undefined
+  // A warm resume would replay an inline video to a model without video input.
+  // Such a generate Run starts cold from host history instead.
+  const warmGenerateCandidate = warmCandidate && !mediaAccess.video
+    && inspectConversationBlobGraph(warmCandidate.conversationId, warmCandidate.checkpoint).inlineVideo
+    ? undefined
+    : warmCandidate
   const warmGenerate = !!warmGenerateCandidate
   // v1 sets `options.workspaceRoot` correctly per invocation (`input.directory`,
   // one plugin instance per project). OpenCode 2.0 runs one daemon across many
@@ -3470,7 +3499,9 @@ async function startSession(
   const knownMcpServers = Object.keys(mergedConfig.mcp ?? {})
   // An import turn starts the conversation the next turns continue, so its
   // frozen baseline carries the ordinary guidance.
-  const interactionGuidance = buildOpenCodeInteractionGuidance(cursorTools, false, workspaceRoot, {
+  // A video restriction is turn-local. Never freeze title instructions into
+  // the conversation's baseline, even when its first turn contains a clip.
+  const interactionGuidance = nativeVideoTurn ? undefined : buildOpenCodeInteractionGuidance(cursorTools, false, workspaceRoot, {
     knownMcpServers,
     allowTools: allowTools || isCompaction,
     currentToolNames: isCompaction ? undefined : currentToolNames,
@@ -3563,6 +3594,18 @@ async function startSession(
   let checkpointGraph: ConversationBlobGraphStats = conversationState
     ? inspectConversationBlobGraph(bound.conversationId, conversationState)
     : { count: 0, bytes: 0, complete: true }
+  // An inline-video checkpoint still sends its video on a later text-only request.
+  // Keep the session and conversation IDs, seed from the host on this fresh
+  // turn only, and leave the last good checkpoint intact until Cursor replaces it.
+  const videoHandoff = !!(!mediaAccess.video
+    && !isCompaction && !ephemeralRun && !recovery && !resuming && checkpointGraph.inlineVideo
+    && prompt.some(message => message.role === "assistant"))
+  const staleVideoCheckpoint = videoHandoff ? conversationState : undefined
+  if (videoHandoff) {
+    conversationState = undefined
+    checkpointGraph = { count: 0, bytes: 0, complete: true }
+    trace("native media: using host history for an inline-video checkpoint on a model without video")
+  }
   const forcedResetReason: string | undefined = foreignHistory
     ? `foreign-history:${foreignHistory}`
     : checkpointUnusable ? "checkpoint-unusable"
@@ -3699,7 +3742,7 @@ async function startSession(
     // An isolated `session.generate` Run (e.g. `/btw` while a Run is held or
     // after another provider answered) has no checkpoint and must retain
     // completed tool results so the side answer sees what earlier tools returned.
-    toolResults: resetState.reset || foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase || (sessionGenerate && !conversationState)
+    toolResults: videoHandoff || resetState.reset || foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase || (sessionGenerate && !conversationState)
       ? "all" : (recovery?.kind === "rebase" ? "trailing" : "omit"),
     seeds,
     missingTurnRequest,
@@ -3738,6 +3781,8 @@ async function startSession(
         server: resolveToolServerIdentity("plan_exit", "opencode", knownMcpServers).server,
       })
   const oneShotReminders = [
+    selection?.videos.length ? "Answer this video request using the supplied context. Tools are unavailable for this turn." : undefined,
+    videoHandoff ? "Only the earlier text is available. Do not claim a fresh reading of the earlier video." : undefined,
     ...(warmGenerate ? previewHostUpdates({ conversationId, hostSystem: baseSystemPrompt, hostAgent, workspaceRoot }) : []),
     hostPlanAgentNote,
     ...userTurnHostNotes.reminders,
@@ -3809,7 +3854,6 @@ async function startSession(
   // them under providerOptions.cursor. Read only the plugin's dedicated nested
   // payload so unrelated options never become requested_model.parameters.
   const picked = extractCursorVariantParameters(providerOptions)
-  const cursorModelId = resolveCursorWireModelId(providerOptions, modelId)
   const reasoningEffort = typeof providerOptions?.reasoningEffort === "string"
     ? providerOptions.reasoningEffort
     : undefined
@@ -3822,12 +3866,18 @@ async function startSession(
   const heldImages = sessionKey && (!ephemeralRun || warmGenerate) && conversationState
     ? heldHistoryImageHashes(sessionKey, conversationId, conversationState)
     : undefined
+  const imageUser = selection?.bytes && lastUser
+    ? { ...lastUser, content: lastUser.content.filter(part =>
+        part.type !== "file" || (!isPdfPart(part) && !part.mediaType.startsWith("video/"))) }
+    : lastUser
   const imageExtraction = resuming
     ? { images: [], hashes: [], duplicateCount: 0, omittedCount: 0 }
     : await extractCursorPromptImages(
         prompt as readonly unknown[],
-        lastUser as unknown as Record<string, unknown> | undefined,
+        imageUser as unknown as Record<string, unknown> | undefined,
         {
+          maxBytes: limits.maxAttachmentBytes - (selection?.bytes ?? 0),
+          liveBatchStart: options.nativeMedia ? liveTurn?.start : undefined,
           seenHistoryHashes: heldImages,
           signal: callOptions.abortSignal,
         },
@@ -3935,6 +3985,7 @@ async function startSession(
     messageId: runId,
     text: userText,
     images,
+    selection,
     modelId: cursorModelId,
     conversationId,
     conversationGroupId,
@@ -3948,6 +3999,11 @@ async function startSession(
     action: resuming ? "resume" : "user",
     mode: cursorAgentModeWireValue(cursorMode),
   })
+  if (options.nativeMedia && (selection?.bytes || images.length) && reqBytes.length > limits.maxRequestBytes) {
+    rejectMedia("The encoded request exceeds the attachment budget.")
+  }
+  const videoHashes = selection?.videos.length ? encodedVideoHashes(reqBytes, selection.videos) : undefined
+  if (videoHashes && !videoHashes.length) rejectMedia("The original video or sampling setting changed before delivery.")
   // Content hashes — Cursor content-addresses large payloads; logging these lets
   // us match a server get_blob_args.blob_id to what it wants served.
   const sha = (b: string | Uint8Array) => createHash("sha256").update(b).digest("hex")
@@ -4044,13 +4100,14 @@ async function startSession(
     },
     sessionId: crypto.randomUUID(),
     runId,
+    videoTurn: videoHashes ? { messageId: runId, hashes: videoHashes } : resumedVideo,
     conversationId,
     cacheDir,
     resumeCheckpoint: undefined,
     ...(historyImages ? { historyImages } : {}),
     tokenDetails: priorTokenDetails,
     tokenDetailsFresh: false,
-    ...(images.length > 0 ? { occupancyMediaAfterFrame: requestAfterFrame } : {}),
+    ...(images.length > 0 || selection?.bytes ? { occupancyMediaAfterFrame: requestAfterFrame } : {}),
     cacheDiagnostics: {
       sessionKey,
       conversationId,
@@ -4165,7 +4222,12 @@ async function startSession(
     abortIfNeeded(signal)
     const freshToken = await resolveRunBearerToken(options)
     abortIfNeeded(signal)
-    const conversationState = session.resumeCheckpoint ?? getCheckpoint(session.conversationId)
+    const stored = getCheckpoint(session.conversationId)
+    const conversationState = session.resumeCheckpoint ?? (videoHandoff
+      ? (stored && !(staleVideoCheckpoint && Buffer.from(stored).equals(Buffer.from(staleVideoCheckpoint))) ? stored : undefined)
+      : stored)
+    const reseed = videoHandoff && !conversationState
+    if (reseed) trace("native media: reopening a video-history rebuild from host history")
     const nextRunId = crypto.randomUUID()
     const reqBytes = buildRunRequest({
       messageId: nextRunId,
@@ -4174,6 +4236,7 @@ async function startSession(
       conversationId: session.conversationId,
       conversationGroupId: session.cacheDiagnostics?.conversationGroupId ?? session.conversationId,
       conversationState,
+      ...(reseed ? { history: [...history, { role: "user" as const, content: userText }] } : {}),
       parameterValues,
       maxMode,
       toolDescriptors: session.toolDescriptors,
@@ -6878,6 +6941,7 @@ export async function pump(
     reasoningId: string
   },
   abortSignal?: AbortSignal,
+  answer = { text: "" },
 ): Promise<void> {
   sessionManager.registerSession(session)
   const cacheDiagnostics = session.cacheDiagnostics ??= {
@@ -7279,6 +7343,41 @@ export async function pump(
     }
   }
 
+  // A checkpoint resume can start by replaying the entire visible answer
+  // with different chunk boundaries. Match just once, before opening a span.
+  // Until the full match is proven, the held prefix is recoverable by index.
+  const bufferForTitle = !session.allowTools && !session.readOnlyConversation && !session.videoTurn && !!controller
+  let previous = answer.text
+  let matched = 0
+  // A normal answer boundary proves a shorter match is new text. A lost
+  // stream proves nothing. Leave the visible answer intact for the next
+  // resume, without publishing the interrupted attempt's matching prefix.
+  const answerBoundary = () => {
+    if (matched) emitText(previous.slice(0, matched))
+    previous = ""
+    matched = 0
+    answer.text = ""
+  }
+  const streamAnswer = (text: string) => {
+    if (!text) return
+    if (previous) {
+      // Even suppressed output counts toward the CLI no-progress resume guard.
+      replaySafety.markBarrier("visible-text")
+      const count = Math.min(previous.length - matched, text.length)
+      if (previous.startsWith(text.slice(0, count), matched)) {
+        matched += count
+        if (matched < previous.length) return
+        text = text.slice(count)
+      } else {
+        text = previous.slice(0, matched) + text
+      }
+      previous = ""
+      matched = 0
+    }
+    if (controller && !bufferForTitle) answer.text += text
+    emitText(text)
+  }
+
   /** AI SDK V3 requires text-end / reasoning-end before finish or tool-call. */
   const closeOpenSpans = () => {
     thinking.boundary()
@@ -7307,9 +7406,9 @@ export async function pump(
     // but Cursor still narrates and tries tools first; those calls are refused.
     // Hold its text so the narration before a refused call can be dropped and
     // only the answer reaches the host (a title is the first line of it).
-    // A side answer keeps all text. Deliver it before a checkpoint resume
+    // Side answers and video analysis keep all text. Deliver it before a resume
     // replaces this pump and its title buffer.
-    if (!session.allowTools && !session.readOnlyConversation && controller) {
+    if (bufferForTitle) {
       toollessText += withParagraphBreak(toollessText, text)
       return
     }
@@ -8008,8 +8107,11 @@ export async function pump(
       )
     }
 
-    const textBreakBefore: boolean = textBreakPending
     const newExec = !!esm && !isExecRequestWithoutNewCall(detectExecVariantField(payload))
+    if (iu?.tool_call_started || iu?.partial_tool_call || iu?.tool_call_completed || iu?.user_message_appended
+      || iu?.thinking_delta || interactionQuery || newExec) answerBoundary()
+    if (iu?.turn_ended) answerBoundary()
+    const textBreakBefore: boolean = textBreakPending
     if (iu?.tool_call_started || iu?.tool_call_completed || iu?.step_completed || interactionQuery || newExec) {
       textBreakPending = true
     }
@@ -8090,7 +8192,7 @@ export async function pump(
       thinking.boundary(true)
     }
     if (iu?.text_delta && !session.planReviewDeclined) {
-      emitText(((iu.text_delta as Record<string, unknown>).text as string) ?? "")
+      streamAnswer(((iu.text_delta as Record<string, unknown>).text as string) ?? "")
     } else if (iu?.thinking_delta && !session.planReviewDeclined) {
       const delta = iu.thinking_delta as { text: string; thinking_style: number }
       // A title or summary must never acquire a progress note as its first line.
@@ -8108,6 +8210,17 @@ export async function pump(
         session.pushbackFrame = frame
         finishToolStep()
         return
+      }
+      if (session.videoTurn && !session.hostInterrupted) {
+        const { messageId, hashes } = session.videoTurn
+        const verified = videoReceipt(session.resumeCheckpoint ?? getCheckpoint(session.conversationId),
+          messageId, hashes, id => session.blobs.get(Buffer.from(id).toString("hex"))
+            ?? getConversationBlob(session.conversationId, id))
+        trace(`native video: checkpoint matched=${verified} originals=${hashes.length}`)
+        if (!verified) {
+          flushToollessText()
+          emitVisibleText("\n\nCursor did not confirm the original video in this turn. Treat this analysis as unverified.", false)
+        }
       }
       trace(`turn_ended raw wire fields: ${debugWalkTurnEnded(payload)}`)
       endingTurns.add(session)
@@ -8704,8 +8817,8 @@ export async function pump(
             }
             // The model asked for no tool here: the text around the copy is one answer.
             if (inputImageCopy) textBreakPending = textBreakBefore
-            // A `session.generate` caller (`/btw`) gets every word the model wrote.
-            const modelToolRefused = !inputImageCopy && !session.readOnlyConversation
+            // Side answers and video analysis keep every word the model wrote.
+            const modelToolRefused = !inputImageCopy && !session.readOnlyConversation && !session.videoTurn
             if (modelToolRefused) lifecycleRefusedExec = true
             if (modelToolRefused && toollessText) {
               trace(`exec: dropped ${toollessText.length} chars of tool-less narration before refused id=${parsed.id}`)

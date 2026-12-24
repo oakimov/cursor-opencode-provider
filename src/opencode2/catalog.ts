@@ -1,3 +1,4 @@
+import { nativeAccess, type NativeMediaOptions } from "../native-media.js"
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -263,11 +264,15 @@ export function modelConfigEntryToInfo(id: string, entry: Record<string, any>): 
 }
 
 /** Full model map for the in-memory provider inventory. */
-export function modelsToCatalogModelMap(models: ModelInfo[]): Record<string, CatalogModelInfo> {
+export function modelsToCatalogModelMap(models: ModelInfo[], media?: NativeMediaOptions): Record<string, CatalogModelInfo> {
   const config = modelsToConfig(models)
   const out: Record<string, CatalogModelInfo> = Object.create(null)
   for (const [id, entry] of Object.entries(config)) {
-    out[id] = modelConfigEntryToInfo(id, entry as Record<string, any>)
+    const info = modelConfigEntryToInfo(id, entry as Record<string, any>)
+    const access = nativeAccess(media, info.modelID)
+    if (access.video) info.capabilities.input.push("video")
+    if (access.pdf) info.capabilities.input.push("pdf")
+    out[id] = info
   }
   return out
 }
@@ -283,8 +288,10 @@ export function applyCursorProviderInventory(
   editor: ProviderEditor,
   models: ModelInfo[],
   sourceConnection?: ConnectionInfo,
-): void {
-  if (models.length === 0) return
+  media?: NativeMediaOptions,
+): ReadonlyMap<string, string> {
+  const catalog = Object.values(modelsToCatalogModelMap(models, media))
+  if (!models.length) return new Map()
 
   editor.add({
     info: {
@@ -294,7 +301,8 @@ export function applyCursorProviderInventory(
       package: CURSOR_AISDK_PACKAGE,
       integrationID: CURSOR_INTEGRATION_ID,
     },
-    models: Object.values(modelsToCatalogModelMap(models)),
+    models: catalog,
     ...(sourceConnection ? { sourceConnection } : {}),
   })
+  return new Map(catalog.map(model => [model.id, model.modelID]))
 }

@@ -77,6 +77,7 @@ export type ConversationBlobGraphStats = {
   count: number
   bytes: number
   complete: boolean
+  inlineVideo?: true
   fallbackReason?: string
 }
 
@@ -97,11 +98,14 @@ export function inspectConversationBlobGraph(
   })
   if (!checkpoint?.length) return retainedStats("checkpoint unavailable")
   try {
+    let inlineVideo = false
+    let missing: string | undefined
     const reachable = collectReachableConversationBlobIds(checkpoint, (id) => {
       const stored = current.get(hex(id))
       if (stored) return stored
       return isBlobIdHash(id) ? undefined : id
-    })
+    }, () => { inlineVideo = true }, reason => { missing ??= reason })
+    if (missing) return { ...retainedStats(missing), ...(inlineVideo ? { inlineVideo: true } : {}) }
     let count = 0
     let bytes = 0
     for (const id of reachable) {
@@ -110,7 +114,7 @@ export function inspectConversationBlobGraph(
       count++
       bytes += data.length
     }
-    return { count, bytes, complete: true }
+    return { count, bytes, complete: true, ...(inlineVideo ? { inlineVideo: true } : {}) }
   } catch (error) {
     return retainedStats(errorMessage(error))
   }

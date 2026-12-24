@@ -1,6 +1,7 @@
 import { encodeMessage, getMessageTypes } from "./messages.js"
 import type { OpencodeToolDef } from "./tools.js"
 import type { CursorImageInput } from "../image-input.js"
+import type { NativeSelection } from "../native-media.js"
 
 export type SeedHistoryMessage = {
   role: "user" | "assistant"
@@ -10,6 +11,7 @@ export type SeedHistoryMessage = {
 export type RunRequestInput = {
   text: string
   images?: CursorImageInput[]
+  selection?: NativeSelection
   modelId: string
   conversationId: string
   /** Stable parent group; unlike conversationId, this survives compaction/rebase. */
@@ -143,13 +145,21 @@ export function buildRunRequest(input: RunRequestInput): Uint8Array {
     message_id: msgId,
   }
   if (input.mode !== undefined) userMessage.mode = input.mode
-  if (input.images?.length) {
+  const { documents, videos } = input.selection ?? {}
+  if (input.images?.length || documents?.length || videos?.length) {
     userMessage.selected_context = {
-      selected_images: input.images.map((image) => ({
+      selected_images: input.images?.map((image) => ({
         data: image.data,
         uuid: crypto.randomUUID(),
         path: image.filename,
         mime_type: image.mimeType,
+      })),
+      selected_documents: documents?.map(({ data, filename, mimeType }) => ({
+        uuid: crypto.randomUUID(), filename, mime_type: mimeType, data,
+      })),
+      selected_videos: videos?.map(({ data, filename, mimeType, fps }) => ({
+        uuid: crypto.randomUUID(), filename, mime_type: mimeType, data, materialize_to_filesystem: false,
+        ...(fps !== undefined ? { fps } : {}),
       })),
     }
   }

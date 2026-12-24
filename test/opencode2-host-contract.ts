@@ -147,6 +147,7 @@ export type HostRpcRegistration<D extends HostRpcDefinition> = HostRegistration 
 }
 
 export type HostPluginContext = {
+  readonly options: Readonly<Record<string, unknown>>
   readonly rpc: {
     readonly register: <const D extends HostRpcDefinition>(
       definition: D,
@@ -190,6 +191,14 @@ export type HostPluginContext = {
   readonly location: { readonly directory: string }
   readonly session: {
     readonly hook: HostModelHooks<{
+      // OpenCode 2.x, packages/plugin/src/promise/session.ts and packages/schema/src/prompt-input.ts.
+      prompt: {
+        readonly sessionID: string
+        readonly messageID: string
+        prompt: { text: string; files?: { uri: string; name?: string; mention?: unknown }[] }
+        metadata?: Record<string, unknown>
+        delivery: "steer" | "queue"
+      }
       context: {
         readonly sessionID: string
         readonly agent: string
