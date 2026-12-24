@@ -14,6 +14,7 @@ A finding needs a cited contract, a reachable trigger, the causal path, and a co
 - `src/**`, `test/**`, `package.json`, or `scripts/**`: `AGENTS.md`.
 - `src/context/**`, `src/session.ts`, `src/language-model.ts`, `src/protocol/**`, `src/billing.ts`, `src/usage.ts`, `src/compaction-run.ts`, `src/host-history-rewrite.ts`, `src/host-steer.ts`, `src/lost-request.ts`, `src/shell-completion.ts`, `src/shell-native.ts`, `src/shell-timeout.ts`, or `src/terminal-runner.ts`: `docs/cache-log-runbook.md`.
 - `src/protocol/create-plan.ts`, `src/protocol/switch-mode.ts`, `src/host-agent-mode.ts`, `src/host-plan-file.ts`, or `src/context/**`: `docs/host-compat-acceptance.md`.
+- `src/**`: `.cursor/rules/later-outcome.mdc`.
 
 ## High
 
@@ -72,6 +73,7 @@ Important:
 - `any` or a cast is added to silence the compiler.
 - A public API or config surface changes with no README update.
 - The pull-request description does not match the diff.
+- A later notice, replay, or settlement uses an outcome recorded earlier in the same step. Deliver that later result after a sibling result has already closed a gate, and check that the recorded outcome still comes from the later result itself. When a reply is followed by persistence, close the remote stream during that persist and check that queued terminal frames still settle the result. A persist that throws must not leave a retained response with no owner.
 - A version bump, tag, or publish is present without a successful pricing generation and changelog finalization in the same change.
 - Unrelated reformatting, renames, or dependency bumps. One problem per pull request.
 
