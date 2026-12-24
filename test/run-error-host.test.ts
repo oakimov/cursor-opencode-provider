@@ -1460,6 +1460,22 @@ describe("a Run lost while the host ran its call", () => {
       expectWarm(requests[1], requests[0]!, checkpointOf(9))
     }))
 
+  it("keeps every result when Cursor cannot restore the checkpoint", () =>
+    withLostRun(async ({ model, options, prompt, requests, second }) => {
+      append(prompt, second, "second completed")
+      await read(model, options)
+      prompt.push(assistant("Cursor answer"), user("Next"))
+      await read(model, options)
+      expect(requests).toHaveLength(3)
+      expectWarm(requests[1], requests[0]!, checkpointOf(9))
+      expectRebuilt(requests[2], requests[1]!)
+    }, (request, stream, send) => {
+      if (request !== 2) return false
+      stream.once("data", () => stream.end(frame(Buffer.from('{"error":{"code":"unavailable","message":"missing blob"}}'), 2)))
+      send({ kv_server_message: { id: 1, get_blob_args: { blob_id: Uint8Array.from({ length: 32 }, (_, i) => 200 + (i % 50)) } } })
+      return true
+    }))
+
   it("stays warm after the same turn already took the lost call's result", () =>
     withLostRun(async ({ model, options, prompt, requests, second, lose }) => {
       await lose()

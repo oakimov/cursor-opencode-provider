@@ -3765,8 +3765,8 @@ async function startSession(
     // An isolated `session.generate` Run (e.g. `/btw` while a Run is held or
     // after another provider answered) has no checkpoint and must retain
     // completed tool results so the side answer sees what earlier tools returned.
-    toolResults: videoHandoff || resetState.reset || foreignHistory || unfinishedPriorRun
-      || (recovery?.kind === "rebase" && !ephemeralRun) || (sessionGenerate && !conversationState)
+    toolResults: videoHandoff || resetState.reset || foreignHistory || recovery?.kind === "rebase"
+      || (sessionGenerate && !conversationState)
       ? "all" : "omit",
     seeds,
     missingTurnRequest,
