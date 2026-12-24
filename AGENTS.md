@@ -106,7 +106,7 @@ The executable publish surface is `dist/`; rebuild before testing a local
 |-------|--------|
 | Public factory + classic plugin | `src/index.ts`, `src/plugin.ts` |
 | Separate host plugin APIs | `src/plugin-v2.ts`, `src/plugin-opencode2.ts`, `src/opencode2/` |
-| Run lifecycle, continuations, recovery | `src/language-model.ts`, `src/session.ts`, `src/activity.ts` |
+| Run lifecycle, continuations, recovery | `src/language-model.ts`, `src/session.ts`, `src/activity.ts`, `src/replay-safety.ts`, `src/lost-run-calls.ts` |
 | Context, native paths, frozen epochs | `src/context/`, `src/context/epoch.ts` |
 | Wire schemas, tools, persistence | `src/protocol/` |
 | Auth, renewal, discovery, catalog | `src/auth.ts`, `src/auth-renewal.ts`, `src/agent-url.ts`, `src/models.ts`, `src/model-config.ts` |
@@ -297,8 +297,13 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   `unsavedResults` in turn provenance until a checkpoint holds it; once its Run
   is gone, the next turn rebuilds from host history and a compaction imports it.
   A turn that ended keeps its conversation (`checkpointIncomplete`), and only a
-  compaction imports. Rebuild late tool results from host history; checkpoint
-  resume would request the tool again. Never replay side effects after the
+  compaction imports. Rebuild late tool results from host history, with the
+  results of every step; checkpoint resume would request the tool again. That
+  includes a result that finished after its Run was lost and reaches the
+  provider before a new user message (`src/lost-run-calls.ts`; process-local,
+  only for close reasons that lose a Run). An interrupted call keeps the
+  checkpoint: 2.x marks its result, or ends a stopped shell's error with a fixed
+  line; the 1.x plugin lists the calls. Never replay side effects after the
   replay barrier or treat EOF as successful `stop`.
 - Retry like Cursor CLI's Run loop: an attempt without its own checkpoint
   resumes the turn's latest eligible one. Delivered tool results and follow-up
@@ -310,14 +315,16 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   after delivered host results may rebase from history only when every observed
   exec has a completed result and no opaque activity occurred. A read the
   provider answered itself (`recordProviderAnswer`) needs none: a host shell's
-  terminal record (AwaitShell polls), a missing target's typed result or the
-  bare-status refusal of a force-background request. A Cursor-run AwaitShell is
-  accounted for only when its started and completed frames strictly match a
-  timed-out wait or a full-length sleep (`cursorWait`). A new
+  terminal record (AwaitShell polls), a missing target's typed result, the
+  bare-status refusal of a force-background request or a write of Cursor's own
+  spilled output (`agent-tools/`). A spill write never claims its call, and a
+  read of the spilled file still refuses: history lacks those bytes. A
+  Cursor-run AwaitShell is accounted for only when its started and completed
+  frames strictly match a timed-out wait or a full-length sleep (`cursorWait`). A new
   file's empty edit read or a Task attachment read needs its call's host result
   instead (`historyCoverage`). Refusals and other answers still need a result,
-  and any answer in the cut attempt stays a barrier. Include all
-  completed tool steps; never resume their earlier checkpoint. Other barriers
+  and any answer in the cut attempt except a spill write stays a barrier.
+  Include all completed tool steps; never resume their earlier checkpoint. Other barriers
   stay final. Cursor's `user_message_appended` echo of the Run's own delivered
   steer or host note (its `message_id` and text, nothing else) stays a stateful
   barrier but is not opaque: decide at rebuild time that the seeded prompt

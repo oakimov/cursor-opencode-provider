@@ -51,7 +51,7 @@ That path is not the untrusted-PR boundary.
 | `scripts/live-switch.py` | live sessions switched between Cursor and a scripted strict model, and compacted by either, on both majors |
 | `scripts/live-image.py` | two generated images saved under one name on both majors: the first file is kept, the second is saved beside it, and Cursor is told where |
 | `scripts/live-read.py` | a PNG, a PDF and (2.x) a WAV read in one step through each major's native read tool, against a local Cursor stand-in: the image reaches Cursor with its read, the others as text |
-| `scripts/live-error.py` | Cursor errors before the stream opens and inside it, on both majors, against the same stand-in: a final one ends the turn after its one Run with Cursor's message and class, a transient one is sent again, a Run cut after a tool result is rebuilt from history |
+| `scripts/live-error.py` | Cursor errors before the stream opens and inside it, on both majors, against the same stand-in: a final one ends the turn after its one Run with Cursor's message and class, a transient one is sent again, a Run cut after a tool result, or lost while the host runs a command, is rebuilt from history |
 | `scripts/cursor-standin.mjs` | loopback stand-in for Cursor's API and agent host, used by `live-read.py`, `live-error.py` and `live-mcp.py`; it needs no account |
 | `scripts/live-mcp.py`, `scripts/mcp-standin.mjs` | MCP tools of four local servers on both majors: Cursor and another provider get the placement the host chose, and Cursor calls them directly and through Code Mode |
 | `scripts/live-host-versions.txt` | the OpenCode releases every live run last passed on |
@@ -473,6 +473,8 @@ another, so the cases cover both sides of the stream's opening:
 | `REPLY_WRITE`, `REPLY_DRAIN` | a missing-file reply throws or fails to drain after some text | keep the text and report the specific failure after one Run |
 | `TRANSIENT` | `unavailable` after some text, once | send the turn again and finish it |
 | `CUT_AFTER_READ` | the Run closes without a checkpoint after some text, one read and its delivered result | keep the text and finish the turn: the provider rebuilds the Run once from host history, with the read's result |
+| `CUT_AFTER_SPILL` | the same, but Cursor first stores the read's output in its own `agent-tools/` file | the same: that write needs no host result |
+| `LOST_RUN` | the Run is reset while the host runs a command, and the user writes again before it ends | give the next Run the command's result from host history and the new message; the turn after that resumes its checkpoint |
 
 OpenCode 1.x must record `APIError`. OpenCode 2.x must preserve the specific
 class, such as `provider.quota`. For the two reply cases, the temporary
@@ -485,13 +487,20 @@ two Runs, so counting them cannot establish a host retry. For
 `CUT_AFTER_READ` the provider must check the original Run's completed read
 before reopening it once. The stand-in verifies the result delivered to the
 first Run and checks the next Run's prepended history for the request,
-partial answer and result, each once and in order.
+partial answer and result, each once and in order. `CUT_AFTER_SPILL` also
+requires the trace to count that one spill write.
+
+`LOST_RUN` sends its second message only once the provider trace shows the Run
+closed with one call pending, and releases the command after that. A provider
+that resumes the old checkpoint fails it: the next Run then has no history
+with the command's result
+([#337](https://github.com/oakimov/cursor-opencode-provider/issues/337)).
 
 The stand-in splits a text block across raw deltas with the same id and
 includes timing metrics only on the first output
 (`scripts/lib/cursor-frames.mjs`). The subject's encoder drops fields its schema
 does not name, so it cannot stand in for Cursor here: a provider that takes such
-a delta for an unknown frame fails both of those cases
+a delta for an unknown frame fails the cases with text before the cut
 ([#330](https://github.com/oakimov/cursor-opencode-provider/issues/330)). When
 `LIVE_FRAMES` reports a new layout, change that file with the provider.
 
@@ -502,7 +511,8 @@ python3 -B scripts/live-error.py
 
 It prints `LIVE_ERROR_<major>_<CASE>` for each case and `LIVE_ERROR`.
 `scripts/isolated-check.sh` prints `LIVE_ERROR_DIFF` for each changed file in
-`CHECK_ERROR_PATHS`, including framing, protobuf decoding and replay checks,
+`CHECK_ERROR_PATHS`, including framing, protobuf decoding, replay checks and
+the records a history rebuild relies on,
 and runs it like the media read scenario, without
 `CURSOR_API_KEY`; `--live-error` runs it for any other diff.
 

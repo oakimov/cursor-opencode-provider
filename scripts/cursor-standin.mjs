@@ -19,7 +19,12 @@
 // "times" Runs when given; later ones answer "ok". With "cutAfterReads": true the
 // first such Run closes without a checkpoint or turn end once its reads are
 // back; the next one answers "ok" and logs whether its request holds every read
-// file's text. "refuseServerConfig": true
+// file's text. "spill": true also has it store the output in its agent-tools
+// folder after the reads, and closes the Run on that reply. With "command": "..."
+// the first such Run gets a checkpoint and a shell exec, and is reset once the
+// file "started" exists, while the host still runs the command; the next one logs
+// whether its history holds the "expected" texts, later ones whether they resume
+// a checkpoint. "refuseServerConfig": true
 // answers GetServerConfig with HTTP 401. With "calls": [{"server": ...,
 // "tool": ..., "args": {...}}, ...] the Run asks for the MCP catalog and then
 // makes those calls, each after the last one's result. One line for the Run goes
@@ -33,7 +38,7 @@
 // listening, and stops on SIGTERM or when stdin closes.
 
 import { execFileSync } from "node:child_process"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import http2 from "node:http2"
@@ -177,6 +182,10 @@ function callResult(result) {
   }
 }
 
+// A ConversationStateStructure with token details only: used_tokens 42, max_tokens 256.
+const CHECKPOINT = Uint8Array.of(0x2a, 5, 8, 42, 16, 0x80, 2)
+const SPILL_ID = 1_000
+
 let failing = { plan: undefined, runs: 0 }
 
 /** Runs that carried this plan's request before this one; each new plan restarts the count. */
@@ -202,6 +211,7 @@ function run(stream) {
   stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
   let buffer = Buffer.alloc(0)
   let pending
+  let projectFolder
   let mcp
   const nextCall = () => {
     const call = mcp.calls[mcp.results.length]
@@ -253,6 +263,35 @@ function run(stream) {
           finish("ok")
           continue
         }
+        if (plan.command) {
+          const earlier = earlierRuns(plan)
+          const { conversation_state: state, action } = message.run_request
+          send({ conversation_checkpoint_update: CHECKPOINT })
+          if (earlier === 0) {
+            log("run command")
+            const call_id = "standin-command"
+            send({ interaction_update: { tool_call_started: { call_id, tool_call: {
+              tool_call_id: call_id, shell_tool_call: { args: { command: plan.command, tool_call_id: call_id } },
+            } } } })
+            send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
+            send({ exec_server_message: { id: 1, shell_stream_args: { command: plan.command, tool_call_id: call_id } } })
+            const drop = setInterval(() => {
+              if (!existsSync(plan.started)) return
+              clearInterval(drop)
+              stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR)
+              log("dropped")
+            }, 50)
+            stream.on("close", () => clearInterval(drop))
+            continue
+          }
+          if (earlier === 1) {
+            const held = rebuiltHistoryHolds(message.run_request, plan.expected)
+            const asked = strings(action?.user_message_action?.user_message).some((text) => text.includes(plan.followUp))
+            log(`run rebuilt results=${held} request=${asked}`)
+          } else log(`run resumed checkpoint=${Buffer.from(state ?? []).equals(CHECKPOINT)}`)
+          finish("ok")
+          continue
+        }
         if (plan.calls) {
           log(`run calls ${plan.calls.length}`)
           const context = message.run_request.action?.user_message_action?.request_context
@@ -265,6 +304,8 @@ function run(stream) {
         if (plan.text) say(plan.text)
         pending = new Map(plan.reads.map((path, index) => [index + 1, path]))
         pending.cut = plan.cutAfterReads
+        pending.spill = plan.spill
+        projectFolder = message.run_request.action?.user_message_action?.request_context?.env?.project_folder
         const results = new Map()
         pending.results = results
         send({ interaction_update: { tool_requests_listed: { call_count: plan.reads.length } } })
@@ -275,6 +316,11 @@ function run(stream) {
         continue
       }
       const exec = message.exec_client_message
+      if (exec?.id === SPILL_ID && exec.write_result) {
+        log(`spill ok=${exec.write_result.success !== undefined}`)
+        stream.end()
+        continue
+      }
       if (mcp && exec?.id === mcp.id && (mcp.catalog ? exec.mcp_result : exec.mcp_state_exec_result)) {
         if (mcp.catalog) mcp.results.push(callResult(exec.mcp_result))
         else mcp.catalog = toolNames(exec.mcp_state_exec_result.success?.servers)
@@ -288,7 +334,14 @@ function run(stream) {
           for (const id of pending.keys()) {
             appendFileSync(join(state, "reads.jsonl"), `${JSON.stringify(pending.results.get(id))}\n`)
           }
-          if (pending.cut) stream.end()
+          if (pending.spill) {
+            // As Cursor stores a large output: under the call that produced it.
+            const [[id, path]] = pending
+            send({ exec_server_message: { id: SPILL_ID, write_args: {
+              path: join(projectFolder, "agent-tools", `${randomUUID()}.txt`),
+              file_text: pending.results.get(id).content ?? path, tool_call_id: readCall(id, path).call_id,
+            } } })
+          } else if (pending.cut) stream.end()
           else finish("done")
           pending = undefined
         }

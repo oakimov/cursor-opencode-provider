@@ -9,6 +9,7 @@ import {
   markRunInjectionDelivered,
   takeAppendedInjection,
   trackRunInjection,
+  type ProviderAnswer,
   type ReplaySafetyState,
   type RunInjection,
 } from "../src/replay-safety.js"
@@ -404,12 +405,12 @@ describe("echoes of the Run's own injections", () => {
     const state: ReplaySafetyState = {}
     const safety = new AttemptReplaySafety("run-1", state)
     safety.recordAppendedMessage({ kind: "steer", injectionId: "i-1" })
-    expect(safety.applyTo(failure())).toMatchObject({ replaySafe: false, replayBarrier: "stateful", replayBarrierEchoesOnly: true })
+    expect(safety.applyTo(failure())).toMatchObject({ replaySafe: false, replayBarrier: "stateful", replayBarrierRebuildable: true })
     expect(state).toEqual({ statefulBarrier: "stateful-interaction", appendedInjections: [{ kind: "steer", injectionId: "i-1" }] })
 
     safety.recordAppendedMessage(undefined)
     expect(state.historyRebaseUnsafe).toBe(true)
-    expect(safety.applyTo(failure()).replayBarrierEchoesOnly).toBeUndefined()
+    expect(safety.applyTo(failure()).replayBarrierRebuildable).toBeUndefined()
   })
 
   it("leaves no echo-only exemption to an attempt with other activity", () => {
@@ -422,7 +423,7 @@ describe("echoes of the Run's own injections", () => {
       other(safety)
       expect(safety.applyTo(new CursorTransportError("drop", { transient: true, replaySafe: true })))
         .toMatchObject({ replayBarrier: "stateful", replaySafe: false })
-      expect(safety.applyTo(new CursorTransportError("drop", { transient: true, replaySafe: true })).replayBarrierEchoesOnly)
+      expect(safety.applyTo(new CursorTransportError("drop", { transient: true, replaySafe: true })).replayBarrierRebuildable)
         .toBeUndefined()
     }
   })
@@ -574,6 +575,66 @@ describe("history coverage of provider answers", () => {
     // An exec the provider refused any other way still needs a result.
     const refused = run((safety) => { safety.recordExec(1, "shell"); safety.recordExec(70) })
     expect(historyCoverage(refused, new Set(["run-1:1"])).complete).toBe(false)
+  })
+
+  it("needs no result for a spill write, but one for a read of the spilled file", () => {
+    const state = run((safety) => {
+      safety.recordExec(1, "shell")
+      safety.recordExec(80, "shell")
+      safety.recordProviderAnswer(80, "spill-write")
+    })
+    expect(historyCoverage(state, new Set(["run-1:1"]))).toEqual({
+      hostExecs: 1, answers: { "spill-write": 1 }, complete: true,
+    })
+    run((safety) => safety.recordExec(81, "read"), "run-1", state)
+    expect(historyCoverage(state, new Set(["run-1:1"])).complete).toBe(false)
+  })
+
+  it("never lets a spill write claim the call whose output it stores", () => {
+    const spill = (safety: AttemptReplaySafety) => {
+      safety.recordExec(80, "call")
+      safety.recordProviderAnswer(80, "spill-write")
+    }
+    // Cursor ran the call itself: its completion shows the model a result history lacks.
+    const cursorRun = run((safety) => {
+      safety.recordToolLifecycle({ kind: "started", callId: "call" })
+      spill(safety)
+    })
+    expect(announcedCallsClaimed(cursorRun)).toBe(false)
+    expect(cursorRun.historyRebaseUnsafe).toBeUndefined()
+    run((safety) => safety.recordToolLifecycle({ kind: "completed", callId: "call" }), "run-1", cursorRun)
+    expect(cursorRun.historyRebaseUnsafe).toBe(true)
+
+    // The host ran it: its exec claims the call, and the completion adds nothing.
+    const hostRun = run((safety) => {
+      safety.recordToolLifecycle({ kind: "started", callId: "call" })
+      spill(safety)
+      safety.recordExec(1, "call")
+      safety.recordToolLifecycle({ kind: "completed", callId: "call" })
+    })
+    expect(announcedCallsClaimed(hostRun)).toBe(true)
+    expect(hostRun.historyRebaseUnsafe).toBeUndefined()
+  })
+
+  it("lets a spill write of the cut attempt be rebuilt, and no other exec or answer", () => {
+    const verdict = (record: (safety: AttemptReplaySafety) => void) => {
+      const safety = new AttemptReplaySafety("run-1", {})
+      record(safety)
+      return safety.applyTo(new CursorTransportError("drop", { transient: true, replaySafe: true }))
+    }
+    const exec = (safety: AttemptReplaySafety, id: number | undefined, answer?: ProviderAnswer) => {
+      safety.markBarrier("non-control-exec", id)
+      safety.recordExec(id)
+      if (answer) safety.recordProviderAnswer(id!, answer)
+    }
+    const spilled = verdict((safety) => exec(safety, 80, "spill-write"))
+    expect(spilled).toMatchObject({ replaySafe: false, replayBarrier: "stateful", replayBarrierRebuildable: true })
+    for (const record of [
+      (safety: AttemptReplaySafety) => { exec(safety, 80, "spill-write"); exec(safety, 81) },
+      (safety: AttemptReplaySafety) => { exec(safety, 80, "spill-write"); exec(safety, 50, "terminal-read") },
+      (safety: AttemptReplaySafety) => { exec(safety, 80, "spill-write"); exec(safety, undefined) },
+      (safety: AttemptReplaySafety) => { exec(safety, 80, "spill-write"); safety.markBarrier("visible-text") },
+    ]) expect(verdict(record).replayBarrierRebuildable).toBeUndefined()
   })
 
   for (const answer of ["edit-handshake", "task-attachment"] as const) {

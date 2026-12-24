@@ -48,6 +48,8 @@ export const CURSOR_COMPACTION_LATEST_ANSWER_OPTION = "opencodeCompactionLatestA
  * cannot show whether its last answer is one the host kept.
  */
 export const CURSOR_LATEST_ANSWER_OPTION = "opencodeLatestAnswer"
+/** Ids of the prompt's Cursor calls OpenCode 1.x interrupted; its prompt shows only their error text. */
+export const CURSOR_INTERRUPTED_CALLS_OPTION = "opencodeInterruptedCalls"
 /**
  * OpenCode 1.x compaction: the tool results of the session's latest Cursor
  * step, read from its messages, as `{ toolCallId, toolName, output }` with an

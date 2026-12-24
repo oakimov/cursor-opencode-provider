@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
-import { normalizeClassicInterruptedResults } from "../src/classic-tool-results.js"
+import { classicInterruptedCalls, normalizeClassicInterruptedResults } from "../src/classic-tool-results.js"
 import { extractPromptHistory, extractTrailingToolResults } from "../src/language-model.js"
 import { buildExecClientMessages } from "../src/protocol/tools.js"
 import { decodeMessageSparse } from "../src/protocol/messages.js"
@@ -58,6 +58,14 @@ describe("classic interruption projection", () => {
   ])("leaves unrelated native state unchanged: %p", state => {
     const messages = native(state)
     expect(normalizeClassicInterruptedResults(messages)).toEqual(messages)
+  })
+
+  test("reads the shell's abort text as an interruption only from the shell", () => {
+    const messages = (tool: string) => [{ info: { role: "assistant" }, parts: [{ type: "tool", tool, callID,
+      state: { status: "completed", output: abortedOutput, metadata: { exit: null } } }] }]
+    expect(classicInterruptedCalls(messages("bash"))).toEqual([callID])
+    expect(classicInterruptedCalls(messages("read"))).toEqual([])
+    expect(normalizeClassicInterruptedResults(messages("read"))).toEqual(messages("read"))
   })
 
   test.each([

@@ -16,6 +16,35 @@ import { restoreOpenCodeTimeout, withHostShellExitNotice } from "./shell-timeout
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 
+type ClassicState = Record<string, unknown>
+
+/** The progress text of a call OpenCode 1 stopped; undefined for any other state. */
+function interruptedProgress(tool: unknown, state: ClassicState): string | undefined {
+  const metadata = record(state.metadata)
+  if (state.status === "error" && metadata?.interrupted === true) {
+    return typeof metadata.output === "string" ? metadata.output : ""
+  }
+  // Null exit and the native trailing block must agree. Ordinary successful
+  // stdout can legitimately contain the same words or markup.
+  return state.status === "completed" && tool === "bash" && metadata?.exit === null
+    && typeof state.output === "string" && /<shell_metadata>\r?\nUser aborted the command\r?\n<\/shell_metadata>\s*$/.test(state.output)
+    ? state.output : undefined
+}
+
+/** Ids of the Cursor calls in these stored messages that OpenCode 1 stopped before they finished. */
+export function classicInterruptedCalls(messages: readonly unknown[]): string[] {
+  return messages.flatMap((message) => {
+    const parts = record(message)?.parts
+    if (!Array.isArray(parts)) return []
+    return parts.flatMap((item): string[] => {
+      const part = record(item)
+      const state = record(part?.state)
+      return part?.type === "tool" && typeof part.callID === "string" && part.callID.startsWith("cursor_")
+        && state && interruptedProgress(part.tool, state) !== undefined ? [part.callID] : []
+    })
+  })
+}
+
 export function normalizeClassicInterruptedResults(messages: readonly unknown[]): any[] {
   return messages.map(message => {
     const msg = record(message)
@@ -35,14 +64,9 @@ export function normalizeClassicInterruptedResults(messages: readonly unknown[])
         && typeof exit === "number" && Number.isSafeInteger(exit) && exit > 0) {
         return { ...part, state: { ...state, output: withHostShellExitNotice(state.output, exit) } }
       }
-      const partialError = state.status === "error" && metadata?.interrupted === true
-      // Null exit and the native trailing block must agree. Ordinary successful
-      // stdout can legitimately contain the same words or markup.
-      const shellAbort = state.status === "completed" && part.tool === "bash" && metadata?.exit === null
-        && typeof state.output === "string" && /<shell_metadata>\r?\nUser aborted the command\r?\n<\/shell_metadata>\s*$/.test(state.output)
-      if (!partialError && !shellAbort) return item
+      const progress = interruptedProgress(part.tool, state)
+      if (progress === undefined) return item
       const message = typeof state.error === "string" && state.error ? state.error : "Tool execution interrupted"
-      const progress = shellAbort ? state.output : typeof metadata?.output === "string" ? metadata.output : ""
       const { output: _output, title: _title, attachments: _attachments, ...base } = state
       return { ...part, state: { ...base, status: "error", error: progress ? `${message}\n\n${progress}` : message,
         metadata: { ...metadata, interrupted: false } } }

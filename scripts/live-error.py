@@ -10,11 +10,14 @@ arrive inside a stream the host is already reading. A final error must end the
 turn after its one Run with Cursor's message; on OpenCode 2.x it must also
 keep its class, which the host takes from the status, headers and body. A
 transient error after shown text is the control: the host must send that turn
-again and finish it. A Run cut after text and a delivered read is the other: the
-provider must rebuild it from host history, with the read's result.
+again and finish it. A Run cut after text and a delivered read is another: the
+provider must rebuild it from host history, with the read's result, also when
+Cursor stored that output in its own file before the cut. The last drops a Run
+while the host runs a command and sends a second message meanwhile: the next Run
+must get the command's result from host history, and the turn after it resumes.
 
 The stand-in writes text as the raw bytes live Cursor sends. A provider that
-takes such a delta for an unknown frame fails both controls.
+takes such a delta for an unknown frame fails the text controls.
 
 No Cursor account or model is involved, and it needs no CURSOR_API_KEY.
 """
@@ -40,6 +43,7 @@ SHELL = READ["SHELL"]
 Failure, require, wait_for, entry = SHELL["Failure"], SHELL["require"], SHELL["wait_for"], READ["entry"]
 
 TURN_TIMEOUT = 60
+FOLLOW_UP = "CURSOR_LIVE_ERROR_FOLLOW_UP"
 MARKER = "CURSOR_LIVE_ERROR_STEP"
 PARTIAL = "Partial answer."
 
@@ -96,17 +100,17 @@ class Standin(READ["Standin"]):
         pending.write_text(json.dumps({"marker": MARKER, "reads": [], **plan}), encoding="utf-8")
         pending.replace(self.root / "plan.json")
 
+    def lines(self, *prefixes):
+        file = self.root / "standin.log"
+        lines = file.read_text(encoding="utf-8").splitlines() if file.exists() else []
+        return [line for line in lines if line.startswith(prefixes)]
+
     def runs(self):
         """Runs that carried this turn's request, answered with an error or not."""
-        file = self.root / "standin.log"
-        lines = file.read_text(encoding="utf-8").splitlines() if file.exists() else []
-        return sum(line in ("run error", "run answered") or line.startswith(("run reads ", "run rebuilt "))
-                   for line in lines)
+        return len(self.lines("run error", "run answered", "run reads ", "run rebuilt ", "run command", "run resumed "))
 
     def rebuilt(self):
-        file = self.root / "standin.log"
-        lines = file.read_text(encoding="utf-8").splitlines() if file.exists() else []
-        return [line for line in lines if line.startswith("run rebuilt ")]
+        return self.lines("run rebuilt ")
 
 
 def install_reply_faults(server, standin):
@@ -121,6 +125,16 @@ def install_reply_faults(server, standin):
             f'import {{ failReply }} from {json.dumps((SCRIPTS / "live-error-reply.mjs").as_uri())}\n'
             f'failReply(sessionManager, decodeMessage, {json.dumps(str(standin.root / "plan.json"))})\n'
         )
+
+
+def allow_command(server):
+    """The one command the lost Run asks for; live-read.py's config denies every shell."""
+    server.lost = SHELL["Probe"](server.workspace, "lost")
+    config = Path(server.env["OPENCODE_CONFIG_DIR"]) / "opencode.json"
+    data = json.loads(config.read_text(encoding="utf-8"))
+    allowed = {"*": "deny", server.lost.command: "allow"}
+    data["permission"].update({"bash": allowed, "shell": allowed})
+    config.write_text(json.dumps(data), encoding="utf-8")
 
 
 class Turn:
@@ -229,7 +243,7 @@ def transient_error(server, standin):
     require(not answers[-1]["error"] and "ok" in answers[-1]["text"], "The turn sent again did not finish")
 
 
-def check_history_rebuild(trace, session):
+def check_history_rebuild(trace, session, spills=0):
     checked, reopened = None, False
     for line in trace.splitlines():
         event = line.partition("recovery: ")[2].split()
@@ -244,7 +258,8 @@ def check_history_rebuild(trace, session):
         if event[0] == "history-check":
             # Checked at the retry decision and again on reopening.
             require(current and checked in (None, current) and fields.get("execs") == "1"
-                    and fields.get("results") == "1" and fields.get("pending") == "0",
+                    and fields.get("results") == "1" and fields.get("pending") == "0"
+                    and fields.get("spillWrites", "0") == str(spills),
                     "History did not cover the cut Run's single completed read")
             checked = current
         else:
@@ -254,18 +269,19 @@ def check_history_rebuild(trace, session):
     require(reopened, "The provider did not reopen the Run from host history")
 
 
-def cut_after_read(server, standin):
-    """Cursor writes text, reads one file and closes the Run without a checkpoint."""
-    file = server.workspace / "cut.txt"
+def cut_after_read(server, standin, spill=False):
+    """Cursor writes text, reads one file, may store its output, and closes the Run without a checkpoint."""
+    file = server.workspace / ("spill.txt" if spill else "cut.txt")
     fixture = "cut fixture " + os.urandom(8).hex()
     file.write_text(fixture + "\n", encoding="utf-8")
     reads = len(standin.results())
-    start, before = server.trace_size(), len(standin.rebuilt())
-    with one_turn(server, standin, {"text": PARTIAL, "reads": [str(file)], "cutAfterReads": True}) as turn:
+    start, before, stored = server.trace_size(), len(standin.rebuilt()), len(standin.lines("spill "))
+    with one_turn(server, standin,
+                  {"text": PARTIAL, "reads": [str(file)], "cutAfterReads": True, "spill": spill}) as turn:
         answers = turn.settle(2)
         runs = turn.runs()
     if runs == 2:
-        check_history_rebuild(server.trace_since(start), turn.session)
+        check_history_rebuild(server.trace_since(start), turn.session, int(spill))
     require(runs == 2, f"The provider did not rebuild the cut Run: {runs} Runs, "
             f"error {shown(server.major, answers[-1]['error'] or {})!r}")
     delivered = standin.results()[reads:]
@@ -273,14 +289,52 @@ def cut_after_read(server, standin):
             and (delivered[0]["content"] or "").strip() == fixture, "Cursor did not receive the expected read result")
     require(standin.rebuilt()[before:] == ["run rebuilt results=true"],
             "The rebuilt history must hold the request, partial answer and read result once in order")
+    require(standin.lines("spill ")[stored:] == ["spill ok=true"] * spill, "The provider did not store the spilled output")
     require(not answers[-1]["error"] and "ok" in answers[-1]["text"], "The rebuilt turn did not finish")
     require(any(PARTIAL in answer["text"] for answer in answers), "The text shown before the cut is gone")
+
+
+def lost_run(server, standin):
+    """The Run drops while the host runs a command, and the user writes again before it ends."""
+    probe = server.lost
+    dropped, before, resumed = (len(standin.lines(prefix)) for prefix in ("dropped", "run rebuilt ", "run resumed "))
+    start = server.trace_size()
+    plan = {"command": probe.command, "started": str(probe.started), "expected": [MARKER, probe.marker],
+            "followUp": FOLLOW_UP}
+    with one_turn(server, standin, plan) as turn:
+        try:
+            wait_for(lambda: len(standin.lines("dropped")) > dropped, TURN_TIMEOUT, "The host did not start the command")
+            wait_for(lambda: any("sessionManager.close: reason=remote-" in line and "pendingCount=1 " in line
+                                 for line in server.trace_since(start).splitlines()),
+                     15, "The provider did not lose the Run while the command ran")
+            text = f"{MARKER}: {FOLLOW_UP}"
+            if server.major == 2:
+                server.request("POST", f"/api/session/{turn.session}/prompt", {"text": text})
+            else:
+                provider, model = server.model.split("/", 1)
+                server.request("POST", f"/session/{turn.session}/prompt_async", {
+                    "model": {"providerID": provider, "modelID": model}, "parts": [{"type": "text", "text": text}]})
+                wait_for(lambda: FOLLOW_UP in json.dumps(server.messages(turn.session)), 15, "The host lost the second message")
+        finally:
+            probe.release.touch()
+        answers = turn.settle(2)
+        runs = turn.runs()
+    require(runs == 2, f"Cursor received {runs} Runs, not 2")
+    require(standin.rebuilt()[before:] == ["run rebuilt results=true request=true"],
+            "The next Run must hold the command's result once in its history, and the second message")
+    require(not answers[-1]["error"] and "ok" in answers[-1]["text"], "The rebuilt turn did not finish")
+    require(server.lost.finished.exists(), "The host's command did not finish")
+    server.ask(turn.session, f"{MARKER}: once more")
+    require(standin.lines("run resumed ")[resumed:] == ["run resumed checkpoint=true"],
+            "The turn after the rebuild did not resume its checkpoint")
 
 
 def scenarios(server, standin):
     cases = [(name, lambda case=case: final_error(server, standin, *case)) for name, *case in FINAL]
     cases.append(("TRANSIENT", lambda: transient_error(server, standin)))
     cases.append(("CUT_AFTER_READ", lambda: cut_after_read(server, standin)))
+    cases.append(("CUT_AFTER_SPILL", lambda: cut_after_read(server, standin, spill=True)))
+    cases.append(("LOST_RUN", lambda: lost_run(server, standin)))
     failed = False
     for index, (name, run) in enumerate(cases):
         label = f"LIVE_ERROR_{server.major}_{name}"
@@ -314,6 +368,7 @@ def main():
                     server = READ["Server"](major, binary, tree, root, standin)
                     try:
                         install_reply_faults(server, standin)
+                        allow_command(server)
                         server.start()
                         failed = scenarios(server, standin) or failed
                     finally:

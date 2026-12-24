@@ -5,6 +5,7 @@ import { releaseUnstartedTerminal } from "./terminal-runner.js"
 import { CursorProtocolError, type CursorProviderError } from "./errors.js"
 import { StreamWriteDrainError, writeStreamMessage } from "./stream-write.js"
 import { RUNNING_TOOL_CAP_MS, sessionActivity, type SessionActivitySource } from "./activity.js"
+import { rememberLostRunCalls } from "./lost-run-calls.js"
 import { processShared } from "./process-shared.js"
 
 /**
@@ -184,6 +185,21 @@ export type SessionCloseReason =
   | "ordinary-cleanup"
   | "turn-ended"
   | "initial-write-failed"
+
+/**
+ * Reasons that lose a Run while the host still runs its calls. In the others
+ * the turn ended or never opened, the host stopped it, a newer Run took over
+ * after settling it, or this process is going away with its tools.
+ */
+const LOST_RUN_REASONS: ReadonlySet<SessionCloseReason> = new Set([
+  "hard-cap-expired",
+  "remote-clean-close",
+  "remote-error",
+  "result-write-failed",
+  "ambiguous-partial-write",
+  "heartbeat-write-failed",
+  "reply-write-failed",
+])
 
 export type ContinuationClaim = {
   session: CursorSession
@@ -1080,6 +1096,12 @@ export class SessionManager {
     session.terminalUnsubscribe?.()
     session.terminalUnsubscribe = null
     session.deferredTerminalReason = null
+    if (session.openCodeSessionId && !session.readOnlyConversation && LOST_RUN_REASONS.has(reason)) {
+      // Calls Cursor still waited for. The host runs them on, so their results miss every checkpoint.
+      const owed = [...session.pending].filter(([, pending]) => !pending.bridged && !pending.answered && !pending.aborted)
+      rememberLostRunCalls(session.openCodeSessionId, session.conversationId,
+        owed.map(([id]) => this.key(session.sessionId, id)))
+    }
     for (const [id, pending] of session.pending) {
       const directory = pending.resultMetadata?.managed_job_directory
       if (typeof directory === "string") releaseUnstartedTerminal(directory)
