@@ -347,6 +347,9 @@ files. A diff that cannot be read fails the check.
 
 The run ends with [`MODEL_STATS`](#model-usage) lines, one record for each model
 call in the session transcripts plus subtotals, also after a failed scenario.
+A failed scenario prints the compaction error, probe state, summarize trace,
+redacted transcript, server log tail and process tree before the session
+directory is removed.
 
 Record the `LIVE_SHELL` results separately from the reply smoke test and
 supervisor contract probes. These checks use the native APIs that back job

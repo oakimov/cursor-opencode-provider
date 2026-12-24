@@ -64,7 +64,8 @@ import {
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
 import { hostReader } from "./host-reader.js"
-import { restoreConversationBinding } from "../src/protocol/conversation-bind.js"
+import { preserveNativeToolResults } from "../src/opencode2/tool-results.js"
+import { restoreConversationBinding, sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { setConversationPersistenceHookForTests, waitForConversationMaintenanceForTests } from "../src/protocol/conversation-persistence.js"
 import {
   hostGlobalDataDir,
@@ -1161,20 +1162,61 @@ describe("CreatePlan full-pump host write and patch matrix", () => {
     }
   })
 
-  it.each(["refusal", "interrupted"] as const)("reports a %s writer without offering implementation review", async failure => {
+  it.each([
+    { failure: "refusal", toolName: "write", reason: "permission_denied" },
+    { failure: "interrupted", toolName: "write", reason: "" },
+    { failure: "1.x", toolName: "apply_patch", reason: "EACCES: permission denied" },
+    { failure: "2.x", toolName: "patch", reason: "Cannot use patch to modify files outside the Plan directory: /plans" },
+  ])("reports a failed plan save without offering implementation review: $failure", async ({ failure, toolName, reason }) => {
     resetPlanOperationsForTests()
     setActiveCursorMode("create-plan-opencode-session", "plan")
-    const { session, writes, parts } = await runCreatePlan([createPlanPayload({ name: "Refused", plan: "Wait." })], ["write", "question"])
-    const call = parts.find(part => part.type === "tool-call")
+    const { session, writes, parts } = await runCreatePlan([
+      createPlanPayload({ name: "Refused", plan: "Wait." }),
+      encodeMessage("AgentServerMessage", { interaction_update: { turn_ended: {} } }),
+    ], [toolName, "question"])
     try {
-      await deliverContinuationResults(session, [{
-        toolCallId: call.toolCallId, sessionId: session.sessionId, execId: Number(call.toolCallId.split("_").pop()), toolName: "write", output: "",
-        ...(failure === "refusal" ? { refusal: "permission_denied" as const } : { interrupted: true }),
-      }])
+      const call = parts.find(part => part.type === "tool-call")
+      expect(call.toolName).toBe(toolName)
+      const toolCallId: string = call.toolCallId
+      const result = { toolCallId, toolName, sessionId: session.sessionId, execId: Number(toolCallId.split("_").pop()), output: "" }
+      if (toolName === "patch") {
+        // OpenCode 2.6.7: plugin/plan.ts, session/hook-message.ts and aisdk.ts (toolResultPart).
+        const value = { error: { type: "tool.execution", message: reason }, content: [] }
+        const [message] = preserveNativeToolResults([{ role: "tool", content: [{
+          type: "tool-result", id: toolCallId, name: toolName, result: { type: "error", value },
+        }] }])
+        await deliverContinuationResults(session, extractTrailingToolResults([{ role: "tool", content: [{
+          type: "tool-result", toolCallId, toolName, output: { type: "text", value: JSON.stringify(value) },
+          providerOptions: message.content[0].providerMetadata,
+        }] }]))
+      } else if (toolName === "apply_patch") {
+        // OpenCode 1.19.6: session/message-v2.ts passes output-error to the AI SDK.
+        await deliverContinuationResults(session, extractTrailingToolResults([{ role: "tool", content: [{
+          type: "tool-result", toolCallId, toolName, output: { type: "error-text", value: reason },
+        }] }]))
+      } else {
+        await deliverContinuationResults(session, [failure === "refusal"
+          ? { ...result, refusal: "permission_denied" } : { ...result, interrupted: true }])
+      }
       const reply = decodeMessage<any>("AgentClientMessage", writes.at(-1)!).interaction_response.create_plan_request_response.result
-      expect(reply.error.error).toBe(failure === "refusal" ? "permission_denied" : "Failed to write plan file")
+      expect(reply.error.error).toBe(reason || "Failed to write plan file")
       expect(session.queuedCreatePlanAction).toBeUndefined()
       expect(planOperationsFor(session.openCodeSessionId)).toHaveLength(0)
+      if (toolName === "patch") {
+        session.frames = (async function* () {
+          yield { flags: 2, payload: new TextEncoder().encode('{"error":{"code":"canceled"}}') }
+        })()
+      }
+      const final: LanguageModelV3StreamPart[] = []
+      await pump(session, {
+        desiredSize: null, close() {}, error(error) { throw error }, enqueue(part) { if (part) final.push(part) },
+      }, { textId: "text", reasoningId: "reasoning" })
+      const notice = reason ? `The plan file was not saved: ${reason}` : "The plan file was not saved."
+      expect(final.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual([notice])
+      expect(final.some(part => part.type === "tool-call")).toBe(false)
+      expect(final.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+      expect(sessionManager.settledResult(session.openCodeSessionId, result)?.notice).toBe(notice)
+      expect(isCursorPlanModeActive(session.openCodeSessionId)).toBe(true)
     } finally {
       sessionManager.close(session, "ordinary-cleanup")
       resetPlanOperationsForTests()
@@ -1235,6 +1277,144 @@ describe("CreatePlan full-pump host write and patch matrix", () => {
     } finally {
       sessionManager.close(session, "ordinary-cleanup")
       resetPlanOperationsForTests()
+    }
+  })
+
+  it("reports a failed write even when a parallel SwitchMode was refused first", async () => {
+    const previousCache = getHostCacheDirOverride()
+    resetPlanOperationsForTests()
+    setActiveCursorMode("create-plan-opencode-session", "plan")
+    const writes: Uint8Array[] = []
+    const parts: LanguageModelV3StreamPart[] = []
+    const session = planSession([
+      encodeMessage("AgentServerMessage", { interaction_update: { tool_requests_listed: { call_count: 2 } } }),
+      createPlanPayload({ name: "Parallel", plan: "Save only." }),
+      encodeMessage("AgentServerMessage", { interaction_query: {
+        id: 43, switch_mode_request_query: encodeMessage("SwitchModeRequestQuery", {
+          args: { target_mode_id: "agent", tool_call_id: "switch" },
+        }),
+      } }),
+      encodeMessage("AgentServerMessage", { interaction_update: { turn_ended: {} } }),
+    ], writes, ["write", "question"])
+    session.sessionEditsDenied = true
+    session.hostAgent = "plan"
+    const controller: ReadableStreamDefaultController<LanguageModelV3StreamPart> = {
+      desiredSize: null, close() {}, error(error) { throw error }, enqueue(part) { if (part) parts.push(part) },
+    }
+    try {
+      await pump(session, controller, { textId: "write", reasoningId: "r1" })
+      const call = parts.find(part => part.type === "tool-call")
+      if (!call || call.type !== "tool-call") throw new Error("Missing plan writer")
+      expect(call.toolName).toBe("write")
+      expect(session.planReviewDeclined).toBe(true)
+      const refusal = decodeMessage<any>("AgentClientMessage", writes.at(-1)!).interaction_response
+      expect(refusal.switch_mode_request_response.rejected).toBeDefined()
+      const result = {
+        toolCallId: call.toolCallId, sessionId: session.sessionId, execId: Number(call.toolCallId.split("_").pop()),
+        toolName: call.toolName, output: "", error: "Disk full",
+      }
+      await deliverContinuationResults(session, [result], { sessionEditsDenied: true })
+      const reply = decodeMessage<any>("AgentClientMessage", writes.at(-1)!).interaction_response
+      expect(reply.create_plan_request_response.result.error.error).toBe(result.error)
+      await pump(session, controller, { textId: "notice", reasoningId: "r2" })
+      const notice = "The plan file was not saved: Disk full"
+      expect(parts.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual([notice])
+      expect(parts.filter(part => part.type === "tool-call")).toHaveLength(1)
+      expect(planOperationsFor(session.openCodeSessionId)).toHaveLength(0)
+      expect(getActiveCursorMode(session.openCodeSessionId)).toBe("plan")
+
+      const model = createCursor({ name: "cursor", cacheDir: workspace, getAccessToken: async () => {
+        throw new Error("A repeated failure must not open another Run")
+      } }).languageModel("gpt-5")
+      const replay = await model.doGenerate({
+        headers: { "x-opencode-session-id": session.openCodeSessionId! },
+        tools: [{ type: "function", name: "write", inputSchema: { type: "object" } }],
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Save only." }] },
+          { role: "assistant", content: [{ ...call, input: JSON.parse(call.input) }] },
+          { role: "tool", content: [{
+            type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName,
+            output: { type: "error-text", value: result.error },
+          }] },
+        ],
+      })
+      expect(replay.content).toContainEqual(expect.objectContaining({ type: "text", text: notice }))
+      expect(replay.finishReason.unified).toBe("stop")
+    } finally {
+      sessionManager.close(session, "ordinary-cleanup")
+      resetPlanOperationsForTests()
+      setHostCacheDirOverride(previousCache)
+      await waitForConversationMaintenanceForTests(workspace)
+    }
+  })
+
+  it.each(["turn_ended", "eof", "save error"] as const)("handles %s when Cursor closes during plan receipt cleanup", async ending => {
+    resetPlanOperationsForTests()
+    const writes: Uint8Array[] = []
+    const session = planSession([
+      createPlanPayload({ name: "Quick reply", plan: "Save only." }),
+      ...(ending === "turn_ended" ? [encodeMessage("AgentServerMessage", { interaction_update: { turn_ended: {} } })] : []),
+    ], writes, ["write", "question"])
+    const key = `plan-close-${ending.replace(" ", "-")}`
+    session.openCodeSessionId = key
+    session.conversationId = sessionIdToUuid(key)
+    setActiveCursorMode(key, "plan")
+    session.cacheDir = path.join(workspace, "cache")
+    let closeResponse: (() => void) | undefined
+    let ended = false
+    session.stream.isClosed = () => ended
+    session.stream.onTerminal = listener => {
+      closeResponse = () => {
+        ended = true
+        listener({ kind: "remote-clean-close" })
+      }
+      return () => { closeResponse = undefined }
+    }
+    const parts: LanguageModelV3StreamPart[] = []
+    const controller: ReadableStreamDefaultController<LanguageModelV3StreamPart> = {
+      desiredSize: null, close() {}, error(error) { throw error }, enqueue(part) { if (part) parts.push(part) },
+    }
+    try {
+      await pump(session, controller, { textId: "write", reasoningId: "r1" })
+      const call = parts.find(part => part.type === "tool-call")
+      if (!call || call.type !== "tool-call") throw new Error("Missing plan writer")
+      const result = {
+        toolCallId: call.toolCallId, sessionId: session.sessionId, execId: Number(call.toolCallId.split("_").pop()),
+        toolName: call.toolName, output: "", error: "Disk full",
+      }
+      setConversationPersistenceHookForTests(phase => {
+        if (phase !== "before-write") return
+        closeResponse?.()
+        if (ending === "save error") throw new Error("Could not clear receipt")
+      })
+      const delivery = deliverContinuationResults(session, [result])
+      if (ending === "save error") {
+        await expect(delivery).rejects.toThrow("Could not clear receipt")
+        expect(session.closed).toBe(true)
+        expect(sessionManager.settledResult(key, result)).toBeUndefined()
+        return
+      }
+      await delivery
+      setConversationPersistenceHookForTests(undefined)
+      expect(ended).toBe(true)
+      expect(session.closed).toBe(false)
+      const final = pump(session, controller, { textId: "notice", reasoningId: "r2" })
+      if (ending === "eof") {
+        await expect(final).rejects.toThrow("turn_ended")
+        expect(sessionManager.settledResult(key, result)).toBeUndefined()
+      } else {
+        await final
+        const notice = "The plan file was not saved: Disk full"
+        expect(parts.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual([notice])
+        expect(sessionManager.settledResult(key, result)?.notice).toBe(notice)
+        expect(session.closed).toBe(true)
+      }
+      expect(writes).toHaveLength(1)
+    } finally {
+      setConversationPersistenceHookForTests(undefined)
+      sessionManager.close(session, "ordinary-cleanup")
+      resetPlanOperationsForTests()
+      await waitForConversationMaintenanceForTests(session.cacheDir)
     }
   })
 
@@ -1326,6 +1506,10 @@ describe("CreatePlan full-pump host write and patch matrix", () => {
         }], { sessionEditsDenied: policy === "deny" })
         await pump(session, controller as ReadableStreamDefaultController<LanguageModelV3StreamPart>, { textId: "second", reasoningId: "r2" })
         expect(parts.filter(part => part.type === "tool-call" && part.toolName === reviewTool)).toHaveLength(0)
+        if (policy === "declined") {
+          expect(parts.filter(part => part.type === "text-delta").map(part => part.delta))
+            .toEqual(["Plan execution was not approved."])
+        }
         const replies = writes.map(bytes => decodeMessage<any>("AgentClientMessage", bytes))
           .flatMap(message => message.interaction_response?.create_plan_request_response ? [message.interaction_response.create_plan_request_response.result] : [])
         expect(replies).toHaveLength(1)
