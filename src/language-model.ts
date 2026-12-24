@@ -2726,6 +2726,9 @@ export async function pumpWithRecovery(input: {
   // Ephemeral blobs written during a read-only `session.generate` turn, carried
   // across in-turn resumes because they are never written to the shared store.
   let turnReadOnlyBlobs: Map<string, Uint8Array> | undefined
+  // Only raw text from this host step can be replayed by an in-turn resume.
+  // Never carry it into the next tool step, a fresh action or a history import.
+  const answer = { text: "" }
   let resumedAttempt = false
   let noProgressResumes = 0
   let openingFailure: CursorProviderError | undefined
@@ -2750,6 +2753,7 @@ export async function pumpWithRecovery(input: {
     resumedAttempt = recovery.kind === "resume"
     // A rebase opens another conversation; its checkpoints start over.
     if (!resumedAttempt) {
+      answer.text = ""
       turnCheckpoint = undefined
       turnCheckpointImages = undefined
       turnReadOnlyBlobs = undefined
@@ -2884,6 +2888,7 @@ export async function pumpWithRecovery(input: {
           reasoningId: crypto.randomUUID(),
         },
         input.abortSignal,
+        input.controller ? answer : undefined,
       )
       try {
         await pumpPass()
@@ -6936,6 +6941,7 @@ export async function pump(
     reasoningId: string
   },
   abortSignal?: AbortSignal,
+  answer = { text: "" },
 ): Promise<void> {
   sessionManager.registerSession(session)
   const cacheDiagnostics = session.cacheDiagnostics ??= {
@@ -7337,8 +7343,48 @@ export async function pump(
     }
   }
 
+  // A checkpoint resume can start by replaying the entire visible answer
+  // with different chunk boundaries. Match just once, before opening a span.
+  // Until the full match is proven, the held prefix is recoverable by index.
+  const bufferForTitle = !session.allowTools && !session.readOnlyConversation && !session.videoTurn && !!controller
+  let previous = answer.text
+  let matched = 0
+  const flushMatch = () => {
+    if (matched) {
+      const prefix = previous.slice(0, matched)
+      answer.text += prefix
+      emitText(prefix)
+    }
+    previous = ""
+    matched = 0
+  }
+  const answerBoundary = () => {
+    flushMatch()
+    answer.text = ""
+  }
+  const streamAnswer = (text: string) => {
+    if (!text) return
+    if (previous) {
+      // Even suppressed output counts toward the CLI no-progress resume guard.
+      replaySafety.markBarrier("visible-text")
+      const count = Math.min(previous.length - matched, text.length)
+      if (previous.startsWith(text.slice(0, count), matched)) {
+        matched += count
+        if (matched < previous.length) return
+        text = text.slice(count)
+      } else {
+        text = previous.slice(0, matched) + text
+      }
+      previous = ""
+      matched = 0
+    }
+    if (controller && !bufferForTitle) answer.text += text
+    emitText(text)
+  }
+
   /** AI SDK V3 requires text-end / reasoning-end before finish or tool-call. */
   const closeOpenSpans = () => {
+    flushMatch()
     thinking.boundary()
     for (const part of spanEndParts({ textStarted, reasoningStarted, textId, reasoningId })) {
       safeEnqueue(part as V3Part)
@@ -7367,7 +7413,7 @@ export async function pump(
     // only the answer reaches the host (a title is the first line of it).
     // Side answers and video analysis keep all text. Deliver it before a resume
     // replaces this pump and its title buffer.
-    if (!session.allowTools && !session.readOnlyConversation && !session.videoTurn && controller) {
+    if (bufferForTitle) {
       toollessText += withParagraphBreak(toollessText, text)
       return
     }
@@ -8066,8 +8112,11 @@ export async function pump(
       )
     }
 
-    const textBreakBefore: boolean = textBreakPending
     const newExec = !!esm && !isExecRequestWithoutNewCall(detectExecVariantField(payload))
+    if (iu?.tool_call_started || iu?.partial_tool_call || iu?.tool_call_completed || iu?.user_message_appended
+      || iu?.thinking_delta || interactionQuery || newExec) answerBoundary()
+    if (iu?.turn_ended) answerBoundary()
+    const textBreakBefore: boolean = textBreakPending
     if (iu?.tool_call_started || iu?.tool_call_completed || iu?.step_completed || interactionQuery || newExec) {
       textBreakPending = true
     }
@@ -8148,7 +8197,7 @@ export async function pump(
       thinking.boundary(true)
     }
     if (iu?.text_delta && !session.planReviewDeclined) {
-      emitText(((iu.text_delta as Record<string, unknown>).text as string) ?? "")
+      streamAnswer(((iu.text_delta as Record<string, unknown>).text as string) ?? "")
     } else if (iu?.thinking_delta && !session.planReviewDeclined) {
       const delta = iu.thinking_delta as { text: string; thinking_style: number }
       // A title or summary must never acquire a progress note as its first line.

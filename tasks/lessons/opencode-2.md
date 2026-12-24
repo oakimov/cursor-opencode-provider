@@ -173,6 +173,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
 
 ## Catalog and permissions
 
+- **A composer label also uses `mention`.** Rejecting every labeled file
+  skipped explicit file and data attachments. Test both alongside an
+  `@file` reference and check which paths receive permission requests
+  (`test/native-media.test.ts`).
 - **A loaded catalog is not a fresh one.** The `modelsLoaded` latch let
   long-lived Locations serve the same models past the cache's 24-hour TTL
   (#194). Recheck the published snapshot's original `fetchedAt` on activity

@@ -431,6 +431,36 @@ describe("native attachments", () => {
     expect(audio.metadata?.[USER_ATTACHMENTS]).toMatchObject({ rejection: expect.stringContaining("audio") })
   })
 
+  it("admits labeled composer files and inline data while leaving @ references to the host", () =>
+    withTempHostCache(async cache => {
+      const directory = realpathSync.native(cache)
+      const file = path.join(directory, "clip.mp4")
+      writeFileSync(file, mp4)
+      const reads: string[] = []
+      const host = { location: { directory },
+        permission: { assert: async ({ resources }: { resources: string[] }) => { reads.push(...resources) } },
+        session: { get: async () => ({ id: "s", model: { providerID: "cursor", id: videoModel } }) },
+      } as unknown as PluginContext
+      const image = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1])
+      const text = "[Video 1] [Image 1] [PDF 1] @ref.png"
+      const mention = (label: string) => ({ text: label, start: text.indexOf(label), end: text.indexOf(label) + label.length })
+      const ref = { uri: pathToFileURL(path.join(directory, "ref.png")).href, mention: mention("@ref.png") }
+      const prompt: SessionPrompt = { sessionID: "s", messageID: "m", delivery: "steer", prompt: { text, files: [
+        { uri: pathToFileURL(file).href, mention: mention("[Video 1]") },
+        { uri: "data:image/png;base64," + image.toString("base64"), mention: mention("[Image 1]") },
+        { uri: "data:application/pdf;base64," + pdf.toString("base64"), mention: mention("[PDF 1]") },
+        ref,
+      ] } }
+      await admitAttachments(host, prompt, config, () => ({ wire: videoModel, limits: attachmentLimits() }))
+      expect(prompt.prompt.files).toEqual([ref])
+      expect(prompt.delivery).toBe("queue")
+      const turn = event([{ role: "user", id: "m", metadata: prompt.metadata, content: text }])
+      await includeAttachments(host, turn, config, videoModel)
+      expect(reads).toEqual(["clip.mp4", "clip.mp4"])
+      expect(turn.messages[0]?.content).toEqual([{ type: "text", text }, ...[mp4, image, pdf].map(data =>
+        expect.objectContaining({ media: expect.objectContaining({ source: { type: "bytes", data } }) }))])
+    }))
+
   it("preserves data URL order around a host-managed image without reading a path", async () => {
     const host = { session: { get: async () => ({ id: "s", model: { providerID: "cursor", id: videoModel } }) } } as unknown as PluginContext
     const opts = { ...config, originalImages: false }
