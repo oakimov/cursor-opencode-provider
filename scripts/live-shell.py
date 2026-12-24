@@ -390,15 +390,136 @@ def is_compaction(major, message):
     return info.get("role") == "assistant" and info.get("summary") is True
 
 
+def compaction_error_text(major, message):
+    if major == 2:
+        error = message.get("error")
+        if error is None:
+            return f"status={message.get('status')}"
+    else:
+        error = message.get("info", {}).get("error")
+    if isinstance(error, dict):
+        nested = error.get("data") if isinstance(error.get("data"), dict) else {}
+        return error.get("message") or nested.get("message") or error.get("name") or json.dumps(error, sort_keys=True)
+    return str(error) if error else "no error text"
+
+
 def compaction_finished(major, message):
     if not is_compaction(major, message):
         return False
     if major == 2:
-        require(message.get("status") != "failed", "Compaction failed while a background shell was finishing")
+        require(message.get("status") != "failed",
+                "Compaction failed while a background shell was finishing: " + compaction_error_text(major, message))
         return message.get("status") == "completed"
     info = message["info"]
-    require(not info.get("error"), "Compaction failed while a background shell was finishing")
+    require(not info.get("error"),
+            "Compaction failed while a background shell was finishing: " + compaction_error_text(major, message))
     return info.get("finish") == "stop"
+
+
+def redact_text(server, text):
+    secrets = [os.environ.get("CURSOR_API_KEY")]
+    if server is not None:
+        secrets.extend([
+            getattr(server, "password", None),
+            (getattr(server, "env", None) or {}).get("CURSOR_API_KEY"),
+            (getattr(server, "env", None) or {}).get("OPENCODE_AUTH_CONTENT"),
+            (getattr(server, "env", None) or {}).get("OPENCODE_SERVER_PASSWORD"),
+        ])
+    for secret in secrets:
+        if secret:
+            text = text.replace(str(secret), "<redacted>")
+    return text
+
+
+def clip_text(text, limit=400):
+    text = str(text).replace("\r", "")
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def message_summary(major, message):
+    if major == 2:
+        bits = [f"type={message.get('type')}"]
+        for key in ("status", "outcome", "finish"):
+            if message.get(key) is not None:
+                bits.append(f"{key}={message.get(key)}")
+        if message.get("error") is not None:
+            error = message.get("error")
+            bits.append("error=" + clip_text(error if isinstance(error, str) else json.dumps(error, sort_keys=True)))
+        if message.get("text"):
+            bits.append("text=" + clip_text(message.get("text")))
+        return " ".join(bits)
+    info = message.get("info") or {}
+    bits = [f"role={info.get('role')}"]
+    for key in ("finish", "summary"):
+        if info.get(key) is not None:
+            bits.append(f"{key}={info.get(key)}")
+    if info.get("error") is not None:
+        error = info.get("error")
+        bits.append("error=" + clip_text(error if isinstance(error, str) else json.dumps(error, sort_keys=True)))
+    texts = [part.get("text", "") for part in message.get("parts") or [] if part.get("type") == "text" and part.get("text")]
+    if texts:
+        bits.append("text=" + clip_text(" | ".join(texts)))
+    return " ".join(bits)
+
+
+def failure_evidence(server, error=None):
+    """Keep the process tree, probe state, summary trace and transcript of a failed live shell run."""
+    lines = ["LIVE_SHELL_EVIDENCE"]
+    if error is not None:
+        lines.append(f"error={error}")
+    try:
+        table = subprocess.check_output(["ps", "-eo", "pid,ppid,pgid,stat,wchan:24,cmd"], text=True, timeout=5)
+        lines.append("process-tree:")
+        lines.extend(table.splitlines())
+    except (OSError, subprocess.SubprocessError) as caught:
+        lines.append(f"process-tree unavailable ({type(caught).__name__})")
+    if server is None:
+        return redact_text(server, "\n".join(lines) + "\n")
+    lines.append("probes:")
+    for name, probe in (getattr(server, "probes", None) or {}).items():
+        started = ""
+        with contextlib.suppress(OSError):
+            if probe.started.exists():
+                started = probe.started.read_text(encoding="utf-8", errors="replace").strip()
+        lines.append(
+            f"  {name} started={probe.started.exists()} pid={started or '-'} "
+            f"release={probe.release.exists()} finished={probe.finished.exists()}"
+        )
+    deadline = getattr(server, "deadline", None)
+    if deadline is not None:
+        lines.append(
+            f"  deadline started={deadline.started.exists()} terminated={deadline.terminated.exists()} "
+            f"finished={deadline.finished.exists()}"
+        )
+    trace = getattr(server, "trace", None)
+    if trace is not None and Path(trace).exists():
+        with contextlib.suppress(OSError):
+            summarize = [line for line in Path(trace).read_text(encoding="utf-8", errors="replace").splitlines()
+                         if "summarize:" in line]
+            lines.append("summarize:")
+            lines.extend(summarize[-40:] or ["  (none)"])
+    for scenario, session in getattr(server, "sessions", []) or []:
+        lines.append(f"transcript {scenario}:")
+        try:
+            messages = server.messages(session)
+        except Exception as caught:
+            lines.append(f"  unreadable ({type(caught).__name__})")
+            continue
+        for index, message in enumerate(messages[-40:]):
+            lines.append(f"  {index}: {message_summary(server.major, message)}")
+        for message in messages:
+            if is_compaction(server.major, message):
+                lines.append("compaction: " + message_summary(server.major, message))
+    root = getattr(server, "root", None)
+    if root is not None:
+        for log in sorted(Path(root).glob("server-*.err")) + sorted(Path(root).glob("server-*.out")):
+            try:
+                tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+            except OSError:
+                continue
+            lines.append(f"{log.name}:")
+            lines.extend(tail or ["  (empty)"])
+    return redact_text(server, "\n".join(lines) + "\n")
 
 
 def model_calls(major, messages):
@@ -681,6 +802,7 @@ def main():
     failed = False
     records = []
     for major, name, scenario in ((1, "opencode1", classic), (2, "opencode", native)):
+        evidence = ""
         try:
             binary = shutil.which(name)
             require(binary, f"OpenCode {major}.x binary is unavailable")
@@ -692,6 +814,12 @@ def main():
                 try:
                     server.start()
                     scenario(server)
+                except Exception as error:
+                    # Collect the session while it still exists. Cleanup and the
+                    # temporary directory would otherwise delete the only copy.
+                    with contextlib.suppress(Exception):
+                        evidence = failure_evidence(server, error)
+                    raise
                 finally:
                     try:
                         records.extend(model_records(server))
@@ -699,10 +827,14 @@ def main():
                         server.cleanup()
         except Failure as error:
             print(f"LIVE_SHELL_{major}=failed ({error})", flush=True)
+            if evidence:
+                print(evidence, end="", flush=True)
             failed = True
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             # Requests, process logs, and handoff state can contain credentials.
             print(f"LIVE_SHELL_{major}=failed ({type(error).__name__})", flush=True)
+            if evidence:
+                print(evidence, end="", flush=True)
             failed = True
     for line in MODEL_STATS["report_lines"](records):
         print(line, flush=True)
