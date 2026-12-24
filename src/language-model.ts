@@ -9163,7 +9163,7 @@ export async function pump(
           ) {
             const root = runtimeRootFromContext(session.requestContext)
             const terminalsFolder = root ? path.join(root, "terminals") : undefined
-            const shellMeta = shellPolicy?.nativeOpenCode2
+            const shellMeta = shellPolicy?.nativeOpenCode2 || shellPolicy?.mcpShell
               ? {
                   ...parsed.resultMetadata,
                   working_directory: path.resolve(workspaceRootFromRequestContext(session.requestContext), shellPolicy.workingDirectory || "."),
