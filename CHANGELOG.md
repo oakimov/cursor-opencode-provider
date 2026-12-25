@@ -12,6 +12,10 @@
 - `bun run test` runs the test files in parallel, slowest first. CI, publishing and the review harness use the same runner ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - The Docker review harness uses Bun 1.5.0. Rebuild its image once with `--build-image` ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 
+### Fixed
+
+- A background shell whose supervisor is killed right after it starts no longer leaves its output process running ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+
 ## [0.11.0] - 2026-12-25
 
 ### Breaking Changes

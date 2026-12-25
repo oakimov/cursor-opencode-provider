@@ -415,6 +415,7 @@ watchdog=""
 handoff_watcher=""
 aborted=0
 group_stopped=0
+group_started=0
 group_mode=""
 napper=""
 group_lost=0
@@ -603,7 +604,7 @@ if [ "$aborted" = 0 ]; then
   if [ ! -f "$job/group-ready" ]; then
     stop_group; stop_job "$collector"; fail 'Background command group failed to initialize'
   fi
-  printf '%s\n' "$supervisor" >"$job/ready"
+  group_started=1
 fi
 # A TERM that reaches a helper before it has reset the supervisor's traps is
 # discarded, so the helpers also stop on their own once job/finishing exists.
@@ -655,6 +656,11 @@ if [ "$aborted" = 0 ]; then
   fi
   ) 6<"$idle_pipe" 4>&- 7>&- &
   updater=$!
+fi
+# Only now: once the start is reported, a helper stops what an abrupt death of
+# this process leaves running.
+if [ "$group_started" = 1 ]; then
+  printf '%s\n' "$supervisor" >"$job/ready"
 fi
 # The nap is only a backstop: command exit, storage failure, timeouts and
 # cancellation all signal this process and end it early. It also bounds how

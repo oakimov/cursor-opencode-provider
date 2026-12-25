@@ -829,8 +829,14 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     }
   }, 20_000)
 
-  it("stops a killed supervisor's collector while a detached descendant holds the output open", async () => {
+  it.each([["", 0], [", killed as soon as it reports a start", 1]] as const)("stops a killed supervisor's collector while a detached descendant holds the output open%s", async (_when, delay) => {
     const terminal = job("bash -c 'set -m; sleep 30 & echo $! > daemon.pid'; sleep 30", { backgroundSpawn: true })
+    // A busy machine can stop the supervisor just before it starts the helper that outlives it.
+    const runner = path.join(terminal.directory, "runner.sh")
+    const helper = 'if [ "$aborted" = 0 ]; then\n  (\n  while'
+    const script = fs.readFileSync(runner, "utf8")
+    expect(script.split(helper)).toHaveLength(2)
+    if (delay) fs.writeFileSync(runner, script.replace(helper, `sleep ${delay}\n${helper}`))
     const launched = await launch(terminal)
     const supervisor = Number(/__CURSOR_BACKGROUND_SHELL__\d+:(\d+):/.exec(launched.stdout)![1])
     await waitUntil(() => fs.existsSync(path.join(root, "daemon.pid")))

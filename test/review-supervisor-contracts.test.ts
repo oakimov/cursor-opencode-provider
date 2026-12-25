@@ -13,7 +13,6 @@ const script = path.join(root, "scripts/review-supervisor-contracts.mjs")
 // Lines of src/terminal-runner.ts that the Linux-only tests below replace.
 const anchors = {
   ready: 'printf \'%s\\n\' "$supervisor" >"$job/ready"',
-  updater: '(\n  while [ ! -f "$job/finishing" ] && pause 1',
   wait: 'while [ "$left" -gt 0 ] && pause "$1"; do left=$((left - 1)); done',
   wakeLostLeader: 'if ! kill -0 "$command_pid" 2>/dev/null; then',
 }
@@ -62,8 +61,8 @@ test.skipIf(process.platform !== "linux").each([
   const source = fs.readFileSync(file, "utf8")
   // Hold execution on either side of publishing readiness, before the probe
   // can observe an active wait and kill the supervisor itself.
-  const hold = startup ? anchors.ready : anchors.updater
-  fs.writeFileSync(file, source.replace(hold, `sleep 30\n${hold}`))
+  const held = startup ? `sleep 30\n${anchors.ready}` : `${anchors.ready}\nsleep 30`
+  fs.writeFileSync(file, source.replace(anchors.ready, () => held))
   const child = Bun.spawn([process.execPath, script, subject], {
     env: { ...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch },
     stdout: "pipe", stderr: "pipe",
