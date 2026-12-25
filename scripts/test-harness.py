@@ -230,7 +230,6 @@ def settle(child: subprocess.Popen) -> None:
 
 def keep(source, log: Path) -> threading.Thread:
     """Show a check's output and save it, until its last writer is gone."""
-    log.parent.mkdir(parents=True, exist_ok=True)
     keeper = keep_output.Keeper(log)
 
     def pump() -> None:

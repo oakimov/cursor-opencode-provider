@@ -561,6 +561,16 @@ keeper.close()
 `, path.join(root, "scripts/lib"), log], { encoding: "utf8" })
       expect(bounded.status, bounded.stderr).toBe(0)
       expect(fs.readFileSync(log, "utf8")).toMatch(/^line 0\nline 1\nline 2\n\n\[\d+ characters left out here\]\n\nline 998\nline 999\n$/)
+      // A terminal that is gone does not end the saved copy.
+      const unseen = spawnSync("python3", ["-B", "-c", `
+import io, sys; sys.path.insert(0, sys.argv[1])
+import keep_output
+class Gone:
+    def write(self, data): raise OSError(5, "Input/output error")
+keep_output.copy(io.BytesIO(b"one\\ntwo\\n"), Gone(), keep_output.Keeper(sys.argv[2], {}))
+`, path.join(root, "scripts/lib"), log], { encoding: "utf8" })
+      expect(unseen.status, unseen.stderr).toBe(0)
+      expect(fs.readFileSync(log, "utf8")).toBe("one\ntwo\n")
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }

@@ -1223,11 +1223,17 @@ These are failure lessons shared by both hosts, not a replacement for
   `pivot_root`. The nested-entry regression also creates a raw child
   namespace to prove it cannot remount or modify an ancestor read-only
   bind (`runs nested isolation with no capabilities and keeps ancestor binds read-only`).
-  In the macOS question tests, a restricted PATH selected the Xcode Python
-  launcher. The system Git launcher needed the same blocked library.
-  Resolve both executables before restricting their environment. A local
-  fetch also invokes `git-upload-pack` by name, so preserve that helper too
-  (`questionCli`, `checkLive`, `isolate_darwin_launched_file`).
+  On macOS the `git` and `python3` of `/usr/bin` only launch Xcode's, which the
+  sandbox blocks. Fixing the one test that hit it left the trap open: five more
+  tests failed later, and only on a reviewer's Mac, because CI never ran a test in
+  that sandbox (#353). `systemPath` now links working ones, `git-upload-pack` for
+  a local fetch included, and the macOS CI job runs the review script tests in the
+  sandbox (`isolate_darwin_launched_file`).
+- **A helper on the side must not end the work.** `isolated-check.sh` piped each
+  step through a Python process that saves its output. When that could not start,
+  or the disk was full, the closed pipe killed the whole check. A tool on PATH is
+  not a tool that runs: try it before relying on it, and let a copy fail without
+  its source (`check_open_logs`, `Keeper` in `scripts/lib/keep_output.py`).
 - **`/usr/bin` is not where every Linux keeps its tools.** NixOS has only `env`
   there and `sh` in `/bin`, so the boundary and every test with a fixed
   `/usr/bin:/bin` failed. Detect it by the missing tools, not by `/nix/store`,

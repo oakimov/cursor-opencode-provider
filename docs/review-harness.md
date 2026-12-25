@@ -149,6 +149,9 @@ other argument goes to `bun test`, such as `./test/session.test.ts`,
 CI, publishing, `scripts/test-harness.py` and `scripts/isolated-check.sh` all
 use this runner. The isolated check runs the harness checkout's own copy
 against the pull request, so it also works for a head that predates the runner.
+The macOS CI job also runs the tests of the review scripts inside the sandbox that
+the isolated check uses, where the system's `git` and `python3` do not work. Take
+a PATH for such a test from `SYSTEM_PATH`, which has working ones.
 
 #### Diagnosing a failed run
 
@@ -175,6 +178,8 @@ crashed, a cancelled job and a run stopped at its limit of 20 minutes
 and the tests that were still running. `CURSOR_TEST_RESULTS` moves the directory and `CURSOR_TEST_KEEP=1` keeps
 a passing run. Credentials are stripped with the patterns in
 `scripts/lib/secret-patterns.json` and the values of variables named like one.
+When the output cannot be saved, because the disk is full or python3 does not
+run, the check says so and goes on without the copy.
 A test adds its own evidence with `note` or `noteProcess` from
 `test/diagnostics.ts`.
 

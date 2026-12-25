@@ -358,12 +358,20 @@ check_begin_sandbox() {
 # Name every missing tool before anything is fetched. Otherwise the steps that
 # start one fail minutes later, as if the pull request had broken them.
 check_require_tools() {
-  local tool missing=""
+  local tool missing="" broken=""
   for tool in "${CHECK_TOOLS[@]}"; do
     [[ -n "$(type -P "$tool")" ]] || missing="${missing:+${missing}, }${tool}"
   done
-  [[ -z "$missing" ]] && return 0
-  echo "Not on PATH: ${missing}. Nothing was checked; add what is missing and run again." >&2
+  if [[ -n "$missing" ]]; then
+    echo "Not on PATH: ${missing}. Nothing was checked; add what is missing and run again." >&2
+    return 1
+  fi
+  # macOS has a git and a python3 that only start Xcode's, installed or not.
+  for tool in "${CHECK_TOOLS[@]}"; do
+    "$tool" --version </dev/null >/dev/null 2>&1 || broken="${broken:+${broken}, }${tool}"
+  done
+  [[ -z "$broken" ]] && return 0
+  echo "On PATH, but failed to run: ${broken}. Nothing was checked; \`${broken%%,*} --version\` shows why." >&2
   return 1
 }
 
@@ -493,15 +501,23 @@ check_supervise() {
   return "$status"
 }
 
-# Create the directory for this run's logs. Without python3 none are kept.
+# Create the directory for this run's logs. Without a python3 that can save
+# them none are kept: a step whose reader does not start dies of the closed
+# pipe, and the check with it.
 check_open_logs() {
-  local commit="$1"
+  local commit="$1" problem
   [[ -f "$ROOT/scripts/lib/keep_output.py" ]] && command -v python3 >/dev/null 2>&1 || return 0
   check_log_dir="${CURSOR_TEST_RESULTS:-$ROOT/test-results}/check-${pr}-${commit:0:12}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
   if ! mkdir -p "$check_log_dir"; then
     check_log_dir=""
     return 0
   fi
+  if ! problem="$(python3 -B "$ROOT/scripts/lib/keep_output.py" "$check_log_dir/probe" </dev/null 2>&1)"; then
+    echo "No logs are kept, because python3 cannot save them: ${problem##*$'\n'}" >&2
+    check_close_logs 0
+    return 0
+  fi
+  rm -f "$check_log_dir/probe"
   # Each failed check keeps its logs. Ten are enough to compare. Only names
   # made above are removed: $CURSOR_TEST_RESULTS can hold anything else.
   local old
@@ -1215,12 +1231,13 @@ check_step() {
 # each failure: a pull request may predate the runner, or change it.
 # macOS cannot mount a private /tmp; the preload redirects those paths. It is
 # read from the harness: the subject's tree can hold symlinks to host files.
+# Arguments select test files; without any the whole suite runs.
 check_unit_tests() {
   local runner=(bun --no-env-file /opt/harness/scripts/run-tests.ts)
   if [[ "$(uname -s)" == Darwin ]]; then
     runner+=(--preload /opt/harness/scripts/sandbox-tmpdir-preload.ts)
   fi
-  check_step UNIT_TESTS "${runner[@]}"
+  check_step UNIT_TESTS "${runner[@]}" "$@"
 }
 
 check_live_pricing() {

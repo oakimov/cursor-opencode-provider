@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { posixOnly } from "./platform.js"
 import { bash, bashHere, hostKernel, root, run, secret, selectedPython, SYSTEM_PATH, without, writeTimeoutAdapter } from "./review-scripts-fixture.js"
+import { SYSTEM_TOOLS } from "./system-path.js"
 
 // Each case spawns Python, Bash or Git several times; Bun's 5 s default fails
 // under ordinary machine load, unevenly across cases.
@@ -59,6 +60,21 @@ describe("isolated check", () => {
         expect(result.stderr).toContain(`Not on PATH: ${missing.join(", ")}. Nothing was checked`)
         expect(fs.existsSync(path.join(directory, "tool-called"))).toBe(false)
       }
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(posixOnly)("names the tools that are on PATH but do not run", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-tools-"))
+    const stub = (tool: string, code: number) =>
+      fs.writeFileSync(path.join(directory, tool), `#!/bin/sh\necho "${tool} $*" >> "$HOME/ran"\nexit ${code}\n`, { mode: 0o755 })
+    try {
+      for (const tool of ["bun", "git", "python3", "node"]) stub(tool, ["git", "python3"].includes(tool) ? 1 : 0)
+      const result = bash(["scripts/isolated-check.sh", "156"], { env: without([], { HOME: directory, PATH: `${directory}:${SYSTEM_PATH}` }) })
+      expect(result.status, result.stderr).toBe(2)
+      expect(result.stderr).toBe("On PATH, but failed to run: git, python3. Nothing was checked; `git --version` shows why.\n")
+      expect(fs.readFileSync(path.join(directory, "ran"), "utf8")).toBe("bun --version\ngit --version\npython3 --version\nnode --version\n")
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
@@ -265,7 +281,8 @@ describe("isolated check", () => {
       const result = bashHere(layout, { STORE: store, PATH: SYSTEM_PATH })
       expect(result.status, result.stderr).toBe(0)
       expect(result.stdout).toBe("usual\n")
-      expect(SYSTEM_PATH).toBe("/usr/bin:/bin")
+      // Nothing is linked for it: the macOS sandbox links two tools, NixOS all of them.
+      expect(fs.existsSync(path.join(os.tmpdir(), SYSTEM_TOOLS, "cat"))).toBe(false)
       const tools = bashHere(`${layout}\ncheck_tool_path`, { STORE: store, PATH: `${SYSTEM_PATH}:${bin}` })
       expect(tools.stdout).not.toContain(bin)
     } finally {
@@ -617,10 +634,10 @@ exit 0
     expect(fs.existsSync(home!)).toBe(false)
   })
 
-  it.skipIf(posixOnly)("keeps the output of a failed check, without credentials, after its trees are gone", () => {
-    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-kept-")))
-    const results = path.join(directory, "results")
-    const check = (step: string, finish: string) => bashHere(`
+  /** One step of a check, with its logs in DIRECTORY/results and its trees in DIRECTORY/trees. */
+  function keptCheck(directory: string, step: string, finish: string, { before = "", bin = "" } = {}) {
+    fs.mkdirSync(path.join(directory, "trees"), { recursive: true })
+    return bashHere(`
       set -uo pipefail
       source scripts/isolated-check.sh
       pr=7
@@ -628,13 +645,59 @@ exit 0
       compare_dir="$(mktemp -d "$TREES/compare.XXXXXX")"
       trap check_cleanup EXIT
       check_open_logs 1234567890abcdef
+      ${before}
       step() { ${step}; }
       code=0
       check_kept STEP step || code=$?
-      echo "step=$code kept=$(ls "$check_log_dir") pipes=$(ls "$compare_dir")"
+      kept=""
+      [[ -z "$check_log_dir" ]] || kept="$(ls "$check_log_dir")"
+      echo "step=$code kept=$kept pipes=$(ls "$compare_dir")"
       ${finish}
-    `, { TREES: path.join(directory, "trees"), CURSOR_TEST_RESULTS: results, CURSOR_API_KEY: secret })
-    fs.mkdirSync(path.join(directory, "trees"))
+    `, {
+      TREES: path.join(directory, "trees"),
+      CURSOR_TEST_RESULTS: path.join(directory, "results"),
+      CURSOR_API_KEY: secret,
+      PATH: `${bin ? `${bin}:` : ""}${SYSTEM_PATH}`,
+    })
+  }
+
+  // More than a pipe holds, so the step still writes when its reader is gone.
+  const longStep = 'seq 40000; echo "the last line"; return 7'
+  const longOutput = `${Array.from({ length: 40_000 }, (_, line) => `${line + 1}\n`).join("")}the last line\nstep=7 `
+
+  it.skipIf(posixOnly)("goes on without saved logs when python3 does not run", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-kept-")))
+    const bin = path.join(directory, "bin")
+    fs.mkdirSync(bin)
+    fs.writeFileSync(path.join(bin, "python3"), "#!/bin/sh\necho starting >&2\necho 'xcrun: error: unable to load libxcrun' >&2\nexit 1\n", { mode: 0o755 })
+    try {
+      const result = keptCheck(directory, longStep, 'exit "$code"', { bin })
+      expect(result.status, result.stderr).toBe(7)
+      expect(result.stdout === `${longOutput}kept= pipes=\n`, result.stdout.slice(-200)).toBe(true)
+      expect(result.stderr).toBe("No logs are kept, because python3 cannot save them: xcrun: error: unable to load libxcrun\n")
+      expect(fs.existsSync(path.join(directory, "results"))).toBe(false)
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(posixOnly)("goes on when a step's output can no longer be saved", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-kept-")))
+    try {
+      // Like a full disk: from here on no file can grow.
+      const result = keptCheck(directory, longStep, 'exit "$code"', { before: "ulimit -f 0" })
+      expect(result.status, result.stderr).toBe(7)
+      expect(result.stdout.startsWith(`${longOutput}kept=STEP.log pipes=\nCHECK_LOGS=`), result.stdout.slice(-200)).toBe(true)
+      expect(result.stderr).toMatch(/^The saved copy of this output is incomplete: .+\n$/)
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(posixOnly)("keeps the output of a failed check, without credentials, after its trees are gone", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-kept-")))
+    const results = path.join(directory, "results")
+    const check = (step: string, finish: string) => keptCheck(directory, step, finish)
     // The newest ten stay, with whatever else is in the operator's directory.
     const earlier = Array.from({ length: 11 }, (_, day) => `check-6-1234567890ab-202001${10 + day}T000000Z-1`)
     for (const [age, name] of ["check-notes", ...earlier].entries()) {
@@ -851,14 +914,6 @@ exit 0
         // with a stub on PATH and print the variables they were given.
         const bin = path.join(directory, "bin")
         fs.mkdirSync(bin)
-        // Keep the sandbox's Git (including the local fetch helper) and Python
-        // when narrowing PATH. The system launchers need blocked Xcode libraries.
-        if (process.platform === "darwin" && process.env.CURSOR_ISOLATE_SANDBOX === "1") {
-          const selectedGit = bash(["-c", "command -v git"]).stdout.trim()
-          fs.symlinkSync(selectedGit, path.join(bin, "git"))
-          fs.symlinkSync(selectedGit, path.join(bin, "git-upload-pack"))
-          fs.symlinkSync(selectedPython(), path.join(bin, "python3"))
-        }
         if (hosts) {
           if (hosts.recorded !== undefined) {
             fs.mkdirSync(path.join(checkout, "scripts"), { recursive: true })

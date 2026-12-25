@@ -100,11 +100,16 @@ class Redactor:
 
 
 class Keeper:
-    """Writes a bounded, redacted copy of an output to a file."""
+    """Writes a bounded, redacted copy of an output to a file.
+
+    A file that cannot be written ends the copy, not the output: `error` has the
+    reason, which is also printed once.
+    """
 
     def __init__(self, path, environment=None, head=KEEP_HEAD, tail=KEEP_TAIL):
+        self.error: OSError | None = None
         self._redact = Redactor(environment)
-        self._file = open(path, "w", encoding="utf-8", newline="\n")
+        self._file = None
         self._room = head
         self._tail = collections.deque()
         self._tail_size = 0
@@ -114,9 +119,38 @@ class Keeper:
         self._decode = codecs.getincrementaldecoder("utf-8")("replace").decode
         self._line = ""
         self._skipping = False
+        self._attempt(lambda: self._open(Path(path)))
 
     def write(self, data: bytes) -> None:
         """Take a line, or a part of one that does not end in a newline yet."""
+        self._attempt(lambda: self._take(data))
+
+    def close(self) -> None:
+        self._attempt(self._finish)
+        if self._file is not None:
+            try:
+                self._file.close()
+            except OSError as error:
+                self._fail(error)
+
+    def _attempt(self, step) -> None:
+        if self.error is not None:
+            return
+        try:
+            step()
+        except OSError as error:
+            self._fail(error)
+
+    def _fail(self, error: OSError) -> None:
+        if self.error is None:
+            self.error = error
+            print(f"The saved copy of this output is incomplete: {error}", file=sys.stderr, flush=True)
+
+    def _open(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = open(path, "w", encoding="utf-8", newline="\n")
+
+    def _take(self, data: bytes) -> None:
         self._line += self._decode(data)
         if self._line.endswith("\n"):
             self._end_line()
@@ -147,7 +181,7 @@ class Keeper:
             self._tail_size -= removed
             self._dropped += removed
 
-    def close(self) -> None:
+    def _finish(self) -> None:
         self._line += self._decode(b"", True)
         if self._line or self._skipping:
             self._end_line()
@@ -155,11 +189,15 @@ class Keeper:
             self._file.write(f"\n[{self._dropped} characters left out here]\n\n")
         self._file.writelines(self._tail)
         self._tail.clear()
-        self._file.close()
+        self._file.flush()
 
 
 def copy(source, target, keeper: Keeper) -> None:
-    """Copy until the input ends. A closed target does not stop the kept copy."""
+    """Copy until the input ends.
+
+    Neither a closed target nor a failed copy stops the other: with no reader,
+    whatever writes the input would be killed.
+    """
     try:
         while line := source.readline(LINE_LIMIT):
             keeper.write(line)
@@ -167,7 +205,7 @@ def copy(source, target, keeper: Keeper) -> None:
                 try:
                     target.write(line)
                     target.flush()
-                except (BrokenPipeError, ValueError):
+                except (OSError, ValueError):
                     target = None
     finally:
         keeper.close()
@@ -180,8 +218,9 @@ def main(argv: list[str]) -> int:
     for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), signal.SIG_IGN)
-    copy(sys.stdin.buffer, sys.stdout.buffer, Keeper(argv[0]))
-    return 0
+    keeper = Keeper(argv[0])
+    copy(sys.stdin.buffer, sys.stdout.buffer, keeper)
+    return 1 if keeper.error else 0
 
 
 if __name__ == "__main__":
