@@ -459,6 +459,8 @@ check_refuse_moved_commit() {
 
 check_child=""
 check_signal=""
+# Whether a boundary of this run received CURSOR_API_KEY.
+check_key_given=0
 
 # Record the first cancellation signal and ask isolate-run.sh to stop. A
 # background job cannot trap INT or QUIT, so the request is always TERM.
@@ -479,6 +481,7 @@ check_note_signal() {
 # script starts goes through here, the live test's included.
 check_supervise() {
   local status
+  if [[ " $* " == *" --env CURSOR_API_KEY "* ]]; then check_key_given=1; fi
   check_signal=""
   check_child=""
   trap 'check_note_signal TERM' TERM
@@ -536,8 +539,10 @@ check_close_logs() {
     rm -rf "$check_log_dir"
     rmdir "${check_log_dir%/*}" 2>/dev/null || true
   else
-    # The test runner writes its report into the tree, which goes away next.
-    if [[ -n "$worktree" && -d "$worktree/test-results" ]]; then
+    # The test runner writes its report into the tree, which goes away next. It
+    # is there when the unit tests did not pass, and then no live run starts.
+    # After one, any file in the tree can hold the key in some form.
+    if [[ "$check_key_given" -eq 0 && -n "$worktree" && -d "$worktree/test-results" ]]; then
       python3 -B "$ROOT/scripts/lib/keep_files.py" "$worktree/test-results" "$check_log_dir/test-results" || true
     fi
     echo "CHECK_LOGS=$check_log_dir" >&"$check_stdout"

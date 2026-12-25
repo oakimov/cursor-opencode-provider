@@ -745,7 +745,7 @@ exit 0
     const report = `
       mkdir -p "$worktree/test-results/run-1/files"
       cd "$worktree/test-results/run-1"
-      echo why > report.txt
+      echo "why key=$CURSOR_API_KEY" > report.txt
       echo events > files/1.jsonl
       ln -s "$TREES/../outside/private.txt" linked.txt
       ln -s "$TREES/../outside" linked
@@ -757,7 +757,7 @@ exit 0
       expect(failed.stderr).toBe("")
       const logs = failed.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!
       expect(listed(logs)).toEqual(["STEP.log", "test-results", "test-results/run-1", "test-results/run-1/files", "test-results/run-1/files/1.jsonl", "test-results/run-1/report.txt"])
-      expect(fs.readFileSync(path.join(logs, "test-results/run-1/report.txt"), "utf8")).toBe("why\n")
+      expect(fs.readFileSync(path.join(logs, "test-results/run-1/report.txt"), "utf8")).toBe("why key=[redacted]\n")
       expect(fs.readdirSync(path.join(directory, "trees"))).toEqual([])
 
       // The whole directory can be a link as well.
@@ -765,6 +765,12 @@ exit 0
       expect(linked.status, linked.stderr).toBe(5)
       expect(listed(linked.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!)).toEqual(["STEP.log"])
       expect(fs.readdirSync(outside)).toEqual(["private.txt"])
+
+      // Once a live run had the key, no file it could write is copied.
+      const live = keptCheck(directory, `${report}; cd "$ROOT"; check_run_live "$worktree"; return 5`, 'exit "$code"', { before: "ROOT_SCRIPTS=$ROOT; ROOT=$TREES/../stand-in; mkdir -p \"$ROOT/scripts\"; ln -s \"$ROOT_SCRIPTS/scripts/lib\" \"$ROOT/scripts/lib\"; printf '#!/bin/sh\\necho \"given $*\"\\n' > \"$ROOT/scripts/isolate-run.sh\"; chmod +x \"$ROOT/scripts/isolate-run.sh\"" })
+      expect(live.status, live.stderr).toBe(5)
+      expect(live.stdout).toContain("--env CURSOR_API_KEY")
+      expect(listed(live.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!)).toEqual(["STEP.log"])
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
@@ -774,7 +780,7 @@ exit 0
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-kept-")))
     const source = path.join(directory, "source")
     fs.mkdirSync(source)
-    for (const name of ["a", "b", "c"]) fs.writeFileSync(path.join(source, name), "12345")
+    for (const name of ["a", "b", "c"]) fs.writeFileSync(path.join(source, name), "12345\n")
     const kept = (target: string, limits: string) => {
       const result = spawnSync("python3", ["-B", "-c",
         `import sys; sys.path.insert(0, sys.argv[1]); from keep_files import Copier; c = Copier(${limits}); c.tree(sys.argv[2], sys.argv[3]); print(c.problems)`,
@@ -783,9 +789,9 @@ exit 0
       return [result.stdout.trim(), ...fs.readdirSync(path.join(directory, target)).sort().map((name) => fs.readFileSync(path.join(directory, target, name), "utf8"))]
     }
     try {
-      expect(kept("all", "")).toEqual(["[]", "12345", "12345", "12345"])
-      expect(kept("files", "files=2")).toEqual(["['too many files; the rest is left out']", "12345", "12345"])
-      expect(kept("size", "size=7")).toEqual(["['too large; the rest is left out']", "12345", "12"])
+      expect(kept("all", "")).toEqual(["[]", "12345\n", "12345\n", "12345\n"])
+      expect(kept("files", "files=2")).toEqual(["['too many files; the rest is left out']", "12345\n", "12345\n"])
+      expect(kept("size", "size=8")).toEqual(["['too large; the rest is left out']", "12345\n", ""])
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
