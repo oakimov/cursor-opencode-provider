@@ -29,6 +29,7 @@ import { seedText } from "./seed-text.js"
 import { withTempHostCache } from "./host-cache.js"
 import { hostReader } from "./host-reader.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
+import { waitUntil } from "./wait-until.js"
 
 const ORIGIN = "https://agentn.run-error-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -330,9 +331,8 @@ describe("checkpoint eligibility across host results", () => {
             return message.conversation_checkpoint_update?.every((byte, index) => byte === checkpoint[index])
               && message.conversation_checkpoint_update.length === checkpoint.length
           }) ?? false
-          for (let i = 0; i < 200 && !arrived(); i++) await new Promise(resolve => setTimeout(resolve, 1))
-          checkpointArrivedDuringDrain = arrived()
-          expect(checkpointArrivedDuringDrain).toBe(true)
+          await waitUntil(arrived)
+          checkpointArrivedDuringDrain = true
           blocked = false
           drainDone()
         }
@@ -408,7 +408,7 @@ describe("checkpoint eligibility across host results", () => {
         expect(requests).toHaveLength(2)
         expect(requests[1]!.action.resume_action).toBeDefined()
         expect(requests[1]!.conversation_id).toBe(requests[0]!.conversation_id)
-        for (let i = 0; i < 200 && contexts.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 1))
+        await waitUntil(() => contexts.length >= 2)
         expect(contexts).toHaveLength(2)
         const beforeContext = decodeMessage<Record<string, unknown>>("RequestContext", contexts[0]!)
         const afterContext = decodeMessage<Record<string, unknown>>("RequestContext", contexts[1]!)
@@ -908,14 +908,13 @@ describe("checkpoint eligibility across host results", () => {
         if (mode === "running-held") {
           const open = sessionManager.findOpenByOpenCodeSessionId(key)!
           runStream!.write(frame(abortId(2)))
-          for (let i = 0; i < 200 && !open.pending.get(2)?.aborted; i++) await new Promise(resolve => setTimeout(resolve, 5))
-          expect(open.pending.get(2)?.aborted).toBe(true)
+          await waitUntil(() => open.pending.get(2)?.aborted === true)
           // Cursor closes the stream after aborting step 2; host still delivers step 2's result to doStream.
           runStream!.end()
         } else if (mode === "malformed-held") {
           const open = sessionManager.findOpenByOpenCodeSessionId(key)!
           runStream!.write(frame(abortExtraField(2)))
-          for (let i = 0; i < 200 && (open.heldFrames?.length ?? 0) === 0; i++) await new Promise(resolve => setTimeout(resolve, 5))
+          await waitUntil(() => (open.heldFrames?.length ?? 0) > 0)
           expect(open.pending.get(2)?.aborted).toBeUndefined()
           expect(open.heldFrames?.length).toBe(1)
         }
@@ -1363,8 +1362,7 @@ describe("a Run lost while the host ran its call", () => {
           connection.destroy()
           connection = connect()
         } else first.end()
-        for (let i = 0; i < 500 && !held.closed; i++) await new Promise((resolve) => setTimeout(resolve, 2))
-        expect(held.closed).toBe(true)
+        await waitUntil(() => held.closed)
         expect(sessionManager.classify(held.sessionId, 2)).toEqual({ kind: "terminal", reason: how === "error" ? "remote-error" : "remote-clean-close" })
       }
       await test({ model, options, prompt, requests, key, second, lose })
@@ -1617,9 +1615,8 @@ describe("follow-up checkpoint arrival", () => {
           await reopen(text, signal)
           // Force the replacement's frames into the transport queue while the
           // caller still awaits reopen (as while draining the previous stream).
-          for (let i = 0; i < 100 && lastFrameArrival() === before; i++) await Bun.sleep(1)
-          arrivedBeforeReopenReturned = lastFrameArrival() > before
-          expect(arrivedBeforeReopenReturned).toBe(true)
+          await waitUntil(() => lastFrameArrival() > before)
+          arrivedBeforeReopenReturned = true
         }
         firstRun!.write(frame(encodeMessage("AgentServerMessage", { interaction_update: { turn_ended: {} } })))
       }

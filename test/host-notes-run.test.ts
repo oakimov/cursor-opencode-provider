@@ -48,6 +48,7 @@ import {
 import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { withTempHostCache } from "./host-cache.js"
 import { hostReader } from "./host-reader.js"
+import { waitUntil } from "./wait-until.js"
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
 type ClientMessage = Record<string, any>
@@ -668,7 +669,7 @@ describe("history images through a full provider Run", () => {
     const reader = hostReader(stream)
     const drained = (async () => { try { while (!(await reader.read()).done); } catch { /* cancelled */ } })()
     const conversationId = sessionIdToUuid(sessionKey)
-    for (let i = 0; i < 200 && getCheckpoint(conversationId)?.[2] !== 20; i++) await Bun.sleep(10)
+    await waitUntil(() => getCheckpoint(conversationId)?.[2] === 20)
     if (host === 1) {
       // What the AI SDK does when OpenCode 1.x stops a turn.
       stop.abort()
@@ -678,7 +679,7 @@ describe("history images through a full provider Run", () => {
       await notifyHostInterrupt(sessionKey, "user", Date.now())
     }
     await drained
-    for (let i = 0; i < 500 && sessionManager.findOpenByOpenCodeSessionId(sessionKey); i++) await Bun.sleep(10)
+    await waitUntil(() => !sessionManager.findOpenByOpenCodeSessionId(sessionKey))
     await collect(model(root), [...turn2, assistant("Looking"), user("Try again.")], sessionKey)
 
     expect(runs[1]!.received.filter((message) => message.conversation_action?.cancel_action)).toHaveLength(1)
@@ -1826,7 +1827,7 @@ describe("host notes through a full provider Run", () => {
       const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)!
       runs[0]!.send({ conversation_checkpoint_update: noteCheckpoint })
       const seen = () => !!held.heldFrames?.length || Buffer.from(getCheckpoint(held.conversationId) ?? []).equals(noteCheckpoint)
-      for (let i = 0; i < 200 && !seen(); i++) await new Promise((resolve) => setTimeout(resolve, 5))
+      await waitUntil(seen)
 
       await notifyHostInterrupt(sessionKey, "shutdown")
       await settleRunSavesForTests()
@@ -1897,8 +1898,7 @@ describe("host notes through a full provider Run", () => {
       const second = (await collect(model, step, sessionKey)).find((part) => part.type === "tool-call") as { toolCallId: string; input: string }
       const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)!
       runs[0]!.end("unavailable")
-      for (let i = 0; i < 200 && !held.closed; i++) await new Promise((resolve) => setTimeout(resolve, 5))
-      expect(held.closed).toBe(true)
+      await waitUntil(() => held.closed)
 
       const interrupted: Prompt = [
         ...step,

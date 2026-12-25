@@ -65,7 +65,10 @@ elsewhere. Work on a branch from an up-to-date `main`.
 
    Prefer changing a scenario to adding a similar one. Keep what the old one
    caught: do not loosen, skip or delete a check. Give a new test no fixed
-   waits; use the timers in `test/short-timers.ts` or an acknowledged signal.
+   waits: wait for the event (`test/wait-until.ts`) and use the timers in
+   `test/short-timers.ts`. A test that fails only now and then races the machine;
+   make it fail every time with little CPU, on Linux with
+   `taskset -c 0 bun run test --parallel=10 <files>`, and fix the race.
 5. **Prove it.** Write a patch that puts the error back and run:
 
    ```bash

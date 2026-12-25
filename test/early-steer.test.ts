@@ -48,6 +48,7 @@ import {
   type EarlySteer,
   type HostSteer,
 } from "../src/host-steer.js"
+import { waitUntil } from "./wait-until.js"
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
 type ClientMessage = Record<string, any>
@@ -189,14 +190,6 @@ const ask = user("Wait for the background job.")
 const NOTE = "Instructions for the following MCP servers are available."
 const note = user(`<system-update>\n${NOTE}\n</system-update>`)
 
-async function waitFor(check: () => boolean, label: string): Promise<void> {
-  for (let i = 0; i < 400; i++) {
-    if (check()) return
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-  throw new Error(`timed out waiting for ${label}`)
-}
-
 /** Cursor starts a step that waits on its own side (AwaitShell on a background shell). */
 function startWaitingStep(run: FakeRun, text = "Waiting for the job."): void {
   run.send({ interaction_update: { text_delta: { text } } })
@@ -293,7 +286,7 @@ async function waitingRun(model: Model, sessionKey: string, handlers: {
   }
   const first = collect(model, [opening], sessionKey)
   first.catch(() => {})
-  await waitFor(() => waiting && !!pumping(sessionKey), "the waiting Run")
+  await waitUntil(() => waiting && !!pumping(sessionKey))
   return {
     first,
     session: pumping(sessionKey)!,
@@ -683,7 +676,7 @@ describe("a steer sent while Cursor waits inside a step", () => {
       await new Promise((resolve) => setTimeout(resolve, 50))
       expect(blocked.injected()).toBe(false)
       await blocked.release()
-      await waitFor(blocked.injected, "the injection after the drain")
+      await waitUntil(blocked.injected)
       expect(textOf(await first)).toBe("Waiting for the job.\n\nSTEERED")
     })
   }, 30_000)
@@ -831,7 +824,7 @@ describe("a steer sent while Cursor waits inside a step", () => {
           }
         }
         const first = collect(model, [ask], sessionKey)
-        await waitFor(() => ready && !!pumping(sessionKey), "the working Run")
+        await waitUntil(() => ready && !!pumping(sessionKey))
         const message = steer(sessionKey, "Then read probe.txt and say STEERED.")
         expect(announceHostSteer(message)).toBe(true)
         const step = readStep(readCall(await first), file, message.text)
@@ -1000,7 +993,7 @@ describe("a steer sent while Cursor waits inside a step", () => {
           session.reopenWithUserMessage = async (text, signal) => {
             const before = lastFrameArrival()
             await reopen(text, signal)
-            await waitFor(() => lastFrameArrival() > before, "the follow-up checkpoint before reopen returns")
+            await waitUntil(() => lastFrameArrival() > before)
           }
         }
         const step = readStep(call, file, message.text)
@@ -1072,7 +1065,7 @@ describe("a steer sent while Cursor waits inside a step", () => {
       const message = announce("Then read probe.txt and say STEERED.")
       const step = readStep(readCall(await first), file, message.text)
       const continuation = failure(collect(model, step, sessionKey))
-      await waitFor(() => runs[0]!.received.some((m) => m.exec_client_message?.read_result), "the read result")
+      await waitUntil(() => runs[0]!.received.some((m) => m.exec_client_message?.read_result))
       await notifyHostInterrupt(sessionKey, "user", Date.now())
       await continuation
       await collect(model, [...step, assistant("Reading."), user("What now?")], sessionKey)
@@ -1134,7 +1127,7 @@ describe("a steer sent while Cursor waits inside a step", () => {
         }
       }
       const first = collect(model, [ask], sessionKey)
-      await waitFor(() => waiting && !!pumping(sessionKey), "the waiting Run")
+      await waitUntil(() => waiting && !!pumping(sessionKey))
       expect(announceHostSteer(steer(sessionKey, "Stop waiting."))).toBe(true)
       expect(textOf(await first)).toBe("Checking the job…")
       expect(runs).toHaveLength(1)
@@ -1186,7 +1179,7 @@ describe("steer restart and mixed-message regressions", () => {
       const message = announce("Read probe.txt and remember that the release color is blue.")
       const step = readStep(readCall(await first), file, message.text)
       if (heldSave) {
-        await waitFor(() => fs.existsSync(conversationCacheFilePath(cacheDir, sessionKey)), "the held tool snapshot")
+        await waitUntil(() => fs.existsSync(conversationCacheFilePath(cacheDir, sessionKey)))
         await settleRunSavesForTests()
         expect((await getPersistedConversation(cacheDir, sessionKey))?.checkpoint).toEqual(CHECKPOINT)
       }
@@ -1274,7 +1267,7 @@ describe("steer restart and mixed-message regressions", () => {
         user(message.text),
       ] as Prompt
       const continuation = failure(collect(model, step, sessionKey))
-      await waitFor(() => runs[0]!.received.some((m) => m.exec_client_message), "the read result")
+      await waitUntil(() => runs[0]!.received.some((m) => m.exec_client_message))
       await notifyHostInterrupt(sessionKey, "user", Date.now())
       await continuation
 
@@ -1466,7 +1459,7 @@ describe("steer restart and mixed-message regressions", () => {
         })
         const message = announce("UNDISPATCHED_STOP_STEER")
         const stopped = failure(first)
-        await waitFor(() => injectionsOf(runs[0]!).length === 1, "the queued injection")
+        await waitUntil(() => injectionsOf(runs[0]!).length === 1)
         await notifyHostInterrupt(sessionKey, "user", Date.now())
         await stopped
         const step = [ask, assistant("Waiting for the job."), user(message.text)]

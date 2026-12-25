@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, spyOn } from "bun:test"
 import { randomBytes } from "node:crypto"
 import fs from "node:fs/promises"
 import http2 from "node:http2"
@@ -31,6 +31,7 @@ import {
   RUN_COMPRESS_MIN_BYTES,
 } from "../src/transport/connect.js"
 import { hostReader } from "./host-reader.js"
+import { waitUntil } from "./wait-until.js"
 
 const ORIGIN = "https://agentn.compression-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -60,11 +61,6 @@ function holdCompression(held: Array<() => void>) {
   return spyOn(zlib, "gzip").mockImplementation(((input: zlib.InputType, callback: zlib.CompressCallback) => {
     held.push(() => realGzip(input, callback))
   }) as unknown as typeof zlib.gzip)
-}
-
-async function until(condition: () => boolean, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!condition() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5))
 }
 
 beforeAll(() => {
@@ -201,7 +197,7 @@ describe("Run stream compression", () => {
     const large = new Uint8Array(200 * 1024).map((_, i) => i % 13)
     const run = await bidiRunStream("token", { baseURL: ORIGIN })
     for (const message of [tiny, under, at, large]) run.write(message)
-    await until(() => streams[0]?.frames.length === 4)
+    await waitUntil(() => streams[0]?.frames.length === 4)
 
     const [stream] = streams
     expect(stream!.headers["connect-content-encoding"]).toBe("gzip")
@@ -225,7 +221,7 @@ describe("Run stream compression", () => {
     // The first small message waits for the large one before it.
     expect(writes[1]).toBeInstanceOf(Promise)
     await Promise.all(writes)
-    await until(() => streams[0]?.frames.length === messages.length)
+    await waitUntil(() => streams[0]?.frames.length === messages.length)
 
     expect(streams[0]!.frames.map((frame) => frame.flags)).toEqual([FLAG_GZIP, 0x00, FLAG_GZIP, 0x00, FLAG_GZIP, 0x00])
     expect(payloads(streams[0]!.frames)).toEqual(messages)
@@ -240,7 +236,7 @@ describe("Run stream compression", () => {
     await compressRunRequestAhead(filled(10, 9))
     const run = await bidiRunStream("token", { baseURL: ORIGIN })
     expect(run.write(request)).toBe(true)
-    await until(() => streams[0]?.frames.length === 1)
+    await waitUntil(() => streams[0]?.frames.length === 1)
 
     expect(streams[0]!.frames[0]!.flags).toBe(FLAG_GZIP)
     expect(payloads(streams[0]!.frames)).toEqual([request])
@@ -251,7 +247,7 @@ describe("Run stream compression", () => {
     const messages = [new Uint8Array(randomBytes(1_000_000)), filled(5, 2), new Uint8Array(randomBytes(400_000)), filled(5, 4)]
     const run = await bidiRunStream("token", { baseURL: ORIGIN })
     await Promise.all(messages.map((message, index) => writeStreamMessage(run, message, `write ${index}`)))
-    await until(() => streams[0]?.frames.length === messages.length)
+    await waitUntil(() => streams[0]?.frames.length === messages.length)
 
     expect(payloads(streams[0]!.frames)).toEqual(messages)
     run.end()
@@ -265,7 +261,7 @@ describe("Run stream compression", () => {
     expect(run.write(filled(10, 1))).toBe(true)
     const compressing = run.write(filled(4096, 2))
     const behind = run.write(filled(10, 3))
-    await until(() => streams[0]?.frames.length === 1 && held.length === 1)
+    await waitUntil(() => streams[0]?.frames.length === 1 && held.length === 1)
     if (close === "abort") abort.abort()
     else run[close]()
     for (const compress of held) compress()
@@ -274,7 +270,7 @@ describe("Run stream compression", () => {
     await expect(behind).rejects.toBeInstanceOf(CursorLocalCancellationError)
     expect(() => run.write(filled(10, 4))).toThrow(CursorLocalCancellationError)
     // Reset, not a clean end that Cursor could take as a complete request.
-    await until(() => streams[0]!.rstCode !== undefined)
+    await waitUntil(() => streams[0]!.rstCode !== undefined)
     expect(streams[0]!.rstCode).toBe(http2.constants.NGHTTP2_CANCEL)
     expect(payloads(streams[0]!.frames)).toEqual([filled(10, 1)])
   })
@@ -286,7 +282,7 @@ describe("Run stream compression", () => {
     const messages = [filled(4096, 1), filled(10, 2)]
     const run = await bidiRunStream("token", { baseURL: ORIGIN })
     await Promise.all(messages.map((message) => run.write(message)))
-    await until(() => streams[0]?.frames.length === messages.length)
+    await waitUntil(() => streams[0]?.frames.length === messages.length)
 
     expect(streams[0]!.frames.map((frame) => frame.flags)).toEqual([0x00, 0x00])
     expect(payloads(streams[0]!.frames)).toEqual(messages)
@@ -312,7 +308,7 @@ describe("Run stream compression", () => {
       expect(() => run.write(filled(10, 2))).toThrow("Cursor Run stream write failed")
       run.destroy()
       // Else the server meets this stream late and gives it the next test's answer.
-      await until(() => streams[0]?.rstCode !== undefined)
+      await waitUntil(() => streams[0]?.rstCode !== undefined)
     } finally {
       ;(http2 as { connect: unknown }).connect = connect
     }
@@ -328,7 +324,7 @@ describe("Run stream compression", () => {
       let ended = false
       run.onTerminal(() => { ended = true })
       const request = writeStreamMessage(run, filled(8192, 1), "initial Run request")
-      await until(() => ended && held.length === 1)
+      await waitUntil(() => ended && held.length === 1)
       for (const compress of held) compress()
 
       expect(await request).toBe(true)
@@ -353,7 +349,7 @@ describe("Run stream compression", () => {
 
       const second = await bidiRunStream("token", { baseURL: ORIGIN })
       second.write(large)
-      await until(() => streams[1]?.frames.length === 1)
+      await waitUntil(() => streams[1]?.frames.length === 1)
 
       expect(streams[0]!.headers["connect-content-encoding"]).toBe("gzip")
       expect(streams[1]!.headers["connect-content-encoding"]).toBeUndefined()
@@ -373,7 +369,7 @@ describe("Run stream compression", () => {
 
     const second = await bidiRunStream("token", { baseURL: ORIGIN })
     second.write(new Uint8Array(8 * 1024).fill(3))
-    await until(() => streams[1]?.frames.length === 1)
+    await waitUntil(() => streams[1]?.frames.length === 1)
     expect(streams[1]!.headers["connect-content-encoding"]).toBe("gzip")
     expect(streams[1]!.frames[0]!.flags).toBe(FLAG_GZIP)
     second.end()
@@ -388,6 +384,7 @@ describe("Cursor refusing a gzip Run through the provider", () => {
   let refusal: Refusal
   let refuseOnlyWarm = false
   let slowResend = false
+  const IDLE_MS = 30_000
   let holdForTool = false
   let server: http2.Http2Server
   let directory: string
@@ -421,7 +418,11 @@ describe("Cursor refusing a gzip Run through the provider", () => {
       }
       if (slowResend && run.encoding === undefined) {
         stream.pause()
-        setTimeout(() => stream.resume(), 400)
+        setTimeout(() => {
+          // The clock passes the idle window here, not in real time: a busy machine needs a wide one for the rest.
+          setSystemTime(Date.now() + IDLE_MS + 1_000)
+          stream.resume()
+        }, 400)
       }
       let pending = Buffer.alloc(0)
       stream.on("data", (chunk: Buffer) => {
@@ -471,6 +472,7 @@ describe("Cursor refusing a gzip Run through the provider", () => {
     refusal = undefined
     refuseOnlyWarm = false
     slowResend = false
+    setSystemTime()
     holdForTool = false
   })
 
@@ -533,8 +535,8 @@ describe("Cursor refusing a gzip Run through the provider", () => {
     refusal = "after-request"
     slowResend = true
     const large = `Summarize this: ${randomBytes(3_000_000).toString("base64")}`
-    // The resend's upload stalls for 400 ms, past both.
-    const parts = await turn([large], "ses_gzip_slow_resend", { heartbeatMs: 20, semanticIdleMs: 300 })
+    // The resend's upload stalls past both.
+    const parts = await turn([large], "ses_gzip_slow_resend", { heartbeatMs: 20, semanticIdleMs: IDLE_MS })
 
     expect(errors(parts)).toEqual([])
     expect(textOf(parts)).toBe("Done.")
@@ -609,7 +611,7 @@ describe("Cursor refusing a gzip Run through the provider", () => {
       const reader = hostReader(stream)
       while (!(await reader.read()).done) { /* until the turn ends */ }
     }, () => undefined)
-    await until(() => held.length > 0)
+    await waitUntil(() => held.length > 0)
     abort.abort()
     for (const compress of held) compress()
     await Promise.resolve(opened).catch(() => undefined)

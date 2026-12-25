@@ -34,6 +34,7 @@ import { reapBackgroundSpawn } from "./background-spawn.js"
 import { stopProcessesUsing } from "./process-cleanup.js"
 import { SHELL_DEADLINE_MS } from "./short-timers.js"
 import { directoryLinkType, onPlatform, posixOnly } from "./platform.js"
+import { waitUntil } from "./wait-until.js"
 
 afterEach(() => resetCursorShellCalls())
 
@@ -399,11 +400,6 @@ describe("Cursor shell timeout translation", () => {
       "printf '%s' \"$$\" >started.tmp && mv started.tmp started",
       "remaining=600; while [ \"$remaining\" -gt 0 ]; do remaining=$((remaining - 1)); sleep 0.05; done",
     ].join("\n")
-    const waitUntil = async (check: () => boolean) => {
-      const end = performance.now() + 5_000
-      while (performance.now() < end && !check()) await Bun.sleep(25)
-      return check()
-    }
     const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
     registerCursorShellCall(id, metadata({
       command, native_opencode2: true, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND, timeout_ms: 100, hard_timeout_ms: 1_000,
@@ -422,10 +418,10 @@ describe("Cursor shell timeout translation", () => {
       expect(alive(payload)).toBe(true)
       expect(existsSync(terminated)).toBe(false)
       process.kill(-leader, "SIGTERM")
-      expect(await waitUntil(() => existsSync(terminated))).toBe(true)
+      await waitUntil(() => existsSync(terminated))
       expect(alive(payload)).toBe(true)
       process.kill(-leader, "SIGKILL")
-      expect(await waitUntil(() => !alive(payload))).toBe(true)
+      await waitUntil(() => !alive(payload))
     } finally {
       if (leader) try { process.kill(-leader, "SIGKILL") } catch { /* already empty */ }
       releaseCursorShellEnv(id)
@@ -1386,8 +1382,7 @@ describe.skipIf(posixOnly)("shell create adapter argv", () => {
       expect(launched.code).toBe(0)
       const marker = /__CURSOR_BACKGROUND_SHELL__(\d+):([^\n]+)/.exec(launched.stdout)
       expect(marker).not.toBeNull()
-      const end = Date.now() + 5000
-      while (Date.now() < end && readFileSync(marker![2]!, "utf8") === "") await Bun.sleep(25)
+      await waitUntil(() => readFileSync(marker![2]!, "utf8") !== "")
       expect(readFileSync(marker![2]!, "utf8")).toBe(`${printed}\n`)
       await reapBackgroundSpawn(launched.stdout)
     } finally {
@@ -1409,8 +1404,7 @@ describe.skipIf(posixOnly)("shell create adapter argv", () => {
       const launched = spawnAdapter(adapterFor(id, command, shell, root, terminal), [...options, "-c", command], root)
       expect(launched.code).toBe(0)
       expect(launched.stdout).toContain(`__CURSOR_BACKGROUND_SHELL__${terminal.shellId}:`)
-      const end = Date.now() + 7000
-      while (Date.now() < end && !existsSync(path.join(terminal.directory, "done"))) await Bun.sleep(25)
+      await waitUntil(() => existsSync(path.join(terminal.directory, "done")))
       const record = readFileSync(terminal.file, "utf8")
       expect(record).toContain(`---\n${printed}\n\n---\nexit_code: 0\n`)
     } finally {
@@ -1471,9 +1465,8 @@ describe.skipIf(posixOnly)("shell create adapter argv", () => {
       expect(await new Promise<number | null>(resolve => launcher.on("close", resolve))).toBe(0)
       try { process.kill(-launcher.pid!, "SIGKILL") } catch { /* already empty */ }
       writeFileSync(release, "")
-      const end = performance.now() + 5000
-      while (performance.now() < end && !existsSync(finished)) await Bun.sleep(25)
-      expect(existsSync(finished) ? readFileSync(finished, "utf8") : "").toBe("done")
+      await waitUntil(() => existsSync(finished))
+      expect(readFileSync(finished, "utf8")).toBe("done")
     } finally {
       try {
         if (stdout.includes(BACKGROUND_SHELL_MARKER)) await reapBackgroundSpawn(stdout)

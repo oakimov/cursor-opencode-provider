@@ -10,6 +10,7 @@ import path from "node:path"
 import { createManagedTerminal } from "../src/terminal-runner.js"
 import { writeStreamMessage } from "../src/stream-write.js"
 import { posixOnly } from "./platform.js"
+import { waitUntil } from "./wait-until.js"
 
 let _seq = 0
 it.skipIf(posixOnly)("releases an unstarted shell reservation when cancellation closes its Run without a tool result", () => {
@@ -200,15 +201,11 @@ describe("SessionManager", () => {
       settled = true
       return outcome
     })
-    const until = async (ready: () => boolean) => {
-      for (let i = 0; i < 20 && !ready(); i++) await new Promise((resolve) => setTimeout(resolve, 0))
-      expect(ready()).toBe(true)
-    }
-    await until(() => pendingDrains.length === 1)
+    await waitUntil(() => pendingDrains.length === 1)
     expect(settled).toBe(false)
     expect(s.pending.get(9)?.state).toBe("claimed")
     pendingDrains[0]!()
-    await until(() => pendingDrains.length === 2)
+    await waitUntil(() => pendingDrains.length === 2)
     expect(settled).toBe(false)
     pendingDrains[1]!()
     await expect(delivery).resolves.toEqual({ kind: "delivered", framesWritten: 2 })

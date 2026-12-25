@@ -29,6 +29,7 @@ import { encodeMessage } from "../src/protocol/messages.js"
 import { CONVERSATION_CACHE_SCHEMA_VERSION, CONVERSATION_CACHE_TTL_MS } from "../src/shared.js"
 import { canSymlinkFiles, onPlatform, posixOnly } from "./platform.js"
 import { refuseReplacingOpenFiles } from "./windows-files.js"
+import { waitUntil } from "./wait-until.js"
 
 const roots: string[] = []
 const sessionKey = "ses_maintenance"
@@ -276,11 +277,14 @@ describe("bounded conversation maintenance", () => {
       try {
         await onPlatform("win32", async () => {
           const reader = await files.open(filePath)
-          const released = Bun.sleep(30).then(() => reader.close())
-          await persistConversation(cacheDir, {
+          let settled = false
+          const saved = persistConversation(cacheDir, {
             sessionKey, conversationId: "saved", blobs: [], requestContext: { rules_info_complete: true },
-          }, now)
-          await released
+          }, now).finally(() => { settled = true })
+          // The reader stays until the save has met it, however late that is.
+          await waitUntil(() => system.refused.length > 0 || settled)
+          await reader.close()
+          await saved
         })
         expect(system.refused.length).toBeGreaterThan(0)
       } finally { system.restore() }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test"
 import { attachSessionHeartbeat } from "../src/language-model.js"
 import { sessionManager, type CursorSession } from "../src/session.js"
+import { waitUntil } from "./wait-until.js"
 
 function heartbeatSession(overrides: Partial<CursorSession> = {}): CursorSession {
   return {
@@ -51,14 +52,6 @@ afterEach(() => {
     if (!session.closed) sessionManager.close(session, "ordinary-cleanup")
   }
 })
-
-async function waitUntil(predicate: () => boolean, timeoutMs = 500): Promise<void> {
-  const started = Date.now()
-  while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out waiting for heartbeat condition")
-    await Bun.sleep(10)
-  }
-}
 
 describe("attachSessionHeartbeat generation guard", () => {
   it("does not close the session when a superseded in-flight heartbeat write fails", async () => {

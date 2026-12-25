@@ -17,8 +17,10 @@ agent protocol. TypeScript ESM; Bun installs/tests; `tsc` builds `dist/`.
 - Run the suite with `bun run test`, never a bare `bun test`: files run in
   parallel, slowest first, and a failure leaves a report in `test-results/`.
   Read that report before running anything again. CI, publish and the harnesses
-  use the same runner. Overlap or fake a test's waits (`test/short-timers.ts`)
-  instead of adding fixed ones, and wrap a helper that starts processes in
+  use the same runner. Wait for what a test expects with `waitUntil` or
+  `settles` (`test/wait-until.ts`), never for the time it should need, and
+  overlap or fake the waits the code sets (`test/short-timers.ts`) instead of
+  adding fixed ones. Wrap a helper that starts processes in
   `noteProcess` (`test/diagnostics.ts`).
 - Before changing behavior, read the [lessons index](tasks/lessons.md), the general
   lessons, and the relevant host lessons. Merge incident lessons by cause; keep

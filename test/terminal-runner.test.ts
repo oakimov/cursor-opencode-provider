@@ -11,6 +11,7 @@ import { stopProcessesUsing } from "./process-cleanup.js"
 import { SHELL_DEADLINE_MS } from "./short-timers.js"
 import { posixOnly } from "./platform.js"
 import { CURSOR_TIMEOUT_BACKGROUND, captureCursorShellResult, consumeCursorShellResult, registerCursorShellCall, resetCursorShellCalls } from "../src/shell-timeout.js"
+import { waitUntil } from "./wait-until.js"
 
 let root: string
 const jobs: ManagedTerminal[] = []
@@ -66,11 +67,6 @@ function signalGroup(pgid: number, signal: NodeJS.Signals) {
     if ((error as NodeJS.ErrnoException).code !== "ESRCH" && (error as NodeJS.ErrnoException).code !== "EPERM") throw error
   }
 }
-async function waitFor(predicate: () => boolean, ms = 6000) {
-  const end = Date.now() + ms
-  while (!predicate() && Date.now() < end) await Bun.sleep(25)
-  return predicate()
-}
 const processesFor = (terminal: ManagedTerminal) =>
   listProcesses().filter(entry => entry.command.includes(terminal.directory)).map(entry => `${entry.pid} ${entry.command}`)
 const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
@@ -82,14 +78,14 @@ function trackSupervisorNap(terminal: ManagedTerminal) {
   fs.writeFileSync(runner, script.replace(anchor, `${anchor}  [ "$1" = 0.1 ] || printf '%s\\n' "$napper" >"$job/test-nap"\n`))
   return async () => {
     const file = path.join(terminal.directory, "test-nap")
-    expect(await waitFor(() => fs.existsSync(file) && fs.statSync(file).size > 0)).toBe(true)
+    await waitUntil(() => fs.existsSync(file) && fs.statSync(file).size > 0)
     return Number(fs.readFileSync(file, "utf8"))
   }
 }
 async function waitDone(terminal: ManagedTerminal) {
-  const end = Date.now() + 7000
-  while (!fs.existsSync(path.join(terminal.directory, "done")) && Date.now() < end) await Bun.sleep(25)
-  if (!fs.existsSync(path.join(terminal.directory, "done"))) throw new Error("terminal did not finish: " + fs.readFileSync(path.join(terminal.directory, "launcher.log"), "utf8"))
+  await waitUntil(() => fs.existsSync(path.join(terminal.directory, "done"))).catch((error: Error) => {
+    throw new Error(`terminal did not finish: ${fs.readFileSync(path.join(terminal.directory, "launcher.log"), "utf8")}`, { cause: error })
+  })
   return fs.readFileSync(terminal.file, "utf8")
 }
 
@@ -109,7 +105,7 @@ describe.skipIf(posixOnly)("managed terminal supervisor", () => {
         expect(fs.existsSync(file)).toBe(true)
         timerPids.push(Number(fs.readFileSync(file, "utf8")))
       }
-      expect(await waitFor(() => timerPids.every(pid => !alive(pid)), 1000)).toBe(true)
+      await waitUntil(() => timerPids.every(pid => !alive(pid)), 5000)
     } finally {
       for (const pid of timerPids) if (alive(pid)) process.kill(pid, "SIGKILL")
     }
@@ -144,7 +140,7 @@ describe.skipIf(posixOnly)("managed terminal supervisor", () => {
       expect(await waitDone(terminal)).toContain("exit_code: 0")
       const pids = deadlines()
       expect(pids).toHaveLength(3)
-      expect(await waitFor(() => pids.every(pid => !alive(pid)), 2000)).toBe(true)
+      await waitUntil(() => pids.every(pid => !alive(pid)), 5000)
     } finally {
       for (const pid of deadlines()) if (alive(pid)) process.kill(pid, "SIGKILL")
     }
@@ -177,9 +173,9 @@ describe.skipIf(posixOnly)("managed terminal supervisor", () => {
     })
     const launched = await launch(terminal, "/bin/sh", { ...process.env, PATH: bin })
     const supervisor = Number(/__CURSOR_BACKGROUND_SHELL__\d+:(\d+):/.exec(launched.stdout)![1])
-    expect(await waitFor(() => fs.existsSync(path.join(root, "child.pid")))).toBe(true)
+    await waitUntil(() => fs.existsSync(path.join(root, "child.pid")))
     if (kind === "cancel") process.kill(supervisor, "SIGTERM")
-    expect(await waitFor(() => fs.existsSync(path.join(terminal.directory, "done")), 4000)).toBe(true)
+    await waitUntil(() => fs.existsSync(path.join(terminal.directory, "done")))
     expect(await waitDone(terminal)).toContain("status: aborted")
     expect(alive(Number(fs.readFileSync(path.join(root, "child.pid"), "utf8")))).toBe(false)
   }, 15_000)
@@ -245,7 +241,7 @@ describe.skipIf(posixOnly)("managed terminal supervisor", () => {
     expect(await proc.exited).toBe(0)
     expect(stderr).toBe("")
     const leaked = () => listProcesses().filter(entry => entry.command.includes(`sleep ${seconds}`) && !before.has(entry.pid))
-    expect(await waitFor(() => leaked().length === 0, 2000)).toBe(true)
+    await waitUntil(() => leaked().length === 0, 5000)
     expect(fs.existsSync(path.join(terminal.directory, "timedout"))).toBe(false)
     releaseUnstartedTerminal(terminal.directory)
   })
@@ -273,7 +269,7 @@ describe.skipIf(posixOnly)("managed terminal supervisor", () => {
       await waitDone(terminal)
       await Bun.sleep(3500)
       expect(alive(daemon)).toBe(true)
-      expect(await waitFor(() => processesFor(terminal).length === 0)).toBe(true)
+      await waitUntil(() => processesFor(terminal).length === 0)
     } finally { if (daemon && alive(daemon)) process.kill(daemon, "SIGKILL") }
   }, 15_000)
 
@@ -290,7 +286,7 @@ describe.skipIf(posixOnly)("managed terminal supervisor", () => {
     const terminal = job("printf preserved; sleep 30", { backgroundSpawn: true })
     const launched = await launch(terminal)
     const supervisor = Number(/__CURSOR_BACKGROUND_SHELL__\d+:(\d+):/.exec(launched.stdout)![1])
-    expect(await waitFor(() => fs.readFileSync(terminal.file, "utf8").includes("---\npreserved"))).toBe(true)
+    await waitUntil(() => fs.readFileSync(terminal.file, "utf8").includes("---\npreserved"))
     const collector = processesFor(terminal).find(line => line.includes("collector.cjs"))
     expect(collector).toBeDefined()
     process.kill(Number(collector!.trim().split(/\s+/)[0]), "SIGTERM")
@@ -315,7 +311,7 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
 `)
     const launched = await launch(terminal)
     const supervisor = Number(/__CURSOR_BACKGROUND_SHELL__\d+:(\d+):/.exec(launched.stdout)![1])
-    expect(await waitFor(() => fs.readFileSync(terminal.file, "utf8").includes("---\npreserved"))).toBe(true)
+    await waitUntil(() => fs.readFileSync(terminal.file, "utf8").includes("---\npreserved"))
     const collector = processesFor(terminal).find(line => line.includes("collector.cjs"))
     expect(collector).toBeDefined()
     process.kill(Number(collector!.trim().split(/\s+/)[0]), "SIGTERM")
@@ -329,7 +325,7 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
   it("reports lost output when the collector dies while the command still runs", async () => {
     const terminal = job("printf before; sleep 1; printf %s%s af ter", { backgroundSpawn: true })
     await launch(terminal)
-    expect(await waitFor(() => fs.readFileSync(terminal.file, "utf8").includes("---\nbefore"))).toBe(true)
+    await waitUntil(() => fs.readFileSync(terminal.file, "utf8").includes("---\nbefore"))
     const collector = processesFor(terminal).find(line => line.includes("collector.cjs"))
     expect(collector).toBeDefined()
     process.kill(Number(collector!.trim().split(/\s+/)[0]), "SIGKILL")
@@ -507,7 +503,7 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
   it("reports a timeout when the supervisor dies after the hard deadline", async () => {
     const terminal = job("trap '' TERM; exec sleep 30", { timeoutMs: 10_000, hardTimeoutMs: SHELL_DEADLINE_MS })
     const launched = launch(terminal)
-    expect(await waitFor(() => fs.existsSync(path.join(terminal.directory, "timedout")), 4000)).toBe(true)
+    await waitUntil(() => fs.existsSync(path.join(terminal.directory, "timedout")))
     process.kill(Number(fs.readFileSync(path.join(terminal.directory, "ready"), "utf8")), "SIGKILL")
     expect(await launched).toMatchObject({ stdout: `\n__CURSOR_SHELL_TIMEOUT__${SHELL_DEADLINE_MS}\n`, code: 124 })
     jobs.pop()
@@ -570,7 +566,7 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     // payload's own start reads its command in a background child, which can
     // run after that nap under load; it is not the supervisor's.
     await readNap()
-    expect(await waitFor(() => programs().some((line) => /^cat .*\/command\.sh$/.test(line)))).toBe(true)
+    await waitUntil(() => programs().some((line) => /^cat .*\/command\.sh$/.test(line)))
     const settled = programs().length
     await Bun.sleep(3000)
     expect(programs().slice(settled)).toEqual([])
@@ -670,7 +666,7 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     expect(held).not.toBe(original)
     fs.writeFileSync(runner, held)
     const launched = launch(terminal)
-    expect(await waitFor(() => fs.existsSync(path.join(terminal.directory, "group-ready")))).toBe(true)
+    await waitUntil(() => fs.existsSync(path.join(terminal.directory, "group-ready")))
     releaseUnstartedTerminal(terminal.directory)
     expect(fs.existsSync(terminal.file)).toBe(true)
     fs.writeFileSync(path.join(terminal.directory, "go"), "")
@@ -719,7 +715,7 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     // The header repeats the command, so the expected output is computed.
     const terminal = job("printf 'listening on %s\\n' 3000; sleep 3", { backgroundSpawn: true })
     await launch(terminal)
-    expect(await waitFor(() => fs.readFileSync(terminal.file, "utf8").includes("listening on 3000"), 2000)).toBe(true)
+    await waitUntil(() => fs.readFileSync(terminal.file, "utf8").includes("listening on 3000"), 2000)
     expect(fs.readFileSync(terminal.file, "utf8")).toContain("status: running")
   })
 
@@ -745,21 +741,21 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     const readNap = trackSupervisorNap(terminal)
     const launched = await launch(terminal)
     const supervisor = Number(/__CURSOR_BACKGROUND_SHELL__\d+:(\d+):/.exec(launched.stdout)![1])
-    expect(await waitFor(() => fs.existsSync(path.join(root, "child.pid")))).toBe(true)
+    await waitUntil(() => fs.existsSync(path.join(root, "child.pid")))
     const child = Number(fs.readFileSync(path.join(root, "child.pid"), "utf8"))
     let deadline: number | undefined
-    expect(await waitFor(() => {
+    await waitUntil(() => {
       const entries = listProcesses()
       const helpers = new Set(entries.filter(entry => entry.ppid === supervisor).map(entry => entry.pid))
       deadline = entries.find(entry => helpers.has(entry.ppid) && /sleep 86400$/.test(entry.command))?.pid
       return deadline !== undefined
-    })).toBe(true)
+    })
     const nap = await readNap()
     try {
       expect(listProcesses().some(entry => entry.pid === nap && entry.ppid === supervisor)).toBe(true)
       process.kill(supervisor, "SIGKILL")
-      expect(await waitFor(() => !alive(nap) && !alive(child) && !alive(deadline!))).toBe(true)
-      expect(await waitFor(() => processesFor(terminal).length === 0)).toBe(true)
+      await waitUntil(() => !alive(nap) && !alive(child) && !alive(deadline!))
+      await waitUntil(() => processesFor(terminal).length === 0)
     } finally {
       for (const pid of [nap, child, deadline!]) if (alive(pid)) process.kill(pid, "SIGKILL")
     }
@@ -785,17 +781,17 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
         + 'while [ ! -f "$job/test-release" ]; do sleep 0.01; done'))
       const launcher = launchAsGroupLeader(terminal)
       try {
-        expect(await waitFor(() => fs.existsSync(path.join(terminal.directory, "test-held")))).toBe(true)
+        await waitUntil(() => fs.existsSync(path.join(terminal.directory, "test-held")))
         expect(processesFor(terminal).some(line => line.includes("collector.cjs"))).toBe(true)
         const supervisor = Number(/\npid: (\d+)\n/.exec(fs.readFileSync(terminal.file, "utf8"))?.[1])
         expect(supervisor).toBeGreaterThan(1)
         process.kill(supervisor, "SIGKILL")
-        expect(await waitFor(() => !alive(supervisor))).toBe(true)
+        await waitUntil(() => !alive(supervisor))
         fs.writeFileSync(path.join(terminal.directory, "test-release"), "")
         const result = await launcher.exited
         expect(result.stdout).not.toContain("__CURSOR_BACKGROUND_SHELL__")
         expect(result.code).toBe(1)
-        expect(await waitFor(() => processesFor(terminal).length === 0, 3000)).toBe(true)
+        await waitUntil(() => processesFor(terminal).length === 0, 3000)
         expect(fs.existsSync(path.join(root, "should-not-run"))).toBe(false)
         const stale = new Date(Date.now() - 60_000)
         fs.utimesSync(terminal.file, stale, stale)
@@ -821,13 +817,13 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     const leader = listProcesses().find(entry => entry.ppid === supervisor && entry.command.includes(`${terminal.directory}/group.sh`))
     expect(leader).toBeDefined()
     const payloadFile = path.join(root, "payload.pid")
-    expect(await waitFor(() => fs.existsSync(payloadFile) && fs.statSync(payloadFile).size > 0)).toBe(true)
+    await waitUntil(() => fs.existsSync(payloadFile) && fs.statSync(payloadFile).size > 0)
     const payload = Number(fs.readFileSync(payloadFile, "utf8"))
     try {
       await readNap()
       process.kill(leader!.pid, "SIGKILL")
       expect(await waitDone(terminal)).toContain("exit_code: 137")
-      expect(await waitFor(() => !alive(payload), 2000)).toBe(true)
+      await waitUntil(() => !alive(payload), 5000)
     } finally {
       if (alive(payload)) process.kill(payload, "SIGKILL")
     }
@@ -837,11 +833,11 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     const terminal = job("bash -c 'set -m; sleep 30 & echo $! > daemon.pid'; sleep 30", { backgroundSpawn: true })
     const launched = await launch(terminal)
     const supervisor = Number(/__CURSOR_BACKGROUND_SHELL__\d+:(\d+):/.exec(launched.stdout)![1])
-    expect(await waitFor(() => fs.existsSync(path.join(root, "daemon.pid")))).toBe(true)
+    await waitUntil(() => fs.existsSync(path.join(root, "daemon.pid")))
     const daemon = Number(fs.readFileSync(path.join(root, "daemon.pid"), "utf8"))
     try {
       process.kill(supervisor, "SIGKILL")
-      expect(await waitFor(() => processesFor(terminal).length === 0, 12_000)).toBe(true)
+      await waitUntil(() => processesFor(terminal).length === 0, 12_000)
       // Deliberately detached work outlives its record, as on normal completion.
       expect(alive(daemon)).toBe(true)
     } finally {
@@ -861,7 +857,7 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     const writer = fs.existsSync(idle) ? fs.openSync(idle, fs.constants.O_RDWR) : undefined
     try {
       process.kill(supervisor, "SIGKILL")
-      expect(await waitFor(() => !alive(nap) && processesFor(terminal).length === 0, 12_000)).toBe(true)
+      await waitUntil(() => !alive(nap) && processesFor(terminal).length === 0, 12_000)
     } finally {
       if (writer !== undefined) fs.closeSync(writer)
       if (alive(nap)) process.kill(nap, "SIGKILL")
@@ -884,7 +880,7 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
   it("updates the record header in place instead of rewriting the output", async () => {
     const terminal = job("printf payload; sleep 2.5", { backgroundSpawn: true })
     await launch(terminal)
-    expect(await waitFor(() => fs.readFileSync(terminal.file, "utf8").includes("---\npayload"), 4000)).toBe(true)
+    await waitUntil(() => fs.readFileSync(terminal.file, "utf8").includes("---\npayload"), 4000)
     const before = fs.statSync(terminal.file)
     const header = fs.readFileSync(terminal.file, "utf8").indexOf("---\npayload")
     await Bun.sleep(1500)
@@ -929,10 +925,10 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     const terminal = job("head -c 134217728 /dev/zero; printf finished > finished.txt", { backgroundSpawn: true })
     await launch(terminal)
     let peak = 0
-    expect(await waitFor(() => {
+    await waitUntil(() => {
       peak = Math.max(peak, fs.statSync(terminal.file).size)
       return fs.existsSync(path.join(terminal.directory, "done"))
-    })).toBe(true)
+    })
     const record = await waitDone(terminal)
     expect(peak).toBeLessThan(8 * 1024 * 1024 + 4096)
     expect(record).toContain("exit_code: 0")
@@ -969,7 +965,7 @@ describe.skipIf(posixOnly)("managed terminal and the launcher's process group", 
       expect(record, shell).toContain("frontfinished")
       expect(record, shell).toContain("status: succeeded")
       expect(record, shell).toContain("exit_code: 0")
-      expect(await waitFor(() => processesFor(terminal).length === 0), shell).toBe(true)
+      await waitUntil(() => processesFor(terminal).length === 0)
   }
 
   // The supervisor, its helpers and the command group. A launcher killed alone leaves its own
@@ -986,14 +982,14 @@ describe.skipIf(posixOnly)("managed terminal and the launcher's process group", 
     const terminal = job("sleep 30 & echo $! > child.pid; wait", { timeoutMs: 10_000 })
     const launcher = launchAsGroupLeader(terminal)
     try {
-      expect(await waitFor(() => fs.existsSync(path.join(root, "child.pid")))).toBe(true)
+      await waitUntil(() => fs.existsSync(path.join(root, "child.pid")))
       stop(launcher.pid)
       await launcher.exited
       const record = await waitDone(terminal)
       expect(record).toContain("status: aborted")
       expect(record).toContain("exit_code: 143")
-      expect(await waitFor(() => !alive(Number(fs.readFileSync(path.join(root, "child.pid"), "utf8"))))).toBe(true)
-      expect(await waitFor(() => jobProcesses(terminal).length === 0)).toBe(true)
+      await waitUntil(() => !alive(Number(fs.readFileSync(path.join(root, "child.pid"), "utf8"))))
+      await waitUntil(() => jobProcesses(terminal).length === 0)
     } finally { signalGroup(launcher.pid, "SIGKILL") }
   }, 15_000)
 
@@ -1008,14 +1004,14 @@ describe.skipIf(posixOnly)("managed terminal and the launcher's process group", 
     fs.writeFileSync(runner, held)
     const launcher = launchAsGroupLeader(terminal)
     try {
-      expect(await waitFor(() => fs.existsSync(path.join(root, "child.pid")))).toBe(true)
+      await waitUntil(() => fs.existsSync(path.join(root, "child.pid")))
       // KILL cannot be trapped: only the handoff pipe's end tells the supervisor.
       process.kill(launcher.pid, "SIGKILL")
       await launcher.exited
       const record = await waitDone(terminal)
       expect(record).toContain("status: aborted")
-      expect(await waitFor(() => !alive(Number(fs.readFileSync(path.join(root, "child.pid"), "utf8"))))).toBe(true)
-      expect(await waitFor(() => jobProcesses(terminal).length === 0)).toBe(true)
+      await waitUntil(() => !alive(Number(fs.readFileSync(path.join(root, "child.pid"), "utf8"))))
+      await waitUntil(() => jobProcesses(terminal).length === 0)
     } finally { signalGroup(launcher.pid, "SIGKILL") }
   }, 15_000)
 
@@ -1030,14 +1026,14 @@ describe.skipIf(posixOnly)("managed terminal and the launcher's process group", 
     fs.writeFileSync(runner, held)
     const launcher = launchAsGroupLeader(terminal)
     try {
-      expect(await waitFor(() => fs.existsSync(path.join(terminal.directory, "test-before-launch")))).toBe(true)
+      await waitUntil(() => fs.existsSync(path.join(terminal.directory, "test-before-launch")))
       signalGroup(launcher.pid, "SIGKILL")
       await launcher.exited
       const record = await waitDone(terminal)
       expect(record).toContain("status: aborted")
       expect(record).toContain("exit_code: 143")
       expect(fs.existsSync(path.join(root, "should-not-run"))).toBe(false)
-      expect(await waitFor(() => processesFor(terminal).length === 0)).toBe(true)
+      await waitUntil(() => processesFor(terminal).length === 0)
     } finally { signalGroup(launcher.pid, "SIGKILL") }
   }, 15_000)
 

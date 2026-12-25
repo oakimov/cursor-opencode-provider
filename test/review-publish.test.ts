@@ -44,6 +44,7 @@ import {
   writeGh,
   writeLegacyPayload,
 } from "./review-publish-fixture.js"
+import { waitUntil } from "./wait-until.js"
 
 usePublisher()
 
@@ -926,11 +927,9 @@ describe.skipIf(posixOnly)("review publication", () => {
       const stopped = child?.pid
       child = undefined
       if (stopped) {
-        const started = Date.now()
-        while (Date.now() - started < 2000) {
-          try { process.kill(stopped, 0) } catch { break }
-          await Bun.sleep(20)
-        }
+        await waitUntil(() => {
+          try { return !process.kill(stopped, 0) } catch { return true }
+        })
       }
       const afterExit = run(["post", payload, approval], { PATH: env.PATH, GH_STATE: state })
       expect(afterExit.status, afterExit.stderr).toBe(1)

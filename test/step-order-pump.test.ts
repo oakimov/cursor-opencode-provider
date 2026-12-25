@@ -19,6 +19,7 @@ import { HELD_CALL_CANCELLED_REASON } from "../src/step-order.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
 import { withTempHostCache } from "./host-cache.js"
+import { waitUntil } from "./wait-until.js"
 
 const frame = (message: Record<string, unknown>): Frame => ({ flags: 0, payload: encodeMessage("AgentServerMessage", message) })
 const listed = (call_count: number) => frame({ interaction_update: { tool_requests_listed: { call_count } } })
@@ -513,10 +514,8 @@ describe("model order in a step that changes a file", () => {
     await f.run()
     expect(f.session.pending.has(2)).toBe(true)
 
-    const cancelled = cancelRunForHostInterrupt(f.session, "user", { graceMs: 1_000 })
-    for (let i = 0; i < 200 && !f.writes.some((bytes) => decodeMessage<any>("AgentClientMessage", bytes).conversation_action); i++) {
-      await Bun.sleep(5)
-    }
+    const cancelled = cancelRunForHostInterrupt(f.session, "user", { graceMs: 60_000 })
+    await waitUntil(() => f.writes.some((bytes) => decodeMessage<any>("AgentClientMessage", bytes).conversation_action))
     f.push(ended())
     await cancelled
 

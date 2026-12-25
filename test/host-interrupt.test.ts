@@ -26,6 +26,7 @@ import { sessionManager, type CursorSession, type Frame } from "../src/session.j
 import { resetCursorShellCalls } from "../src/shell-timeout.js"
 import { sessionFixture } from "./session-fixture.js"
 import { hostReader } from "./host-reader.js"
+import { waitUntil } from "./wait-until.js"
 
 const frame = (message: Record<string, unknown>, flags = 0): Frame => ({
   flags,
@@ -134,9 +135,8 @@ function collector() {
   return { parts, controller }
 }
 
-const until = async (check: () => boolean) => {
-  for (let i = 0; i < 200 && !check(); i++) await Bun.sleep(5)
-}
+/** Cursor ends the cancelled Run in these tests: a stalled machine must not use up the real 3 s first. */
+const CURSOR_ANSWERS = { graceMs: 60_000 }
 
 /** A Run the host holds after a step that ended in one of this provider's tool calls. */
 function stoppedToolStep(frames: AsyncIterator<Frame>): Held {
@@ -181,8 +181,8 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
     sessionManager.registerPending(4, session, "shell_stream", "shell")
     session.heartbeatCancel = () => { session.heartbeat = null }
 
-    const cancelled = cancelRunForHostInterrupt(session, "user")
-    await until(() => cancelActions(session.writes).length > 0)
+    const cancelled = cancelRunForHostInterrupt(session, "user", CURSOR_ANSWERS)
+    await waitUntil(() => cancelActions(session.writes).length > 0)
     script.push(execAbort(4), toolCallCompleted("a"), checkpoint(), frame({}, 0x02))
     await cancelled
 
@@ -198,8 +198,8 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
     const session = heldSession(script.frames)
     sessionManager.registerPending(4, session, "shell_stream", "shell")
 
-    const cancelled = cancelRunForHostInterrupt(session, "user")
-    await until(() => cancelActions(session.writes).length > 0)
+    const cancelled = cancelRunForHostInterrupt(session, "user", CURSOR_ANSWERS)
+    await waitUntil(() => cancelActions(session.writes).length > 0)
     script.push(checkpoint(), turnEnded())
     await cancelled
 
@@ -211,8 +211,8 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
     const script = scriptedFrames()
     const session = stoppedToolStep(script.frames)
 
-    const cancelled = cancelRunForHostInterrupt(session, "user")
-    await until(() => cancelActions(session.writes).length > 0)
+    const cancelled = cancelRunForHostInterrupt(session, "user", CURSOR_ANSWERS)
+    await waitUntil(() => cancelActions(session.writes).length > 0)
     script.push(checkpoint([7, 7]))
     script.end()
     await cancelled
@@ -229,8 +229,8 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
     const script = scriptedFrames()
     const session = stoppedToolStep(script.frames)
 
-    const cancelled = cancelRunForHostInterrupt(session, "user")
-    await until(() => cancelActions(session.writes).length > 0)
+    const cancelled = cancelRunForHostInterrupt(session, "user", CURSOR_ANSWERS)
+    await waitUntil(() => cancelActions(session.writes).length > 0)
     script.push(checkpoint([7, 7]), {
       flags: 0x02,
       payload: new TextEncoder().encode(JSON.stringify({ error: { code: "canceled" } })),
@@ -249,9 +249,9 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
     const script = scriptedFrames()
     const session = stoppedToolStep(script.frames)
 
-    const cancelled = cancelRunForHostInterrupt(session, "user")
-    await until(() => cancelActions(session.writes).length > 0)
-    await until(() => sessionManager.isActivelyPumping(session))
+    const cancelled = cancelRunForHostInterrupt(session, "user", CURSOR_ANSWERS)
+    await waitUntil(() => cancelActions(session.writes).length > 0)
+    await waitUntil(() => sessionManager.isActivelyPumping(session))
     const prepared = preparePriorSessionForFreshTurn(session.openCodeSessionId, { timeoutMs: 1_000 })
     script.push(checkpoint([7, 7]))
     script.end()
@@ -314,7 +314,7 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
     session.requestedAt = Date.now() - 5
 
     await notifyHostInterrupt(session.openCodeSessionId, "user", Date.now())
-    await until(() => cancelActions(session.writes).length > 0)
+    await waitUntil(() => cancelActions(session.writes).length > 0)
     await Promise.race([notifyHostInterrupt(undefined, "shutdown"), Bun.sleep(300)])
 
     expect(session.closed).toBe(false)
@@ -349,7 +349,7 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
     sessionManager.registerPending(1, other, "shell_stream", "shell")
 
     await pluginCopy.notifyHostInterrupt("ses_copy", "user", stopAt)
-    await until(() => stopped.closed)
+    await waitUntil(() => stopped.closed)
     expect(stopped.closed).toBe(true)
     expect(other.closed).toBe(false)
 
@@ -373,10 +373,10 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
       recover: async () => { recovered++; throw new Error("must not reopen a stopped turn") },
     })
     pumping.catch(() => {})
-    await until(() => session.pumpOwner != null)
+    await waitUntil(() => session.pumpOwner != null)
 
-    const cancelled = cancelRunForHostInterrupt(session, "user")
-    await until(() => cancelActions(session.writes).length > 0)
+    const cancelled = cancelRunForHostInterrupt(session, "user", CURSOR_ANSWERS)
+    await waitUntil(() => cancelActions(session.writes).length > 0)
     script.push(listed(1), ...shell(1, "late"), checkpoint(), frame({}, 0x02))
 
     await expect(pumping).rejects.toBeInstanceOf(CursorLocalCancellationError)
@@ -402,10 +402,10 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
     const { controller, parts } = collector()
     const pumping = pumpWithRecovery({ initialSession: session, controller, recover: async () => { throw new Error("no") } })
     pumping.catch(() => {})
-    await until(() => parts.some((part) => part.type === "text-delta"))
+    await waitUntil(() => parts.some((part) => part.type === "text-delta"))
 
-    const cancelled = cancelRunForHostInterrupt(session, "user")
-    await until(() => cancelActions(session.writes).length > 0)
+    const cancelled = cancelRunForHostInterrupt(session, "user", CURSOR_ANSWERS)
+    await waitUntil(() => cancelActions(session.writes).length > 0)
     terminal?.({ kind: "remote-clean-close" })
     script.push(checkpoint([7, 7]))
     script.end()
@@ -420,7 +420,7 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
     const { controller } = collector()
     const pumping = pumpWithRecovery({ initialSession: session, controller, recover: async () => { throw new Error("no") } })
     pumping.catch(() => {})
-    await until(() => session.pumpOwner != null)
+    await waitUntil(() => session.pumpOwner != null)
 
     await cancelRunForHostInterrupt(session, "user", { graceMs: 40 })
 
@@ -440,10 +440,10 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
       recover: async () => { recovered++; throw new Error("must not reopen a stopped turn") },
     })
     pumping.catch(() => {})
-    await until(() => session.pumpOwner != null)
+    await waitUntil(() => session.pumpOwner != null)
 
-    const cancelled = cancelRunForHostInterrupt(session, "user")
-    await until(() => cancelActions(session.writes).length > 0)
+    const cancelled = cancelRunForHostInterrupt(session, "user", CURSOR_ANSWERS)
+    await waitUntil(() => cancelActions(session.writes).length > 0)
     script.end()
 
     await expect(pumping).rejects.toBeInstanceOf(CursorLocalCancellationError)
@@ -474,14 +474,14 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
       const reader = hostReader(result.stream)
       const consumed = (async () => { while (!(await reader.read()).done) { /* drain */ } })()
       consumed.catch(() => {})
-      await until(() => execResults(session.writes).length > 0 && session.pumpOwner != null)
+      await waitUntil(() => execResults(session.writes).length > 0 && session.pumpOwner != null)
 
       void notifyHostInterrupt("ses_pull", "user", Date.now())
-      await until(() => cancelActions(session.writes).length > 0)
+      await waitUntil(() => cancelActions(session.writes).length > 0)
       script.push(execAbort(1), checkpoint(), frame({}, 0x02))
 
       await expect(consumed).rejects.toBeInstanceOf(CursorLocalCancellationError)
-      await until(() => session.closed)
+      await waitUntil(() => session.closed)
       // Abort is not acknowledgement that the delivered result reached Cursor.
       expect(session.resumeCheckpoint).toBeUndefined()
       expect(session.closed).toBe(true)
@@ -501,7 +501,7 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
     title.requestedAt = Date.now() - 5
 
     await notifyHostInterrupt("ses_parent", "user", Date.now())
-    await until(() => helper.closed)
+    await waitUntil(() => helper.closed)
     expect(cancelActions(helper.writes)).toEqual([{ reason: "user_cancelled" }])
     expect(cancelActions(title.writes)).toEqual([])
     expect(title.closed).toBe(false)
@@ -514,7 +514,7 @@ describe("host interrupt (OpenCode 2 Stop)", () => {
     const late = heldSession(scriptedFrames([turnEnded()]).frames, "ses_late")
     late.requestedAt = stopAt - 5
     cancelIfHostStoppedSince(late)
-    await until(() => late.closed)
+    await waitUntil(() => late.closed)
     expect(cancelActions(late.writes)).toEqual([{ reason: "user_cancelled" }])
 
     const next = heldSession(scriptedFrames().frames, "ses_late")

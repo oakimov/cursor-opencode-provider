@@ -1168,6 +1168,14 @@ These are failure lessons shared by both hosts, not a replacement for
   300 ms deadline stopped a command before its first `printf`. Give a real
   deadline `SHELL_DEADLINE_MS` (`test/short-timers.ts`) when the test needs what
   the command does before it.
+- **Wait for the event, not for the time it should need.** Test files run in
+  parallel, so any pause can stretch. A test released a file after 30 ms, before
+  a slow Windows runner had tried to save it, and ten processes on one core broke
+  eight more tests (#353). Use `waitUntil` (`test/wait-until.ts`); move the clock
+  past a deadline the code reads from it (`setSystemTime`); hold a timer of the
+  code that would do what the test expects of an event, such as the 3 s model
+  retry in `test/plugin-opencode2.test.ts`. To find such tests, starve them:
+  `taskset -c 0 bun run test --parallel=10 <files>`.
 - **A wait that only catches a stuck command needs a wide margin.** Setting up
   one macOS boundary took 11 to 15 s beside other test files, 8 to 11 s alone,
   and a test gave it 15 s (#353). Take the limit from loaded runs, several times

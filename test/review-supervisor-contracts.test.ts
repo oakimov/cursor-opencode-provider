@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { noteProcess } from "./diagnostics.js"
 import { listProcesses } from "../scripts/lib/processes.js"
+import { waitUntil } from "./wait-until.js"
 
 const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/review-supervisor-contracts.mjs")
@@ -47,12 +48,6 @@ function sessionFor(pid: number) {
   }
 }
 
-async function waitFor(check: () => boolean, timeout = 4000) {
-  const end = Date.now() + timeout
-  while (!check() && Date.now() < end) await Bun.sleep(20)
-  return check()
-}
-
 test.skipIf(process.platform !== "linux").each([
   { startup: true, signal: "SIGTERM", exit: 143 },
   { startup: false, signal: "SIGINT", exit: 130 },
@@ -78,7 +73,7 @@ test.skipIf(process.platform !== "linux").each([
     ? listProcesses().filter(({ pid }) => sessionFor(pid) === session)
     : []
   try {
-    expect(await waitFor(() => {
+    await waitUntil(() => {
       for (const entry of fs.readdirSync(scratch)) {
         const file = path.join(scratch, entry, "payload.pid")
         if (!fs.existsSync(file)) continue
@@ -86,10 +81,10 @@ test.skipIf(process.platform !== "linux").each([
         if (session && Boolean(sessionFor(session)) === startup) return true
       }
       return false
-    })).toBe(true)
+    })
     expect(jobMembers().length).toBeGreaterThan(0)
     child.kill(signal)
-    expect(await waitFor(() => child.exitCode !== null || child.signalCode !== null)).toBe(true)
+    await waitUntil(() => child.exitCode !== null || child.signalCode !== null)
     expect(jobMembers()).toHaveLength(0)
     expect(fs.readdirSync(scratch)).toEqual([])
     expect(await child.exited).toBe(exit)
@@ -101,7 +96,7 @@ test.skipIf(process.platform !== "linux").each([
       try { process.kill(pid, "SIGKILL") }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error }
     }
-    expect(await waitFor(() => jobMembers().length === 0)).toBe(true)
+    await waitUntil(() => jobMembers().length === 0)
     fs.rmSync(temp, { recursive: true, force: true })
   }
 }, 15_000)
