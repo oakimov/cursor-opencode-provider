@@ -16,6 +16,7 @@ import { runHistoryImages } from "../src/protocol/sent-history-images.js"
 import {
   captureCursorShellResult,
   captureCursorShellFailure,
+  consumeCursorShellResult,
   registerCursorShellCall,
   resetCursorShellCalls,
 } from "../src/shell-timeout.js"
@@ -525,6 +526,88 @@ describe("deliverContinuationResults", () => {
     expect(kept).toBe(live)
     expect(writes.length).toBeGreaterThan(0)
     expect(live.pending.has(7)).toBe(false)
+  })
+
+  it("releases a finished direct MCP background shell without rewriting its mcp_result", async () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-mcp-deliver-"))
+    try {
+      const terminals = path.join(root, "terminals")
+      fs.mkdirSync(terminals)
+      const outputFile = path.join(root, "sh_mcpd1.out")
+      fs.writeFileSync(outputFile, "1\n")
+      const writes: Uint8Array[] = []
+      const live = fakeSession("mcp-bg-deliver")
+      live.stream.write = (frame: Uint8Array) => { writes.push(frame) }
+      const execId = 21
+      const metadata = {
+        mcp_shell: true,
+        command: "sleep 30",
+        working_directory: root,
+        terminals_folder: terminals,
+        session_key: "ses_mcp_deliver",
+      }
+      sessionManager.registerPending(execId, live, "mcp_result", "shell", false, metadata)
+      const toolCallId = `cursor_mcp-bg-deliver_${execId}`
+      registerCursorShellCall(toolCallId, metadata)
+      const raw = [
+        "Command moved to the background (shell ID: sh_mcpd1).",
+        "PID: 4321",
+        `Output is streaming to: ${outputFile}`,
+      ].join("\n")
+      captureCursorShellResult(toolCallId, raw, {
+        status: "running",
+        shellID: "sh_mcpd1",
+        pid: 4321,
+        fullOutputPath: outputFile,
+      })
+
+      expect(await deliverContinuationResults(live, [{
+        toolCallId, sessionId: live.sessionId, execId, toolName: "shell", output: raw,
+      }])).toBe(live)
+
+      const exec = writes
+        .map(frame => decodeMessage<any>("AgentClientMessage", frame).exec_client_message)
+        .find(message => message?.mcp_result)
+      expect(exec?.mcp_result.success.content[0].text.text).toBe(raw)
+      // Delivery consumed the tracked call: nothing is left for a later consume.
+      const after = consumeCursorShellResult(toolCallId, raw)
+      expect(after.outcome).toBeUndefined()
+      expect(after.output).toBe(raw)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("releases an aborted direct MCP background shell's tracking state", async () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-mcp-abort-"))
+    try {
+      const terminals = path.join(root, "terminals")
+      fs.mkdirSync(terminals)
+      const live = fakeSession("mcp-bg-abort")
+      live.stream.write = () => {}
+      const execId = 22
+      const metadata = {
+        mcp_shell: true,
+        command: "sleep 30",
+        working_directory: root,
+        terminals_folder: terminals,
+        session_key: "ses_mcp_abort",
+      }
+      sessionManager.registerPending(execId, live, "mcp_result", "shell", false, metadata)
+      live.pending.get(execId)!.aborted = true
+      const toolCallId = `cursor_mcp-bg-abort_${execId}`
+      registerCursorShellCall(toolCallId, metadata)
+      captureCursorShellResult(toolCallId, "partial output", { status: "running", shellID: "sh_mcpd2" })
+
+      expect(await deliverContinuationResults(live, [{
+        toolCallId, sessionId: live.sessionId, execId, toolName: "shell", output: "partial output",
+      }])).toBe(live)
+
+      const after = consumeCursorShellResult(toolCallId, "partial output")
+      expect(after.outcome).toBeUndefined()
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it("delivers a read image as ReadSuccess.data on the held Run", async () => {

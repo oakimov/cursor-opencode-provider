@@ -1450,6 +1450,59 @@ describe("parseExecServerMessage", () => {
     expect(parsed!.args).toEqual({ pattern: "TODO", path: "/src", include: "*.ts" })
   })
 
+  it("marks a direct MCP background shell call for handle tracking without wrapping it", () => {
+    const bytes = encodeMessage("ExecServerMessage", {
+      id: 12,
+      mcp_args: {
+        name: "opencode-shell",
+        tool_name: "shell",
+        provider_identifier: "opencode",
+        args: [mcpArgEntry("command", "sleep 30"), mcpArgEntry("background", true)],
+      },
+    })
+    const esm = decodeMessage<any>("ExecServerMessage", bytes)
+    const parsed = parseExecServerMessage(esm, OPENCODE_2_TOOL_DIALECT)
+    expect(parsed!.toolName).toBe("shell")
+    expect(parsed!.args).toEqual({ command: "sleep 30", background: true })
+    expect(parsed!.resultField).toBe("mcp_result")
+    expect(parsed!.resultMetadata).toEqual({ mcp_shell: true, command: "sleep 30", working_directory: "" })
+  })
+
+  it("leaves a foreground direct MCP shell call untracked", () => {
+    const bytes = encodeMessage("ExecServerMessage", {
+      id: 13,
+      mcp_args: {
+        name: "opencode-shell",
+        tool_name: "shell",
+        provider_identifier: "opencode",
+        args: [mcpArgEntry("command", "echo hi")],
+      },
+    })
+    const esm = decodeMessage<any>("ExecServerMessage", bytes)
+    const parsed = parseExecServerMessage(esm, OPENCODE_2_TOOL_DIALECT)
+    expect(parsed!.toolName).toBe("shell")
+    expect(parsed!.args).toEqual({ command: "echo hi" })
+    expect(parsed!.resultMetadata).toBeUndefined()
+  })
+
+  it("marks a direct MCP background bash call on the 1.x dialect", () => {
+    const bytes = encodeMessage("ExecServerMessage", {
+      id: 14,
+      mcp_args: {
+        name: "opencode-bash",
+        tool_name: "bash",
+        provider_identifier: "opencode",
+        args: [mcpArgEntry("command", "sleep 30"), mcpArgEntry("background", true)],
+      },
+    })
+    const esm = decodeMessage<any>("ExecServerMessage", bytes)
+    const parsed = parseExecServerMessage(esm)
+    expect(parsed!.toolName).toBe("bash")
+    expect(parsed!.args).toEqual({ command: "sleep 30", background: true })
+    expect(parsed!.resultField).toBe("mcp_result")
+    expect(parsed!.resultMetadata).toEqual({ mcp_shell: true, command: "sleep 30", working_directory: "" })
+  })
+
   it("MCP empty-pattern grep remaps to glob and keeps mcp_result", () => {
     const bytes = encodeMessage("ExecServerMessage", {
       id: 11,

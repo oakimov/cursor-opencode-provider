@@ -277,6 +277,24 @@ describe("Cursor shell timeout translation", () => {
     expect(cursorShellEnvForCall(id)).toBeUndefined()
   })
 
+  it("registers a direct MCP background shell without wrapping its command", () => {
+    const id = "cursor_mcp_shell_bg"
+    registerCursorShellCall(id, {
+      mcp_shell: true,
+      command: "sleep 30",
+      working_directory: "/tmp",
+    })
+    expect(shellPolicyFromMetadata({
+      mcp_shell: true,
+      command: "sleep 30",
+      working_directory: "/tmp",
+    })).toMatchObject({ mcpShell: true, command: "sleep 30", workingDirectory: "/tmp" })
+    const args = { command: "sleep 30" }
+    prepareCursorShellArgs(id, args, { deferToShellHook: true })
+    expect(args).toEqual({ command: "sleep 30" })
+    expect(cursorShellEnvForCall(id)).toBeUndefined()
+  })
+
   it.skipIf(posixOnly)("keeps the host soft window while arming the hard deadline before launch", () => {
     const id = "cursor_native_soft_deadline"
     registerCursorShellCall(id, metadata({

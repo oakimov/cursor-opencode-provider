@@ -364,6 +364,43 @@ describe("native soft-bg capture + notice filter", () => {
     }
   })
 
+  it("tracks a direct MCP shell call with background:true so AwaitShell finds its numeric id", () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(process.env.TMPDIR || "/tmp"), "cursor-mcp-bg-"))
+    try {
+      const outputFile = path.join(root, "sh_mcp01.out")
+      fs.writeFileSync(outputFile, "1\n")
+      const terminals = path.join(root, "terminals")
+      fs.mkdirSync(terminals)
+      const id = "cursor_mcp_bg"
+      registerCursorShellCall(id, {
+        mcp_shell: true,
+        command: "sleep 9",
+        working_directory: root,
+        terminals_folder: terminals,
+        session_key: "ses_mcp_bg",
+      })
+      const raw = [
+        "Command moved to the background (shell ID: sh_mcp01).",
+        "PID: 4321",
+        `Output is streaming to: ${outputFile}`,
+      ].join("\n")
+      const shown = captureCursorShellResult(id, raw, {
+        status: "running",
+        shellID: "sh_mcp01",
+        pid: 4321,
+        fullOutputPath: outputFile,
+      })
+      const { outcome } = consumeCursorShellResult(id, raw)
+      expect(outcome?.kind).toBe("backgrounded")
+      const shellId = nativeShellNumber("sh_mcp01")
+      if (outcome?.kind === "backgrounded") expect(outcome.shellId).toBe(shellId)
+      expect(fs.existsSync(path.join(terminals, `${shellId}.txt`))).toBe(true)
+      expect(shown).toContain("sh_mcp01")
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it("suppresses a host notice after AwaitShell saw the final state", () => {
     trackNativeShellNotice({
       sessionKey: "ses_await",
