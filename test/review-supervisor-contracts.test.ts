@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { noteProcess } from "./diagnostics.js"
 import { processTable } from "./process-cleanup.js"
 
 const root = path.resolve(import.meta.dir, "..")
@@ -24,7 +25,7 @@ test.each(Object.entries(anchors))("the supervisor still has the %s line the pro
 })
 
 function run(subject: string) {
-  return spawnSync(process.execPath, [script, subject], { encoding: "utf8", timeout: 30_000 })
+  return noteProcess(`${path.basename(script)} ${subject}`, spawnSync(process.execPath, [script, subject], { encoding: "utf8", timeout: 30_000 }))
 }
 
 test.skipIf(process.platform !== "linux")("the trusted supervisor probe exercises both owner deaths", () => {

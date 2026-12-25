@@ -1,0 +1,321 @@
+import { describe, expect, setDefaultTimeout, test } from "bun:test"
+import { spawn, spawnSync } from "node:child_process"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { lineRedactor, redactor } from "../scripts/lib/redact.js"
+import { outputOf, readFileLogs, readJunit, testArguments } from "../scripts/run-tests.js"
+import { directoryLinkType, posixOnly } from "./platform.js"
+
+setDefaultTimeout(60_000)
+
+const root = path.resolve(import.meta.dir, "..")
+const secrets = { env: "value-of-a-secret-setting", token: "ghp_" + "a1B2c3D4e5F6", key: "crsr_" + "0123456789abcdef" }
+
+/** A small project under this repository's own preload, with the given test files. */
+function project(files: Record<string, string>): { directory: string; results: string; env: NodeJS.ProcessEnv } {
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "run-tests-")))
+  for (const file of ["preload.ts", "diagnostics.ts", "network-guard.ts", "system-path.ts", "test-end.ts"]) {
+    fs.mkdirSync(path.join(directory, "test"), { recursive: true })
+    fs.copyFileSync(path.join(root, "test", file), path.join(directory, "test", file))
+  }
+  fs.cpSync(path.join(root, "scripts/lib"), path.join(directory, "scripts/lib"), { recursive: true })
+  fs.copyFileSync(path.join(root, "bunfig.toml"), path.join(directory, "bunfig.toml"))
+  fs.symlinkSync(path.join(root, "node_modules"), path.join(directory, "node_modules"), directoryLinkType)
+  for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(directory, "test", name), text)
+  const results = path.join(directory, "kept")
+  const env: NodeJS.ProcessEnv = { ...process.env, CURSOR_TEST_RESULTS: results, SOME_API_KEY: secrets.env }
+  delete env.GITHUB_STEP_SUMMARY
+  delete env.CURSOR_TEST_KEEP
+  return { directory, results, env }
+}
+
+function kept(results: string): { report: string; all: string; read: (name: string) => string; names: string[] } {
+  const [run, ...others] = fs.readdirSync(results)
+  expect(others).toEqual([])
+  const base = path.join(results, run!)
+  const names = (fs.readdirSync(base, { recursive: true }) as string[]).map((name) => name.replaceAll("\\", "/"))
+  const read = (name: string) => fs.readFileSync(path.join(base, name), "utf8")
+  const all = names.filter((name) => fs.statSync(path.join(base, name)).isFile()).map(read).join("\n")
+  return { report: read("report.txt"), all, read, names }
+}
+
+const failing = `
+import { describe, expect, test } from "bun:test"
+import { spawn, spawnSync } from "node:child_process"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { noteProcess } from "./diagnostics.js"
+describe("group (one)", () => {
+  test("passes first", () => {})
+  test("sees a child fail", () => {
+    console.log("printed", process.env.SOME_API_KEY, "${secrets.token}")
+    const child = noteProcess("child", spawnSync(process.execPath, ["-e", "console.error('child said ${secrets.key}'); process.exit(3)"], { encoding: "utf8" }))
+    expect(child.status).toBe(0)
+  })
+  test("hangs", async () => {
+    fs.writeFileSync(path.join(os.tmpdir(), "stray.txt"), "written by ${secrets.token} late")
+    await new Promise(() => {})
+  })
+})
+`
+
+describe("a failed run", () => {
+  test("explains each failure after its processes and TMPDIR are gone, without credentials", () => {
+    const { directory, results, env } = project({
+      "failing.test.ts": failing,
+      "crash.test.ts": `import { test } from "bun:test"
+import { note } from "./diagnostics.js"
+test("kills its own process", () => { note("state", "about to stop"); process.kill(process.pid, "SIGKILL") })
+`,
+      "broken.test.ts": `import { missing } from "./not-there.js"\nmissing()\n`,
+    })
+    try {
+      const summary = path.join(directory, "summary.md")
+      const run = spawnSync(process.execPath, [path.join(root, "scripts/run-tests.ts"), "--parallel=3", "--timeout=5000"], {
+        cwd: directory, env: { ...env, GITHUB_STEP_SUMMARY: summary }, encoding: "utf8",
+      })
+      const output = run.stdout + run.stderr
+      expect(run.status, output).toBe(1)
+      const { report, all, read, names } = kept(results)
+
+      const child = report.slice(report.indexOf("group (one) sees a child fail"), report.indexOf("group (one) hangs"))
+      expect(child).toContain("Rerun: bun test ./test/failing.test.ts -t '^group \\(one\\) sees a child fail$'")
+      expect(child).toContain("Expected: 0")
+      expect(child).toContain("Received: 3")
+      expect(child).toContain("printed [redacted] [redacted]")
+      expect(child).toMatch(/Note, process: child:\n\s+status=3 signal=none[\s\S]*child said \[redacted\]/)
+      expect(child).toContain("Tests just before it in the file: group (one) passes first")
+
+      const hang = report.slice(report.indexOf("group (one) hangs"))
+      expect(hang).toContain("TimeoutError after 5.")
+      expect(hang).toContain("In TMPDIR: stray.txt")
+
+      expect(report).toMatch(/Left in TMPDIR:\n.* file \d+ stray\.txt/)
+      expect(report).toContain("stray.txt last changed during: group (one) hangs")
+      const copy = names.find((name) => name.endsWith("-left/stray.txt"))!
+      expect(read(copy)).toBe("written by [redacted] late")
+
+      expect(report).toContain("Test it was running: kills its own process")
+      expect(report).toMatch(/test\/crash\.test\.ts - kills its own process[\s\S]*Note, state:\n\s+about to stop/)
+      expect(report).toContain("Cannot find module './not-there.js'")
+
+      // The report reaches whoever has only the log or the job summary.
+      expect(output).toContain(`TEST_REPORT_BEGIN\n${report.slice(0, 200)}`)
+      expect(output).toContain("TEST_REPORT_END")
+      expect(fs.readFileSync(summary, "utf8")).toContain("group (one) sees a child fail")
+      expect(names).toEqual(expect.arrayContaining(["report.txt", "output.log", "junit.xml", "run.json"]))
+      expect(names).not.toContain("raw.xml")
+      const about = JSON.parse(read("run.json")) as { settingsPresent: string[]; versions: { bun: string }; fileTimes: Record<string, unknown> }
+      expect(about.versions.bun).toBe(Bun.version)
+      expect(Object.keys(about.fileTimes)).toContain("test/failing.test.ts")
+      for (const secret of Object.values(secrets)) {
+        expect(all).not.toContain(secret)
+        expect(output.slice(output.indexOf("TEST_REPORT_BEGIN"), output.indexOf("TEST_REPORT_END"))).not.toContain(secret)
+      }
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(posixOnly).each([
+    ["cancelled", {}, "was cancelled by SIGTERM"],
+    ["stuck", { CURSOR_TEST_LIMIT_MINUTES: "0.03" }, "was stopped at its 0.03-minute limit"],
+  ] as const)("names what was running when it is %s, and stops it", async (how, extra, reason) => {
+    const { directory, results, env } = project({
+      "waits.test.ts": `import { test } from "bun:test"
+import { spawn } from "node:child_process"
+import fs from "node:fs"
+import { note } from "./diagnostics.js"
+test("waits for a peer", async () => {
+  const child = spawn("sleep", ["300"])
+  note("peer", "never answered")
+  fs.writeFileSync("child.pid", String(child.pid))
+  await new Promise(() => {})
+}, 300_000)
+`,
+      "other.test.ts": `import { test } from "bun:test"\ntest("ends", () => {})\n`,
+    })
+    try {
+      const runner = spawn(process.execPath, [path.join(root, "scripts/run-tests.ts"), "--parallel=2"], {
+        cwd: directory, env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"],
+      })
+      let output = ""
+      runner.stdout.on("data", (text) => { output += text })
+      runner.stderr.on("data", (text) => { output += text })
+      const ended = new Promise<number | null>((resolve) => runner.once("close", resolve))
+      const pid = path.join(directory, "child.pid")
+      while (!fs.existsSync(pid) || !fs.readFileSync(pid, "utf8")) await Bun.sleep(10)
+      if (how === "cancelled") runner.kill("SIGTERM")
+      expect(await ended, output).toBe(1)
+      const { report } = kept(results)
+      expect(report).toContain(reason)
+      expect(report).toMatch(/Running when the run was cut:\n  test\/waits\.test\.ts - waits for a peer[\s\S]*never answered/)
+      expect(report).toMatch(/Processes when it was cut:[\s\S]*sleep 300/)
+      const child = Number(fs.readFileSync(pid, "utf8"))
+      expect(() => process.kill(child, 0)).toThrow()
+      // The killed worker could not remove its own TMPDIR.
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+      for (const entry of fs.readdirSync(os.tmpdir())) {
+        if (entry.startsWith("cursor-test-")) fs.rmSync(path.join(os.tmpdir(), entry), { recursive: true, force: true })
+      }
+    }
+  })
+})
+
+test("a passing run leaves nothing, and a kept one is on request", () => {
+  const { directory, results, env } = project({ "fine.test.ts": `import { test } from "bun:test"\ntest("fine", () => {})\n` })
+  try {
+    const run = (extra: NodeJS.ProcessEnv) => spawnSync(process.execPath, [path.join(root, "scripts/run-tests.ts")], {
+      cwd: directory, env: { ...env, ...extra }, encoding: "utf8",
+    })
+    const passed = run({})
+    expect(passed.status, passed.stderr).toBe(0)
+    expect(passed.stdout).not.toContain("TEST_REPORT_BEGIN")
+    expect(fs.existsSync(results)).toBe(false)
+    expect(run({ CURSOR_TEST_KEEP: "1" }).status).toBe(0)
+    expect(JSON.parse(kept(results).read("run.json")).reason).toBe("passed")
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("runs in parallel by recorded time unless the caller says otherwise", () => {
+  const limits = (cores: number) => testArguments([], "j.xml", cores).slice(1, 3)
+  expect(testArguments([], "j.xml", 4)).toEqual([
+    "test", "--parallel=6", "--timeout=20000", "--timings=test/timings.json", "--reporter=junit", "--reporter-outfile=j.xml",
+  ])
+  expect(limits(3)).toEqual(["--parallel=5", "--timeout=20000"])
+  expect(limits(1)).toEqual(["--parallel=2", "--timeout=20000"])
+  expect(testArguments(["--parallel=2", "--timeout=5000", "./test/a.test.ts"], "j.xml")).toEqual([
+    "test", "--timings=test/timings.json", "--reporter=junit", "--reporter-outfile=j.xml", "--parallel=2", "--timeout=5000", "./test/a.test.ts",
+  ])
+  const scripts = (JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { scripts: Record<string, string> }).scripts
+  expect(scripts.test).toBe("bun scripts/run-tests.ts")
+  expect(scripts["test:coverage"]).toStartWith("bun scripts/run-tests.ts --coverage ")
+  // Bun refuses to start on a malformed file.
+  const timings = JSON.parse(fs.readFileSync(path.join(root, "test/timings.json"), "utf8")) as { files: Record<string, number> }
+  expect(Object.values(timings.files).every((ms) => Number.isFinite(ms) && ms >= 0)).toBe(true)
+})
+
+test("every automated run uses the runner and keeps its diagnostics", () => {
+  const read = (file: string) => fs.readFileSync(path.join(root, file), "utf8")
+  for (const file of [".github/workflows/ci.yml", ".github/workflows/publish.yml"]) {
+    const jobs = read(file).split(/^  (?=[\w-]+:\n)/m).slice(1)
+    const testing = jobs.filter((job) => /^ +- name: Test$/m.test(job))
+    expect(testing.length).toBeGreaterThan(0)
+    for (const job of testing) {
+      const step = /- name: Test\n([\s\S]*?)(?=\n +- |$)/.exec(job)![1]!
+      expect(step).toContain("bun run ")
+      // Tests check the built output wherever a job builds one.
+      if (job.includes("- name: Build")) expect(job.indexOf("- name: Build")).toBeLessThan(job.indexOf("- name: Test\n"))
+      expect(job).toMatch(/- name: Keep test diagnostics\n +if: \$\{\{ failure\(\) \|\| cancelled\(\) \}\}\n +uses: actions\/upload-artifact@[0-9a-f]{40} /)
+      expect(job).toContain("path: test-results/")
+    }
+    // Only a head without the runner starts `bun test` itself.
+    const direct = read(file).split("\n").filter((line) => /^\s*(run: )?bun test\b/.test(line)).map((line) => line.trim())
+    expect(direct).toEqual(file.endsWith("ci.yml") ? [
+      "bun test --parallel --timings=test/timings.json --coverage --coverage-reporter=lcov",
+    ] : [])
+  }
+  expect(read(".gitignore").split("\n")).toContain("test-results/")
+})
+
+describe("reading a run", () => {
+  test("takes nested names, escapes and file times from the JUnit report", () => {
+    const { failures, files, tests } = readJunit(`<?xml version="1.0"?><testsuites tests="3">
+<testsuite name="t/a.test.ts" file="t/a.test.ts" time="1.5"><testsuite name="outer" file="t/a.test.ts"><testsuite name="in &gt; ner" file="t/a.test.ts">
+<testcase name="says &quot;no&quot;" file="t/a.test.ts" line="7" time="0.25"><failure type="AssertionError" message="x &lt; y">AssertionError: x &lt; y&#10;  at t/a.test.ts:8:1</failure></testcase>
+</testsuite></testsuite><testcase name="fine" file="t/a.test.ts" time="0.1" /></testsuite>
+<testsuite name="t/b.test.ts" file="t/b.test.ts" time="0"><testcase name="(worker crashed)" time="0" file="t/b.test.ts"><failure type="Error" message="crashed" /></testcase></testsuite></testsuites>`)
+    expect(tests).toBe(3)
+    expect([...files]).toEqual([["t/a.test.ts", 1500], ["t/b.test.ts", 0]])
+    expect(failures).toEqual([
+      { file: "t/a.test.ts", line: "7", name: `outer in > ner says "no"`, type: "AssertionError", detail: "AssertionError: x < y\n  at t/a.test.ts:8:1", ms: 250 },
+      { file: "t/b.test.ts", line: undefined, name: "(worker crashed)", type: "Error", detail: "crashed", ms: 0 },
+    ])
+  })
+
+  test("finds a test's own output when files are interleaved", () => {
+    const log = "t/a.test.ts:\nfirst\n(pass) one [1.00ms]\nmine\n(fail) group > two [2.00ms]\n\nt/b.test.ts:\nother\n(fail) group > two [1.00ms]\n"
+    expect(outputOf(log, "t/a.test.ts", "group two")).toBe("mine\n(fail) group > two [2.00ms]")
+    expect(outputOf(log, "t/b.test.ts", "group two")).toBe("other\n(fail) group > two [1.00ms]")
+    expect(outputOf(log, "t/a.test.ts", "one")).toBe("")
+    // Another file finished a test after this one had printed something.
+    const split = "t/a.test.ts:\nprinted\nt/b.test.ts:\nother\n(fail) two [1.00ms]\nt/a.test.ts:\nerror\n(fail) two [2.00ms]\n"
+    expect(outputOf(split, "t/a.test.ts", "two")).toBe("printed\nerror\n(fail) two [2.00ms]")
+    expect(outputOf(split, "t/b.test.ts", "two")).toBe("other\n(fail) two [1.00ms]")
+  })
+
+  test("keeps the events before a line cut short by a killed process", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "file-logs-"))
+    try {
+      fs.writeFileSync(path.join(directory, "7-1.jsonl"), `{"at":1,"event":"file","file":"t/a.test.ts","pid":7}\n{"at":2,"event":"start","test":"x"}\n{"at":3,"ev`)
+      expect(readFileLogs(directory)).toEqual([{ file: "t/a.test.ts", pid: 7, events: [
+        { at: 1, event: "file", file: "t/a.test.ts", pid: 7 }, { at: 2, event: "start", test: "x" },
+      ] }])
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("credentials in kept output", () => {
+  const pem = ["-----BEGIN RSA PRIVATE KEY-----", "MIIEowIBAAKCAQEAx3", "abcd+/==", "-----END RSA PRIVATE KEY-----"]
+  const environment = { SOME_API_KEY: secrets.env, REVIEW_APP_PRIVATE_KEY: "first-line-of-value\nsecond-line-of-value", PLAIN: "an-ordinary-value", SHORT_KEY: "abc" }
+  const text = [
+    `a ${secrets.token} b ${secrets.key} c ${secrets.env}`,
+    `header Authorization: Bearer ${"x".repeat(40)}`,
+    `jwt eyJ${"a".repeat(12)}.${"b".repeat(12)}.${"c".repeat(12)}`,
+    "before second-line-of-value after",
+    `one line ${pem.join("\\n")} end`,
+    ...pem,
+    "an-ordinary-value abc stays, and so does crsr_ alone",
+    "-----BEGIN PRIVATE KEY----- without a body",
+    "the line after it",
+  ].join("\n")
+  const clean = [
+    "a [redacted] b [redacted] c [redacted]",
+    "header Authorization: [redacted]",
+    "jwt [redacted]",
+    "before [redacted] after",
+    "one line [redacted] end",
+    "[redacted]", "[redacted]", "[redacted]", "[redacted]",
+    "an-ordinary-value abc stays, and so does crsr_ alone",
+    "[redacted]",
+    "the line after it",
+  ].join("\n")
+
+  test("are stripped from text and from a stream of lines", () => {
+    expect(redactor(environment)(text)).toBe(clean)
+    const line = lineRedactor(environment)
+    expect(text.split("\n").map(line).join("\n")).toBe(clean)
+  })
+
+  test.skipIf(posixOnly)("are stripped the same way by the shell harness, which keeps both ends of a long output", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "keep-output-"))
+    try {
+      const log = path.join(directory, "step.log")
+      const run = spawnSync("python3", ["-B", path.join(root, "scripts/lib/keep_output.py"), log], {
+        input: `${text}\n`, encoding: "utf8", env: { PATH: process.env.PATH, ...environment },
+      })
+      expect(run.status, run.stderr).toBe(0)
+      // The caller still sees the output as it was.
+      expect(run.stdout).toBe(`${text}\n`)
+      expect(fs.readFileSync(log, "utf8")).toBe(`${clean}\n`)
+      const bounded = spawnSync("python3", ["-B", "-c", `
+import sys; sys.path.insert(0, sys.argv[1])
+import keep_output
+keeper = keep_output.Keeper(sys.argv[2], {}, head=20, tail=20)
+for number in range(1000): keeper.write(b"line %d\\n" % number)
+keeper.close()
+`, path.join(root, "scripts/lib"), log], { encoding: "utf8" })
+      expect(bounded.status, bounded.stderr).toBe(0)
+      expect(fs.readFileSync(log, "utf8")).toMatch(/^line 0\nline 1\nline 2\n\n\[\d+ characters left out here\]\n\nline 998\nline 999\n$/)
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+})

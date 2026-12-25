@@ -7,6 +7,8 @@ import { posixOnly } from "./platform.js"
 
 const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/review-model-contracts.mjs")
+/** How isolated-check.sh starts the unit tests. */
+const UNIT_TESTS = "bun --no-env-file /opt/harness/scripts/run-tests.ts"
 setDefaultTimeout(30_000)
 
 test("the harness model contract accepts the current catalogs", () => {
@@ -163,7 +165,7 @@ test.skipIf(posixOnly)("a harness contract failure preserves independent test re
     expect(result.stdout).toContain("UNIT_TESTS=passed")
     const commands = fs.readFileSync(log, "utf8")
     expect(commands).toContain("bun /opt/harness/scripts/review-model-contracts.mjs /src")
-    expect(commands).toContain("bun test")
+    expect(commands).toContain(UNIT_TESTS)
     expect(fs.existsSync(live)).toBe(false)
     const archive = result.stdout.match(/^Check root: (.+)$/m)?.[1]
     expect(archive).toBeDefined()
@@ -192,7 +194,7 @@ test.skipIf(posixOnly).each([
         *review-model-contracts.mjs*) return "$PROBE_MODEL" ;;
         *review-model-cache-contract.mjs*) return "$PROBE_CACHE" ;;
         *review-retention-contracts.mjs*) return "$PROBE_RETENTION" ;;
-        'bun test'*) return "$PROBE_UNITS" ;;
+        */run-tests.ts*) return "$PROBE_UNITS" ;;
       esac
       return 0
     }
@@ -311,7 +313,7 @@ test.skipIf(posixOnly)("a pricing diff checks the archived generator and a faile
         echo "upstream pricing unavailable"
         return 1
       fi
-      if [[ "$*" == "bun test"* ]]; then echo "unit tests ran"; fi
+      if [[ "$*" == */run-tests.ts* ]]; then echo "unit tests ran"; fi
       return 0
     }
     check_run_live() { echo UNEXPECTED_LIVE; }
@@ -543,7 +545,7 @@ test.skipIf(posixOnly).each([
   expect(result.stdout).not.toContain("MODEL_CONTRACTS=pre-existing")
 })
 
-test.skipIf(posixOnly).each(["bun run build", "bun run typecheck", "bun test"])("%s failure still blocks the live credential", (command) => {
+test.skipIf(posixOnly).each(["bun run build", "bun run typecheck", UNIT_TESTS])("%s failure still blocks the live credential", (command) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-contract-block-"))
   const prepared = path.join(directory, "prepared")
   try {
@@ -559,7 +561,7 @@ test.skipIf(posixOnly).each(["bun run build", "bun run typecheck", "bun test"])(
       CURSOR_REVIEW_TRUST: "1", CURSOR_REVIEW_TRUST_SHA: "a".repeat(40),
       CURSOR_API_KEY: "test-only-no-credential",
     } })
-    const label = command === "bun test" ? "UNIT_TESTS" : command === "bun run build" ? "BUILD" : "TYPECHECK"
+    const label = command === UNIT_TESTS ? "UNIT_TESTS" : command === "bun run build" ? "BUILD" : "TYPECHECK"
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1)
     expect(result.stdout).toContain(`${label}=failed exit=1`)
     expect(result.stdout).toContain(`blocking=${label}`)
@@ -568,7 +570,7 @@ test.skipIf(posixOnly).each(["bun run build", "bun run typecheck", "bun test"])(
     expect(result.stdout).not.toContain("UNEXPECTED_LIVE")
     expect(result.stdout).not.toContain("test-only-no-credential")
     // Build and typecheck fail before any contract, so the merge base is not prepared.
-    expect(fs.existsSync(prepared)).toBe(command === "bun test")
+    expect(fs.existsSync(prepared)).toBe(command === UNIT_TESTS)
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
@@ -583,7 +585,7 @@ test.skipIf(posixOnly)("compaction retry failures compare by scenario and regist
       base_tree="$(mktemp -d "\${TMPDIR:-/tmp}/cursor-pr-base.XXXXXX")"
     }
     fixture_run_isolated() {
-      if [[ "$*" == "bun test"* ]]; then
+      if [[ "$*" == */run-tests.ts* ]]; then
         printf 'UNIT_LABEL=%s\\n' "\${CHECK_CONTRACT_LABEL:-none}"
         return 0
       fi

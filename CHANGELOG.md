@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- The review-upkeep skill audits the tests, the review harness, the evals and the reviewer instructions against the changelog and merged pull requests, and fixes the gaps it finds. It continues where the previous audit ended. `scripts/review-upkeep.py sync` checks that the Greptile, Bugbot, Cursor-rule and review-skill copies agree.
+- A failed `bun run test`, `scripts/isolated-check.sh` or `scripts/test-harness.py` keeps its full output and a failure report in `test-results/`, with credentials removed.
+
+### Changed
+
+- `bun run test` runs the test files in parallel, slowest first. CI, publishing and the review harness use the same runner.
+- The Docker review harness uses Bun 1.5.0. Rebuild its image once with `--build-image`.
+
 ## [0.11.0] - 2026-12-25
 
 ### Breaking Changes

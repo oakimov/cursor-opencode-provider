@@ -63,6 +63,10 @@
 # version, every live run above is needed, whatever the diff touches.
 # CHECK_SUMMARY's live_needed names each scenario asked for that did not run.
 #
+# The complete output of every step, with credentials stripped, is kept in
+# test-results/check-<pr>-<commit>-<time>/ (or under $CURSOR_TEST_RESULTS)
+# when anything fails. CHECK_LOGS names the directory.
+#
 # Exit 0 when install, build, typecheck, unit tests, and any contract failure
 # the pull request introduces all pass. A contract diagnostic that already
 # fails on the merge base is pre-existing: it is logged and does not withhold
@@ -91,6 +95,11 @@ check_new=0
 check_preexisting=0
 check_blocking=""
 check_live_needed=""
+# Where check_kept saves each step's output. Empty keeps none.
+check_log_dir=""
+# The caller's output, while a step's own goes into its log.
+check_stdout=1
+check_stderr=2
 isolate_home=""
 isolate_tmp=""
 isolate_contracts=""
@@ -267,7 +276,9 @@ check_is_contract() {
 }
 
 check_cleanup() {
+  local code=$?
   cd "$ROOT" 2>/dev/null || true
+  check_close_logs "$code"
   if [[ -n "$worktree" ]]; then
     rm -rf "$worktree"
     worktree=""
@@ -449,7 +460,7 @@ check_supervise() {
   trap 'check_note_signal INT' INT
   trap 'check_note_signal HUP' HUP
   trap 'check_note_signal QUIT' QUIT
-  "$ROOT/scripts/isolate-run.sh" "$@" <&0 &
+  "$ROOT/scripts/isolate-run.sh" "$@" <&0 8>&- 9>&- &
   check_child=$!
   [[ -z "$check_signal" ]] || kill -s TERM "$check_child" 2>/dev/null || true
   while :; do
@@ -460,24 +471,87 @@ check_supervise() {
   check_child=""
   trap - TERM INT HUP QUIT
   if [[ -n "$check_signal" ]]; then
-    echo "Check cancelled by SIG${check_signal}." >&2
+    echo "Check cancelled by SIG${check_signal}." >&"$check_stderr"
     exit $((128 + $(kill -l "$check_signal")))
   fi
   return "$status"
+}
+
+# Create the directory for this run's logs. Without python3 none are kept.
+check_open_logs() {
+  local commit="$1"
+  [[ -f "$ROOT/scripts/lib/keep_output.py" ]] && command -v python3 >/dev/null 2>&1 || return 0
+  check_log_dir="${CURSOR_TEST_RESULTS:-$ROOT/test-results}/check-${pr}-${commit:0:12}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  mkdir -p "$check_log_dir" || check_log_dir=""
+}
+
+# Name the logs of a run in which something failed, and remove a clean run's.
+check_close_logs() {
+  local code="$1"
+  [[ -n "$check_log_dir" ]] || return 0
+  # 3 is a clean run that still owes a live one.
+  if [[ "$code" -eq 0 || "$code" -eq 3 ]]; then
+    rm -rf "$check_log_dir"
+    rmdir "${check_log_dir%/*}" 2>/dev/null || true
+  else
+    echo "CHECK_LOGS=$check_log_dir" >&"$check_stdout"
+  fi
+  check_log_dir=""
+}
+
+# Run a step and keep its complete output: the archive, and any report in it,
+# is removed when this script ends.
+#
+#   check_kept LABEL COMMAND...
+#
+# The command runs in this shell, not in a pipeline's subshell, because it sets
+# variables that later steps and the exit trap use.
+check_kept() {
+  local label="$1" code=0 pipe reader _
+  shift
+  if [[ -z "$check_log_dir" || -z "$compare_dir" ]]; then
+    "$@"
+    return
+  fi
+  pipe="$compare_dir/${label}.pipe"
+  if ! mkfifo "$pipe"; then
+    "$@"
+    return
+  fi
+  python3 -B "$ROOT/scripts/lib/keep_output.py" "$check_log_dir/${label}.log" <"$pipe" &
+  reader=$!
+  exec 8>&1 9>&2
+  check_stdout=8
+  check_stderr=9
+  "$@" >"$pipe" 2>&1 || code=$?
+  check_stdout=1
+  check_stderr=2
+  exec 8>&- 9>&-
+  # The reader ends with the last writer. A process that escaped the boundary
+  # (macOS has no pid namespace) must not hold up the check.
+  for _ in {1..100}; do
+    kill -0 "$reader" 2>/dev/null || break
+    sleep 0.05
+  done
+  kill -s KILL "$reader" 2>/dev/null || true
+  wait "$reader" 2>/dev/null || true
+  rm -f "$pipe"
+  return "$code"
 }
 
 # Run a command inside the filesystem and process boundary.
 check_run_isolated() {
   if [[ -z "$isolate_contracts" ]]; then
     isolate_contracts="$(mktemp -d "${TMPDIR:-/tmp}/cursor-review-contracts.XXXXXX")"
-    mkdir -p "$isolate_contracts/scripts" "$isolate_contracts/test" || return 2
+    mkdir -p "$isolate_contracts/scripts/lib" "$isolate_contracts/test" || return 2
     local spec script
     for spec in "${CHECK_CONTRACTS[@]}"; do
       script="${spec##*:}"
       cp "$ROOT/scripts/$script" "$isolate_contracts/scripts/$script" || return 2
     done
     cp "$ROOT/test/node-tmpdir.mjs" "$isolate_contracts/test/node-tmpdir.mjs" || return 2
-    cp "$ROOT/scripts/sandbox-tmpdir-preload.ts" "$isolate_contracts/scripts/" || return 2
+    cp "$ROOT/scripts/sandbox-tmpdir-preload.ts" "$ROOT/scripts/run-tests.ts" "$isolate_contracts/scripts/" || return 2
+    cp "$ROOT/scripts/lib/redact.ts" "$ROOT/scripts/lib/secret-patterns.json" "$isolate_contracts/scripts/lib/" || return 2
   fi
   check_supervise --src "${ISOLATE_SRC:-$PWD}" \
     --tool bun --tool node --tool git --tool python3 \
@@ -788,7 +862,7 @@ check_live_scenario() {
       # The caller reads the exit code, so set -e does not apply here.
       git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head" || exit 2
       check_refuse_moved_commit "$check_fetched" || exit 2
-      "check_run_live_${name}" "$worktree"
+      check_kept "$label" "check_run_live_${name}" "$worktree"
       ;;
     *)
       echo "${label}=failed unknown action" >&2
@@ -1087,13 +1161,13 @@ check_step() {
   shift
   if check_is_contract "$label"; then
     set +e
-    check_contract_pair "$label" "$@"
+    check_kept "$label" check_contract_pair "$label" "$@"
     code=$?
     set -e
     return "$code"
   fi
   set +e
-  CHECK_TREE=head CHECK_CONTRACT_LABEL="" ISOLATE_SRC="${worktree:-$PWD}" check_run_isolated "$@"
+  CHECK_TREE=head CHECK_CONTRACT_LABEL="" ISOLATE_SRC="${worktree:-$PWD}" check_kept "$label" check_run_isolated "$@"
   code=$?
   set -e
   if [[ "$code" -eq 0 ]]; then
@@ -1110,14 +1184,16 @@ check_step() {
   return 1
 }
 
+# The harness's own runner tests the subject in parallel and prints a report of
+# each failure: a pull request may predate the runner, or change it.
 # macOS cannot mount a private /tmp; the preload redirects those paths. It is
 # read from the harness: the subject's tree can hold symlinks to host files.
 check_unit_tests() {
+  local runner=(bun --no-env-file /opt/harness/scripts/run-tests.ts)
   if [[ "$(uname -s)" == Darwin ]]; then
-    check_step UNIT_TESTS bun test --preload /opt/harness/scripts/sandbox-tmpdir-preload.ts
-  else
-    check_step UNIT_TESTS bun test
+    runner+=(--preload /opt/harness/scripts/sandbox-tmpdir-preload.ts)
   fi
+  check_step UNIT_TESTS "${runner[@]}"
 }
 
 check_live_pricing() {
@@ -1192,6 +1268,7 @@ check_main() {
   echo "Check root: $worktree"
   echo "Pull request: $pr"
   compare_dir="$(mktemp -d "${TMPDIR:-/tmp}/cursor-pr-compare-${pr}.XXXXXX")"
+  check_open_logs "$fetched"
   local checks=0
   check_step INSTALL bun install --frozen-lockfile --ignore-scripts || checks=$?
   if [[ "$checks" -eq 2 ]]; then
@@ -1276,7 +1353,7 @@ check_main() {
       git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
       check_refuse_moved_commit "$fetched"
       set +e
-      check_run_live "$worktree"
+      check_kept LIVE_TEST check_run_live "$worktree"
       live_code=$?
       set -e
       ;;
@@ -1293,7 +1370,7 @@ check_main() {
       git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
       check_refuse_moved_commit "$fetched"
       local narration_code=0
-      check_run_live_narration "$worktree" || narration_code=$?
+      check_kept NARRATION_EVAL check_run_live_narration "$worktree" || narration_code=$?
       if [[ "$narration_code" -gt "$live_code" ]]; then live_code="$narration_code"; fi
     else
       echo "NARRATION_EVAL=skipped ($action)"
@@ -1361,7 +1438,7 @@ check_main() {
         git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
         check_refuse_moved_commit "$fetched"
         set +e
-        check_run_live_compaction "$worktree"
+        check_kept LIVE_COMPACTION check_run_live_compaction "$worktree"
         compaction_code=$?
         set -e
       elif [[ "$touched" -eq 1 ]]; then

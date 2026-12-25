@@ -121,7 +121,7 @@ class Execution(unittest.TestCase):
         worker = command[-1]
         self.assertIn("cp -R /input/. /src/", worker)
         self.assertEqual(command[command.index("--user") + 1], "10001:10001")
-        self.assertIn("bun test", worker)
+        self.assertIn("bun run test\n", worker)
         self.assertIn("test:node-http2", worker)
         self.assertLess(worker.index("unshare --user"), worker.index("bun install"))
 

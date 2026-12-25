@@ -64,22 +64,26 @@ That path is not the untrusted-PR boundary.
 | `scripts/review-plan-contracts.mjs` | a later CreatePlan write keeps its own failure after a parallel refusal, and a remote close during receipt cleanup still settles the queued terminal frames |
 | `scripts/review-mcp-name-contracts.mjs` | advertised MCP identities, combined names, hyphenated servers, dash collisions, display versus exec reconstruction, and web-alias suffix matches against archived source |
 | `scripts/review-helper-isolation-contracts.mjs` | helper retries, reduced catalogs, lookup races, late helper results, retry budgets and summary seeds against the archived build |
+| `scripts/run-tests.ts` | runs the test files in parallel and reports failures, for CI, both harnesses and local runs |
+| `scripts/review-upkeep.py` | state, proofs and instruction sync for the [review-upkeep skill](../.cursor/skills/review-upkeep/SKILL.md) |
 | `scripts/complete-resolutions.py` | finish approved thread resolves after a confirmed review |
 | `scripts/cloud-agent-install.sh` | Cloud Agent bootstrap |
 | `eval/review/` | offline detection fixtures and scorer |
 
 ### What the automated tests cover
 
-`bun test` exercises harness correctness with fakes — no live GitHub, no Cloud
+The unit suite exercises harness correctness with fakes — no live GitHub, no Cloud
 Agent, no model call, and (unless a test opts in under the network guard) no
 Cursor. Passing tests do **not** mean the review skill finds real defects.
 
 | Suite | File | Focus |
 |-------|------|-------|
-| Publication | `test/review-publish.test.ts` | App/PAT auth, preview approval, native inline re-review anchors and recovery, privacy refusals, artifact retention, thread resolve, evidence/ledger gate |
+| Publication | `test/review-publish.test.ts`, `test/review-publish-updates.test.ts`, `test/review-publish-threads.test.ts` | App/PAT auth, preview approval, privacy refusals, artifact retention; summary updates in place; native inline re-review anchors and recovery, thread resolve, evidence/ledger gate |
 | Isolation / live scripts | `test/review-scripts.test.ts` | Cloud install string, isolated-check targets, sandbox PATH/secrets, live-test skip/deadline/cleanup, pid-targeted cancel |
 | Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts`, `test/review-compaction-contracts.test.ts`, `test/review-plan-contracts.test.ts`, `test/review-mcp-name-contracts.test.ts`, `test/review-helper-isolation-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, compaction retry, later CreatePlan outcomes, MCP name routing, helper isolation, independent phase results and broken controls |
 | Eval fixtures / scorer | `test/review-eval.test.ts` | Case orchestration fixtures, mount excludes answer keys, ledger compare, score detection vs false positives |
+| Test runner | `test/run-tests.test.ts` | parallel arguments, the failure report and what survives a crash, a timeout or a cancelled run, redaction |
+| Upkeep | `test/review-upkeep.test.ts` | audit state, proofs that a scenario catches its error, and drift between Greptile, Bugbot, Cursor rules and the review skill |
 | Documentation links | `test/doc-links.test.ts` | Every in-repository Markdown link opens an existing file and GitHub heading anchor; whether the section supports the link is the review's documentation check |
 
 The test preload clears inherited `CURSOR_PROVIDER_CACHE_TTL_MS` so expiry
@@ -128,6 +132,57 @@ bodies can be updated without duplication. A summary receipt alone does not
 complete publication: every approved inline anchor needs readback, and partial
 or uncertain writes remain pending. See
 [re-review publication](pr-review.md#re-review-and-thread-resolution).
+
+### Running the tests
+
+`bun run test` runs the test files side by side, three workers for two CPU cores
+because many files mostly wait. A test that sets no limit of its own gets 20 s.
+Each file gets a fresh process state and its own TMPDIR, so files cannot depend on
+each other. `test/timings.json` holds recorded file times, and the slowest files
+start first; a file without a time starts before them. Refresh the times with
+`bun run test:timings` when files are added, split or become much slower. Any
+other argument goes to `bun test`, such as `./test/session.test.ts`,
+`-t "name"` or `--parallel=2` on a busy machine.
+
+CI, publishing, `scripts/test-harness.py` and `scripts/isolated-check.sh` all
+use this runner. The isolated check runs the harness checkout's own copy
+against the pull request, so it also works for a head that predates the runner.
+
+#### Diagnosing a failed run
+
+A failure prints a report between `TEST_REPORT_BEGIN` and `TEST_REPORT_END`.
+For each failed test it has the error, that test's output, how the child
+processes it started ended, the command that runs it again, the tests that ran
+before and beside it, the machine's load, and the file's time against its
+recorded one. A test near the 5 s limit adds the processes, handles and files it
+still had. Files left in TMPDIR are listed with the test that last changed them.
+
+| Where it ran | What is kept |
+|---|---|
+| Your checkout | `test-results/run-<time>/`: `report.txt`, `output.log`, `junit.xml`, `run.json` (commit, versions, load, file times) and `files/` (what each test file did, and copies of its leftovers); the last ten runs |
+| CI and publish | the same directory as the `test-diagnostics-<job>-<attempt>` artifact for 14 days, and the report in the job summary |
+| `scripts/test-harness.py` | `HARNESS_LOGS=` names it: every check's output, and on the native backend the run directory |
+| `scripts/isolated-check.sh` | `CHECK_LOGS=` names it: the output of every step, the contract probes and live runs included |
+
+The logs are written while the tests run, so they also explain a worker that
+crashed, a cancelled job and a run stopped at its limit of 20 minutes
+(`CURSOR_TEST_LIMIT_MINUTES`); the report then names the tests that were still
+running. `CURSOR_TEST_RESULTS` moves the directory and `CURSOR_TEST_KEEP=1` keeps
+a passing run. Credentials are stripped with the patterns in
+`scripts/lib/secret-patterns.json` and the values of variables named like one.
+A test adds its own evidence with `note` or `noteProcess` from
+`test/diagnostics.ts`.
+
+### Keeping the tests and instructions current
+
+The [review-upkeep skill](../.cursor/skills/review-upkeep/SKILL.md) audits the
+tests, probes, evals and reviewer instructions against the changelog and merged
+pull requests, and changes them where an error got past. It is not tied to a
+pull request. `scripts/review-upkeep.py` lists the work since the last audit,
+proves on a disposable copy that a scenario fails when its error is put back,
+and keeps the previous and the open audit in the skill's `state.json`. Its
+`sync` command, which the unit suite also runs, compares `.greptile/`,
+`.cursor/rules/`, `.cursor/BUGBOT.md` and the review skill.
 
 ### Live OpenCode tests
 

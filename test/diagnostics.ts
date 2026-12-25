@@ -1,0 +1,185 @@
+import { expect } from "bun:test"
+import { execFileSync } from "node:child_process"
+import fs from "node:fs"
+import path from "node:path"
+import { redactor } from "../scripts/lib/redact.js"
+
+/**
+ * What a test file did, saved while it runs, so a failure can be explained
+ * after TMPDIR is gone. `bun run test` (`scripts/run-tests.ts`) names a
+ * directory outside TMPDIR, reads these logs when the run fails and removes
+ * them when it passes. A plain `bun test` names none and nothing is written.
+ *
+ * Each test file writes one JSON line per event, at once, so the log also
+ * shows which test was running when its process was killed. Credentials are
+ * stripped before a line is written.
+ */
+export const DIAGNOSTICS_ENV = "CURSOR_TEST_DIAGNOSTICS"
+
+const directory = process.env[DIAGNOSTICS_ENV]
+// A `bun test` that a test starts must not write into this run's logs.
+delete process.env[DIAGNOSTICS_ENV]
+
+// Kept from before any test replaces them.
+const { appendFileSync, mkdirSync, writeFileSync, readFileSync, readdirSync, lstatSync } = fs
+const redact = redactor()
+const stem = `${process.pid}-${Math.round(performance.now() * 1000)}`
+
+/** A test at least this long has its processes and temp files saved: the default limit is 5 s. */
+const SLOW_MS = 4_500
+const NOTE_LIMIT = 16 * 1024
+const COPY_LIMIT = 256 * 1024
+const ENTRY_LIMIT = 200
+
+let current: { name: string; startedAt: number } | undefined
+
+const now = () => performance.timeOrigin + performance.now()
+
+function write(event: string, detail: Record<string, unknown>): void {
+  if (!directory) return
+  try {
+    const line = JSON.stringify({ at: now(), event, ...detail }, (_, value) => typeof value === "string" ? redact(value) : value)
+    appendFileSync(path.join(directory, `${stem}.jsonl`), `${line}\n`)
+  } catch {
+    // Diagnostics never change a test's result.
+  }
+}
+
+/** The end of a long text says more about a failure than its start; keep both. */
+function shorten(text: string): string {
+  if (text.length <= NOTE_LIMIT) return text
+  const half = NOTE_LIMIT / 2
+  return `${text.slice(0, half)}\n[${text.length - NOTE_LIMIT} characters left out here]\n${text.slice(-half)}`
+}
+
+/**
+ * Save something that explains the running test should it fail, such as what a
+ * child process printed. It appears in the failure report under `label`.
+ */
+export function note(label: string, detail: unknown): void {
+  if (!directory) return
+  const text = typeof detail === "string" ? detail : JSON.stringify(detail, null, 2) ?? String(detail)
+  write("note", { test: current?.name, label, detail: shorten(redact(text)) })
+}
+
+/** Save how a child process ended. Returns the result, so a call can be wrapped in place. */
+export function noteProcess<T extends {
+  status?: number | null
+  signal?: string | null
+  error?: Error
+  stdout?: unknown
+  stderr?: unknown
+}>(command: string, result: T): T {
+  if (directory) {
+    note(`process: ${command.length > 400 ? `${command.slice(0, 400)}…` : command}`, [
+      `status=${result.status ?? "none"} signal=${result.signal ?? "none"}${result.error ? ` error=${result.error.message}` : ""}`,
+      `stdout:\n${String(result.stdout ?? "")}`,
+      `stderr:\n${String(result.stderr ?? "")}`,
+    ].join("\n"))
+  }
+  return result
+}
+
+/** The processes this test file started and that still run. */
+function processes(): string[] {
+  if (process.platform === "win32") return []
+  try {
+    const rows = execFileSync("ps", ["-A", "-o", "pid=,ppid=,pgid=,stat=,etime=,args="], { encoding: "utf8", timeout: 2_000 })
+      .split("\n").map((row) => row.trim()).filter(Boolean)
+      .map((row) => ({ row: row.slice(0, 300), pid: Number(row.split(/\s+/)[0]), parent: Number(row.split(/\s+/)[1]) }))
+    const owned = new Set([process.pid])
+    for (let grew = true; grew;) {
+      grew = false
+      for (const { pid, parent } of rows) {
+        if (owned.has(parent) && !owned.has(pid)) {
+          owned.add(pid)
+          grew = true
+        }
+      }
+    }
+    return rows.filter(({ pid, row }) => owned.has(pid) && !row.includes("ps -A -o pid=")).map(({ row }) => row)
+  } catch {
+    return []
+  }
+}
+
+interface Entry {
+  path: string
+  type: string
+  size: number
+  modified: string
+}
+
+/** Every entry under `root`, up to a limit, without following links. */
+function entries(root: string, names?: string[]): Entry[] {
+  const found: Entry[] = []
+  const visit = (relative: string) => {
+    if (found.length >= ENTRY_LIMIT) return
+    try {
+      const stat = lstatSync(path.join(root, relative))
+      const type = stat.isDirectory() ? "directory" : stat.isSymbolicLink() ? "link" : stat.isFile() ? "file" : "other"
+      found.push({ path: relative, type, size: stat.size, modified: stat.mtime.toISOString() })
+      if (type === "directory") for (const name of readdirSync(path.join(root, relative)).sort()) visit(path.join(relative, name))
+    } catch {
+      // Gone or unreadable: the rest still helps.
+    }
+  }
+  try {
+    for (const name of names ?? readdirSync(root).sort()) visit(name)
+  } catch {
+    // The root itself is gone.
+  }
+  return found
+}
+
+/** Save the leftover entries themselves: a listing says what, the content says who. */
+export function saveLeftovers(root: string, names: string[]): void {
+  if (!directory) return
+  const left = entries(root, names)
+  const saved: string[] = []
+  for (const entry of left) {
+    if (entry.type !== "file" || entry.size > COPY_LIMIT) continue
+    try {
+      const bytes = readFileSync(path.join(root, entry.path))
+      if (bytes.includes(0)) continue
+      const target = path.join(directory, `${stem}-left`, entry.path)
+      mkdirSync(path.dirname(target), { recursive: true })
+      writeFileSync(target, redact(bytes.toString("utf8")))
+      saved.push(entry.path)
+    } catch {
+      // As above.
+    }
+  }
+  write("left", { entries: left, saved, savedIn: `${stem}-left`, processes: processes() })
+}
+
+export function testStarted(): void {
+  if (!directory) return
+  const state = (expect as unknown as { getState?: () => { currentTestName?: string } }).getState?.()
+  current = { name: state?.currentTestName ?? "(unnamed)", startedAt: performance.now() }
+  write("start", { test: current.name })
+}
+
+export function testEnded(tmp: string): void {
+  if (!directory || !current) return
+  const ms = performance.now() - current.startedAt
+  if (ms >= SLOW_MS) {
+    write("slow", {
+      test: current.name,
+      ms,
+      processes: processes(),
+      handles: (process as unknown as { getActiveResourcesInfo?: () => string[] }).getActiveResourcesInfo?.() ?? [],
+      tmp: entries(tmp),
+    })
+  }
+  write("end", { test: current.name, ms })
+  current = undefined
+}
+
+export function fileStarted(): void {
+  write("file", { file: path.relative(process.cwd(), Bun.main).split(path.sep).join("/"), pid: process.pid })
+}
+
+export function fileEnded(): void {
+  write("file-end", {})
+}

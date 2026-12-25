@@ -117,7 +117,7 @@ These are failure lessons shared by both hosts, not a replacement for
   The next bot review left those losses as baseline diagnostics and a full-suite
   selection failure undiagnosed after isolated reruns passed. Baseline origin
   does not decide scope; keep failures attached to a causal assessment
-  (`review evidence gate` in `test/review-publish.test.ts`). A deterministic
+  (`review evidence gate` in `test/review-publish-threads.test.ts`). A deterministic
   follow-up exposed timestamp-only model caching across distinct roots and
   atomic replacements. Key metadata by file identity/generation, return the
   request's own snapshot, and verify the consumed Run independently of suite
@@ -1360,7 +1360,7 @@ These are failure lessons shared by both hosts, not a replacement for
   no later consumer enforced. Run it inside rendering, retain digest-bound
   evidence with the payload, and revalidate after publication lookups. Regress
   missing and changed evidence, working-copy loss and retained legacy recovery
-  (`review evidence gate` in `test/review-publish.test.ts`). Those regressions
+  (`review evidence gate` in `test/review-publish-threads.test.ts`). Those regressions
   measure the evidence gate, not a fresh reviewer's defect-detection rate.
   A later review correctly traced two host representations but called the
   unchanged, already-working consumer an incomplete fix. Its own evidence
@@ -1403,7 +1403,7 @@ These are failure lessons shared by both hosts, not a replacement for
   the exact review marker without being a submitted review or creating inline
   threads. Require a review-specific URL for the returned id and read back its
   comments; do not fall back to a comment tool when publication is unavailable
-  (`test/review-publish.test.ts`). A proposed resolution in a summary does not
+  (`test/review-publish-threads.test.ts`). A proposed resolution in a summary does not
   close its thread. Re-review the complete discussion against the current
   head, bind each approved resolution to that discussion, and require actual
   resolved readback. Preserve the review receipt across partial thread-action

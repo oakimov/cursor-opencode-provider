@@ -16,6 +16,7 @@ import {
 } from "../src/auth.js"
 import { obfuscate, createCursorChecksumHeader } from "../src/protocol/checksum.js"
 import { CURSOR_OAUTH_CLIENT_ID } from "../src/shared.js"
+import { shortTimers } from "./short-timers.js"
 
 // ── JWT expiry ──
 
@@ -293,6 +294,9 @@ describe("buildLoginUrl", () => {
   })
 })
 
+/** The waits between polls. The first-success and abort tests wait the real ones. */
+const isPollDelay = (ms: number) => ms >= 1000 && ms <= 10_000
+
 describe("pollForTokens", () => {
   it("throws AuthTimeoutError after exhausting attempts", async () => {
     using server = Bun.serve({
@@ -301,10 +305,12 @@ describe("pollForTokens", () => {
         return new Response("Not found", { status: 404 })
       },
     })
+    using timers = shortTimers(isPollDelay)
     await expect(
       pollForTokens("u", "v", `http://localhost:${server.port}`, undefined, 3),
     ).rejects.toThrow(AuthTimeoutError)
-  }, 10000)
+    expect(timers.delays).toEqual([1000, 1200, 1440])
+  })
 
   it("returns tokens on first success", async () => {
     using server = Bun.serve({
@@ -332,13 +338,12 @@ describe("pollForTokens", () => {
         return new Response("Server error", { status: 500 })
       },
     })
-    const ctrl = new AbortController()
-    const t = setTimeout(() => ctrl.abort(), 8000)
+    using timers = shortTimers(isPollDelay)
     await expect(
-      pollForTokens("u", "v", `http://localhost:${server.port}`, ctrl.signal, 3),
+      pollForTokens("u", "v", `http://localhost:${server.port}`, undefined, 4),
     ).rejects.toThrow(AuthPollError)
-    clearTimeout(t)
-  }, 10000)
+    expect(timers.delays).toEqual([1000, 1200, 1440])
+  })
 
   it("honours abort signal", async () => {
     using server = Bun.serve({
@@ -367,13 +372,15 @@ describe("pollForTokens", () => {
         })
       },
     })
+    using timers = shortTimers(isPollDelay)
     const result = await pollForTokens(
       "u",
       "v",
       `http://localhost:${server.port}`,
     )
     expect(result.accessToken).toBe("example-access-token")
-  }, 10000)
+    expect(timers.delays).toEqual([1000, 1200, 1440, 1728])
+  })
 })
 
 // ── Checksum round-trip ──

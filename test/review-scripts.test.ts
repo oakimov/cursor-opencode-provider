@@ -4,6 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { decodeStructEntriesToJson } from "../src/protocol/struct.js"
+import { noteProcess } from "./diagnostics.js"
 import { posixOnly } from "./platform.js"
 import { systemPath } from "./system-path.js"
 
@@ -37,7 +38,7 @@ function runResult(result: SpawnSyncReturns<string>): RunResult {
 
 /** Runs a program with its own argv; shells go through `bash`. */
 function run(command: string, args: string[], options: RunOptions = {}): RunResult {
-  return runResult(spawnSync(command, args, spawnOptions(options)))
+  return runResult(noteProcess([command, ...args].join(" "), spawnSync(command, args, spawnOptions(options))))
 }
 
 /**
@@ -45,7 +46,7 @@ function run(command: string, args: string[], options: RunOptions = {}): RunResu
  * through `cwd` or `env`, never through `args`.
  */
 function bash(args: string[], options: RunOptions & { shell?: "bash" | "/bin/bash" } = {}): RunResult {
-  return runResult(spawnSync(options.shell ?? "bash", args, spawnOptions(options)))
+  return runResult(noteProcess(["bash", ...args].join(" "), spawnSync(options.shell ?? "bash", args, spawnOptions(options))))
 }
 
 function without(names: string[], extra: Record<string, string> = {}): NodeJS.ProcessEnv {
@@ -2306,6 +2307,54 @@ exit 0
     expect(fs.existsSync(home!)).toBe(false)
   })
 
+  it.skipIf(posixOnly)("keeps the output of a failed check, without credentials, after its trees are gone", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-kept-")))
+    const results = path.join(directory, "results")
+    const check = (step: string, finish: string) => bashHere(`
+      set -uo pipefail
+      source scripts/isolated-check.sh
+      pr=7
+      worktree="$(mktemp -d "$TREES/tree.XXXXXX")"
+      compare_dir="$(mktemp -d "$TREES/compare.XXXXXX")"
+      trap check_cleanup EXIT
+      check_open_logs 1234567890abcdef
+      step() { ${step}; }
+      code=0
+      check_kept STEP step || code=$?
+      echo "step=$code kept=$(ls "$check_log_dir") pipes=$(ls "$compare_dir")"
+      ${finish}
+    `, { TREES: path.join(directory, "trees"), CURSOR_TEST_RESULTS: results, CURSOR_API_KEY: secret })
+    fs.mkdirSync(path.join(directory, "trees"))
+    try {
+      const failed = check('echo "out key=$CURSOR_API_KEY"; echo "err" >&2; return 5', 'exit "$code"')
+      expect(failed.status, failed.stderr).toBe(5)
+      expect(failed.stdout).toContain("step=5 kept=STEP.log pipes=\n")
+      expect(failed.stdout).toContain("err\n")
+      const logs = failed.stdout.match(/^CHECK_LOGS=(.+)$/m)?.[1]
+      expect(path.dirname(logs!)).toBe(results)
+      expect(fs.readFileSync(path.join(logs!, "STEP.log"), "utf8")).toBe("out key=[redacted]\nerr\n")
+      expect(fs.readdirSync(path.join(directory, "trees"))).toEqual([])
+
+      // Another run's logs stay when a clean one removes its own.
+      for (const code of ["0", "3"]) {
+        const clean = check("echo fine", `exit ${code}`)
+        expect(clean.status, clean.stderr).toBe(Number(code))
+        expect(clean.stdout).toContain("fine\n")
+        expect(clean.stdout).not.toContain("CHECK_LOGS=")
+      }
+      expect(fs.readdirSync(results)).toEqual([path.basename(logs!)])
+
+      // A process that holds the pipe open does not hold up the check.
+      const before = performance.now()
+      const held = check("sleep 60 & held=$!; echo held; return 1", 'kill "$held"; exit 1')
+      expect(held.status, held.stderr).toBe(1)
+      expect(performance.now() - before).toBeLessThan(25_000)
+      expect(fs.readFileSync(path.join(held.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!, "STEP.log"), "utf8")).toBe("held\n")
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it.skipIf(posixOnly)("does not archive a commit other than the trusted one", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-trust-"))
     const log = path.join(directory, "git.log")
@@ -3160,13 +3209,16 @@ exit 0
         uname() { echo Darwin; }
         check_supervise() {
           cmp scripts/sandbox-tmpdir-preload.ts "$isolate_contracts/scripts/sandbox-tmpdir-preload.ts"
+          for file in run-tests.ts lib/redact.ts lib/secret-patterns.json; do
+            cmp "scripts/$file" "$isolate_contracts/scripts/$file"
+          done
           printf '%s\\n' "$*"
         }
         worktree="$TREE"
         check_unit_tests
       `], { env: { ...process.env, TREE: tree } })
       expect(result.status, result.stderr).toBe(0)
-      expect(result.stdout).toContain(":/opt/harness -- bun test --preload /opt/harness/scripts/sandbox-tmpdir-preload.ts\nUNIT_TESTS=passed")
+      expect(result.stdout).toContain(":/opt/harness -- bun --no-env-file /opt/harness/scripts/run-tests.ts --preload /opt/harness/scripts/sandbox-tmpdir-preload.ts\nUNIT_TESTS=passed")
       expect(fs.readFileSync(victim, "utf8")).toBe("keep\n")
       expect(fs.readlinkSync(planted)).toBe(victim)
       expect(fs.readFileSync(bunfig, "utf8")).toBe(fs.readFileSync(path.join(root, "bunfig.toml"), "utf8"))
@@ -4413,18 +4465,27 @@ describe.skipIf(posixOnly)("pid-targeted cancellation", () => {
             worktree="$WT"
             trap check_cleanup EXIT
             cd "$WT"
-            check_step UNIT_TESTS /bin/sh -c 'trap "" TERM INT; echo ready > ready; while :; do sleep 0.1; done' "$MARKER" || true
+            pr=7
+            compare_dir="$(mktemp -d "$TMPDIR/compare.XXXXXX")"
+            check_open_logs 1234567890abcdef
+            check_step UNIT_TESTS /bin/sh -c 'trap "" TERM INT; echo in-step; echo ready > ready; while :; do sleep 0.1; done' "$MARKER" || true
             echo after-step
             `,
           ],
           path.join(src, "ready"),
           signal,
-          { ...process.env, TMPDIR: tmp, ISOLATE_TERM_GRACE: "1", WT: src, MARKER: marker },
+          { ...process.env, TMPDIR: tmp, ISOLATE_TERM_GRACE: "1", WT: src, MARKER: marker, CURSOR_TEST_RESULTS: path.join(base, "results") },
         )
         if (result.unavailable) return
         expect(commandAlive(marker), `${result.stdout}\n${result.stderr}`).toBe(false)
         expect(result.code, result.stderr).toBe(code)
+        // Both messages go to the caller, not into the step's log.
         expect(result.stderr).toContain(`Check cancelled by ${signal}.`)
+        const logs = result.stdout.match(/^CHECK_LOGS=(.+)$/m)?.[1]
+        expect(path.basename(logs!)).toStartWith("check-7-1234567890ab-")
+        const log = fs.readFileSync(path.join(logs!, "UNIT_TESTS.log"), "utf8")
+        expect(log).toStartWith("in-step\n")
+        expect(log).not.toMatch(/Check cancelled|CHECK_LOGS/)
         // The cancelled check neither reports the step nor runs the next one.
         expect(result.stdout).not.toContain("UNIT_TESTS=")
         expect(result.stdout).not.toContain("after-step")

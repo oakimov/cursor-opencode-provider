@@ -35,9 +35,11 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
-.claude/settings.local.json
+# .claude and .agents are links to .cursor.
+.cursor/settings.local.json
 
 # Test / coverage
+test-results/
 coverage/
 *.lcov
 

@@ -69,6 +69,7 @@ import type {
 } from "../src/opencode2/types.js"
 import type { ModelInfo } from "../src/models.js"
 import { withTempHostCache } from "./host-cache.js"
+import { heldTimers } from "./short-timers.js"
 
 const DAY_S = 86_400
 
@@ -2244,10 +2245,14 @@ describe("opencode2 setup", () => {
         }
         try {
           setSystemTime(new Date(expiresAt))
+          // Stall before fetch so only the 10s readiness deadline can fire. The
+          // startup test above waits that deadline out in real time.
+          using deadlines = heldTimers((ms) => ms === 10_000)
           await bus.publish(activity)
           await until(() => resolutions === 1)
-          // Stall before fetch so only the 10s readiness deadline can fire.
-          await Bun.sleep(10_100)
+          expect(deadlines.delays).toEqual([10_000])
+          deadlines.elapse()
+          await Bun.sleep(10)
           await bus.publish(activity)
           await bus.publish(activity)
           expect(resolutions).toBe(1)
@@ -2263,7 +2268,7 @@ describe("opencode2 setup", () => {
           expect(requests).toBe(1)
         } finally { credential.release() }
       })
-    }, 20_000)
+    })
   })
 
   test("credential updates replace a fresh cache with the selected account's inventory", async () => {

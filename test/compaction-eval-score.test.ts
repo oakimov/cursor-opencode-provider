@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { noteProcess } from "./diagnostics.js"
 import { posixOnly } from "./platform.js"
 
 const root = path.resolve(import.meta.dir, "..")
@@ -573,7 +574,7 @@ test("S3 fails when only the second summary loses a fact", () => {
 })
 
 function runEval(tmp: string, extra: Record<string, string>) {
-  return spawnSync("bash", [path.join(root, "scripts/compaction-eval.sh")], {
+  return noteProcess("compaction-eval.sh", spawnSync("bash", [path.join(root, "scripts/compaction-eval.sh")], {
     encoding: "utf8",
     timeout: 55_000,
     maxBuffer: 4 * 1024 * 1024,
@@ -596,7 +597,7 @@ function runEval(tmp: string, extra: Record<string, string>) {
       OPENCODE_COMPACTION_GRADER_MODEL: "",
       ...extra,
     },
-  })
+  }))
 }
 
 function pathWithoutOpenCode(): string {

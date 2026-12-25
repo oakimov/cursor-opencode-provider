@@ -939,10 +939,16 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
 // OpenCode 2.3.0's process daemon keeps an exited command's process group reserved and SIGKILLs it
 // once 25 later commands have exited (#191). Both majors TERM that group on Stop or their timeout.
 describe.skipIf(posixOnly)("managed terminal and the launcher's process group", () => {
-  it.each(["spawn", "soft handoff"].flatMap(kind => ["/bin/sh", "/bin/dash", "/bin/bash", "/bin/zsh"].map(shell => [kind, shell] as const)))(
-    "keeps a %s job running to its real exit when the host kills the exited launcher's group under %s",
-    async (kind, shell) => {
-      if (!fs.existsSync(shell)) return
+  // One five-second job per shell, side by side: waiting is all they do.
+  it.each(["spawn", "soft handoff"])(
+    "keeps a %s job running to its real exit when the host kills the exited launcher's group under every shell",
+    async (kind) => {
+      const shells = ["/bin/sh", "/bin/dash", "/bin/bash", "/bin/zsh"].filter(shell => fs.existsSync(shell))
+      expect(shells).toContain("/bin/sh")
+      await Promise.all(shells.map(shell => survivesGroupKill(kind, shell)))
+    }, 20_000)
+
+  async function survivesGroupKill(kind: string, shell: string) {
       // Soft window must beat the command even when `cursor_deadline`'s sleep
       // overruns under load: a 200 ms window vs sleep 1 finished first (EXIT
       // instead of BACKGROUND). Match the other soft-handoff cases (500 ms / 3–5 s).
@@ -952,15 +958,15 @@ describe.skipIf(posixOnly)("managed terminal and the launcher's process group", 
       )
       const launcher = launchAsGroupLeader(terminal, shell)
       const { stdout, code } = await launcher.exited
-      expect(code).toBe(0)
-      expect(stdout).toContain(kind === "spawn" ? "__CURSOR_BACKGROUND_SHELL__" : "__CURSOR_SHELL_BACKGROUND__")
+      expect(code, shell).toBe(0)
+      expect(stdout, shell).toContain(kind === "spawn" ? "__CURSOR_BACKGROUND_SHELL__" : "__CURSOR_SHELL_BACKGROUND__")
       signalGroup(launcher.pid, "SIGKILL")
       const record = await waitDone(terminal)
-      expect(record).toContain("frontfinished")
-      expect(record).toContain("status: succeeded")
-      expect(record).toContain("exit_code: 0")
-      expect(await waitFor(() => processesFor(terminal).length === 0)).toBe(true)
-    }, 20_000)
+      expect(record, shell).toContain("frontfinished")
+      expect(record, shell).toContain("status: succeeded")
+      expect(record, shell).toContain("exit_code: 0")
+      expect(await waitFor(() => processesFor(terminal).length === 0), shell).toBe(true)
+  }
 
   // The supervisor, its helpers and the command group. A launcher killed alone leaves its own
   // deadline timer, a subshell carrying the launcher's text, in its group until the timer elapses.
