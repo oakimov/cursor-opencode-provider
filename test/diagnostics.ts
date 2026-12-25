@@ -217,9 +217,10 @@ export function projectPath(directory: string, file: string): string {
   return path.relative(resolved(directory), resolved(file)).split(path.sep).join("/")
 }
 
-export function fileStarted(): void {
+/** `tmp` is this process's own TMPDIR root, which the runner removes if the process is killed. */
+export function fileStarted(tmp: string): void {
   if (directory) recordConsole()
-  write("file", { file: projectPath(process.cwd(), Bun.main), pid: process.pid })
+  write("file", { file: projectPath(process.cwd(), Bun.main), pid: process.pid, tmp })
 }
 
 export function fileEnded(): void {

@@ -3,7 +3,8 @@
 
     review-upkeep.py start [--since REF]   open an audit and list its work
     review-upkeep.py status                what the open audit still has to do
-    review-upkeep.py prove ID --mutation PATCH --expect TEXT -- COMMAND...
+    review-upkeep.py prove ID --test FILE::NAME --mutation PATCH [--expect TEXT] -- COMMAND...
+    review-upkeep.py reprove               repeat the proofs whose test changed since
     review-upkeep.py record ID --outcome OUTCOME [--test FILE::NAME] [--file PATH] --note TEXT
     review-upkeep.py sync                  compare the copies of the review instructions
     review-upkeep.py finish                close the audit; the next one starts from it
@@ -20,16 +21,20 @@ no model, no GitHub API and no Cursor service.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import importlib.util
 import json
 import os
+import posixpath
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -141,8 +146,29 @@ def first_base(repo: Repo) -> str:
     return tags[1]
 
 
-def merged_work(repo: Repo, base: str, head: str) -> list[dict]:
-    """One item per pull request, and one per direct commit that is not only a release."""
+def blobs(repo: Repo, commit: str) -> dict[str, str]:
+    entries = (entry.split("\t", 1) for entry in repo.git("ls-tree", "-r", "-z", commit).split("\0") if entry)
+    return {name: about.split()[2] for about, name in entries}
+
+
+def own_changes(repo: Repo, audit: dict) -> dict[str, str | None]:
+    """What this audit changed, as git will store it; None for a file it removed.
+
+    Its files are in the working tree, or in commits that also saved its state.
+    """
+    names = set(touched(repo))
+    for commit in repo.git("log", "--first-parent", "--no-merges", "--format=%H", f"{audit['commit']}..HEAD", "--", str(STATE)).split():
+        names.update(repo.git("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", commit).split("\0"))
+    names = {name for name in names if matches(name, WRITABLE) and name != STATE.as_posix()}
+    return {name: repo.git("hash-object", "--", name).strip() if (repo.root / name).is_file() else None for name in sorted(names)}
+
+
+def merged_work(repo: Repo, base: str, head: str, own: dict[str, str | None]) -> list[dict]:
+    """One item per pull request, and one per direct commit that is not only a release.
+
+    Files as the previous audit left them (`own`) are not new work, so the commit
+    or pull request that delivered that audit is listed only for what else it changed.
+    """
     items: dict[str, dict] = {}
     log = repo.git("log", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%s%x1f%b%x1e", f"{base}..{head}")
     for entry in filter(str.strip, log.split("\x1e")):
@@ -150,12 +176,17 @@ def merged_work(repo: Repo, base: str, head: str) -> list[dict]:
         pull = re.match(r"Merge pull request #(\d+)", subject) or re.search(r"\(#(\d+)\)$", subject)
         first = parents.split()[0]
         files = repo.git("diff", "--name-only", first, commit).split("\n")
-        files = [name for name in files if name]
+        files = [name for name in files if name and name != STATE.as_posix()]
+        if own.keys() & set(files):
+            stored = blobs(repo, commit)
+            files = [name for name in files if name not in own or stored.get(name) != own[name]]
+        if not files:
+            continue
         if pull:
             identity = f"pr-{pull[1]}"
             title = next((line.strip().removeprefix("* ") for line in body.split("\n") if line.strip()), subject)
         else:
-            if subject.startswith("release: ") or not files:
+            if subject.startswith("release: "):
                 continue
             identity, title = f"commit-{commit[:12]}", subject
         item = items.setdefault(identity, {"id": identity, "kind": "change", "title": title[:200], "commits": [], "files": []})
@@ -197,7 +228,7 @@ def start(repo: Repo, since: str | None) -> dict:
     files = repo.files()
     digests = {name: digest(repo, patterns, files) for name, patterns in COMPONENTS.items()}
     audited = (previous or {}).get("components", {})
-    items = merged_work(repo, base, head) + changelog_work(repo, base)
+    items = merged_work(repo, base, head, (previous or {}).get("own", {})) + changelog_work(repo, base)
     items += [{"id": f"component-{name}", "kind": "component", "title": "changed since its last audit" if name in audited else "never audited",
                "commits": [], "files": COMPONENTS[name]} for name in COMPONENTS if audited.get(name) != digests[name]]
     for item in (previous or {}).get("items", []):
@@ -235,6 +266,32 @@ def check_test(repo: Repo, reference: str) -> None:
         raise Refused(f"--test {reference}: the file does not contain that name.")
 
 
+def scenario(repo: Repo, reference: str) -> str:
+    """A digest of a test's file and the review files it loads by relative path, also through each other."""
+    found, queue = {}, [reference.partition("::")[0]]
+    while queue:
+        name = queue.pop()
+        if name in found:
+            continue
+        data = (repo.root / name).read_bytes()
+        found[name] = hashlib.sha256(data).hexdigest()
+        for loaded in re.findall(r"""["'](\.{1,2}/[^"'\n]+)["']""", data.decode("utf-8", "replace")):
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(name), loaded))
+            queue += [file for file in {path, re.sub(r"\.js$", ".ts", path)} if matches(file, WRITABLE) and (repo.root / file).is_file()]
+    return hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def unproved(repo: Repo, item: dict, tests: list[str]) -> str | None:
+    """Why these tests are not proved as they are now."""
+    for reference in tests:
+        proofs = [proof for proof in item.get("proofs", []) if proof["test"] == reference]
+        if not proofs:
+            return f"{reference} needs a proof that it catches the error. Run `prove {item['id']}` first."
+        if all(proof["scenario"] != scenario(repo, reference) for proof in proofs):
+            return f"{reference} changed since it was proved. Run `reprove`."
+    return None
+
+
 def record(repo: Repo, identity: str, outcome: str, tests: list[str], files: list[str], note: str) -> None:
     state = repo.load()
     item = item_of(open_audit(state), identity)
@@ -245,8 +302,8 @@ def record(repo: Repo, identity: str, outcome: str, tests: list[str], files: lis
         raise Refused(f"{outcome} needs at least one --test FILE::NAME.")
     for reference in tests:
         check_test(repo, reference)
-    if needs_proof and not item.get("proofs"):
-        raise Refused(f"{outcome} needs a proof that the scenario catches the error. Run `prove {identity}` first.")
+    if needs_proof and (missing := unproved(repo, item, tests)):
+        raise Refused(missing)
     if outcome == "instructions" and not files:
         raise Refused("instructions needs the changed --file paths.")
     if outcome == "closed" and item["kind"] != "open":
@@ -263,60 +320,124 @@ def record(repo: Repo, identity: str, outcome: str, tests: list[str], files: lis
     repo.save(state)
 
 
-def harness_snapshot():
+def load_harness():
+    """The local test harness: its source snapshot, and how it stops a check with everything the check started."""
     path = Path(__file__).resolve().parent / "test-harness.py"
     spec = importlib.util.spec_from_file_location("test_harness", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.snapshot
+    return module
 
 
-def prove(repo: Repo, identity: str, mutation: str, expect: str, command: list[str]) -> None:
+@contextlib.contextmanager
+def interruptible(harness):
+    """A signal ends the proof at its next checkpoint, so its processes and its copy never outlive it."""
+    names = ("SIGINT", "SIGTERM", "SIGHUP")
+    previous = {number: signal.signal(number, harness.record_signal)
+                for number in (getattr(signal, name) for name in names if hasattr(signal, name))}
+    try:
+        yield
+        harness.checkpoint()
+    except harness.Cancelled as cancelled:
+        raise SystemExit(128 + cancelled.signum) from cancelled
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def attempt(harness, command: list[str], copy: Path, environment: dict) -> tuple[int, str]:
+    """Run the command and stop what it leaves behind. A file takes its output: a survivor could hold a pipe open."""
+    harness.checkpoint()
+    with tempfile.TemporaryFile() as output:
+        child = subprocess.Popen(command, cwd=copy, env=environment, stdin=subprocess.DEVNULL,
+                                 stdout=output, stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
+        try:
+            deadline = time.monotonic() + PROOF_SECONDS
+            while child.poll() is None:
+                harness.checkpoint()
+                if time.monotonic() >= deadline:
+                    raise Refused(f"The command did not end within {PROOF_SECONDS} seconds.")
+                time.sleep(0.05)
+        finally:
+            harness.settle(child)
+        output.seek(0)
+        return child.returncode, output.read().decode("utf-8", "replace")
+
+
+def prove(repo: Repo, identity: str, reference: str, mutation: str, expect: str, command: list[str]) -> None:
     """The command passes on the working tree and fails, saying `expect`, once the error is put back."""
     state = repo.load()
     item = item_of(open_audit(state), identity)
+    check_test(repo, reference)
     if not command:
         raise Refused("Give the test command after --.")
     if not expect.strip():
         raise Refused("--expect must name what the failure says, such as the test's name.")
     if not mutation.strip() or len(mutation) > MUTATION_LIMIT:
         raise Refused(f"The mutation must be a patch of at most {MUTATION_LIMIT} characters.")
+    if reference.partition("::")[0] in re.findall(r"^(?:---|\+\+\+) [ab]/(.+?)\t?$", mutation, re.M):
+        raise Refused("The mutation changes the test itself. Put the error back into what the test checks.")
+    harness = load_harness()
+    proved = scenario(repo, reference)
+    scratch = Path(tempfile.mkdtemp(prefix="upkeep-")).resolve()
+    copy, temporary = scratch / "tree", scratch / "t"
     environment = {name: value for name, value in os.environ.items()
                    if not re.search(r"KEY|TOKEN|SECRET|CREDENTIAL", name) and not name.startswith("REVIEW_APP_")}
-    copy = Path(tempfile.mkdtemp(prefix="review-upkeep-")).resolve()
+    environment.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(temporary)))
+    removable = True
     try:
-        harness_snapshot()(repo.root, copy)
-        for name in ("node_modules", "dist"):
-            if (repo.root / name).is_dir():
-                (copy / name).symlink_to(repo.root / name, target_is_directory=True)
+        with interruptible(harness):
+            copy.mkdir()
+            temporary.mkdir()
+            harness.snapshot(repo.root, copy)
+            if (repo.root / "node_modules").is_dir():
+                (copy / "node_modules").symlink_to(repo.root / "node_modules", target_is_directory=True)
+            # The command may build, with the error put back too: never into the original.
+            if (repo.root / "dist").is_dir():
+                shutil.copytree(repo.root / "dist", copy / "dist", symlinks=True)
 
-        def attempt() -> tuple[int, str]:
-            try:
-                done = subprocess.run(command, cwd=copy, env=environment, stdin=subprocess.DEVNULL,
-                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=PROOF_SECONDS)
-            except subprocess.TimeoutExpired as error:
-                raise Refused(f"The command did not end within {PROOF_SECONDS} seconds.") from error
-            return done.returncode, done.stdout.decode("utf-8", "replace")
-
-        code, output = attempt()
-        if code:
-            raise Refused(f"The command fails without the mutation (exit {code}), so it proves nothing:\n{output[-4000:]}")
-        applied = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=copy, input=mutation, text=True,
-                                 capture_output=True, env={**environment, "GIT_CEILING_DIRECTORIES": str(copy.parent)})
-        if applied.returncode:
-            raise Refused(f"The mutation does not apply: {applied.stderr.strip()}")
-        code, broken = attempt()
-        if not code:
-            raise Refused("The command still passes with the error put back. The scenario does not catch it.")
-        if expect not in broken:
-            raise Refused(f"The command fails, but not with {expect!r}:\n{broken[-4000:]}")
-        if re.search(rf"^\(pass\) .*{re.escape(expect)}", broken, re.M):
-            raise Refused(f"{expect!r} names a test that passed.")
+            code, output = attempt(harness, command, copy, environment)
+            if code:
+                raise Refused(f"The command fails without the mutation (exit {code}), so it proves nothing:\n{output[-4000:]}")
+            applied = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=copy, input=mutation, text=True,
+                                     capture_output=True, env={**environment, "GIT_CEILING_DIRECTORIES": str(scratch)})
+            if applied.returncode:
+                raise Refused(f"The mutation does not apply: {applied.stderr.strip()}")
+            code, broken = attempt(harness, command, copy, environment)
+            if not code:
+                raise Refused("The command still passes with the error put back. The scenario does not catch it.")
+            if expect not in broken:
+                raise Refused(f"The command fails, but not with {expect!r}:\n{broken[-4000:]}")
+            if re.search(rf"^\(pass\) .*{re.escape(expect)}", broken, re.M):
+                raise Refused(f"{expect!r} names a test that passed.")
+    except harness.CleanupFailed:
+        removable = False
+        print(f"PROOF_COPY_RETAINED={scratch}", file=sys.stderr)
+        raise
     finally:
-        shutil.rmtree(copy)
-    proof = {"command": command, "mutation": mutation, "expect": expect, "at": today()}
-    item["proofs"] = [old for old in item.get("proofs", []) if old["mutation"] != mutation or old["command"] != command] + [proof]
+        if removable:
+            shutil.rmtree(scratch)
+    proof = {"test": reference, "scenario": proved, "command": command, "mutation": mutation, "expect": expect, "at": today()}
+    item["proofs"] = [old for old in item.get("proofs", [])
+                      if any(old[key] != proof[key] for key in ("test", "mutation", "command"))] + [proof]
     repo.save(state)
+
+
+def reprove(repo: Repo) -> int:
+    """Repeat each proof whose test, or a file it loads, changed since. A proof that no longer holds stays stale."""
+    count = 0
+    for item in open_audit(repo.load())["items"]:
+        # An item still in work can have any of its proofs recorded; a finished one names its tests.
+        for proof in [proof for proof in item.get("proofs", []) if proof["test"] in item.get("tests", [proof["test"]])]:
+            check_test(repo, proof["test"])
+            if proof["scenario"] == scenario(repo, proof["test"]):
+                continue
+            try:
+                prove(repo, item["id"], proof["test"], proof["mutation"], proof["expect"], proof["command"])
+            except Refused as error:
+                raise Refused(f"{item['id']}, {proof['test']}: {error}") from error
+            count += 1
+    return count
 
 
 def plain(text: str) -> str:
@@ -412,6 +533,9 @@ def finish(repo: Repo) -> dict:
     pending = [item["id"] for item in audit["items"] if "outcome" not in item]
     if pending:
         raise Refused(f"{len(pending)} item(s) have no outcome: {', '.join(pending[:20])}")
+    for item in audit["items"]:
+        if OUTCOMES[item["outcome"]][1] and (stale := unproved(repo, item, item["tests"])):
+            raise Refused(f"{item['id']}: {stale}")
     foreign = [name for name in touched(repo) if not matches(name, WRITABLE)]
     if foreign:
         raise Refused("The working tree changes files an audit may not modify: " + ", ".join(foreign[:20]))
@@ -422,6 +546,7 @@ def finish(repo: Repo) -> dict:
     audit["finished"] = today()
     # Taken now, so the audit's own changes are not the next audit's work.
     audit["components"] = {name: digest(repo, patterns, files) for name, patterns in COMPONENTS.items()}
+    audit["own"] = own_changes(repo, audit)
     state["previous"], state["current"] = audit, None
     repo.save(state)
     return audit
@@ -443,12 +568,14 @@ def main(argv: list[str]) -> int:
     begin = commands.add_parser("start")
     begin.add_argument("--since", metavar="REF")
     commands.add_parser("status")
+    commands.add_parser("reprove")
     commands.add_parser("sync")
     commands.add_parser("finish")
     proof = commands.add_parser("prove")
     proof.add_argument("id")
+    proof.add_argument("--test", required=True, metavar="FILE::NAME")
     proof.add_argument("--mutation", required=True, type=Path)
-    proof.add_argument("--expect", required=True)
+    proof.add_argument("--expect", help="what the failure prints; the test's name unless given")
     note = commands.add_parser("record")
     note.add_argument("id")
     note.add_argument("--outcome", required=True, choices=OUTCOMES,
@@ -468,8 +595,11 @@ def main(argv: list[str]) -> int:
         elif args.action == "status":
             show(open_audit(repo.load()))
         elif args.action == "prove":
-            prove(repo, args.id, args.mutation.read_text(encoding="utf-8"), args.expect, command)
+            expect = args.test.partition("::")[2] if args.expect is None else args.expect
+            prove(repo, args.id, args.test, args.mutation.read_text(encoding="utf-8"), expect, command)
             print(f"PROVED={args.id}")
+        elif args.action == "reprove":
+            print(f"REPROVED={reprove(repo)}")
         elif args.action == "record":
             record(repo, args.id, args.outcome, args.test, args.file, args.note)
             print(f"RECORDED={args.id} {args.outcome}")

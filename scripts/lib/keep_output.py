@@ -10,7 +10,9 @@ process ends when its input does.
 """
 from __future__ import annotations
 
+import codecs
 import collections
+import html
 import json
 import os
 import re
@@ -21,8 +23,10 @@ from pathlib import Path
 REDACTED = "[redacted]"
 KEEP_HEAD = 8 * 1024 * 1024
 KEEP_TAIL = 8 * 1024 * 1024
-# A longer line is split, so output without a newline stays bounded too.
+# A longer line is read and saved in parts, so output without a newline stays
+# bounded too. No part ends inside a credential of up to CREDENTIAL_LIMIT.
 LINE_LIMIT = 64 * 1024
+CREDENTIAL_LIMIT = 16 * 1024
 
 _patterns = json.loads((Path(__file__).resolve().parent / "secret-patterns.json").read_text())
 _tokens = [re.compile(source, re.ASCII) for source in _patterns["tokens"]]
@@ -41,9 +45,12 @@ class Redactor:
             if not value or not _secret_name.search(name):
                 continue
             for part in [value, *re.split(r"\r?\n|\\n", value)]:
-                if len(part.strip()) >= _patterns["environmentMinimum"]:
-                    values.add(part.strip())
+                part = part.strip()
+                if len(part) >= _patterns["environmentMinimum"]:
+                    # Also as JSON and XML write it.
+                    values |= {part, json.dumps(part, ensure_ascii=False)[1:-1], html.escape(part).replace("&#x27;", "&apos;")}
         self._values = sorted(values, key=len, reverse=True)
+        self.longest = max([CREDENTIAL_LIMIT, *map(len, values)])
         self._in_key = False
 
     def line(self, line: str) -> str:
@@ -61,6 +68,28 @@ class Redactor:
             line = _key_start.sub(REDACTED, line)
         return line
 
+    def cut(self, text: str) -> int:
+        """Where the unfinished line `text` can be cut without dividing a credential.
+
+        What follows the cut is long enough to show whether one starts before it.
+        0 when one fills everything before it.
+        """
+        spans = []
+
+        def mask(found: re.Match) -> str:
+            spans.append(found.span())
+            return "\0" * len(found[0])
+        # The same order as `line`, on a text that keeps its positions.
+        for value in self._values:
+            text = re.sub(re.escape(value), mask, text)
+        for pattern in (*_tokens, _key_start):
+            text = pattern.sub(mask, text)
+        cut = len(text) - self.longest
+        for start, end in sorted(spans, reverse=True):
+            if start < cut < end:
+                cut = start
+        return cut
+
     def text(self, text: str) -> str:
         return "\n".join(self.line(line) for line in text.split("\n"))
 
@@ -76,9 +105,31 @@ class Keeper:
         self._tail_size = 0
         self._tail_limit = tail
         self._dropped = 0
+        # A read can end inside a character as well as inside a line.
+        self._decode = codecs.getincrementaldecoder("utf-8")("replace").decode
+        self._line = ""
+        self._skipping = False
 
-    def write(self, line: bytes) -> None:
-        text = self._redact.line(line.decode("utf-8", "replace").rstrip("\r\n")) + "\n"
+    def write(self, data: bytes) -> None:
+        """Take a line, or a part of one that does not end in a newline yet."""
+        self._line += self._decode(data)
+        if self._line.endswith("\n"):
+            self._end_line()
+        elif self._skipping:
+            self._line = ""
+        elif len(self._line) >= LINE_LIMIT + self._redact.longest:
+            cut = self._redact.cut(self._line)
+            part = self._redact.line(self._line[:cut] if cut else self._line)
+            self._line = self._line[cut:] if cut else ""
+            # A credential without an end in sight: the rest of it would not be recognized.
+            self._skipping = not cut
+            self._save(part if cut else REDACTED)
+
+    def _end_line(self) -> None:
+        self._save(("" if self._skipping else self._redact.line(self._line.rstrip("\r\n"))) + "\n")
+        self._line, self._skipping = "", False
+
+    def _save(self, text: str) -> None:
         if self._room > 0:
             self._room -= len(text)
             self._file.write(text)
@@ -92,6 +143,9 @@ class Keeper:
             self._dropped += removed
 
     def close(self) -> None:
+        self._line += self._decode(b"", True)
+        if self._line or self._skipping:
+            self._end_line()
         if self._dropped:
             self._file.write(f"\n[{self._dropped} characters left out here]\n\n")
         self._file.writelines(self._tail)

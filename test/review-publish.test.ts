@@ -22,7 +22,7 @@ import {
   postBodies,
   postsOf,
   previewDigest,
-  processEnvWithoutReviewApp,
+  processEnvWithoutCredentials,
   publicationLock,
   publisherArgs,
   python,
@@ -62,6 +62,25 @@ describe.skipIf(posixOnly)("review publication", () => {
       expect(result.stdout + result.stderr).not.toContain("PRIVATE KEY-----")
       expect(callsOf(state)).toEqual([])
     } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("neither passes the developer's own credentials to the publisher nor writes its environment to a file", () => {
+    const { directory, bin, state } = freshReview("review-ambient-")
+    // More than a pipe holds at once.
+    const ambient = { GH_TOKEN: "ambient-user-token", REVIEW_TEST_AMBIENT: `ambient-setting-${"x".repeat(100_000)}` }
+    try {
+      Object.assign(process.env, ambient)
+      const result = run(["auth-info"], { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state })
+      expect(result.status, result.stderr).toBe(0)
+      expect(JSON.parse(result.stdout).read_source).not.toBe("GH_TOKEN")
+      const saved = (fs.readdirSync(os.tmpdir(), { recursive: true, withFileTypes: true }))
+        .filter((entry) => entry.isFile()).map((entry) => path.join(entry.parentPath, entry.name))
+      expect(saved.some((file) => file.includes("review-publisher-"))).toBe(true)
+      expect(saved.filter((file) => fs.readFileSync(file).includes("ambient-"))).toEqual([])
+    } finally {
+      for (const name of Object.keys(ambient)) delete process.env[name]
       fs.rmSync(directory, { recursive: true, force: true })
     }
   })
@@ -512,7 +531,7 @@ describe.skipIf(posixOnly)("review publication", () => {
     fs.writeFileSync(path.join(state, "head"), head + "\n")
     writeGh(bin)
     writeLegacyPayload(payload, draft([{ path: "scripts/review-publish.py", line: 50, side: "RIGHT", body: "P2. Concurrent posts must not both create a review." }]))
-    const env = withApp({ ...processEnvWithoutReviewApp(), PYTHONDONTWRITEBYTECODE: "1", REVIEW_ARTIFACT_DIR: path.join(directory, "retained"), PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_SLOW_POST: "1" })
+    const env = withApp({ ...processEnvWithoutCredentials(), PYTHONDONTWRITEBYTECODE: "1", REVIEW_ARTIFACT_DIR: path.join(directory, "retained"), PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_SLOW_POST: "1" })
     const runPost = () => new Promise<{ status: number; stdout: string; stderr: string }>((resolve) => {
       const child = spawn(python, publisherArgs(["post", payload, approval]), {
         cwd: root,
@@ -896,7 +915,7 @@ describe.skipIf(posixOnly)("review publication", () => {
         cwd: root,
         detached: true,
         stdio: "ignore",
-        env: withApp({ ...processEnvWithoutReviewApp(), PYTHONDONTWRITEBYTECODE: "1", REVIEW_ARTIFACT_DIR: path.join(directory, "retained"), PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_HOLD_POST: "1" }),
+        env: withApp({ ...processEnvWithoutCredentials(), PYTHONDONTWRITEBYTECODE: "1", REVIEW_ARTIFACT_DIR: path.join(directory, "retained"), PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_HOLD_POST: "1" }),
       })
       waitFor("in-flight post", () => {
         const dir = path.join(directory, ".review-publish")

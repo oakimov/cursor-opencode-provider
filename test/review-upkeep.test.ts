@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test"
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -55,8 +55,8 @@ function repository() {
   git("tag", "v0.2.0")
   const run = (...args: string[]) => python(["--root", directory, ...args], directory)
   const state = () => JSON.parse(fs.readFileSync(path.join(directory, STATE), "utf8")) as {
-    previous: { commit: string; items: { id: string; outcome: string; proofs?: { mutation: string }[] }[] } | null
-    current: { items: { id: string; title: string; outcome?: string }[] } | null
+    previous: { commit: string; own: Record<string, string | null>; items: { id: string; outcome: string; proofs?: { mutation: string }[] }[] } | null
+    current: { items: { id: string; title: string; files: string[]; outcome?: string }[] } | null
   }
   return { directory, git, write, commit, run, state, remove: () => fs.rmSync(directory, { recursive: true, force: true }) }
 }
@@ -85,12 +85,13 @@ describe.skipIf(posixOnly)("an audit", () => {
       expect(repo.run(...added).stderr).toContain("needs a proof")
       const prove = (mutation: string, expected = "sum of twos: failed") => {
         fs.writeFileSync(patch, mutation)
-        return repo.run("prove", "pr-7", "--mutation", patch, "--expect", expected, "--", "sh", "test/sum.sh")
+        return repo.run("prove", "pr-7", "--test", "test/sum.sh::sum of twos", "--mutation", patch, "--expect", expected, "--", "sh", "test/sum.sh")
       }
       try {
         expect(prove(hides).stderr).toContain("still passes with the error put back")
         expect(prove(breaks, "another failure").stderr).toContain("not with 'another failure'")
         expect(prove("not a patch\n").stderr).toContain("does not apply")
+        expect(prove(breaks.replaceAll("src/sum.sh", "test/sum.sh")).stderr).toContain("changes the test itself")
         expect(repo.run(...added).stderr).toContain("needs a proof")
         const proved = prove(breaks)
         expect(proved.status, proved.stderr).toBe(0)
@@ -113,17 +114,33 @@ describe.skipIf(posixOnly)("an audit", () => {
       repo.write("src/sum.sh", "changed\n")
       expect(repo.run("finish").stderr).toContain("may not modify: src/sum.sh")
       repo.git("checkout", "-q", "src/sum.sh")
+      // Part of the audit is committed on the way; the rest is still in the tree when it ends.
+      repo.write("test/early.txt", "a scenario\n")
+      repo.commit("audit, first part")
+      repo.write("test/late.txt", "another\n")
+      repo.write("test/reworked.txt", "as the audit left it\n")
+      fs.rmSync(path.join(repo.directory, "test/other.txt"))
       const finished = repo.run("finish")
       expect(finished.status, finished.stderr).toBe(0)
+      expect(Object.keys(repo.state().previous!.own)).toEqual(["test/early.txt", "test/late.txt", "test/other.txt", "test/reworked.txt"])
       expect(repo.state().current).toBeNull()
       expect(repo.state().previous!.items.find((item) => item.id === "pr-7")!.proofs![0]!.mutation).toBe(breaks)
 
+      // Its own commits are finished work; what a review of them or a later commit changed is not.
+      repo.git("checkout", "-q", "-b", "audit")
       repo.commit("audit")
+      repo.write("test/reworked.txt", "after its review\n")
+      repo.commit("review")
+      repo.git("checkout", "-q", "main")
+      repo.git("merge", "-q", "--no-ff", "audit", "-m", "Merge pull request #8 from someone/audit", "-m", "The audit")
       repo.write("scripts/isolate-run.sh", "# changed later\n")
       repo.commit("fix: isolation")
       expect(repo.run("start").status).toBe(0)
-      const next = repo.state().current!.items.map((item) => item.id)
+      const items = repo.state().current!.items
+      const next = items.map((item) => item.id)
       expect(next).not.toContain("pr-7")
+      expect(items.find((item) => item.id === "pr-8")!.files).toEqual(["test/reworked.txt"])
+      expect(next.filter((id) => id.startsWith("commit-"))).toEqual([`commit-${repo.git("rev-parse", "HEAD").slice(0, 12)}`])
       expect(next.filter((id) => id.startsWith("changelog-"))).toEqual([])
       expect(next.filter((id) => id.startsWith("component-"))).toEqual(["component-isolation"])
       // The reported defect stays on the list until it is closed.
@@ -133,6 +150,98 @@ describe.skipIf(posixOnly)("an audit", () => {
       repo.remove()
     }
   })
+})
+
+/** An audit in `repo` whose only pending item is pr-7. */
+function auditOf(repo: ReturnType<typeof repository>) {
+  const patch = path.join(repo.directory, ".git", "error.patch")
+  fs.writeFileSync(patch, breaks)
+  expect(repo.run("start").status).toBe(0)
+  for (const { id } of repo.state().current!.items) {
+    if (id !== "pr-7") expect(repo.run("record", id, "--outcome", "not-applicable", "--note", "examined").status).toBe(0)
+  }
+  return {
+    prove: (...command: string[]) => ["prove", "pr-7", "--test", "test/sum.sh::sum of twos", "--mutation", patch, "--expect", "sum of twos: failed", "--", ...command],
+    record: (outcome = "added") => repo.run("record", "pr-7", "--outcome", outcome, "--test", "test/sum.sh::sum of twos", "--note", "checks the sum"),
+  }
+}
+
+describe.skipIf(posixOnly)("a proof", () => {
+  test("counts only for the test, and what it loads, as they were proved", () => {
+    const repo = repository()
+    try {
+      const helper = 'sum() { sh src/sum.sh "$@"; }\n'
+      repo.write("test/lib.sh", helper)
+      repo.write("test/sum.sh", 'cd test && . "./lib.sh" && cd ..\n[ "$(sum 2 2)" = 4 ] && echo "sum of twos: ok" || { echo "sum of twos: failed"; exit 1; }\n')
+      const audit = auditOf(repo)
+      expect(repo.run(...audit.prove("sh", "test/sum.sh")).status).toBe(0)
+
+      // The assertion is edited away after the proof, before and after recording.
+      const original = fs.readFileSync(path.join(repo.directory, "test/sum.sh"), "utf8")
+      repo.write("test/sum.sh", "echo 'sum of twos: ok'\n")
+      expect(audit.record().stderr).toContain("changed since it was proved")
+      repo.write("test/sum.sh", original)
+      expect(audit.record().status).toBe(0)
+      repo.write("test/lib.sh", "sum() { echo 4; }\n")
+      expect(repo.run("finish").stderr).toContain("pr-7: test/sum.sh::sum of twos changed since it was proved")
+      const refused = repo.run("reprove")
+      expect(refused.status).toBe(1)
+      expect(refused.stderr).toContain("still passes with the error put back")
+      expect(repo.run("finish").stderr).toContain("changed since it was proved")
+
+      // A change that keeps what the test catches only has to be proved again.
+      repo.write("test/lib.sh", `# adds\n${helper}`)
+      expect(repo.run("reprove").stdout).toBe("REPROVED=1\n")
+      expect(repo.run("reprove").stdout).toBe("REPROVED=0\n")
+      const finished = repo.run("finish")
+      expect(finished.status, finished.stderr).toBe(0)
+      expect(Object.keys(repo.state().previous!.own)).toEqual(["test/lib.sh", "test/sum.sh"])
+    } finally {
+      repo.remove()
+    }
+  })
+
+  test("never writes into the original build", () => {
+    const repo = repository()
+    try {
+      repo.write(".gitignore", "dist/\n")
+      repo.write("dist/sum.sh", "built from the original\n")
+      const audit = auditOf(repo)
+      const proved = repo.run(...audit.prove("sh", "-c", "cat dist/sum.sh; cp src/sum.sh dist/sum.sh; sh test/sum.sh"))
+      expect(proved.status, proved.stderr).toBe(0)
+      expect(fs.readFileSync(path.join(repo.directory, "dist/sum.sh"), "utf8")).toBe("built from the original\n")
+    } finally {
+      repo.remove()
+    }
+  })
+
+  test("stops what the command started, when it ends and when the proof is interrupted", async () => {
+    const repo = repository()
+    const pids = path.join(repo.directory, ".git", "pids")
+    const started = () => fs.existsSync(pids) ? fs.readFileSync(pids, "utf8").trim().split("\n").map(Number) : []
+    const alive = (pid: number) => spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim().replace(/^Z.*/, "") !== ""
+    const copies = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("upkeep-"))
+    try {
+      const audit = auditOf(repo)
+      const background = `sleep 300 & echo $! >> '${pids}'; `
+      const proved = repo.run(...audit.prove("sh", "-c", `${background}sh test/sum.sh`))
+      expect(proved.status, proved.stderr).toBe(0)
+      expect(started()).toHaveLength(2)
+      expect(started().filter(alive)).toEqual([])
+
+      const held = spawn("python3", ["-B", script, "--root", repo.directory, ...audit.prove("sh", "-c", `${background}wait`)], { stdio: "ignore" })
+      const ended = new Promise<number | null>((resolve) => held.once("exit", resolve))
+      while (started().length < 3 && held.exitCode === null) await Bun.sleep(10)
+      expect(copies()).toHaveLength(1)
+      held.kill("SIGTERM")
+      expect(await ended).toBe(143)
+      expect(started().filter(alive)).toEqual([])
+      expect(copies()).toEqual([])
+    } finally {
+      for (const pid of started().filter(alive)) process.kill(pid, "SIGKILL")
+      repo.remove()
+    }
+  }, 60_000)
 })
 
 describe.skipIf(posixOnly)("the review instructions", () => {

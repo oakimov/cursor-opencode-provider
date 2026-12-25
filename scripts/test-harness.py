@@ -33,6 +33,7 @@ import keep_output  # noqa: E402
 IMAGE = "cursor-provider-tests:local"
 IMAGE_LABEL = "org.cursor-provider.test-harness.sha256"
 CLEANUP_GRACE_SECONDS = 5.0
+KEEP_RUNS = 10
 _received_signal: int | None = None
 CHECKS = [
     ["bun", "install", "--frozen-lockfile", "--ignore-scripts"],
@@ -388,6 +389,8 @@ def checks_main(argv: list[str] | None = None) -> int:
                         pass  # It holds earlier runs.
                 else:
                     print(f"HARNESS_LOGS={logs}", flush=True)
+                    for old in sorted(results.glob("harness-*"))[:-KEEP_RUNS]:
+                        shutil.rmtree(old, ignore_errors=True)
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"HARNESS=unavailable {type(error).__name__}: {error}", file=sys.stderr)

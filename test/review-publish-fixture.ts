@@ -44,7 +44,7 @@ class Publisher {
     const made = spawnSync("mkfifo", [this.pipe], { encoding: "utf8" })
     if (made.status !== 0) throw new Error(made.stderr || "mkfifo failed")
     const log = fs.openSync(path.join(this.directory, "log"), "w")
-    this.server = spawn(python, [path.join(fixtures, "publisher.py"), "serve", this.directory], { stdio: ["ignore", log, log] })
+    this.server = spawn(python, [path.join(fixtures, "publisher.py"), "serve", this.directory], { stdio: ["ignore", log, log], detached: true })
     fs.closeSync(log)
     this.requests = this.until("start", () => this.connect())
   }
@@ -52,8 +52,7 @@ class Publisher {
   run(script: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) {
     const file = (name: string) => path.join(this.directory, name)
     fs.rmSync(file("status"), { force: true })
-    fs.writeFileSync(file("request.json"), JSON.stringify({ script, args, cwd, env }))
-    fs.writeSync(this.requests, "\n")
+    this.send({ script, args, cwd, env })
     const status = this.until(`run ${args[0]}`, () => {
       if (fs.existsSync(file("status"))) return Number(fs.readFileSync(file("status"), "utf8"))
       const alive = this.connect()
@@ -72,6 +71,22 @@ class Publisher {
     fs.rmSync(this.directory, { recursive: true, force: true })
   }
 
+  /** Through the pipe alone: the environment must not reach a file. */
+  private send(request: { script: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv }): void {
+    const line = Buffer.from(`${JSON.stringify(request)}\n`)
+    let sent = 0
+    this.until("take a request", () => {
+      try {
+        sent += fs.writeSync(this.requests, line, sent)
+      } catch (error) {
+        // A full pipe takes the rest once the server has read some.
+        if ((error as NodeJS.ErrnoException).code === "EPIPE") throw this.failure("stopped")
+        if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error
+      }
+      return sent === line.length || undefined
+    })
+  }
+
   /** Undefined while no process reads the pipe. */
   private connect(): number | undefined {
     try {
@@ -86,7 +101,8 @@ class Publisher {
       const value = poll()
       if (value !== undefined) return value
     }
-    this.server.kill("SIGKILL")
+    // With the run it is waiting for, which would outlive it.
+    stopProcess(this.server)
     throw this.failure(`did not ${what} within 60 s`)
   }
 
@@ -172,16 +188,13 @@ export function withApp(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return next
 }
 
-export function processEnvWithoutReviewApp(): NodeJS.ProcessEnv {
-  // A cloud agent injects its own REVIEW_APP_* credentials into every process.
-  // The fake boundary verifies against fixture values, so ambient credentials
-  // must not reach the publisher; a test that names them still wins.
-  const next: NodeJS.ProcessEnv = {}
-  for (const [key, value] of Object.entries(process.env)) {
-    if (key.startsWith("REVIEW_APP_")) continue
-    next[key] = value
-  }
-  return next
+export function processEnvWithoutCredentials(): NodeJS.ProcessEnv {
+  // A cloud agent injects its own REVIEW_APP_* credentials into every process,
+  // and a developer can have a GitHub token set. The fake boundary verifies
+  // against fixture values, so no ambient credential may reach the publisher; a
+  // test that names one still wins.
+  return Object.fromEntries(Object.entries(process.env)
+    .filter(([name]) => !/^REVIEW_APP_|KEY|TOKEN|SECRET|PASSW|CREDENTIAL/i.test(name)))
 }
 
 export function run(
@@ -193,7 +206,7 @@ export function run(
   const artifacts = env.REVIEW_ARTIFACT_DIR || path.join(env.GH_STATE ? path.dirname(String(env.GH_STATE)) : path.dirname(path.resolve(cwd, args[1] || "unused")), "retained")
   if (!publisher) throw new Error("Call usePublisher() in this test file")
   return publisher.run(script, args, cwd,
-    withApp({ ...processEnvWithoutReviewApp(), PYTHONDONTWRITEBYTECODE: "1", REVIEW_ARTIFACT_DIR: artifacts, ...env }))
+    withApp({ ...processEnvWithoutCredentials(), PYTHONDONTWRITEBYTECODE: "1", REVIEW_ARTIFACT_DIR: artifacts, ...env }))
 }
 
 export function runComplete(env: NodeJS.ProcessEnv, ...args: string[]) {
@@ -430,7 +443,7 @@ export function spawnPost(payload: string, approval: string, env: NodeJS.Process
   return spawn(python, publisherArgs(["post", payload, approval]), {
     cwd: root,
     detached: true,
-    env: withApp({ ...processEnvWithoutReviewApp(), PYTHONDONTWRITEBYTECODE: "1", REVIEW_TEST_LOCK_WAIT: path.join(String(env.GH_STATE), "lock-wait"), REVIEW_ARTIFACT_DIR: env.REVIEW_ARTIFACT_DIR || path.join(env.GH_STATE ? path.dirname(String(env.GH_STATE)) : path.dirname(payload), "retained"), ...env }),
+    env: withApp({ ...processEnvWithoutCredentials(), PYTHONDONTWRITEBYTECODE: "1", REVIEW_TEST_LOCK_WAIT: path.join(String(env.GH_STATE), "lock-wait"), REVIEW_ARTIFACT_DIR: env.REVIEW_ARTIFACT_DIR || path.join(env.GH_STATE ? path.dirname(String(env.GH_STATE)) : path.dirname(payload), "retained"), ...env }),
   })
 }
 

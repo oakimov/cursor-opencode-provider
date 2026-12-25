@@ -150,9 +150,9 @@ def fork(directory, request):
 
 def serve(directory):
     # One line for each run. The test's end closes the pipe, also when it crashed.
-    with open(directory / "requests") as requests:
-        for _ in requests:
-            request = json.loads((directory / "request.json").read_text(encoding="utf-8"))
+    with open(directory / "requests", encoding="utf-8") as requests:
+        for line in requests:
+            request = json.loads(line)
             for file in (request["script"], FAKE_GH, *siblings(request["script"])):
                 compiled(file)
             status = fork(directory, request)

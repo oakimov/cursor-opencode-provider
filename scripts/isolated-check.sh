@@ -482,7 +482,15 @@ check_open_logs() {
   local commit="$1"
   [[ -f "$ROOT/scripts/lib/keep_output.py" ]] && command -v python3 >/dev/null 2>&1 || return 0
   check_log_dir="${CURSOR_TEST_RESULTS:-$ROOT/test-results}/check-${pr}-${commit:0:12}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  mkdir -p "$check_log_dir" || check_log_dir=""
+  if ! mkdir -p "$check_log_dir"; then
+    check_log_dir=""
+    return 0
+  fi
+  # Each failed check keeps its logs. Ten are enough to compare.
+  local old
+  ls -1dt "${check_log_dir%/*}"/check-* 2>/dev/null | tail -n +11 | while IFS= read -r old; do
+    rm -rf "$old"
+  done || true
 }
 
 # Name the logs of a run in which something failed, and remove a clean run's.
@@ -507,7 +515,7 @@ check_close_logs() {
 # The command runs in this shell, not in a pipeline's subshell, because it sets
 # variables that later steps and the exit trap use.
 check_kept() {
-  local label="$1" code=0 pipe reader _
+  local label="$1" code=0 pipe reader waited=0
   shift
   if [[ -z "$check_log_dir" || -z "$compare_dir" ]]; then
     "$@"
@@ -529,11 +537,13 @@ check_kept() {
   exec 8>&- 9>&-
   # The reader ends with the last writer. A process that escaped the boundary
   # (macOS has no pid namespace) must not hold up the check.
-  for _ in {1..100}; do
-    kill -0 "$reader" 2>/dev/null || break
+  while kill -0 "$reader" 2>/dev/null; do
+    if [[ "$((waited++))" -ge 100 ]]; then
+      kill -s KILL "$reader" 2>/dev/null || true
+      break
+    fi
     sleep 0.05
   done
-  kill -s KILL "$reader" 2>/dev/null || true
   wait "$reader" 2>/dev/null || true
   rm -f "$pipe"
   return "$code"

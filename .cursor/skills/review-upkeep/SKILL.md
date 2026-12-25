@@ -35,6 +35,8 @@ python3 -B scripts/review-upkeep.py start    # none open: begin the next one
 `start` lists one item for each merged pull request and direct commit since the
 previous audit, each changelog section with new entries, each review component
 that changed or was never audited, and each defect an earlier audit reported.
+Files as the previous audit left them are finished work: the commit or pull
+request that delivered it is listed only if it changed something else.
 The first audit begins at the release before the latest; `--since REF` starts
 elsewhere. Work on a branch from an up-to-date `main`.
 
@@ -68,12 +70,20 @@ elsewhere. Work on a branch from an up-to-date `main`.
 
    ```bash
    python3 -B scripts/review-upkeep.py prove pr-123 --mutation error.patch \
-     --expect "keeps the queued result" -- bun test ./test/session.test.ts -t "keeps the queued result"
+     --test "test/session.test.ts::keeps the queued result" -- \
+     bun test ./test/session.test.ts -t "keeps the queued result"
    ```
 
    It runs the command on a copy of the working tree, which has to pass, then
-   with the patch, which has to fail and print the `--expect` text. The copy is
-   removed afterwards. The patch may change `src/`; your tree is not touched.
+   with the patch, which has to fail and print the test's name, or the text
+   given with `--expect`. The patch may change `src/`, never the test itself.
+   Your tree and its `dist/` are not touched; a command that needs the built
+   output has to build it, or it runs without the error. Everything the command
+   started is stopped before the copy is removed.
+
+   A proof counts for the test, and the review files it loads, as they were.
+   After a later edit `record` and `finish` refuse it: `reprove` repeats every
+   such proof.
 6. **Record the outcome** with what you examined:
 
    ```bash
@@ -117,11 +127,13 @@ yourself. Test the wording of a changed instruction with a fresh reviewer on an
 1. Run `bun run typecheck`, `bun run build` and `bun run test`. If you added or
    split test files, refresh their recorded times with `bun run test:timings`.
    When a run fails, read the report it prints; `test-results/` keeps the rest.
-2. Update [review-harness.md](../../../docs/review-harness.md) when a suite, probe
+2. Run `python3 -B scripts/review-upkeep.py reprove`.
+3. Update [review-harness.md](../../../docs/review-harness.md) when a suite, probe
    or eval case was added.
-3. Run `python3 -B scripts/review-upkeep.py finish`. It refuses pending items,
-   files outside the review components and instructions that differ.
-4. Commit the changes with `state.json` only when asked, and open no pull
+4. Run `python3 -B scripts/review-upkeep.py finish`. It refuses pending items,
+   proofs of a test that changed since, files outside the review components and
+   instructions that differ.
+5. Commit the changes with `state.json` only when asked, and open no pull
    request unless asked.
 
 Report what was added or changed and which error each one catches, the product

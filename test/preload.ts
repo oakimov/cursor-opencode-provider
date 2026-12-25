@@ -103,7 +103,7 @@ function networkFailure(): string | undefined {
     : undefined
 }
 
-fileStarted()
+fileStarted(runRoot)
 beforeEach(testStarted)
 
 /**

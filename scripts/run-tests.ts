@@ -191,7 +191,7 @@ function indent(text: string): string {
 function clip(text: string, limit: number): string {
   if (text.length <= limit) return text
   const half = Math.floor(limit / 2)
-  return `${text.slice(0, half)}\n[${text.length - 2 * half} characters left out; output.log has them]\n${text.slice(-half)}`
+  return `${text.slice(0, half)}\n[${text.length - 2 * half} characters left out; the saved files have them]\n${text.slice(-half)}`
 }
 
 const shellWord = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`
@@ -210,6 +210,8 @@ export interface Run {
   fileTimes: Map<string, number>
   recorded: Record<string, number>
   tests: number
+  /** What killed test processes left in their TMPDIR, by test file. */
+  abandoned: Map<string, string[]>
 }
 
 /** Everything known about one failure, for someone who was not there. */
@@ -309,6 +311,9 @@ export function report(run: Run): string {
       }
     }
   }
+  for (const [file, entries] of run.abandoned) {
+    parts.push("", `Removed from the TMPDIR of ${file}, whose process was killed:`, indent(entries.join("\n") || "(empty)"))
+  }
   if (run.failures.length === 0) {
     parts.push("", "No test reported a failure. The end of the output:", indent(run.output.trimEnd().split("\n").slice(-60).join("\n")))
   }
@@ -344,6 +349,29 @@ function descendants(root: number): { pid: number; row: string }[] {
   return rows.filter(({ pid }) => owned.has(pid))
 }
 
+/**
+ * Removes the TMPDIR of each test process that was killed before it could, and
+ * says what was in it. test/preload.ts makes these directories; a path that
+ * does not look like one of them is left alone.
+ */
+export function removeAbandoned(logs: FileLog[]): Map<string, string[]> {
+  const found = new Map<string, string[]>()
+  for (const log of logs) {
+    const tmp = log.events.find((event) => event.event === "file")?.tmp
+    if (typeof tmp !== "string" || path.dirname(tmp) !== path.resolve(os.tmpdir()) || !path.basename(tmp).startsWith("cursor-test-") || !fs.existsSync(tmp)) continue
+    const real = path.join(tmp, "real")
+    let entries: string[] = []
+    try {
+      entries = (fs.readdirSync(real, { recursive: true }) as string[]).sort().slice(0, 50)
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    } catch (error) {
+      entries.push(`(not removed: ${error instanceof Error ? error.message : String(error)})`)
+    }
+    found.set(log.file, entries)
+  }
+  return found
+}
+
 function stop(pids: number[]): void {
   for (const pid of pids) {
     try {
@@ -366,11 +394,10 @@ function settingNames(): string[] {
 
 function environment(): Record<string, unknown> {
   const cpus = os.cpus()
-  const status = version("git", ["status", "--porcelain"]) === null ? null
-    : spawnSync("git", ["status", "--porcelain"], { encoding: "utf8", timeout: 10_000, windowsHide: true }).stdout.split("\n").filter(Boolean)
+  const status = spawnSync("git", ["status", "--porcelain"], { encoding: "utf8", timeout: 10_000, windowsHide: true })
   return {
     commit: version("git", ["rev-parse", "HEAD"]),
-    changedFiles: status?.slice(0, 100) ?? null,
+    changedFiles: status.status === 0 ? status.stdout.split("\n").filter(Boolean).slice(0, 100) : null,
     system: `${os.platform()} ${os.release()} ${os.arch()}`,
     cpu: `${cpus.length} x ${cpus[0]?.model ?? "unknown"}`,
     memoryMb: Math.round(os.totalmem() / 1048576),
@@ -424,12 +451,31 @@ export function testArguments(extra: string[], junit: string, cores = os.availab
   ]
 }
 
+/**
+ * Passes on the whole lines of one stream, without credentials and colours. A
+ * read can end inside a credential, so each stream has its own unfinished line:
+ * joined with the other stream's text, neither half would be recognized.
+ */
+export function cleanLines(save: (text: string) => void, environment?: Record<string, string | undefined>) {
+  const strip = lineRedactor(environment)
+  let partial = ""
+  const write = (text: string) => {
+    const lines = (partial + text).split("\n")
+    partial = lines.pop()!
+    // Colours help a terminal, not a saved log.
+    if (lines.length) save(lines.map((line) => `${strip(line.replace(/\u001b\[[\d;]*[A-Za-z]/g, "").replace(/\r$/, ""))}\n`).join(""))
+  }
+  return { write, end: () => { if (partial) write("\n") } }
+}
+
 async function main(extra: string[]): Promise<number> {
   const results = path.resolve(process.env.CURSOR_TEST_RESULTS || "test-results")
   const directory = path.join(results, `run-${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`)
   const files = path.join(directory, "files")
   fs.mkdirSync(files, { recursive: true })
-  const rawJunit = path.join(directory, "raw.xml")
+  // Bun writes it with whatever the tests printed: never where CI would upload it.
+  const raw = fs.mkdtempSync(path.join(os.tmpdir(), "test-junit-"))
+  const rawJunit = path.join(raw, "junit.xml")
   const args = testArguments(extra, rawJunit)
   const redact = redactor()
   const startedAt = now()
@@ -437,27 +483,25 @@ async function main(extra: string[]): Promise<number> {
   const child = spawn(process.execPath, args, { env: { ...process.env, CURSOR_TEST_DIAGNOSTICS: files }, stdio: ["inherit", "pipe", "pipe"], windowsHide: true })
 
   const kept = fs.openSync(path.join(directory, "output.log"), "w")
-  const strip = lineRedactor()
   const chunks: string[] = []
   let size = 0
-  let partial = ""
-  const keep = (text: string) => {
-    const lines = (partial + text).split("\n")
-    partial = lines.pop()!
+  const save = (clean: string): void => {
     if (size > OUTPUT_LIMIT) return
-    // Colours help a terminal, not a saved log.
-    const clean = lines.map((line) => `${strip(line.replace(/\u001b\[[\d;]*[A-Za-z]/g, "").replace(/\r$/, ""))}\n`).join("")
     size += clean.length
+    if (size > OUTPUT_LIMIT) clean += `[output after the first ${OUTPUT_LIMIT / 1048576} MiB was not saved]\n`
     chunks.push(clean)
     fs.writeSync(kept, clean)
   }
-  for (const [stream, target] of [[child.stdout, process.stdout], [child.stderr, process.stderr]] as const) {
+  const streams = [[child.stdout, process.stdout], [child.stderr, process.stderr]] as const
+  const ends = streams.map(([stream, target]) => {
+    const lines = cleanLines(save)
     stream.setEncoding("utf8")
     stream.on("data", (text: string) => {
       target.write(text)
-      keep(text)
+      lines.write(text)
     })
-  }
+    return lines.end
+  })
 
   const samples: Sample[] = []
   let last = cpuTimes()
@@ -495,9 +539,13 @@ async function main(extra: string[]): Promise<number> {
   child.stderr.destroy()
   clearInterval(sampler)
   clearTimeout(limit)
-  if (partial) keep("\n")
+  for (const end of ends) end()
   fs.closeSync(kept)
   const ms = now() - startedAt
+  const xml = fs.existsSync(rawJunit) ? redact(fs.readFileSync(rawJunit, "utf8")) : ""
+  fs.rmSync(raw, { recursive: true, force: true })
+  const logs = readFileLogs(files)
+  const abandoned = removeAbandoned(logs)
 
   if (exitCode === 0 && reason === "failed" && process.env.CURSOR_TEST_KEEP !== "1") {
     fs.rmSync(directory, { recursive: true, force: true })
@@ -510,15 +558,13 @@ async function main(extra: string[]): Promise<number> {
     return 0
   }
 
-  const xml = fs.existsSync(rawJunit) ? redact(fs.readFileSync(rawJunit, "utf8")) : ""
-  fs.rmSync(rawJunit, { force: true })
   if (xml) fs.writeFileSync(path.join(directory, "junit.xml"), xml)
   const { failures, files: fileTimes, tests } = readJunit(xml)
   const run: Run = {
     command: ["bun", ...args.map((argument) => argument.replace(rawJunit, "junit.xml"))].join(" "),
     reason: exitCode === 0 && reason === "failed" ? "passed" : reason,
     exitCode, signal, startedAt, ms, failures, fileTimes, tests, samples,
-    logs: readFileLogs(files),
+    logs, abandoned,
     output: chunks.join(""),
     recorded: recordedTimes(),
   }

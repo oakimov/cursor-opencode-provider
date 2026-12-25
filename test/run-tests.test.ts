@@ -5,14 +5,15 @@ import os from "node:os"
 import path from "node:path"
 import { text } from "node:stream/consumers"
 import { lineRedactor, redactor } from "../scripts/lib/redact.js"
-import { outputOf, readFileLogs, readJunit, testArguments } from "../scripts/run-tests.js"
+import { cleanLines, outputOf, readFileLogs, readJunit, removeAbandoned, testArguments } from "../scripts/run-tests.js"
 import { projectPath } from "./diagnostics.js"
 import { directoryLinkType, posixOnly } from "./platform.js"
 
 setDefaultTimeout(60_000)
 
 const root = path.resolve(import.meta.dir, "..")
-const secrets = { env: "value-of-a-secret-setting", token: "ghp_" + "a1B2c3D4e5F6", key: "crsr_" + "0123456789abcdef" }
+// The setting has marks that JSON and XML write in another way.
+const secrets = { env: `value&of"a'secret<setting`, token: "ghp_" + "a1B2c3D4e5F6", key: "crsr_" + "0123456789abcdef" }
 
 /** A small project under this repository's own preload, with the given test files. */
 function project(files: Record<string, string>): { directory: string; results: string; env: NodeJS.ProcessEnv } {
@@ -32,13 +33,8 @@ function project(files: Record<string, string>): { directory: string; results: s
   return { directory, results, env }
 }
 
-/** A killed worker cannot remove its own TMPDIR. */
-function removeProject(directory: string): void {
-  fs.rmSync(directory, { recursive: true, force: true })
-  for (const entry of fs.readdirSync(os.tmpdir())) {
-    if (entry.startsWith("cursor-test-")) fs.rmSync(path.join(os.tmpdir(), entry), { recursive: true, force: true })
-  }
-}
+/** What a run left in TMPDIR. A killed test process cannot remove its own directory; the runner does. */
+const runLeftovers = () => fs.readdirSync(os.tmpdir()).filter((entry) => /^(?:cursor-test|test-junit)-/.test(entry))
 
 function kept(results: string): { report: string; all: string; read: (name: string) => string; names: string[] } {
   const [run, ...others] = fs.readdirSync(results)
@@ -61,6 +57,7 @@ describe("group (one)", () => {
   test("passes first", () => {})
   test("sees a child fail", () => {
     console.log("printed", process.env.SOME_API_KEY, "${secrets.token}")
+    console.log("as JSON", JSON.stringify({ key: process.env.SOME_API_KEY }))
     const child = noteProcess("child", spawnSync(process.execPath, ["-e", "console.error('child said ${secrets.key}'); process.exit(3)"], { encoding: "utf8" }))
     expect(child.status).toBe(0)
   })
@@ -78,16 +75,23 @@ describe("a failed run", () => {
     try {
       const modes = await Promise.allSettled([explains({ GITHUB_ACTIONS: "" }), explains({ GITHUB_ACTIONS: "true", AGENT: "0" })])
       for (const mode of modes) if (mode.status === "rejected") throw mode.reason
+      expect(runLeftovers()).toEqual([])
     } finally {
-      for (const directory of projects) removeProject(directory)
+      for (const directory of projects) fs.rmSync(directory, { recursive: true, force: true })
     }
 
     async function explains(mode: NodeJS.ProcessEnv) {
       const { directory, results, env } = project({
         "failing.test.ts": failing,
         "crash.test.ts": `import { test } from "bun:test"
+import fs from "node:fs"
+import os from "node:os"
 import { note } from "./diagnostics.js"
-test("kills its own process", () => { note("state", "about to stop"); process.kill(process.pid, "SIGKILL") })
+test("kills its own process", () => {
+  note("state", "about to stop")
+  fs.writeFileSync(os.tmpdir() + "/tmp-of-the-crash.txt", "")
+  process.kill(process.pid, "SIGKILL")
+})
 `,
         "broken.test.ts": `import { missing } from "./not-there.js"\nmissing()\n`,
       })
@@ -108,7 +112,7 @@ test("kills its own process", () => { note("state", "about to stop"); process.ki
       expect(child).toContain("Rerun: bun test ./test/failing.test.ts -t '^group \\(one\\) sees a child fail$'")
       expect(child).toContain("Expected: 0")
       expect(child).toContain("Received: 3")
-      expect(child).toContain("Printed by the test:\n    printed [redacted] [redacted]\n")
+      expect(child).toContain("Printed by the test:\n    printed [redacted] [redacted]\n    as JSON {\"key\":\"[redacted]\"}\n")
       expect(child).toMatch(/Output of the run at that point:\n[\s\S]*\(fail\) group \(one\) > sees a child fail/)
       expect(report.match(/Printed by the test:/g)).toHaveLength(1)
       expect(child).toMatch(/Note, process: child:\n\s+status=3 signal=none[\s\S]*child said \[redacted\]/)
@@ -125,6 +129,8 @@ test("kills its own process", () => { note("state", "about to stop"); process.ki
 
       expect(report).toContain("Test it was running: kills its own process")
       expect(report).toMatch(/test\/crash\.test\.ts - kills its own process[\s\S]*Note, state:\n\s+about to stop/)
+      expect(report).toContain("Removed from the TMPDIR of test/crash.test.ts, whose process was killed:\n")
+      expect(report).toMatch(/^    tmp-of-the-crash\.txt$/m)
       expect(report).toContain("Cannot find module './not-there.js'")
 
       // The report reaches whoever has only the log or the job summary.
@@ -132,7 +138,6 @@ test("kills its own process", () => { note("state", "about to stop"); process.ki
       expect(output).toContain("TEST_REPORT_END")
       expect(fs.readFileSync(summary, "utf8")).toContain("group (one) sees a child fail")
       expect(names).toEqual(expect.arrayContaining(["report.txt", "output.log", "junit.xml", "run.json"]))
-      expect(names).not.toContain("raw.xml")
       const about = JSON.parse(read("run.json")) as { settingsPresent: string[]; versions: { bun: string }; fileTimes: Record<string, unknown> }
       expect(about.versions.bun).toBe(Bun.version)
       expect(Object.keys(about.fileTimes)).toContain("test/failing.test.ts")
@@ -161,18 +166,21 @@ test("waits for a peer", async () => {
 `,
       "other.test.ts": `import { test } from "bun:test"\ntest("ends", () => {})\n`,
     })
+    const runner = spawn(process.execPath, [path.join(root, "scripts/run-tests.ts"), "--parallel=2"], {
+      cwd: directory, env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"],
+    })
+    const ended = new Promise<number | null>((resolve) => runner.once("close", resolve))
     try {
-      const runner = spawn(process.execPath, [path.join(root, "scripts/run-tests.ts"), "--parallel=2"], {
-        cwd: directory, env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"],
-      })
       let output = ""
       runner.stdout.on("data", (text) => { output += text })
       runner.stderr.on("data", (text) => { output += text })
-      const ended = new Promise<number | null>((resolve) => runner.once("close", resolve))
       const pid = path.join(directory, "child.pid")
       while (!fs.existsSync(pid) || !fs.readFileSync(pid, "utf8")) await Bun.sleep(10)
+      // Nothing CI would upload holds what Bun writes, not even when the runner is killed too.
+      expect(fs.readdirSync(path.join(results, fs.readdirSync(results)[0]!)).sort()).toEqual(["files", "output.log"])
       if (how === "cancelled") runner.kill("SIGTERM")
       expect(await ended, output).toBe(1)
+      expect(runLeftovers()).toEqual([])
       const { report } = kept(results)
       expect(report).toContain(reason)
       expect(report).toMatch(/Running when the run was cut:\n  test\/waits\.test\.ts - waits for a peer[\s\S]*never answered/)
@@ -180,7 +188,10 @@ test("waits for a peer", async () => {
       const child = Number(fs.readFileSync(pid, "utf8"))
       expect(() => process.kill(child, 0)).toThrow()
     } finally {
-      removeProject(directory)
+      // Its own handler stops everything it started, also after a failed check above.
+      runner.kill("SIGTERM")
+      await ended
+      fs.rmSync(directory, { recursive: true, force: true })
     }
   })
 })
@@ -195,6 +206,7 @@ test("a passing run leaves nothing, and a kept one is on request", () => {
     expect(passed.status, passed.stderr).toBe(0)
     expect(passed.stdout).not.toContain("TEST_REPORT_BEGIN")
     expect(fs.existsSync(results)).toBe(false)
+    expect(runLeftovers()).toEqual([])
     expect(run({ CURSOR_TEST_KEEP: "1" }).status).toBe(0)
     expect(JSON.parse(kept(results).read("run.json")).reason).toBe("passed")
   } finally {
@@ -299,6 +311,26 @@ test("a file keeps its project name when only one of the two paths goes through 
   }
 })
 
+test("only the TMPDIR of a test process is removed", () => {
+  const made = (prefix: string, parent = os.tmpdir()) => {
+    const directory = fs.mkdtempSync(path.join(parent, prefix))
+    fs.mkdirSync(path.join(directory, "real"))
+    fs.writeFileSync(path.join(directory, "real", "left.txt"), "")
+    return directory
+  }
+  const [killed, other] = [made("cursor-test-"), made("another-")]
+  const nested = made("cursor-test-", other)
+  try {
+    const log = (file: string, tmp?: unknown) => ({ file, pid: 1, events: [{ at: 1, event: "file", tmp }] })
+    const removed = removeAbandoned([log("killed", killed), log("other", other), log("nested", nested), log("none"),
+      log("gone", path.join(os.tmpdir(), "cursor-test-gone")), log("up", path.join(os.tmpdir(), "cursor-test-x", "..", ".."))])
+    expect([...removed]).toEqual([["killed", ["left.txt"]]])
+    expect([killed, other, nested].map((directory) => fs.existsSync(directory))).toEqual([false, true, true])
+  } finally {
+    for (const directory of [killed, other]) fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 describe("credentials in kept output", () => {
   const pem = ["-----BEGIN RSA PRIVATE KEY-----", "MIIEowIBAAKCAQEAx3", "abcd+/==", "-----END RSA PRIVATE KEY-----"]
   const environment = { SOME_API_KEY: secrets.env, REVIEW_APP_PRIVATE_KEY: "first-line-of-value\nsecond-line-of-value", PLAIN: "an-ordinary-value", SHORT_KEY: "abc" }
@@ -307,6 +339,10 @@ describe("credentials in kept output", () => {
     `header Authorization: Bearer ${"x".repeat(40)}`,
     `jwt eyJ${"a".repeat(12)}.${"b".repeat(12)}.${"c".repeat(12)}`,
     "before second-line-of-value after",
+    `cookie WorkosCursorSessionToken=user_1%3A%3AeyJ${"a".repeat(12)}.${"b".repeat(12)}.${"c".repeat(12)}; name_${secrets.token}`,
+    "through http://someone:pass-word@proxy.example:8080/path and http://proxy.example:8080/a@b",
+    `basic Authorization: Basic ${"d".repeat(20)}== and basic words stay`,
+    `escaped ${JSON.stringify(secrets.env)} and value&amp;of&quot;a&apos;secret&lt;setting`,
     `one line ${pem.join("\\n")} end`,
     ...pem,
     "an-ordinary-value abc stays, and so does crsr_ alone",
@@ -318,6 +354,10 @@ describe("credentials in kept output", () => {
     "header Authorization: [redacted]",
     "jwt [redacted]",
     "before [redacted] after",
+    "cookie WorkosCursorSessionToken=user_1%3A%3A[redacted]; name_[redacted]",
+    "through http://[redacted]@proxy.example:8080/path and http://proxy.example:8080/a@b",
+    "basic Authorization: [redacted] and basic words stay",
+    'escaped "[redacted]" and [redacted]',
     "one line [redacted] end",
     "[redacted]", "[redacted]", "[redacted]", "[redacted]",
     "an-ordinary-value abc stays, and so does crsr_ alone",
@@ -329,6 +369,42 @@ describe("credentials in kept output", () => {
     expect(redactor(environment)(text)).toBe(clean)
     const line = lineRedactor(environment)
     expect(text.split("\n").map(line).join("\n")).toBe(clean)
+  })
+
+  test("are stripped when the other stream's text arrives in the middle of one", () => {
+    let saved = ""
+    const [out, err] = [1, 2].map(() => cleanLines((text) => { saved += text }, environment)) as [ReturnType<typeof cleanLines>, ReturnType<typeof cleanLines>]
+    out.write(`a ${secrets.token.slice(0, 8)}`)
+    err.write("a warning\n-----BEGIN PRIVATE KEY-----\n")
+    out.write(`${secrets.token.slice(8)} b\nplain\n`)
+    err.write("MIIEowIBAAKCAQEAx3\nan unfinished line")
+    for (const stream of [out, err]) stream.end()
+    expect(saved).toBe("a warning\n[redacted]\na [redacted] b\nplain\n[redacted]\nan unfinished line\n")
+  })
+
+  test.skipIf(posixOnly)("are stripped wherever a long line is divided", () => {
+    const checked = spawnSync("python3", ["-B", "-c", String.raw`
+import io, json, os, sys; sys.path.insert(0, sys.argv[1])
+import keep_output
+# Small parts, so every position is quick to try. One credential is longer than the usual limit.
+line, usual = keep_output.LINE_LIMIT, keep_output.CREDENTIAL_LIMIT = 4096, 1024
+log, environment = sys.argv[2], {"SOME_API_KEY": "value of a secret setting", "BIG_TOKEN": "Z9" * 750}
+def kept(text):
+    keep_output.copy(io.BytesIO(text.encode()), None, keep_output.Keeper(log, environment))
+    with open(log, encoding="utf-8") as saved: return saved.read()
+key = "-----BEGIN RSA PRIVATE KEY-----" + "\\n" + "Ab1+" * 200 + "-----END RSA PRIVATE KEY-----"
+wrong = []
+for secret in (*environment.values(), "ghp_" + "a1B2c3D4e5F6", key, "Bearer " + "q" * 900):
+    for edge in (line, 2 * line - 1500, 2 * line - usual, 2 * line, 3 * line - 1500, 3 * line):
+        for before in (len(secret), len(secret) - 1, len(secret) // 2, len(secret) // 4, 1, 0):
+            text = ("x " * edge)[:edge - before - 1] + " " + secret + " " + "tail " * 2000 + "\nnext\n"
+            if kept(text) != keep_output.Redactor(environment).text(text): wrong.append([secret[:12], edge, before])
+endless = "Bearer " + "q" * 40000
+print(json.dumps([wrong, kept(endless + "\nafter\n"), kept("x" * 30000) == "x" * 30000 + "\n", kept("é" * 20001) == "é" * 20001 + "\n"]))
+os.unlink(log)
+`, path.join(root, "scripts/lib"), path.join(os.tmpdir(), "divided.log")], { encoding: "utf8" })
+    expect(checked.status, checked.stderr).toBe(0)
+    expect(JSON.parse(checked.stdout)).toEqual([[], "[redacted]\nafter\n", true, true])
   })
 
   test.skipIf(posixOnly)("are stripped the same way by the shell harness, which keeps both ends of a long output", () => {
