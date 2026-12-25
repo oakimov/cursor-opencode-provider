@@ -40,7 +40,10 @@ These are failure lessons shared by both hosts, not a replacement for
   printed only a generic compaction or probe failure and then removed the
   temporary session, so the host error and transcript were gone. Print the
   compaction error, probe state, summarize trace, redacted transcript and
-  process tree before cleanup (`test/review-scripts.test.ts`).
+  process tree before cleanup (`test/review-scripts.test.ts`). Capture that
+  tree with `ps` keywords Linux and macOS both accept: `command`, not `cmd`,
+  and no column width. macOS rejected `wchan:24` and `cmd`, so the failed-run
+  evidence test lost the process tree.
 - **A provider completion trace can precede durable host state.** The compaction
   eval could stop OpenCode before it stored the summary, or read the previous
   summary after a failed second compaction. Pin the host session, require a new

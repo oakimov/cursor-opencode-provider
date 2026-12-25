@@ -1252,6 +1252,7 @@ with TemporaryDirectory() as root:
     assert "secret-live-key" not in evidence
     assert "<redacted>" in evidence
     assert "process-tree:" in evidence
+    assert not any(line.startswith("process-tree unavailable") for line in evidence.splitlines())
 `], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status, result.stderr).toBe(0)
   })
