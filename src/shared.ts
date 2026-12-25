@@ -34,6 +34,8 @@ export const CURSOR_HISTORY_REWRITE_OPTION = "opencodeHistoryRewrite"
 export const CURSOR_COMPACTION_HOOK_OPTION = "opencodeCompactionHook"
 /** A safe, fixed failure reason for the host request after a failed compaction hook. */
 export const CURSOR_COMPACTION_FAILURE_OPTION = "opencodeCompactionFailure"
+/** A safe, fixed refusal code for the host request after a failed compaction hook. */
+export const CURSOR_COMPACTION_CODE_OPTION = "opencodeCompactionCode"
 /**
  * OpenCode 1.x compaction: which provider gave the session's latest answer
  * before the compaction (`"cursor"`, `"other"`, or `"unknown"` when the

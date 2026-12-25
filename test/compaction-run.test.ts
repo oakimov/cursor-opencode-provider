@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test"
 import protobuf from "protobufjs"
 import {
   checkpointSummaryText,
+  compactionCode,
+  compactionReason,
   CursorSummarizeError,
   CursorUnusableSummaryError,
   isDegenerateSummary,
@@ -9,7 +11,7 @@ import {
   pumpSummarizeRun,
   setMinSummaryCharsForTests,
 } from "../src/compaction-run.js"
-import { CursorLocalCancellationError, CursorProviderError } from "../src/errors.js"
+import { CursorLocalCancellationError, CursorProviderError, CursorServerError } from "../src/errors.js"
 import { buildRunRequest, MAX_PREPENDED_HISTORY_PARTS, seedHistoryParts } from "../src/protocol/request.js"
 import { getConversationBlob, resetConversationBlobsForTests, setConversationBlob } from "../src/protocol/blob-store.js"
 import type { BidiStream } from "../src/transport/connect.js"
@@ -351,6 +353,54 @@ describe("summarize_action Run edges", () => {
     expect(Array.from(turn.checkpoint!)).toEqual(Array.from(checkpoint))
     const none = fakeStream([frame(update(14))])
     await expect(pumpSummarizeRun(none.stream, input({ expect: "turn" }), deps)).rejects.toThrow("no checkpoint")
+  })
+})
+
+describe("compaction refusal codes", () => {
+  const serverError = (message: string, code: string) => new CursorServerError(message, {
+    transient: false, retryable: false, replaySafe: true, code,
+  })
+
+  it("names an Anthropic policy block with its fixed label", () => {
+    const refusal = serverError(
+      "Cursor API error (code=invalid_argument): Request blocked by Anthropic under policy review",
+      "invalid_argument",
+    )
+    expect(compactionCode(refusal)).toBe("anthropic-policy")
+    expect(compactionReason(compactionCode(refusal))).toBe(
+      " (invalid_argument). Request blocked by Anthropic under its usage policy.")
+  })
+
+  it("finds the refusal through a host-shaped wrapper", () => {
+    const refusal = serverError(
+      "Cursor API error (code=invalid_argument): Request blocked by Anthropic detail",
+      "invalid_argument",
+    )
+    expect(compactionCode(new Error("host wrapper", { cause: refusal }))).toBe("anthropic-policy")
+  })
+
+  it("passes other recognized codes through as themselves", () => {
+    expect(compactionReason(compactionCode(serverError("denied", "permission_denied")))).toBe(" (permission_denied)")
+    expect(compactionReason(compactionCode(serverError("failed", "failed_precondition")))).toBe(" (failed_precondition)")
+    expect(compactionReason(compactionCode(serverError("range", "out_of_range")))).toBe(" (out_of_range)")
+    const login = new CursorServerError("Cursor authentication failed (gRPC unauthenticated); reauthenticate with Cursor",
+      { transient: false, code: "unauthenticated", replaySafe: true })
+    expect(compactionReason(compactionCode(login))).toBe(" (unauthenticated)")
+  })
+
+  it("needs the refusal title, not just the code", () => {
+    const other = serverError("Cursor API error (code=invalid_argument): something else", "invalid_argument")
+    expect(compactionCode(other)).toBe("invalid_argument")
+  })
+
+  it("drops unrecognized failures and untrusted labels", () => {
+    const unknown = new CursorServerError("Cursor API error (code=internal): boom",
+      { transient: true, replaySafe: true, code: "internal" })
+    expect(compactionCode(unknown)).toBeUndefined()
+    expect(compactionReason(compactionCode(unknown))).toBe("")
+    expect(compactionCode(new Error("plain"))).toBeUndefined()
+    expect(compactionReason("invalid_argument; rm -rf /")).toBe("")
+    expect(compactionReason(undefined)).toBe("")
   })
 })
 
