@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-25
+
 ### Breaking Changes
 
 - OpenCode 2.x: loading Cursor no longer puts MCP tools on every provider's direct list. Servers that omit `codemode` follow OpenCode's default. Set `codemode: false` on a server if you need individual tools instead of `execute` ([#284](https://github.com/oakimov/cursor-opencode-provider/issues/284), [@lazyalex616](https://github.com/lazyalex616)).
