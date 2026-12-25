@@ -79,7 +79,7 @@ Cursor. Passing tests do **not** mean the review skill finds real defects.
 | Suite | File | Focus |
 |-------|------|-------|
 | Publication | `test/review-publish.test.ts`, `test/review-publish-updates.test.ts`, `test/review-publish-threads.test.ts` | App/PAT auth, preview approval, privacy refusals, artifact retention; summary updates in place; native inline re-review anchors and recovery, thread resolve, evidence/ledger gate |
-| Isolated check | `test/isolated-check.test.ts` | targets, sandbox PATH and secrets, step and live-run selection, kept logs |
+| Isolated check | `test/isolated-check.test.ts` | targets, missing tools, sandbox PATH and secrets, step and live-run selection, kept logs |
 | Cancellation | `test/check-cancellation.test.ts` | live-test deadlines and cleanup, a signal to only the script's pid, effective OpenCode permissions |
 | Live scripts | `test/review-scripts.test.ts` | cloud install, live-test and its graders, review rule scopes, OpenCode configuration |
 | Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts`, `test/review-compaction-contracts.test.ts`, `test/review-plan-contracts.test.ts`, `test/review-mcp-name-contracts.test.ts`, `test/review-helper-isolation-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, compaction retry, later CreatePlan outcomes, MCP name routing, helper isolation, independent phase results and broken controls |
@@ -266,7 +266,9 @@ proves nothing: a config that no OpenCode process loaded is not evidence, and a
 #### Where a review checkout goes
 
 `isolated-check.sh` needs no worktree. It archives the commit into a new
-directory under `TMPDIR` (else `/tmp`) and removes it on exit. For a checkout to
+directory under `TMPDIR` (else `/tmp`) and removes it on exit. It needs `bun`,
+`git`, `python3` and `node` on `PATH`; without one it names what is missing and
+exits 2 before it fetches anything. For a checkout to
 read or build, use a new directory in the same place, not a fixed path such as
 one under `/agent`, which can belong to root on a cloud agent:
 

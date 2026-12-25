@@ -17,8 +17,11 @@ describe("isolated check", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-git-"))
     const bin = path.join(directory, "bin")
     fs.mkdirSync(bin)
-    fs.writeFileSync(path.join(bin, "git"), "#!/bin/sh\necho called > \"$HOME/git-called\"\nexit 1\n")
-    fs.chmodSync(path.join(bin, "git"), 0o755)
+    // Every needed tool is there, so only the target can be the reason.
+    for (const tool of ["bun", "git", "node", "python3"]) {
+      fs.writeFileSync(path.join(bin, tool), "#!/bin/sh\necho called > \"$HOME/git-called\"\nexit 1\n")
+      fs.chmodSync(path.join(bin, tool), 0o755)
+    }
     try {
       const env = without([], { HOME: directory, PATH: `${bin}:${SYSTEM_PATH}` })
       for (const target of ["12;rm -rf /", "https://evil.example/pull/1", "https://github.com/a/b/commit/1", "--local"]) {
@@ -26,6 +29,36 @@ describe("isolated check", () => {
         expect(result.status, target).toBe(2)
       }
       expect(fs.existsSync(path.join(directory, "git-called"))).toBe(false)
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(posixOnly)("names the tools that are not on PATH before it fetches or runs anything", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-tools-"))
+    const tools = ["bun", "git", "python3", "node"]
+    try {
+      for (const missing of [["node"], ["bun", "node"]]) {
+        // The system's own commands without these tools, which some systems keep there too.
+        const bin = path.join(directory, missing.join("-"))
+        fs.mkdirSync(bin)
+        const linked = new Set(tools)
+        for (const from of SYSTEM_PATH.split(":")) {
+          for (const name of fs.readdirSync(from)) {
+            if (linked.has(name)) continue
+            linked.add(name)
+            fs.symlinkSync(path.join(from, name), path.join(bin, name))
+          }
+        }
+        for (const tool of tools.filter((name) => !missing.includes(name))) {
+          fs.writeFileSync(path.join(bin, tool), "#!/bin/sh\necho called > \"$HOME/tool-called\"\nexit 1\n")
+          fs.chmodSync(path.join(bin, tool), 0o755)
+        }
+        const result = bash(["scripts/isolated-check.sh", "156"], { env: without([], { HOME: directory, PATH: bin }) })
+        expect(result.status, result.stderr).toBe(2)
+        expect(result.stderr).toContain(`Not on PATH: ${missing.join(", ")}. Nothing was checked`)
+        expect(fs.existsSync(path.join(directory, "tool-called"))).toBe(false)
+      }
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }

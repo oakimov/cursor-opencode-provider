@@ -264,6 +264,10 @@ CHECK_HOST_VERSIONS_FILE=scripts/live-host-versions.txt
 # Set when the script runs as a command, so a test that sources it and calls
 # check_main does not run the installed hosts.
 check_ask_hosts=0
+# What every run needs on PATH, inside the boundary too.
+CHECK_TOOLS=(bun git python3 node)
+# Set, like check_ask_hosts, only when the script is run and not sourced.
+check_ask_tools=0
 
 check_is_contract() {
   local needle="$1" spec
@@ -351,9 +355,21 @@ check_begin_sandbox() {
   fi
 }
 
+# Name every missing tool before anything is fetched. Otherwise the steps that
+# start one fail minutes later, as if the pull request had broken them.
+check_require_tools() {
+  local tool missing=""
+  for tool in "${CHECK_TOOLS[@]}"; do
+    [[ -n "$(type -P "$tool")" ]] || missing="${missing:+${missing}, }${tool}"
+  done
+  [[ -z "$missing" ]] && return 0
+  echo "Not on PATH: ${missing}. Nothing was checked; add what is missing and run again." >&2
+  return 1
+}
+
 check_tool_path() {
   local tool dir path="/usr/bin:/bin"
-  local -a names=(bun git python3 node)
+  local -a names=("${CHECK_TOOLS[@]}")
   if isolate_nix_layout; then
     names+=("${isolate_system_tools[@]}")
   fi
@@ -1250,6 +1266,9 @@ check_main() {
   done
   [[ -n "$target" ]] || usage
   check_parse_target "$target" || usage
+  if [[ "$check_ask_tools" -eq 1 ]]; then
+    check_require_tools || exit 2
+  fi
 
   trap check_cleanup EXIT
   git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
@@ -1504,5 +1523,6 @@ check_main() {
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   check_ask_hosts=1
+  check_ask_tools=1
   check_main "$@"
 fi
