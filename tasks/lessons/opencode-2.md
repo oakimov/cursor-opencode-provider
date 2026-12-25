@@ -353,7 +353,8 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   return from `kill` while `sleep` is still running, and the launcher then waits
   for the hard deadline after the command has already finished. Confirm the
   sleeper exited, kill it if it did not, and keep the process tree when that
-  wait fails (`test/shell-timeout.test.ts`).
+  wait fails (`test/shell-timeout.test.ts`). Use the same portable `ps`
+  columns as the live-shell failure evidence.
 - **Take host wording from the latest release.** Code and fixtures matched text
   the host no longer prints, so tests passed while its `Exit code: N` line
   reached Cursor as stdout. Replace the old form in both

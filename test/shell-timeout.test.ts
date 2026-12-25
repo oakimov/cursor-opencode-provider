@@ -321,7 +321,7 @@ describe("Cursor shell timeout translation", () => {
       })
       if (exit === null) {
         const { spawnSync } = await import("node:child_process")
-        const tree = spawnSync("ps", ["-eo", "pid,ppid,pgid,stat,wchan:24,cmd"], { encoding: "utf8" })
+        const tree = spawnSync("ps", ["-axww", "-o", "pid,ppid,pgid,stat,wchan,command"], { encoding: "utf8" })
         try { process.kill(-launcher.pid!, "SIGKILL") } catch { /* already empty */ }
         throw new Error(`native deadline wrapper stayed alive\ncommand: ${command}\noutput: ${output}\n${tree.stdout}${tree.stderr}`)
       }

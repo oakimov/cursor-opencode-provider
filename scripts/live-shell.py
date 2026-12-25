@@ -468,7 +468,8 @@ def failure_evidence(server, error=None):
     if error is not None:
         lines.append(f"error={error}")
     try:
-        table = subprocess.check_output(["ps", "-eo", "pid,ppid,pgid,stat,wchan:24,cmd"], text=True, timeout=5)
+        # BSD ps on macOS rejects procps width syntax and the `cmd` alias.
+        table = subprocess.check_output(["ps", "-axww", "-o", "pid,ppid,pgid,stat,wchan,command"], text=True, timeout=5)
         lines.append("process-tree:")
         lines.extend(table.splitlines())
     except (OSError, subprocess.SubprocessError) as caught:
