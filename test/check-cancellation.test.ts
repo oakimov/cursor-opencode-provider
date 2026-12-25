@@ -6,9 +6,14 @@ import path from "node:path"
 import { posixOnly } from "./platform.js"
 import { bash, root, run, secret, selectedPython, SYSTEM_PATH, writeTimeoutAdapter } from "./review-scripts-fixture.js"
 
-// Each case spawns Python, Bash or Git several times; Bun's 5 s default fails
-// under ordinary machine load, unevenly across cases.
-setDefaultTimeout(30_000)
+/**
+ * How long a test waits for a script to get its command going, and to end after
+ * a signal, before it calls it stuck. A passing test never waits this long: on
+ * macOS one boundary took 15 s to set up while other test files ran beside it.
+ */
+const START_LIMIT_MS = 60_000
+const EXIT_LIMIT_MS = 20_000
+setDefaultTimeout(START_LIMIT_MS + EXIT_LIMIT_MS + 10_000)
 
 describe.skipIf(posixOnly)("effective opencode permissions", () => {
   it("denies env files, sibling temp directories, and symlink targets", () => {
@@ -182,13 +187,13 @@ describe.skipIf(posixOnly)("live test deadlines and cleanup", () => {
     const pause = () => new Promise((resolve) => setTimeout(resolve, 50))
     try {
       while (!fs.existsSync(pidFile)) {
-        if (Date.now() - started > 8000) throw new Error("OpenCode did not start")
+        if (Date.now() - started > START_LIMIT_MS) throw new Error("OpenCode did not start")
         await pause()
       }
       child.kill(signal)
       const killed = Date.now()
       while (child.exitCode === null && child.signalCode === null) {
-        if (Date.now() - killed > 8000) throw new Error(`live test did not exit after ${signal}`)
+        if (Date.now() - killed > EXIT_LIMIT_MS) throw new Error(`live test did not exit after ${signal}`)
         await pause()
       }
       const sleeperAlive = spawnSync("kill", ["-0", fs.readFileSync(pidFile, "utf8").trim()])
@@ -315,13 +320,13 @@ wait
     const started = Date.now()
     try {
       while (!fs.existsSync(childPid)) {
-        if (Date.now() - started > 8000) throw new Error("resistant descendant did not start")
+        if (Date.now() - started > START_LIMIT_MS) throw new Error("resistant descendant did not start")
         await pause()
       }
       child.kill("SIGTERM")
       const killed = Date.now()
       while (child.exitCode === null && child.signalCode === null) {
-        if (Date.now() - killed > 8000) throw new Error("live test did not exit after SIGTERM")
+        if (Date.now() - killed > EXIT_LIMIT_MS) throw new Error("live test did not exit after SIGTERM")
         await pause()
       }
       expect(spawnSync("kill", ["-0", fs.readFileSync(childPid, "utf8").trim()]).status).not.toBe(0)
@@ -369,12 +374,12 @@ wait
     const hiddenStarted = Date.now()
     try {
       while (!fs.existsSync(hiddenPid)) {
-        if (Date.now() - hiddenStarted > 8000) throw new Error("hidden sleeper did not start")
+        if (Date.now() - hiddenStarted > START_LIMIT_MS) throw new Error("hidden sleeper did not start")
         await pause()
       }
       listed.kill("SIGTERM")
       const closed = await new Promise<number | null>((resolve) => {
-        const timer = setTimeout(() => resolve(null), 8000)
+        const timer = setTimeout(() => resolve(null), EXIT_LIMIT_MS)
         listed.on("close", (status) => {
           clearTimeout(timer)
           resolve(status)
@@ -446,13 +451,13 @@ describe.skipIf(posixOnly)("pid-targeted cancellation", () => {
           const early = await exited
           return { ...early, unavailable: /ISOLATION=unavailable/.test(early.stderr), signalledAt: early.at }
         }
-        if (Date.now() - started > 15000) throw new Error(`command did not start\n${stdout}\n${stderr}`)
+        if (Date.now() - started > START_LIMIT_MS) throw new Error(`command did not start\n${stdout}\n${stderr}`)
         await pause()
       }
       const signalledAt = Date.now()
       child.kill(signal)
       const timeout = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error(`no exit after ${signal}\n${stdout}\n${stderr}`)), 20000),
+        setTimeout(() => reject(new Error(`no exit after ${signal}\n${stdout}\n${stderr}`)), EXIT_LIMIT_MS),
       )
       const result = await Promise.race([exited, timeout])
       return { ...result, unavailable: false, signalledAt }
@@ -565,7 +570,7 @@ describe.skipIf(posixOnly)("pid-targeted cancellation", () => {
         const code = await new Promise<number | null>((resolve, reject) => {
           const timer = setTimeout(
             () => reject(new Error(`no exit; TERM sent: ${fs.existsSync(sent)}\n${stderr}`)),
-            15000,
+            START_LIMIT_MS,
           )
           child.on("exit", (exitCode) => {
             clearTimeout(timer)

@@ -4,6 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { text } from "node:stream/consumers"
+import { listProcesses, stopProcesses, withDescendants } from "../scripts/lib/processes.js"
 import { lineRedactor, redactor } from "../scripts/lib/redact.js"
 import { cleanLines, clearAbandoned, outputOf, printedResults, readFileLogs, readJunit, readOutput, report, testArguments } from "../scripts/run-tests.js"
 import { projectPath } from "./diagnostics.js"
@@ -194,12 +195,13 @@ test("kills its own process", async () => {
   test.skipIf(posixOnly)("is explained, and leaves nothing running, when it was cancelled or stuck", async () => {
     const modes = await Promise.allSettled([
       explains({}, "was cancelled by SIGTERM"),
+      explains({}, "was cancelled by SIGTERM", ["--preload", "./test/held.ts"]),
       explains({ CURSOR_TEST_LIMIT_MINUTES: "0.1" }, "was stopped at its 0.1-minute limit"),
     ])
     for (const mode of modes) if (mode.status === "rejected") throw mode.reason
     expect(runLeftovers()).toEqual([])
 
-    async function explains(extra: NodeJS.ProcessEnv, reason: string) {
+    async function explains(extra: NodeJS.ProcessEnv, reason: string, options: string[] = []) {
       const { directory, results, env } = project({
         "waits.test.ts": `import { expect, test } from "bun:test"
 import { spawn } from "node:child_process"
@@ -219,11 +221,27 @@ import fs from "node:fs"
 test("ends", () => {})
 afterAll(() => fs.writeFileSync("other.ended", ""))
 `,
+        // A machine so busy that the runner gets no further than having started
+        // the tests: it reads the load right after that.
+        "held.ts": `import fs from "node:fs"
+import os from "node:os"
+const cpus = os.cpus
+os.cpus = () => {
+  os.cpus = cpus
+  for (let waited = 0; waited < 30_000 && !fs.existsSync("cancelled"); waited += 5) Bun.sleepSync(5)
+  return cpus()
+}
+`,
       })
-      const runner = spawn(process.execPath, [path.join(root, "scripts/run-tests.ts"), "--parallel=2"], {
+      const runner = spawn(process.execPath, [...options, path.join(root, "scripts/run-tests.ts"), "--parallel=2"], {
         cwd: directory, env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"],
       })
+      const cancel = () => {
+        runner.kill("SIGTERM")
+        fs.writeFileSync(path.join(directory, "cancelled"), "")
+      }
       const ended = new Promise<number | null>((resolve) => runner.once("close", resolve))
+      const started = new Set<number>()
       try {
         let output = ""
         runner.stdout.on("data", (text) => { output += text })
@@ -232,10 +250,12 @@ afterAll(() => fs.writeFileSync("other.ended", ""))
         const other = path.join(directory, "other.ended")
         const waiting = () => !fs.existsSync(other) || !fs.existsSync(pids) || !fs.readFileSync(pids, "utf8").endsWith(" ")
         while (runner.exitCode === null && waiting()) await Bun.sleep(10)
+        const all = listProcesses()
+        for (const { pid } of withDescendants(all.filter(({ pid }) => pid === runner.pid), all)) started.add(pid)
         expect(runner.exitCode, output).toBeNull()
         // Nothing CI would upload holds what Bun writes, not even when the runner is killed too.
         expect(fs.readdirSync(path.join(results, fs.readdirSync(results)[0]!)).sort()).toEqual(["files", "output.log"])
-        if (!extra.CURSOR_TEST_LIMIT_MINUTES) runner.kill("SIGTERM")
+        if (!extra.CURSOR_TEST_LIMIT_MINUTES) cancel()
         expect(await ended, output).toBe(1)
         const { report } = kept(results)
         expect(report).toContain(`the run ${reason} after`)
@@ -246,9 +266,10 @@ afterAll(() => fs.writeFileSync("other.ended", ""))
         expect(report).toMatch(/Processes when it was cut:[\s\S]*sleep 300[\s\S]*sleep 301/)
         for (const child of fs.readFileSync(pids, "utf8").trim().split(" ").map(Number)) expect(() => process.kill(child, 0)).toThrow()
       } finally {
-        // Its own handler stops everything it started, also after a failed check above.
-        runner.kill("SIGTERM")
-        await ended
+        // Its own handler stops everything it started, unless that is what failed.
+        cancel()
+        await Promise.race([ended, Bun.sleep(5_000)])
+        await stopProcesses(() => listProcesses().filter(({ pid }) => started.has(pid)), 5_000)
         clear(directory)
       }
     }

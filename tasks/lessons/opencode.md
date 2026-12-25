@@ -1168,6 +1168,15 @@ These are failure lessons shared by both hosts, not a replacement for
   300 ms deadline stopped a command before its first `printf`. Give a real
   deadline `SHELL_DEADLINE_MS` (`test/short-timers.ts`) when the test needs what
   the command does before it.
+- **A wait that only catches a stuck command needs a wide margin.** Setting up
+  one macOS boundary took 11 to 15 s beside other test files, 8 to 11 s alone,
+  and a test gave it 15 s (#353). Take the limit from loaded runs, several times
+  over: a passing test never waits it out (`START_LIMIT_MS`,
+  `test/check-cancellation.test.ts`).
+- **Be ready to stop work before starting it.** The test runner installed its
+  signal handlers after it started the tests. A busy machine ran them first, and
+  a cancel then left them running without a report. Hold the program in that gap
+  to test it (`held.ts` in `test/run-tests.test.ts`).
 - **A Stop in the request's millisecond is not after it.** Stop handling cancels
   only a call with `requestedAt < at`, both `Date.now()`. Over a local stub a
   summary Run can open within the compaction's millisecond, so a test's Stop

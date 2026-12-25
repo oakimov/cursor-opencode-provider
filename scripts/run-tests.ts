@@ -501,8 +501,7 @@ export function cleanLines(save: (text: string) => void, environment?: Record<st
 }
 
 /** Passes the child's output on, and saves it without credentials. */
-function keepOutput(child: ChildProcess, file: string) {
-  const saved = fs.openSync(file, "w")
+function keepOutput(child: ChildProcess, saved: number) {
   const chunks: string[] = []
   let size = 0
   let problem = ""
@@ -607,11 +606,6 @@ async function main(extra: string[]): Promise<number> {
   const args = testArguments(extra, rawJunit)
   const redact = redactor()
 
-  const startedAt = now()
-  const child = spawn(process.execPath, args, { env: { ...process.env, CURSOR_TEST_DIAGNOSTICS: files }, stdio: ["inherit", "pipe", "pipe"], windowsHide: true })
-  const kept = keepOutput(child, path.join(directory, "output.log"))
-  const machine = sampleMachine()
-
   const running = () => child.exitCode === null && child.signalCode === null ? child.pid : undefined
   const stop = async (): Promise<{ stopped: string[]; unstopped: string[] }> => {
     try {
@@ -631,8 +625,16 @@ async function main(extra: string[]): Promise<number> {
     cut = why
     stopping = stop()
   }
-  const limit = setTimeout(() => end(`was stopped at its ${LIMIT_MINUTES}-minute limit`), LIMIT_MINUTES * 60_000)
+  // Before the tests start: a busy machine can run them for a while before it
+  // comes back here, and a signal that met no handler would leave them running.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => end(`was cancelled by ${signal}`))
+  const saved = fs.openSync(path.join(directory, "output.log"), "w")
+
+  const startedAt = now()
+  const child = spawn(process.execPath, args, { env: { ...process.env, CURSOR_TEST_DIAGNOSTICS: files }, stdio: ["inherit", "pipe", "pipe"], windowsHide: true })
+  const kept = keepOutput(child, saved)
+  const machine = sampleMachine()
+  const limit = setTimeout(() => end(`was stopped at its ${LIMIT_MINUTES}-minute limit`), LIMIT_MINUTES * 60_000)
 
   const [exitCode, signal] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve, reject) => {
     child.once("error", reject)
