@@ -241,9 +241,11 @@ export function resolveToolServerIdentity(
   for (const server of servers) {
     const prefix = `${server}_`
     if (!opencodeName.startsWith(prefix) || opencodeName.length === prefix.length) continue
+    const bare = opencodeName.slice(prefix.length)
     return {
       server,
-      toolName: opencodeName.slice(prefix.length),
+      // `mcpRealToolName` takes `slack_read` of server `slack` for a full id, so `slack_slack_read` keeps its own.
+      toolName: bare.startsWith(prefix) ? opencodeName : bare,
       opencodeName,
     }
   }
@@ -2062,7 +2064,7 @@ export function mcpRealToolName(
     const server = name.slice(0, dash)
     const bare = name.slice(dash + 1)
     if (server && bare) {
-      if (server === defaultServer) return bare
+      if (server === defaultServer || bare.startsWith(`${server}_`)) return bare
       return `${server}_${bare}`
     }
   }

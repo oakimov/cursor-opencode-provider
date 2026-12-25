@@ -43,6 +43,7 @@ import {
   misplacedShellCommand,
 } from "../src/protocol/tools.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
+import { advertisedToolNamesFromDescriptors } from "../src/protocol/tool-call-bridge.js"
 import { encodeJsonAsValue } from "../src/protocol/struct.js"
 
 /**
@@ -446,6 +447,16 @@ describe("mcpRealToolName", () => {
     for (const name of ["opencode_session_rename", "my_docs_lookup", "read"]) {
       const { server, toolName } = resolveToolServerIdentity(name, "opencode", ["opencode", "my.docs"])
       expect(mcpRealToolName({ provider_identifier: server, tool_name: toolName })).toBe(name)
+    }
+  })
+
+  it("brings back a tool whose own name starts with its server's", () => {
+    for (const name of ["slack_slack_read_channel", "slack_search", "linear_list_issues"]) {
+      const [descriptor] = toolsToDescriptors([{ name }], "opencode", ["slack", "linear"]) as Array<Record<string, string>>
+      expect(descriptor!.provider_identifier).toBe(name.split("_")[0]!)
+      expect(mcpRealToolName(descriptor!)).toBe(name)
+      expect(mcpRealToolName({ name: descriptor!.name })).toBe(name)
+      expect(advertisedToolNamesFromDescriptors([descriptor!])).toEqual([name])
     }
   })
 

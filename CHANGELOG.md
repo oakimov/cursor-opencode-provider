@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Tools of an MCP server whose own names start with the server's name (`slack_read_channel` on a server called `slack`) can be called again. Cursor got a shortened name that the provider could not match back, so every call was refused as unavailable.
+
 ## [0.11.0] - 2026-12-25
 
 ### Breaking Changes

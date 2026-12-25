@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
-import { buildOpenCodeInteractionGuidance, extractTools } from "../src/language-model.js"
-import { decodeMessage } from "../src/protocol/messages.js"
+import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { buildOpenCodeInteractionGuidance, extractTools, pump } from "../src/language-model.js"
+import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { decodeValueToJson, encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
 import {
   buildMcpStateResult,
@@ -10,6 +11,8 @@ import {
   toolsToDescriptors,
   toolsToMcpDescriptors,
 } from "../src/protocol/tools.js"
+import { sessionManager, type Frame } from "../src/session.js"
+import { sessionFixture } from "./session-fixture.js"
 
 const codeSchema = { type: "object", properties: { code: { type: "string" } }, required: ["code"] } as const
 const execute = { type: "function", name: "execute", inputSchema: codeSchema } as const
@@ -53,6 +56,38 @@ describe("OpenCode 2 MCP discovery", () => {
     const code = 'return await tools.nested["lookup-item"]({ id: "example" })'
     expect(call(run!, { code })).toMatchObject({ toolName: "execute", input: JSON.stringify({ code }) })
     expect(call(lookup!, { id: "example" })).toMatchObject({ toolName: "my_docs_lookup", input: '{"id":"example"}' })
+  })
+
+  test("a Run can call a tool whose own name starts with its server's", async () => {
+    const tools = ["slack_slack_read_channel", "linear_list_issues"].map((name) => ({ name, inputSchema: { type: "object" } }))
+    const descriptors = toolsToDescriptors(tools, "opencode", ["slack", "linear"])
+    for (const [index, { name }] of tools.entries()) {
+      const { provider_identifier, tool_name } = descriptors[index]!
+      const queue: Frame[] = [{ flags: 0, payload: encodeMessage("AgentServerMessage", {
+        exec_server_message: { id: 1, mcp_args: { provider_identifier, tool_name, tool_call_id: "call" } },
+      }) }]
+      const frames: AsyncIterator<Frame> = {
+        next: () => queue.length ? Promise.resolve({ done: false, value: queue.shift()! }) : new Promise(() => {}),
+      }
+      const session = sessionFixture({
+        sessionId: `mcp-${name}`, conversationId: `mcp-conversation-${name}`,
+        stream: {
+          write: () => true, end() {}, destroy() {}, isClosed: () => false,
+          frames: () => ({ [Symbol.asyncIterator]: () => frames }), onTerminal: () => () => {},
+        },
+        frames, pending: new Map(), displayToolCalls: new Map(), nextBridgedExecId: 900_000, blobs: new Map(),
+        toolCatalog: tools, toolDescriptors: descriptors, requestContext: { tools: descriptors },
+        usageEstimate: { inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, reasoningTokens: 0 },
+        allowTools: true, pumpActive: true, heartbeat: null,
+      })
+      sessionManager.registerSession(session)
+      const parts: LanguageModelV3StreamPart[] = []
+      const controller = { enqueue: (part: LanguageModelV3StreamPart) => { parts.push(part) } }
+      await pump(session, controller as unknown as ReadableStreamDefaultController<LanguageModelV3StreamPart>,
+        { textId: "text", reasoningId: "reasoning" })
+      expect(parts.flatMap((part) => part.type === "tool-call" ? [part.toolName] : [])).toEqual([name])
+      sessionManager.close(session)
+    }
   })
 
   test("the lookup example targets an advertised tool with valid arguments", () => {

@@ -633,15 +633,7 @@ function openCodeSubagentType(raw: unknown): string | undefined {
 export function advertisedToolNamesFromDescriptors(
   descriptors: Array<Record<string, unknown>>,
 ): string[] {
-  const out: string[] = []
-  for (const d of descriptors) {
-    const toolName = typeof d.tool_name === "string" ? d.tool_name : undefined
-    const provider = typeof d.provider_identifier === "string" ? d.provider_identifier : "opencode"
-    if (!toolName) continue
-    if (provider && provider !== "opencode") out.push(`${provider}_${toolName}`)
-    else out.push(toolName)
-  }
-  return out
+  return descriptors.flatMap((d) => (typeof d.tool_name === "string" && d.tool_name ? [mcpRealToolName(d)] : []))
 }
 
 
