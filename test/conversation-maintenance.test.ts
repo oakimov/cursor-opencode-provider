@@ -666,6 +666,31 @@ describe("bounded conversation maintenance", () => {
     expect((await loadPersistedConversation(cacheDir, sessionKey, now)).status).toBe("expired")
   })
 
+  it("keeps an expired snapshot it cannot open and still collects the others", async () => {
+    const cacheDir = await root()
+    const directory = conversationCacheDirectoryPath(cacheDir)
+    const expired = gzipSync(protobufSnapshot(now - CONVERSATION_CACHE_TTL_MS - 1))
+    const [locked, gone, plain] = ["locked", "gone", "plain"].map((name) => path.join(directory, `${name}.pb.gz`)) as [string, string, string]
+    for (const filePath of [locked, gone, plain]) await writeFile(filePath, expired)
+    const realOpen = files.open
+    const refused: string[] = []
+    const opened = spyOn(files, "open").mockImplementation((async (target: string, ...rest: []) => {
+      const code = refused.includes(target) ? undefined : target === locked ? "EACCES" : target === gone ? "ENOENT" : undefined
+      if (!code) return realOpen(target, ...rest)
+      refused.push(target)
+      throw Object.assign(new Error(code), { code })
+    }) as typeof files.open)
+    try {
+      await waitForConversationMaintenanceForTests(cacheDir, now)
+    } finally {
+      opened.mockRestore()
+    }
+    expect(refused.sort()).toEqual([gone, locked])
+    expect((await stat(locked)).isFile()).toBe(true)
+    expect((await stat(gone)).isFile()).toBe(true)
+    await expect(stat(plain)).rejects.toMatchObject({ code: "ENOENT" })
+  })
+
   it("isolates one failing entry from the rest of the pass", async () => {
     const cacheDir = await root()
     const directory = conversationCacheDirectoryPath(cacheDir)

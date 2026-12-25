@@ -1791,6 +1791,62 @@ describe("opencode2 setup", () => {
       })
     }
 
+    for (const end of ["a catalog loads", "five minutes pass"] as const) {
+      test(`failed discovery is retried every 3 s until ${end}`, async () => {
+        const [realSet, realClear] = [globalThis.setInterval, globalThis.clearInterval]
+        const retries: { tick: () => void; timer: unknown }[] = []
+        const cleared: unknown[] = []
+        const set = spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms?: number) => {
+          const timer = realSet(run, ms)
+          if (ms === 3_000) retries.push({ tick: run, timer })
+          return timer
+        }) as typeof setInterval)
+        const clear = spyOn(globalThis, "clearInterval").mockImplementation(((timer) => {
+          cleared.push(timer)
+          realClear(timer as Timer)
+        }) as typeof clearInterval)
+        const warning = spyOn(console, "warn").mockImplementation(() => {})
+        const startedAt = Date.now()
+        let requests = 0
+        let failing = true
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+          if (!String(input).endsWith("/AvailableModels")) return Response.json({})
+          requests++
+          return failing ? Response.json({ error: "unavailable" }, { status: 503 }) : modelResponse()
+        }) as typeof fetch
+        try {
+          const { ctx, inventory } = connectedContext()
+          await setupPlugin(ctx)
+          expect(retries).toHaveLength(1)
+          const { tick, timer } = retries[0]!
+          const atStartup = requests
+          tick()
+          await until(() => requests > atStartup)
+          // Let the failed attempt settle: a retry joins one that still runs.
+          await Bun.sleep(20)
+          expect(cleared).not.toContain(timer)
+
+          if (end === "a catalog loads") {
+            failing = false
+            tick()
+            await until(() => inventory.models.has("cursor/ready-model"))
+          } else {
+            setSystemTime(new Date(startedAt + 300_000 + 60_000))
+          }
+          const before = requests
+          tick()
+          expect(cleared).toContain(timer)
+          await Bun.sleep(20)
+          expect(requests).toBe(before)
+        } finally {
+          setSystemTime()
+          set.mockRestore()
+          clear.mockRestore()
+          warning.mockRestore()
+        }
+      })
+    }
+
     test("missing credentials keep /connect active and a later event discovers models", async () => {
       globalThis.fetch = (async (input: RequestInfo | URL) => String(input).endsWith("/AvailableModels")
         ? modelResponse() : Response.json({})) as typeof fetch
