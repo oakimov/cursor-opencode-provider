@@ -4,7 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { noteProcess } from "./diagnostics.js"
-import { processTable } from "./process-cleanup.js"
+import { listProcesses } from "../scripts/lib/processes.js"
 
 const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/review-supervisor-contracts.mjs")
@@ -75,7 +75,7 @@ test.skipIf(process.platform !== "linux").each([
   })
   let session: number | undefined
   const jobMembers = () => session
-    ? processTable().filter(({ pid }) => sessionFor(pid) === session)
+    ? listProcesses().filter(({ pid }) => sessionFor(pid) === session)
     : []
   try {
     expect(await waitFor(() => {

@@ -36,13 +36,18 @@ _key_end = re.compile(_patterns["keyEnd"], re.ASCII)
 _secret_name = re.compile(_patterns["environmentNames"], re.ASCII | re.IGNORECASE)
 
 
+def names_secret(name: str) -> bool:
+    """Whether an environment variable of this name can hold a credential."""
+    return bool(_secret_name.search(name))
+
+
 class Redactor:
     """Strips credentials from one line at a time, without its line ending."""
 
     def __init__(self, environment=None):
         values = set()
         for name, value in (os.environ if environment is None else environment).items():
-            if not value or not _secret_name.search(name):
+            if not value or not names_secret(name):
                 continue
             for part in [value, *re.split(r"\r?\n|\\n", value)]:
                 part = part.strip()

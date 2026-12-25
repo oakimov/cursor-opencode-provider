@@ -486,9 +486,10 @@ check_open_logs() {
     check_log_dir=""
     return 0
   fi
-  # Each failed check keeps its logs. Ten are enough to compare.
+  # Each failed check keeps its logs. Ten are enough to compare. Only names
+  # made above are removed: $CURSOR_TEST_RESULTS can hold anything else.
   local old
-  ls -1dt "${check_log_dir%/*}"/check-* 2>/dev/null | tail -n +11 | while IFS= read -r old; do
+  ls -1dt "${check_log_dir%/*}"/check-*-????????????-????????T??????Z-* 2>/dev/null | tail -n +11 | while IFS= read -r old; do
     rm -rf "$old"
   done || true
 }
@@ -561,7 +562,7 @@ check_run_isolated() {
     done
     cp "$ROOT/test/node-tmpdir.mjs" "$isolate_contracts/test/node-tmpdir.mjs" || return 2
     cp "$ROOT/scripts/sandbox-tmpdir-preload.ts" "$ROOT/scripts/run-tests.ts" "$isolate_contracts/scripts/" || return 2
-    cp "$ROOT/scripts/lib/redact.ts" "$ROOT/scripts/lib/secret-patterns.json" "$isolate_contracts/scripts/lib/" || return 2
+    cp "$ROOT/scripts/lib/processes.ts" "$ROOT/scripts/lib/redact.ts" "$ROOT/scripts/lib/secret-patterns.json" "$isolate_contracts/scripts/lib/" || return 2
   fi
   check_supervise --src "${ISOLATE_SRC:-$PWD}" \
     --tool bun --tool node --tool git --tool python3 \

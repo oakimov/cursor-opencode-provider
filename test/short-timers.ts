@@ -7,6 +7,12 @@ import { spyOn } from "bun:test"
  * real time. Use with `using`, so the timers are put back when the test ends.
  */
 
+/**
+ * A shell deadline in real time that still lets a command start and print
+ * first. Test files run in parallel, and a busy machine needed over 300 ms.
+ */
+export const SHELL_DEADLINE_MS = 1_500
+
 /** Timers for which `matches` holds fire after a few milliseconds: for waits nothing races. */
 export function shortTimers(matches: (ms: number) => boolean): { delays: number[] } & Disposable {
   const real = globalThis.setTimeout

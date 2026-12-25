@@ -4,7 +4,7 @@
     review-upkeep.py start [--since REF]   open an audit and list its work
     review-upkeep.py status                what the open audit still has to do
     review-upkeep.py prove ID --test FILE::NAME --mutation PATCH [--expect TEXT] -- COMMAND...
-    review-upkeep.py reprove               repeat the proofs whose test changed since
+    review-upkeep.py reprove               repeat the proofs of an earlier working tree
     review-upkeep.py record ID --outcome OUTCOME [--test FILE::NAME] [--file PATH] --note TEXT
     review-upkeep.py sync                  compare the copies of the review instructions
     review-upkeep.py finish                close the audit; the next one starts from it
@@ -23,11 +23,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
-import posixpath
 import re
 import shutil
 import signal
@@ -68,8 +68,8 @@ COMPONENTS = {
                      ".cursor/skills/review/**", "docs/review-rules.md", "docs/review-harness.md",
                      "scripts/review-prompt-injection.py", "test/fixtures/prompt-injection-cases.json"],
     "test-runs": ["scripts/run-tests.ts", "scripts/lib/redact.ts", "scripts/lib/keep_output.py",
-                  "scripts/lib/secret-patterns.json", "scripts/test-harness*", "test/preload.ts", "test/diagnostics.ts",
-                  "test/network-guard.ts", "test/test-isolation.test.ts", "test/test_harness_test.py", ".github/workflows/*"],
+                  "scripts/lib/secret-patterns.json", "scripts/lib/processes.ts", "scripts/test-harness*",
+                  "test/preload.ts", "test/diagnostics.ts", "test/process-cleanup*.ts", "test/network-guard.ts", "test/test-isolation.test.ts", "test/test_harness_test.py", ".github/workflows/*"],
     "upkeep": ["scripts/review-upkeep.py", ".cursor/skills/review-upkeep/SKILL.md", "test/review-upkeep.test.ts"],
 }
 
@@ -124,6 +124,19 @@ class Repo:
         fresh = self.state_path.with_suffix(".tmp")
         fresh.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(fresh, self.state_path)
+
+    @contextlib.contextmanager
+    def changing(self):
+        """The state, saved when the block ends. One process at a time: a proof runs for minutes beside other calls."""
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        folder = os.open(self.state_path.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX)
+            state = self.load()
+            yield state
+            self.save(state)
+        finally:
+            os.close(folder)
 
     def files(self) -> list[str]:
         listed = self.git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")
@@ -217,7 +230,12 @@ def changelog_work(repo: Repo, base: str) -> list[dict]:
 
 
 def start(repo: Repo, since: str | None) -> dict:
-    state = repo.load()
+    with repo.changing() as state:
+        state["current"] = new_audit(repo, state, since)
+        return state["current"]
+
+
+def new_audit(repo: Repo, state: dict, since: str | None) -> dict:
     if state["current"]:
         raise Refused(f"An audit is open since {state['current']['started']}. Continue it (`status`) or `finish` it.")
     previous = state["previous"]
@@ -235,9 +253,7 @@ def start(repo: Repo, since: str | None) -> dict:
         if item.get("outcome") == "reported":
             identity = item["id"] if item["id"].startswith("open-") else f"open-{item['id']}"
             items.append({"id": identity, "kind": "open", "title": item["note"][:200], "commits": [], "files": item.get("files", [])})
-    state["current"] = {"commit": head, "since": base, "started": today(), "items": items}
-    repo.save(state)
-    return state["current"]
+    return {"commit": head, "since": base, "started": today(), "items": items}
 
 
 def today() -> str:
@@ -266,35 +282,30 @@ def check_test(repo: Repo, reference: str) -> None:
         raise Refused(f"--test {reference}: the file does not contain that name.")
 
 
-def scenario(repo: Repo, reference: str) -> str:
-    """A digest of a test's file and the review files it loads by relative path, also through each other."""
-    found, queue = {}, [reference.partition("::")[0]]
-    while queue:
-        name = queue.pop()
-        if name in found:
-            continue
-        data = (repo.root / name).read_bytes()
-        found[name] = hashlib.sha256(data).hexdigest()
-        for loaded in re.findall(r"""["'](\.{1,2}/[^"'\n]+)["']""", data.decode("utf-8", "replace")):
-            path = posixpath.normpath(posixpath.join(posixpath.dirname(name), loaded))
-            queue += [file for file in {path, re.sub(r"\.js$", ".ts", path)} if matches(file, WRITABLE) and (repo.root / file).is_file()]
-    return hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()[:16]
+def working_tree(repo: Repo) -> str:
+    """A digest of every file a proof copies, except the audit's own state.
+
+    What a test reaches cannot be told from its text: helpers, fixtures, data
+    read by a computed path, the code under test. So a proof is for one tree.
+    """
+    total = hashlib.sha256()
+    for name in repo.files():
+        if name != STATE.as_posix():
+            path = repo.root / name
+            total.update(f"{name}\0{os.access(path, os.X_OK)}\0".encode() + hashlib.sha256(path.read_bytes()).digest())
+    return total.hexdigest()[:16]
 
 
-def unproved(repo: Repo, item: dict, tests: list[str]) -> str | None:
-    """Why these tests are not proved as they are now."""
-    for reference in tests:
-        proofs = [proof for proof in item.get("proofs", []) if proof["test"] == reference]
-        if not proofs:
-            return f"{reference} needs a proof that it catches the error. Run `prove {item['id']}` first."
-        if all(proof["scenario"] != scenario(repo, reference) for proof in proofs):
-            return f"{reference} changed since it was proved. Run `reprove`."
-    return None
+def proofs_of(item: dict, reference: str) -> list[dict]:
+    return [proof for proof in item.get("proofs", []) if proof["test"] == reference]
 
 
 def record(repo: Repo, identity: str, outcome: str, tests: list[str], files: list[str], note: str) -> None:
-    state = repo.load()
-    item = item_of(open_audit(state), identity)
+    with repo.changing() as state:
+        record_in(repo, item_of(open_audit(state), identity), outcome, tests, files, note)
+
+
+def record_in(repo: Repo, item: dict, outcome: str, tests: list[str], files: list[str], note: str) -> None:
     needs_test, needs_proof, _ = OUTCOMES[outcome]
     if not note.strip():
         raise Refused("--note must say what was examined and why this outcome is right.")
@@ -302,8 +313,8 @@ def record(repo: Repo, identity: str, outcome: str, tests: list[str], files: lis
         raise Refused(f"{outcome} needs at least one --test FILE::NAME.")
     for reference in tests:
         check_test(repo, reference)
-    if needs_proof and (missing := unproved(repo, item, tests)):
-        raise Refused(missing)
+        if needs_proof and not proofs_of(item, reference):
+            raise Refused(f"{reference} needs a proof that it catches the error. Run `prove {item['id']}` first.")
     if outcome == "instructions" and not files:
         raise Refused("instructions needs the changed --file paths.")
     if outcome == "closed" and item["kind"] != "open":
@@ -317,7 +328,6 @@ def record(repo: Repo, identity: str, outcome: str, tests: list[str], files: lis
             item[key] = value
         else:
             item.pop(key, None)
-    repo.save(state)
 
 
 def load_harness():
@@ -366,8 +376,7 @@ def attempt(harness, command: list[str], copy: Path, environment: dict) -> tuple
 
 def prove(repo: Repo, identity: str, reference: str, mutation: str, expect: str, command: list[str]) -> None:
     """The command passes on the working tree and fails, saying `expect`, once the error is put back."""
-    state = repo.load()
-    item = item_of(open_audit(state), identity)
+    item_of(open_audit(repo.load()), identity)
     check_test(repo, reference)
     if not command:
         raise Refused("Give the test command after --.")
@@ -378,11 +387,11 @@ def prove(repo: Repo, identity: str, reference: str, mutation: str, expect: str,
     if reference.partition("::")[0] in re.findall(r"^(?:---|\+\+\+) [ab]/(.+?)\t?$", mutation, re.M):
         raise Refused("The mutation changes the test itself. Put the error back into what the test checks.")
     harness = load_harness()
-    proved = scenario(repo, reference)
+    proved = working_tree(repo)
     scratch = Path(tempfile.mkdtemp(prefix="upkeep-")).resolve()
     copy, temporary = scratch / "tree", scratch / "t"
     environment = {name: value for name, value in os.environ.items()
-                   if not re.search(r"KEY|TOKEN|SECRET|CREDENTIAL", name) and not name.startswith("REVIEW_APP_")}
+                   if not harness.keep_output.names_secret(name) and not name.startswith("REVIEW_APP_")}
     environment.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(temporary)))
     removable = True
     try:
@@ -417,26 +426,29 @@ def prove(repo: Repo, identity: str, reference: str, mutation: str, expect: str,
     finally:
         if removable:
             shutil.rmtree(scratch)
-    proof = {"test": reference, "scenario": proved, "command": command, "mutation": mutation, "expect": expect, "at": today()}
-    item["proofs"] = [old for old in item.get("proofs", [])
-                      if any(old[key] != proof[key] for key in ("test", "mutation", "command"))] + [proof]
-    repo.save(state)
+    proof = {"test": reference, "tree": proved, "command": command, "mutation": mutation, "expect": expect, "at": today()}
+    with repo.changing() as state:
+        item = item_of(open_audit(state), identity)
+        item["proofs"] = [old for old in item.get("proofs", [])
+                          if any(old[key] != proof[key] for key in ("test", "mutation", "command"))] + [proof]
 
 
 def reprove(repo: Repo) -> int:
-    """Repeat each proof whose test, or a file it loads, changed since. A proof that no longer holds stays stale."""
-    count = 0
+    """Repeat each proof of an earlier working tree, and name those that no longer hold. They stay as they were."""
+    count, refused = 0, []
+    tree = working_tree(repo)
     for item in open_audit(repo.load())["items"]:
         # An item still in work can have any of its proofs recorded; a finished one names its tests.
         for proof in [proof for proof in item.get("proofs", []) if proof["test"] in item.get("tests", [proof["test"]])]:
-            check_test(repo, proof["test"])
-            if proof["scenario"] == scenario(repo, proof["test"]):
+            if proof["tree"] == tree:
                 continue
             try:
                 prove(repo, item["id"], proof["test"], proof["mutation"], proof["expect"], proof["command"])
+                count += 1
             except Refused as error:
-                raise Refused(f"{item['id']}, {proof['test']}: {error}") from error
-            count += 1
+                refused.append(f"{item['id']}, {proof['test']}: {error}")
+    if refused:
+        raise Refused(f"{count} proof(s) repeated, {len(refused)} refused:\n" + "\n".join(refused))
     return count
 
 
@@ -528,28 +540,34 @@ def touched(repo: Repo) -> list[str]:
 
 
 def finish(repo: Repo) -> dict:
-    state = repo.load()
-    audit = open_audit(state)
+    with repo.changing() as state:
+        audit = open_audit(state)
+        complete(repo, audit)
+        state["previous"], state["current"] = audit, None
+        return audit
+
+
+def complete(repo: Repo, audit: dict) -> None:
     pending = [item["id"] for item in audit["items"] if "outcome" not in item]
     if pending:
         raise Refused(f"{len(pending)} item(s) have no outcome: {', '.join(pending[:20])}")
-    for item in audit["items"]:
-        if OUTCOMES[item["outcome"]][1] and (stale := unproved(repo, item, item["tests"])):
-            raise Refused(f"{item['id']}: {stale}")
     foreign = [name for name in touched(repo) if not matches(name, WRITABLE)]
     if foreign:
         raise Refused("The working tree changes files an audit may not modify: " + ", ".join(foreign[:20]))
     problems = sync_problems(repo.root)
     if problems:
         raise Refused("The review instructions are not in sync:\n- " + "\n- ".join(problems))
+    # Last, because a correction of anything above changes the tree again.
+    tree = working_tree(repo)
+    for item in audit["items"]:
+        for reference in item["tests"] if OUTCOMES[item["outcome"]][1] else []:
+            if all(proof["tree"] != tree for proof in proofs_of(item, reference)):
+                raise Refused(f"{item['id']}: files changed since {reference} was proved. Run `reprove`, then `finish`.")
     files = repo.files()
     audit["finished"] = today()
     # Taken now, so the audit's own changes are not the next audit's work.
     audit["components"] = {name: digest(repo, patterns, files) for name, patterns in COMPONENTS.items()}
     audit["own"] = own_changes(repo, audit)
-    state["previous"], state["current"] = audit, None
-    repo.save(state)
-    return audit
 
 
 def show(audit: dict) -> None:

@@ -217,6 +217,47 @@ class Execution(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == "posix", "Native checks use POSIX process groups; Windows owns containers.")
+class KeptLogs(unittest.TestCase):
+    def checks(self, results, *commands):
+        """Run these commands as the native checks; their report goes to `results`."""
+        checks = [[sys.executable, "-c", command] for command in commands]
+        environment = {"CURSOR_TEST_RESULTS": str(results), "SOME_API_KEY": "the-value-of-a-key"}
+        report = {"ready": True, "backend": "native"}
+        output = io.StringIO()
+        with patch.object(harness, "CHECKS", checks), patch.object(harness, "detect", return_value=report), \
+                patch.object(harness, "snapshot"), patch.dict(os.environ, environment), \
+                redirect_stdout(output), redirect_stderr(output):
+            return harness.checks_main([]), output.getvalue()
+
+    def test_a_failure_keeps_every_checks_output_without_credentials(self):
+        with tempfile.TemporaryDirectory(prefix="harness-logs-") as temporary:
+            results = Path(temporary) / "results"
+            earlier = [f"harness-202001{day}T000000Z-1" for day in range(10, 21)]
+            for name in ["harness-notes", *earlier]:
+                (results / name).mkdir(parents=True)
+            say = "import os, pathlib; print('key', os.environ['SOME_API_KEY']); "
+            status, output = self.checks(results, say, say + "pathlib.Path(os.environ['CURSOR_TEST_RESULTS'], 'run-report').touch(); raise SystemExit(3)", say)
+            self.assertEqual(status, 3)
+            logs = Path(output.split("HARNESS_LOGS=")[1].strip())
+            self.assertEqual(logs.parent, results.resolve())
+            # The test runner's own report is beside them, and nothing ran after the failure.
+            self.assertEqual(sorted(path.name[:2] for path in logs.iterdir()), ["1-", "2-", "ru"])
+            for log in logs.glob("*.log"):
+                self.assertEqual(log.read_text(), "key [redacted]\n")
+            # The newest ten stay, with whatever else is in the operator's directory.
+            self.assertEqual({path.name for path in results.iterdir()}, {"harness-notes", *earlier[2:], logs.name})
+
+    def test_a_pass_leaves_only_what_was_there(self):
+        with tempfile.TemporaryDirectory(prefix="harness-logs-") as temporary:
+            results = Path(temporary) / "results"
+            self.assertEqual(self.checks(results, "print('fine')")[0], 0)
+            self.assertFalse(results.exists())
+            (results / "harness-notes").mkdir(parents=True)
+            self.assertEqual(self.checks(results, "print('fine')")[0], 0)
+            self.assertEqual([path.name for path in results.iterdir()], ["harness-notes"])
+
+
+@unittest.skipUnless(os.name == "posix", "Native checks use POSIX process groups; Windows owns containers.")
 class Lifecycles(unittest.TestCase):
     def wait_for(self, predicate, harness=None):
         deadline = time.monotonic() + 30

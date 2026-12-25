@@ -158,6 +158,9 @@ processes it started ended, the command that runs it again, the tests that ran
 before and beside it, the machine's load, and the file's time against its
 recorded one. A test of 4.5 s or longer adds the processes, handles and files it
 still had. Files left in TMPDIR are listed with the test that last changed them.
+When a test process was killed, the runner stops what it left running before it
+lists and removes its TMPDIR; if something cannot be stopped, the files stay. On
+macOS a detached process is found only when its command names that directory.
 
 | Where it ran | What is kept |
 |---|---|
@@ -168,8 +171,8 @@ still had. Files left in TMPDIR are listed with the test that last changed them.
 
 The logs are written while the tests run, so they also explain a worker that
 crashed, a cancelled job and a run stopped at its limit of 20 minutes
-(`CURSOR_TEST_LIMIT_MINUTES`); the report then names the tests that were still
-running. `CURSOR_TEST_RESULTS` moves the directory and `CURSOR_TEST_KEEP=1` keeps
+(`CURSOR_TEST_LIMIT_MINUTES`); the report then has the failures up to that point
+and the tests that were still running. `CURSOR_TEST_RESULTS` moves the directory and `CURSOR_TEST_KEEP=1` keeps
 a passing run. Credentials are stripped with the patterns in
 `scripts/lib/secret-patterns.json` and the values of variables named like one.
 A test adds its own evidence with `note` or `noteProcess` from
@@ -181,8 +184,8 @@ The [review-upkeep skill](../.cursor/skills/review-upkeep/SKILL.md) audits the
 tests, probes, evals and reviewer instructions against the changelog and merged
 pull requests, and changes them where an error got past. It is not tied to a
 pull request. `scripts/review-upkeep.py` lists the work since the last audit,
-proves on a disposable copy that a scenario fails when its error is put back,
-and keeps the previous and the open audit in the skill's `state.json`. Its
+proves on a disposable copy that a scenario fails when its error is put back
+(a proof counts only for the working tree it ran on), and keeps the previous and the open audit in the skill's `state.json`. Its
 `sync` command, which the unit suite also runs, compares `.greptile/`,
 `.cursor/rules/`, `.cursor/BUGBOT.md` and the review skill.
 

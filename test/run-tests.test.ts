@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { text } from "node:stream/consumers"
 import { lineRedactor, redactor } from "../scripts/lib/redact.js"
-import { cleanLines, outputOf, readFileLogs, readJunit, removeAbandoned, testArguments } from "../scripts/run-tests.js"
+import { cleanLines, clearAbandoned, outputOf, printedResults, readFileLogs, readJunit, readOutput, report, testArguments } from "../scripts/run-tests.js"
 import { projectPath } from "./diagnostics.js"
 import { directoryLinkType, posixOnly } from "./platform.js"
 
@@ -33,6 +33,20 @@ function project(files: Record<string, string>): { directory: string; results: s
   return { directory, results, env }
 }
 
+/** Stops what a run should have stopped, so a failing test leaves nothing either, and removes its project. */
+function clear(directory: string): void {
+  for (const file of ["writers.pid", "children.pid"].map((name) => path.join(directory, name)).filter((name) => fs.existsSync(name))) {
+    for (const pid of fs.readFileSync(file, "utf8").trim().split(" ").map(Number)) {
+      try {
+        process.kill(pid, "SIGKILL")
+      } catch {
+        // Gone, as it should be.
+      }
+    }
+  }
+  fs.rmSync(directory, { recursive: true, force: true })
+}
+
 /** What a run left in TMPDIR. A killed test process cannot remove its own directory; the runner does. */
 const runLeftovers = () => fs.readdirSync(os.tmpdir()).filter((entry) => /^(?:cursor-test|test-junit)-/.test(entry))
 
@@ -45,6 +59,24 @@ function kept(results: string): { report: string; all: string; read: (name: stri
   const all = names.filter((name) => fs.statSync(path.join(base, name)).isFile()).map(read).join("\n")
   return { report: read("report.txt"), all, read, names }
 }
+
+/**
+ * What a killed test process can leave running: Bun asks its process group to
+ * end, so one that is detached stays, and so does one that ignores the request.
+ * The first is known only by the TMPDIR it writes to. macOS does not show its
+ * environment, so there its command names that too. The second is known only by
+ * its group.
+ */
+const writers = `
+  const loop = (file: string) => 'while :; do : > "' + file + '"; sleep 0.01; done'
+  const names = process.platform === "linux" ? [] : [os.tmpdir()]
+  const pids = [
+    spawn("/bin/sh", ["-c", loop("$TMPDIR/detached"), "sh", ...names], { stdio: "ignore", detached: true }).pid,
+    spawn("/bin/sh", ["-c", "trap '' TERM; " + loop("refuses")], { stdio: "ignore", env: { PATH: process.env.PATH } }).pid,
+  ]
+  fs.writeFileSync("writers.pid", pids.join(" "))
+  while (![path.join(os.tmpdir(), "detached"), "refuses"].every((file) => fs.existsSync(file))) await Bun.sleep(5)
+`
 
 const failing = `
 import { describe, expect, test } from "bun:test"
@@ -77,19 +109,22 @@ describe("a failed run", () => {
       for (const mode of modes) if (mode.status === "rejected") throw mode.reason
       expect(runLeftovers()).toEqual([])
     } finally {
-      for (const directory of projects) fs.rmSync(directory, { recursive: true, force: true })
+      projects.forEach(clear)
     }
 
     async function explains(mode: NodeJS.ProcessEnv) {
       const { directory, results, env } = project({
         "failing.test.ts": failing,
         "crash.test.ts": `import { test } from "bun:test"
+import { spawn } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
+import path from "node:path"
 import { note } from "./diagnostics.js"
-test("kills its own process", () => {
+test("kills its own process", async () => {
   note("state", "about to stop")
   fs.writeFileSync(os.tmpdir() + "/tmp-of-the-crash.txt", "")
+  ${process.platform === "win32" ? "" : writers}
   process.kill(process.pid, "SIGKILL")
 })
 `,
@@ -107,6 +142,13 @@ test("kills its own process", () => {
       expect(status, output).toBe(1)
       expect(output.includes("::group::test")).toBe(mode.GITHUB_ACTIONS === "true")
       const { report, all, read, names } = kept(results)
+      if (process.platform !== "win32") {
+        const stopped = /^Stopped, because a killed test process had left them running:\n((?: {4}.*\n)+)/m.exec(report)?.[1]
+        for (const pid of fs.readFileSync(path.join(directory, "writers.pid"), "utf8").split(" ")) {
+          expect(stopped).toMatch(new RegExp(`^    ${pid} `, "m"))
+          expect(() => process.kill(Number(pid), 0)).toThrow()
+        }
+      }
 
       const child = report.slice(report.indexOf("group (one) sees a child fail"), report.indexOf("group (one) hangs"))
       expect(child).toContain("Rerun: bun test ./test/failing.test.ts -t '^group \\(one\\) sees a child fail$'")
@@ -131,6 +173,7 @@ test("kills its own process", () => {
       expect(report).toMatch(/test\/crash\.test\.ts - kills its own process[\s\S]*Note, state:\n\s+about to stop/)
       expect(report).toContain("Removed from the TMPDIR of test/crash.test.ts, whose process was killed:\n")
       expect(report).toMatch(/^    tmp-of-the-crash\.txt$/m)
+      expect(report).not.toContain("Could not be stopped")
       expect(report).toContain("Cannot find module './not-there.js'")
 
       // The report reaches whoever has only the log or the job summary.
@@ -148,50 +191,66 @@ test("kills its own process", () => {
     }
   })
 
-  test.skipIf(posixOnly).each([
-    ["cancelled", {}, "was cancelled by SIGTERM"],
-    ["stuck", { CURSOR_TEST_LIMIT_MINUTES: "0.03" }, "was stopped at its 0.03-minute limit"],
-  ] as const)("names what was running when it is %s, and stops it", async (how, extra, reason) => {
-    const { directory, results, env } = project({
-      "waits.test.ts": `import { test } from "bun:test"
+  test.skipIf(posixOnly)("is explained, and leaves nothing running, when it was cancelled or stuck", async () => {
+    const modes = await Promise.allSettled([
+      explains({}, "was cancelled by SIGTERM"),
+      explains({ CURSOR_TEST_LIMIT_MINUTES: "0.1" }, "was stopped at its 0.1-minute limit"),
+    ])
+    for (const mode of modes) if (mode.status === "rejected") throw mode.reason
+    expect(runLeftovers()).toEqual([])
+
+    async function explains(extra: NodeJS.ProcessEnv, reason: string) {
+      const { directory, results, env } = project({
+        "waits.test.ts": `import { expect, test } from "bun:test"
 import { spawn } from "node:child_process"
 import fs from "node:fs"
 import { note } from "./diagnostics.js"
+test("fails before", () => { expect("one").toBe("another") })
 test("waits for a peer", async () => {
   const child = spawn("sleep", ["300"])
+  const detached = spawn("sleep", ["301"], { detached: true })
   note("peer", "never answered")
-  fs.writeFileSync("child.pid", String(child.pid))
+  fs.writeFileSync("children.pid", child.pid + " " + detached.pid + " ")
   await new Promise(() => {})
 }, 300_000)
 `,
-      "other.test.ts": `import { test } from "bun:test"\ntest("ends", () => {})\n`,
-    })
-    const runner = spawn(process.execPath, [path.join(root, "scripts/run-tests.ts"), "--parallel=2"], {
-      cwd: directory, env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"],
-    })
-    const ended = new Promise<number | null>((resolve) => runner.once("close", resolve))
-    try {
-      let output = ""
-      runner.stdout.on("data", (text) => { output += text })
-      runner.stderr.on("data", (text) => { output += text })
-      const pid = path.join(directory, "child.pid")
-      while (!fs.existsSync(pid) || !fs.readFileSync(pid, "utf8")) await Bun.sleep(10)
-      // Nothing CI would upload holds what Bun writes, not even when the runner is killed too.
-      expect(fs.readdirSync(path.join(results, fs.readdirSync(results)[0]!)).sort()).toEqual(["files", "output.log"])
-      if (how === "cancelled") runner.kill("SIGTERM")
-      expect(await ended, output).toBe(1)
-      expect(runLeftovers()).toEqual([])
-      const { report } = kept(results)
-      expect(report).toContain(reason)
-      expect(report).toMatch(/Running when the run was cut:\n  test\/waits\.test\.ts - waits for a peer[\s\S]*never answered/)
-      expect(report).toMatch(/Processes when it was cut:[\s\S]*sleep 300/)
-      const child = Number(fs.readFileSync(pid, "utf8"))
-      expect(() => process.kill(child, 0)).toThrow()
-    } finally {
-      // Its own handler stops everything it started, also after a failed check above.
-      runner.kill("SIGTERM")
-      await ended
-      fs.rmSync(directory, { recursive: true, force: true })
+        "other.test.ts": `import { afterAll, test } from "bun:test"
+import fs from "node:fs"
+test("ends", () => {})
+afterAll(() => fs.writeFileSync("other.ended", ""))
+`,
+      })
+      const runner = spawn(process.execPath, [path.join(root, "scripts/run-tests.ts"), "--parallel=2"], {
+        cwd: directory, env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"],
+      })
+      const ended = new Promise<number | null>((resolve) => runner.once("close", resolve))
+      try {
+        let output = ""
+        runner.stdout.on("data", (text) => { output += text })
+        runner.stderr.on("data", (text) => { output += text })
+        const pids = path.join(directory, "children.pid")
+        const other = path.join(directory, "other.ended")
+        const waiting = () => !fs.existsSync(other) || !fs.existsSync(pids) || !fs.readFileSync(pids, "utf8").endsWith(" ")
+        while (runner.exitCode === null && waiting()) await Bun.sleep(10)
+        expect(runner.exitCode, output).toBeNull()
+        // Nothing CI would upload holds what Bun writes, not even when the runner is killed too.
+        expect(fs.readdirSync(path.join(results, fs.readdirSync(results)[0]!)).sort()).toEqual(["files", "output.log"])
+        if (!extra.CURSOR_TEST_LIMIT_MINUTES) runner.kill("SIGTERM")
+        expect(await ended, output).toBe(1)
+        const { report } = kept(results)
+        expect(report).toContain(`the run ${reason} after`)
+        // Bun writes no JUnit report then, but the test had failed already.
+        expect(report).toMatch(/^1 failure\(s\) in 2 tests/)
+        expect(report).toMatch(/1\. test\/waits\.test\.ts - fails before\n[\s\S]*Expected: "another"/)
+        expect(report).toMatch(/Running when the run was cut:\n  test\/waits\.test\.ts - waits for a peer[\s\S]*never answered/)
+        expect(report).toMatch(/Processes when it was cut:[\s\S]*sleep 300[\s\S]*sleep 301/)
+        for (const child of fs.readFileSync(pids, "utf8").trim().split(" ").map(Number)) expect(() => process.kill(child, 0)).toThrow()
+      } finally {
+        // Its own handler stops everything it started, also after a failed check above.
+        runner.kill("SIGTERM")
+        await ended
+        clear(directory)
+      }
     }
   })
 })
@@ -208,7 +267,17 @@ test("a passing run leaves nothing, and a kept one is on request", () => {
     expect(fs.existsSync(results)).toBe(false)
     expect(runLeftovers()).toEqual([])
     expect(run({ CURSOR_TEST_KEEP: "1" }).status).toBe(0)
-    expect(JSON.parse(kept(results).read("run.json")).reason).toBe("passed")
+    expect(JSON.parse(kept(results).read("run.json")).result).toBe("passed")
+
+    // The newest ten stay, with whatever else the caller has there.
+    const [newest] = fs.readdirSync(results)
+    const earlier = Array.from({ length: 11 }, (_, day) => `run-2020-01-${10 + day}T00-00-00-000Z-1`)
+    for (const name of [...earlier, "run-2019-notes"]) fs.mkdirSync(path.join(results, name))
+    expect(run({ CURSOR_TEST_KEEP: "1" }).status).toBe(0)
+    const left = fs.readdirSync(results).sort()
+    expect(left).toHaveLength(11)
+    expect(left.slice(0, 9)).toEqual(["run-2019-notes", ...earlier.slice(3)])
+    expect(left).toContain(newest!)
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
@@ -257,13 +326,13 @@ test("every automated run uses the runner and keeps its diagnostics", () => {
 
 describe("reading a run", () => {
   test("takes nested names, escapes and file times from the JUnit report", () => {
-    const { failures, files, tests } = readJunit(`<?xml version="1.0"?><testsuites tests="3">
+    const { failures, fileTimes, tests } = readJunit(`<?xml version="1.0"?><testsuites tests="3">
 <testsuite name="t/a.test.ts" file="t/a.test.ts" time="1.5"><testsuite name="outer" file="t/a.test.ts"><testsuite name="in &gt; ner" file="t/a.test.ts">
 <testcase name="says &quot;no&quot;" file="t/a.test.ts" line="7" time="0.25"><failure type="AssertionError" message="x &lt; y">AssertionError: x &lt; y&#10;  at t/a.test.ts:8:1</failure></testcase>
 </testsuite></testsuite><testcase name="fine" file="t/a.test.ts" time="0.1" /></testsuite>
 <testsuite name="t/b.test.ts" file="t/b.test.ts" time="0"><testcase name="(worker crashed)" time="0" file="t/b.test.ts"><failure type="Error" message="crashed" /></testcase></testsuite></testsuites>`)
     expect(tests).toBe(3)
-    expect([...files]).toEqual([["t/a.test.ts", 1500], ["t/b.test.ts", 0]])
+    expect([...fileTimes]).toEqual([["t/a.test.ts", 1500], ["t/b.test.ts", 0]])
     expect(failures).toEqual([
       { file: "t/a.test.ts", line: "7", name: `outer in > ner says "no"`, type: "AssertionError", detail: "AssertionError: x < y\n  at t/a.test.ts:8:1", ms: 250 },
       { file: "t/b.test.ts", line: undefined, name: "(worker crashed)", type: "Error", detail: "crashed", ms: 0 },
@@ -272,15 +341,25 @@ describe("reading a run", () => {
 
   test("finds a test's own output when files are interleaved", () => {
     const log = "t/a.test.ts:\nfirst\n(pass) one [1.00ms]\nmine\n(fail) group > two [2.00ms]\n\nt/b.test.ts:\nother\n(fail) group > two [1.00ms]\n"
-    expect(outputOf(log, "t/a.test.ts", "group two")).toBe("mine\n(fail) group > two [2.00ms]")
-    expect(outputOf(log, "t/b.test.ts", "group two")).toBe("other\n(fail) group > two [1.00ms]")
-    expect(outputOf(log, "t/a.test.ts", "one")).toBe("")
+    expect(outputOf(printedResults(log), "t/a.test.ts", "group two")).toBe("mine\n(fail) group > two [2.00ms]")
+    expect(outputOf(printedResults(log), "t/b.test.ts", "group two")).toBe("other\n(fail) group > two [1.00ms]")
+    expect(outputOf(printedResults(log), "t/a.test.ts", "one")).toBe("")
     // Another file finished a test after this one had printed something.
     const split = "t/a.test.ts:\nprinted\nt/b.test.ts:\nother\n(fail) two [1.00ms]\nt/a.test.ts:\nerror\n(fail) two [2.00ms]\n"
-    expect(outputOf(split, "t/a.test.ts", "two")).toBe("printed\nerror\n(fail) two [2.00ms]")
-    expect(outputOf(split, "t/b.test.ts", "two")).toBe("other\n(fail) two [1.00ms]")
+    expect(outputOf(printedResults(split), "t/a.test.ts", "two")).toBe("printed\nerror\n(fail) two [2.00ms]")
+    expect(outputOf(printedResults(split), "t/b.test.ts", "two")).toBe("other\n(fail) two [1.00ms]")
     const actions = "::group::t\\a.test.ts:\nprinted\n::error file=t/a.test.ts,line=1::two\n(fail) two [2.00ms]\n\n::endgroup::\n"
-    expect(outputOf(actions, "t/a.test.ts", "two")).toBe("printed\n(fail) two [2.00ms]")
+    expect(outputOf(printedResults(actions), "t/a.test.ts", "two")).toBe("printed\n(fail) two [2.00ms]")
+  })
+
+  test("finds the failures of a run that ended before its JUnit report", () => {
+    const printed = printedResults("t/a.test.ts:\nwhy\n(fail) outer > one > two [1.50s]\n(pass) three [2.00ms]\nt/b.test.ts:\n(fail) alone\n")
+    const logs = [{ file: "t/a.test.ts", pid: 1, events: [{ at: 1, event: "start", test: "outer one > two" }] }]
+    const { failures, tests } = readOutput(printed, logs)
+    expect(tests).toBe(3)
+    // The name as the file's log has it, which is what `-t` matches.
+    expect(failures.map(({ file, name, ms }) => [file, name, ms])).toEqual([["t/a.test.ts", "outer one > two", 1500], ["t/b.test.ts", "alone", 0]])
+    expect(outputOf(printed, "t/a.test.ts", "outer one > two")).toBe("why\n(fail) outer > one > two [1.50s]")
   })
 
   test("keeps the events before a line cut short by a killed process", () => {
@@ -322,8 +401,8 @@ test("only the TMPDIR of a test process is removed", () => {
   const nested = made("cursor-test-", other)
   try {
     const log = (file: string, tmp?: unknown) => ({ file, pid: 1, events: [{ at: 1, event: "file", tmp }] })
-    const removed = removeAbandoned([log("killed", killed), log("other", other), log("nested", nested), log("none"),
-      log("gone", path.join(os.tmpdir(), "cursor-test-gone")), log("up", path.join(os.tmpdir(), "cursor-test-x", "..", ".."))])
+    const removed = clearAbandoned([log("killed", killed), log("other", other), log("nested", nested), log("none"),
+      log("gone", path.join(os.tmpdir(), "cursor-test-gone")), log("up", path.join(os.tmpdir(), "cursor-test-x", "..", ".."))], true)
     expect([...removed]).toEqual([["killed", ["left.txt"]]])
     expect([killed, other, nested].map((directory) => fs.existsSync(directory))).toEqual([false, true, true])
   } finally {
@@ -331,9 +410,38 @@ test("only the TMPDIR of a test process is removed", () => {
   }
 })
 
+test("nothing is removed that a process may still use", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-test-"))
+  try {
+    fs.mkdirSync(path.join(directory, "real"))
+    fs.writeFileSync(path.join(directory, "real", "in-use.txt"), "")
+    const log = { file: "t/a.test.ts", pid: 1, events: [{ at: 1, event: "file", tmp: directory }] }
+    const abandoned = clearAbandoned([log], false)
+    expect(fs.existsSync(path.join(directory, "real", "in-use.txt"))).toBe(true)
+    const text = report({
+      command: "bun test", exitCode: 1, signal: null, startedAt: 0, ms: 1, failures: [], fileTimes: new Map(), tests: 0,
+      logs: [log], output: "", printed: [], samples: [], recorded: {}, stopped: [], unstopped: ["7 1 7 D 9s writer"], abandoned,
+    })
+    expect(text).toContain("Could not be stopped, so the files below were kept:\n    7 1 7 D 9s writer\n")
+    expect(text).toContain("Still in the TMPDIR of t/a.test.ts, whose process was killed:\n    in-use.txt\n")
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("the review harness copies everything the runner imports", () => {
+  const imports = (file: string): string[] => [file, ...[...fs.readFileSync(path.join(root, file), "utf8").matchAll(/from "(\.[^"]+)"/g)]
+    .flatMap(([, name]) => imports(path.posix.join(path.posix.dirname(file), name!.replace(/\.js$/, ".ts"))))]
+  const harness = fs.readFileSync(path.join(root, "scripts/isolated-check.sh"), "utf8")
+  const copied = harness.split("\n").filter((line) => /^ +cp .*"\$isolate_contracts\//.test(line)).join("\n")
+  const needed = [...new Set(imports("scripts/run-tests.ts"))]
+  expect(needed.length).toBeGreaterThan(2)
+  expect(needed.filter((file) => !copied.includes(`"$ROOT/${file}"`))).toEqual([])
+})
+
 describe("credentials in kept output", () => {
   const pem = ["-----BEGIN RSA PRIVATE KEY-----", "MIIEowIBAAKCAQEAx3", "abcd+/==", "-----END RSA PRIVATE KEY-----"]
-  const environment = { SOME_API_KEY: secrets.env, REVIEW_APP_PRIVATE_KEY: "first-line-of-value\nsecond-line-of-value", PLAIN: "an-ordinary-value", SHORT_KEY: "abc" }
+  const environment = { SOME_API_KEY: secrets.env, REVIEW_APP_PRIVATE_KEY: "first-line-of-value\nsecond-line-of-value", PLAIN: "an-ordinary-value", SHORT_KEY: "abc", GIT_AUTHOR_NAME: "an-ordinary-value", PROXY_AUTHORIZATION: "a-proxy-login" }
   const text = [
     `a ${secrets.token} b ${secrets.key} c ${secrets.env}`,
     `header Authorization: Bearer ${"x".repeat(40)}`,
@@ -341,11 +449,13 @@ describe("credentials in kept output", () => {
     "before second-line-of-value after",
     `cookie WorkosCursorSessionToken=user_1%3A%3AeyJ${"a".repeat(12)}.${"b".repeat(12)}.${"c".repeat(12)}; name_${secrets.token}`,
     "through http://someone:pass-word@proxy.example:8080/path and http://proxy.example:8080/a@b",
+    "to redis://:pass-word@cache:1 ftp://a:p@ss:word@host https://0123456789abcdef0123@errors.example/1",
+    'not ssh://git@host.example/x https://host.example?mail=a@b {"at":"http://host.example:80","by":"a@b"}',
     `basic Authorization: Basic ${"d".repeat(20)}== and basic words stay`,
     `escaped ${JSON.stringify(secrets.env)} and value&amp;of&quot;a&apos;secret&lt;setting`,
     `one line ${pem.join("\\n")} end`,
     ...pem,
-    "an-ordinary-value abc stays, and so does crsr_ alone",
+    "an-ordinary-value abc stays, and so does crsr_ alone, not a-proxy-login",
     "-----BEGIN PRIVATE KEY----- without a body",
     "the line after it",
   ].join("\n")
@@ -355,12 +465,14 @@ describe("credentials in kept output", () => {
     "jwt [redacted]",
     "before [redacted] after",
     "cookie WorkosCursorSessionToken=user_1%3A%3A[redacted]; name_[redacted]",
-    "through http://[redacted]@proxy.example:8080/path and http://proxy.example:8080/a@b",
+    "through http[redacted]proxy.example:8080/path and http://proxy.example:8080/a@b",
+    "to redis[redacted]cache:1 ftp[redacted]host https[redacted]errors.example/1",
+    'not ssh://git@host.example/x https://host.example?mail=a@b {"at":"http://host.example:80","by":"a@b"}',
     "basic Authorization: [redacted] and basic words stay",
     'escaped "[redacted]" and [redacted]',
     "one line [redacted] end",
     "[redacted]", "[redacted]", "[redacted]", "[redacted]",
-    "an-ordinary-value abc stays, and so does crsr_ alone",
+    "an-ordinary-value abc stays, and so does crsr_ alone, not [redacted]",
     "[redacted]",
     "the line after it",
   ].join("\n")
@@ -394,7 +506,8 @@ def kept(text):
     with open(log, encoding="utf-8") as saved: return saved.read()
 key = "-----BEGIN RSA PRIVATE KEY-----" + "\\n" + "Ab1+" * 200 + "-----END RSA PRIVATE KEY-----"
 wrong = []
-for secret in (*environment.values(), "ghp_" + "a1B2c3D4e5F6", key, "Bearer " + "q" * 900):
+url = "https://someone:" + "p4" * 300 + "@proxy.example/x"
+for secret in (*environment.values(), "ghp_" + "a1B2c3D4e5F6", key, "Bearer " + "q" * 900, url):
     for edge in (line, 2 * line - 1500, 2 * line - usual, 2 * line, 3 * line - 1500, 3 * line):
         for before in (len(secret), len(secret) - 1, len(secret) // 2, len(secret) // 4, 1, 0):
             text = ("x " * edge)[:edge - before - 1] + " " + secret + " " + "tail " * 2000 + "\nnext\n"

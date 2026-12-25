@@ -120,6 +120,7 @@ describe.skipIf(posixOnly)("an audit", () => {
       repo.write("test/late.txt", "another\n")
       repo.write("test/reworked.txt", "as the audit left it\n")
       fs.rmSync(path.join(repo.directory, "test/other.txt"))
+      expect(repo.run("reprove").stdout).toBe("REPROVED=1\n")
       const finished = repo.run("finish")
       expect(finished.status, finished.stderr).toBe(0)
       expect(Object.keys(repo.state().previous!.own)).toEqual(["test/early.txt", "test/late.txt", "test/other.txt", "test/reworked.txt"])
@@ -167,27 +168,32 @@ function auditOf(repo: ReturnType<typeof repository>) {
 }
 
 describe.skipIf(posixOnly)("a proof", () => {
-  test("counts only for the test, and what it loads, as they were proved", () => {
+  test("counts only for the working tree it ran on", () => {
     const repo = repository()
     try {
+      // The helper's path is computed, so the test's text does not show what it depends on.
       const helper = 'sum() { sh src/sum.sh "$@"; }\n'
       repo.write("test/lib.sh", helper)
-      repo.write("test/sum.sh", 'cd test && . "./lib.sh" && cd ..\n[ "$(sum 2 2)" = 4 ] && echo "sum of twos: ok" || { echo "sum of twos: failed"; exit 1; }\n')
+      repo.write("test/sum.sh", 'folder=test; . "./$folder/lib.sh"\n[ "$(sum 2 2)" = 4 ] && echo "sum of twos: ok" || { echo "sum of twos: failed"; exit 1; }\n')
       const audit = auditOf(repo)
       expect(repo.run(...audit.prove("sh", "test/sum.sh")).status).toBe(0)
 
-      // The assertion is edited away after the proof, before and after recording.
-      const original = fs.readFileSync(path.join(repo.directory, "test/sum.sh"), "utf8")
-      repo.write("test/sum.sh", "echo 'sum of twos: ok'\n")
-      expect(audit.record().stderr).toContain("changed since it was proved")
-      repo.write("test/sum.sh", original)
       expect(audit.record().status).toBe(0)
-      repo.write("test/lib.sh", "sum() { echo 4; }\n")
-      expect(repo.run("finish").stderr).toContain("pr-7: test/sum.sh::sum of twos changed since it was proved")
-      const refused = repo.run("reprove")
-      expect(refused.status).toBe(1)
-      expect(refused.stderr).toContain("still passes with the error put back")
-      expect(repo.run("finish").stderr).toContain("changed since it was proved")
+      const stale = "pr-7: files changed since test/sum.sh::sum of twos was proved"
+      const original = fs.readFileSync(path.join(repo.directory, "test/sum.sh"), "utf8")
+      // The assertion, or what a helper of it does, is edited away after the proof.
+      for (const [file, weaker, back] of [["test/sum.sh", "echo 'sum of twos: ok'\n", original], ["test/lib.sh", "sum() { echo 4; }\n", helper]] as const) {
+        repo.write(file, weaker)
+        expect(repo.run("finish").stderr, file).toContain(stale)
+        const refused = repo.run("reprove")
+        expect(refused.status).toBe(1)
+        expect(refused.stderr).toContain("0 proof(s) repeated, 1 refused:\npr-7, test/sum.sh::sum of twos: The command still passes with the error put back")
+        expect(repo.run("finish").stderr, file).toContain(stale)
+        repo.write(file, back)
+      }
+      // A file it could run, that no longer runs, counts too.
+      fs.chmodSync(path.join(repo.directory, "test/lib.sh"), 0o755)
+      expect(repo.run("finish").stderr).toContain(stale)
 
       // A change that keeps what the test catches only has to be proved again.
       repo.write("test/lib.sh", `# adds\n${helper}`)
@@ -196,6 +202,37 @@ describe.skipIf(posixOnly)("a proof", () => {
       const finished = repo.run("finish")
       expect(finished.status, finished.stderr).toBe(0)
       expect(Object.keys(repo.state().previous!.own)).toEqual(["test/lib.sh", "test/sum.sh"])
+    } finally {
+      repo.remove()
+    }
+  })
+
+  test("gets no credentials, and keeps what another command records while it runs", async () => {
+    const repo = repository()
+    const [begun, go] = ["begun", "go"].map((name) => path.join(repo.directory, ".git", name)) as [string, string]
+    try {
+      const audit = auditOf(repo)
+      const seen = path.join(repo.directory, ".git", "environment")
+      const command = `env > '${seen}'; : > '${begun}'; until [ -e '${go}' ]; do sleep 0.01; done; sh test/sum.sh`
+      const proof = spawn("python3", ["-B", script, "--root", repo.directory, ...audit.prove("sh", "-c", command)], {
+        stdio: "ignore",
+        env: { ...process.env, OPENCODE_AUTH_CONTENT: "a-login", db_password: "a-login", GIT_AUTHOR_NAME: "someone" },
+      })
+      const ended = new Promise<number | null>((resolve) => proof.once("exit", resolve))
+      try {
+        while (!fs.existsSync(begun) && proof.exitCode === null) await Bun.sleep(10)
+        expect(repo.run("record", "pr-7", "--outcome", "not-applicable", "--note", "recorded meanwhile").status).toBe(0)
+      } finally {
+        fs.writeFileSync(go, "")
+        await ended
+      }
+      expect(proof.exitCode).toBe(0)
+      const environment = fs.readFileSync(seen, "utf8")
+      expect(environment).not.toContain("a-login")
+      expect(environment).toContain("GIT_AUTHOR_NAME=someone")
+      const item = repo.state().current!.items.find(({ id }) => id === "pr-7") as { outcome?: string; proofs?: unknown[] }
+      expect(item.outcome).toBe("not-applicable")
+      expect(item.proofs).toHaveLength(1)
     } finally {
       repo.remove()
     }

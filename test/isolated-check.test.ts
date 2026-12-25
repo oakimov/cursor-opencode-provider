@@ -602,6 +602,12 @@ exit 0
       ${finish}
     `, { TREES: path.join(directory, "trees"), CURSOR_TEST_RESULTS: results, CURSOR_API_KEY: secret })
     fs.mkdirSync(path.join(directory, "trees"))
+    // The newest ten stay, with whatever else is in the operator's directory.
+    const earlier = Array.from({ length: 11 }, (_, day) => `check-6-1234567890ab-202001${10 + day}T000000Z-1`)
+    for (const [age, name] of ["check-notes", ...earlier].entries()) {
+      fs.mkdirSync(path.join(results, name), { recursive: true })
+      fs.utimesSync(path.join(results, name), age, age)
+    }
     try {
       const failed = check('echo "out key=$CURSOR_API_KEY"; echo "err" >&2; return 5', 'exit "$code"')
       expect(failed.status, failed.stderr).toBe(5)
@@ -611,6 +617,9 @@ exit 0
       expect(path.dirname(logs!)).toBe(results)
       expect(fs.readFileSync(path.join(logs!, "STEP.log"), "utf8")).toBe("out key=[redacted]\nerr\n")
       expect(fs.readdirSync(path.join(directory, "trees"))).toEqual([])
+
+      expect(fs.readdirSync(results).sort()).toEqual([...earlier.slice(2), "check-notes", path.basename(logs!)].sort())
+      for (const name of [...earlier, "check-notes"]) fs.rmSync(path.join(results, name), { recursive: true, force: true })
 
       // Another run's logs stay when a clean one removes its own.
       for (const code of ["0", "3"]) {

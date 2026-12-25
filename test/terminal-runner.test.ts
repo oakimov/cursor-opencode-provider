@@ -6,7 +6,9 @@ import os from "node:os"
 import { createManagedTerminal, releaseUnstartedTerminal, type ManagedTerminal } from "../src/terminal-runner.js"
 import { runtimeExecMessages, runtimeLayout } from "../src/runtime-files.js"
 import { decodeMessageSparse } from "../src/protocol/messages.js"
-import { processTable, stopProcessesUsing } from "./process-cleanup.js"
+import { listProcesses } from "../scripts/lib/processes.js"
+import { stopProcessesUsing } from "./process-cleanup.js"
+import { SHELL_DEADLINE_MS } from "./short-timers.js"
 import { posixOnly } from "./platform.js"
 import { CURSOR_TIMEOUT_BACKGROUND, captureCursorShellResult, consumeCursorShellResult, registerCursorShellCall, resetCursorShellCalls } from "../src/shell-timeout.js"
 
@@ -70,7 +72,7 @@ async function waitFor(predicate: () => boolean, ms = 6000) {
   return predicate()
 }
 const processesFor = (terminal: ManagedTerminal) =>
-  processTable().filter(entry => entry.command.includes(terminal.directory)).map(entry => `${entry.pid} ${entry.command}`)
+  listProcesses().filter(entry => entry.command.includes(terminal.directory)).map(entry => `${entry.pid} ${entry.command}`)
 const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
 function trackSupervisorNap(terminal: ManagedTerminal) {
   const runner = path.join(terminal.directory, "runner.sh")
@@ -171,7 +173,7 @@ describe.skipIf(posixOnly)("managed terminal supervisor", () => {
       if (executable) fs.symlinkSync(executable, path.join(bin, name))
     }
     const terminal = job("sleep 30 & echo $! > child.pid; wait", {
-      backgroundSpawn: true, shellPath: "/bin/sh", ...(kind === "timeout" ? { hardTimeoutMs: 250 } : {}),
+      backgroundSpawn: true, shellPath: "/bin/sh", ...(kind === "timeout" ? { hardTimeoutMs: SHELL_DEADLINE_MS } : {}),
     })
     const launched = await launch(terminal, "/bin/sh", { ...process.env, PATH: bin })
     const supervisor = Number(/__CURSOR_BACKGROUND_SHELL__\d+:(\d+):/.exec(launched.stdout)![1])
@@ -227,7 +229,7 @@ describe.skipIf(posixOnly)("managed terminal supervisor", () => {
     const close = runner.indexOf("watchdog=$!", open)
     expect(open).toBeGreaterThan(-1)
     const block = runner.slice(open, close)
-    const before = new Set(processTable().filter(entry => entry.command.includes(`sleep ${seconds}`)).map(entry => entry.pid))
+    const before = new Set(listProcesses().filter(entry => entry.command.includes(`sleep ${seconds}`)).map(entry => entry.pid))
     const proc = Bun.spawn(["/bin/sh", "-c", [
       `job=${JSON.stringify(terminal.directory)}`,
       "hard_seconds=47",
@@ -242,7 +244,7 @@ describe.skipIf(posixOnly)("managed terminal supervisor", () => {
     const stderr = await new Response(proc.stderr).text()
     expect(await proc.exited).toBe(0)
     expect(stderr).toBe("")
-    const leaked = () => processTable().filter(entry => entry.command.includes(`sleep ${seconds}`) && !before.has(entry.pid))
+    const leaked = () => listProcesses().filter(entry => entry.command.includes(`sleep ${seconds}`) && !before.has(entry.pid))
     expect(await waitFor(() => leaked().length === 0, 2000)).toBe(true)
     expect(fs.existsSync(path.join(terminal.directory, "timedout"))).toBe(false)
     releaseUnstartedTerminal(terminal.directory)
@@ -486,27 +488,28 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
   })
 
   it("reports a hard timeout as a timeout when its command is still being stopped at the window's end", async () => {
-    const terminal = job("printf before; trap '' TERM; exec sleep 30", { timeoutMs: 1000, hardTimeoutMs: 300 })
+    const windowMs = SHELL_DEADLINE_MS + 700
+    const terminal = job("printf before; trap '' TERM; exec sleep 30", { timeoutMs: windowMs, hardTimeoutMs: SHELL_DEADLINE_MS })
     const started = Date.now()
     const { stdout, code } = await launch(terminal)
-    expect(stdout).toBe("before\n__CURSOR_SHELL_TIMEOUT__300\n")
+    expect(stdout).toBe(`before\n__CURSOR_SHELL_TIMEOUT__${SHELL_DEADLINE_MS}\n`)
     expect(code).toBe(124)
     // TERM grace plus drain fit the settle bound, so the result comes from the
     // finished record rather than the still-stopping path.
     expect(fs.existsSync(path.join(terminal.directory, "settle-expired"))).toBe(false)
     expect(Date.now() - started).toBeLessThan(12_000)
-    registerCursorShellCall("cursor_stubborn", { shell_stream: true, command: "stubborn", working_directory: root, timeout_ms: 1000, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND, hard_timeout_ms: 300 })
+    registerCursorShellCall("cursor_stubborn", { shell_stream: true, command: "stubborn", working_directory: root, timeout_ms: windowMs, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND, hard_timeout_ms: SHELL_DEADLINE_MS })
     captureCursorShellResult("cursor_stubborn", stdout)
-    expect(consumeCursorShellResult("cursor_stubborn", stdout).outcome).toEqual({ kind: "timeout", timeoutMs: 300 })
+    expect(consumeCursorShellResult("cursor_stubborn", stdout).outcome).toEqual({ kind: "timeout", timeoutMs: SHELL_DEADLINE_MS })
     expect(await waitDone(terminal)).toContain("status: aborted")
   }, 20_000)
 
   it("reports a timeout when the supervisor dies after the hard deadline", async () => {
-    const terminal = job("trap '' TERM; exec sleep 30", { timeoutMs: 10_000, hardTimeoutMs: 200 })
+    const terminal = job("trap '' TERM; exec sleep 30", { timeoutMs: 10_000, hardTimeoutMs: SHELL_DEADLINE_MS })
     const launched = launch(terminal)
     expect(await waitFor(() => fs.existsSync(path.join(terminal.directory, "timedout")), 4000)).toBe(true)
     process.kill(Number(fs.readFileSync(path.join(terminal.directory, "ready"), "utf8")), "SIGKILL")
-    expect(await launched).toMatchObject({ stdout: "\n__CURSOR_SHELL_TIMEOUT__200\n", code: 124 })
+    expect(await launched).toMatchObject({ stdout: `\n__CURSOR_SHELL_TIMEOUT__${SHELL_DEADLINE_MS}\n`, code: 124 })
     jobs.pop()
   }, 15_000)
 
@@ -524,10 +527,11 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
   })
 
   it("waits for the record of a command that stops promptly at its hard timeout", async () => {
-    const terminal = job("printf before; exec sleep 30", { timeoutMs: 5000, hardTimeoutMs: 300 })
+    const terminal = job("printf before; exec sleep 30", { timeoutMs: 6000, hardTimeoutMs: SHELL_DEADLINE_MS })
     const started = Date.now()
-    expect((await launch(terminal)).stdout).toBe("before\n__CURSOR_SHELL_TIMEOUT__300\n")
-    expect(Date.now() - started).toBeLessThan(3000)
+    expect((await launch(terminal)).stdout).toBe(`before\n__CURSOR_SHELL_TIMEOUT__${SHELL_DEADLINE_MS}\n`)
+    // Before the three-second grace of a command that does not stop.
+    expect(Date.now() - started).toBeLessThan(SHELL_DEADLINE_MS + 2900)
     expect(await waitDone(terminal)).toContain("exit_code: 143")
   })
 
@@ -537,7 +541,7 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     const naps = new Set<string>()
     const end = Date.now() + 2000
     while (Date.now() < end) {
-      for (const entry of processTable()) {
+      for (const entry of listProcesses()) {
         if (entry.ppid === supervisor && entry.command.split(" ")[0]!.endsWith("sleep")) naps.add(String(entry.pid))
       }
       await Bun.sleep(20)
@@ -629,9 +633,9 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
   })
 
   it("stops the compound command and descendants on a hard timeout", async () => {
-    const terminal = job("sleep 30 & echo $! > child.pid; wait", { hardTimeoutMs: 250 })
+    const terminal = job("sleep 30 & echo $! > child.pid; wait", { hardTimeoutMs: SHELL_DEADLINE_MS })
     const launched = await launch(terminal)
-    expect(launched.stdout).toContain("__CURSOR_SHELL_TIMEOUT__250")
+    expect(launched.stdout).toContain(`__CURSOR_SHELL_TIMEOUT__${SHELL_DEADLINE_MS}`)
     const record = await waitDone(terminal)
     expect(record).toContain("status: aborted")
     const child = Number(fs.readFileSync(path.join(root, "child.pid"), "utf8"))
@@ -728,12 +732,12 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
   })
 
   it("returns the foreground window's output with a soft handoff", async () => {
-    const terminal = job("printf 'front\\n'; sleep 3", { timeoutMs: 500 })
+    const terminal = job("printf 'front\\n'; sleep 5", { timeoutMs: SHELL_DEADLINE_MS })
     const { stdout } = await launch(terminal)
     expect(stdout).toMatch(/front\n\n__CURSOR_SHELL_BACKGROUND__\d+:\d+:/)
-    registerCursorShellCall("cursor_soft", { shell_stream: true, command: "printf front", working_directory: root, timeout_ms: 500, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND })
+    registerCursorShellCall("cursor_soft", { shell_stream: true, command: "printf front", working_directory: root, timeout_ms: SHELL_DEADLINE_MS, timeout_behavior: CURSOR_TIMEOUT_BACKGROUND })
     const clean = captureCursorShellResult("cursor_soft", stdout)
-    expect(clean).toBe(`front\nStill running in the background (shell ${terminal.shellId}, pid ${/:(\d+):/.exec(stdout)![1]}) after 500ms. Output: ${terminal.file}\n`)
+    expect(clean).toBe(`front\nStill running in the background (shell ${terminal.shellId}, pid ${/:(\d+):/.exec(stdout)![1]}) after ${SHELL_DEADLINE_MS}ms. Output: ${terminal.file}\n`)
   })
 
   it("stops the command group and its watchdog when the supervisor is killed, and reports the record as aborted", async () => {
@@ -745,14 +749,14 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     const child = Number(fs.readFileSync(path.join(root, "child.pid"), "utf8"))
     let deadline: number | undefined
     expect(await waitFor(() => {
-      const entries = processTable()
+      const entries = listProcesses()
       const helpers = new Set(entries.filter(entry => entry.ppid === supervisor).map(entry => entry.pid))
       deadline = entries.find(entry => helpers.has(entry.ppid) && /sleep 86400$/.test(entry.command))?.pid
       return deadline !== undefined
     })).toBe(true)
     const nap = await readNap()
     try {
-      expect(processTable().some(entry => entry.pid === nap && entry.ppid === supervisor)).toBe(true)
+      expect(listProcesses().some(entry => entry.pid === nap && entry.ppid === supervisor)).toBe(true)
       process.kill(supervisor, "SIGKILL")
       expect(await waitFor(() => !alive(nap) && !alive(child) && !alive(deadline!))).toBe(true)
       expect(await waitFor(() => processesFor(terminal).length === 0)).toBe(true)
@@ -814,7 +818,7 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     const readNap = trackSupervisorNap(terminal)
     const launched = await launch(terminal)
     const supervisor = Number(/__CURSOR_BACKGROUND_SHELL__\d+:(\d+):/.exec(launched.stdout)![1])
-    const leader = processTable().find(entry => entry.ppid === supervisor && entry.command.includes(`${terminal.directory}/group.sh`))
+    const leader = listProcesses().find(entry => entry.ppid === supervisor && entry.command.includes(`${terminal.directory}/group.sh`))
     expect(leader).toBeDefined()
     const payloadFile = path.join(root, "payload.pid")
     expect(await waitFor(() => fs.existsSync(payloadFile) && fs.statSync(payloadFile).size > 0)).toBe(true)
@@ -905,8 +909,8 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     // Write before sleeping: `done` can appear while the trap is still in its
     // one-second sleep, and the default 5s budget is tight under full-suite load
     // (hard timeout + three-second TERM→KILL grace).
-    const terminal = job("trap 'echo graceful > graceful.txt; sleep 1; exit 0' TERM; sleep 30 & wait", { hardTimeoutMs: 300 })
-    expect((await launch(terminal)).stdout).toContain("__CURSOR_SHELL_TIMEOUT__300")
+    const terminal = job("trap 'echo graceful > graceful.txt; sleep 1; exit 0' TERM; sleep 30 & wait", { hardTimeoutMs: SHELL_DEADLINE_MS })
+    expect((await launch(terminal)).stdout).toContain(`__CURSOR_SHELL_TIMEOUT__${SHELL_DEADLINE_MS}`)
     await waitDone(terminal)
     expect(fs.readFileSync(path.join(root, "graceful.txt"), "utf8")).toBe("graceful\n")
   }, 15_000)
@@ -1041,7 +1045,7 @@ describe.skipIf(posixOnly)("managed terminal and the launcher's process group", 
     const terminal = job("sleep 1", { backgroundSpawn: true })
     const launcher = launchAsGroupLeader(terminal)
     await launcher.exited
-    const members = processTable().filter(entry => entry.command.includes(terminal.directory))
+    const members = listProcesses().filter(entry => entry.command.includes(terminal.directory))
     expect(members.length).toBeGreaterThan(0)
     const groups = (await Promise.all(members.map(async entry => {
       const ps = Bun.spawn(["ps", "-o", "pgid=", "-p", String(entry.pid)], { stdout: "pipe", stderr: "ignore" })

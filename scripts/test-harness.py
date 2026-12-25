@@ -389,7 +389,7 @@ def checks_main(argv: list[str] | None = None) -> int:
                         pass  # It holds earlier runs.
                 else:
                     print(f"HARNESS_LOGS={logs}", flush=True)
-                    for old in sorted(results.glob("harness-*"))[:-KEEP_RUNS]:
+                    for old in sorted(results.glob("harness-????????T??????Z-*"))[:-KEEP_RUNS]:
                         shutil.rmtree(old, ignore_errors=True)
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as error:

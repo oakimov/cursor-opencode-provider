@@ -922,6 +922,14 @@ These are failure lessons shared by both hosts, not a replacement for
   The three-process regression forces replacement while a stale inspector waits.
   See the [log recycling design](../../docs/cache-log-runbook.md#log-recycling-design)
   for the upstream policy and concurrency tradeoffs.
+- **Redaction fails where the text was divided.** Kept test logs passed their
+  redaction test and still held credentials (#353): a long line was cut inside
+  one, stdout and stderr shared one unfinished line, a pattern looked behind
+  itself for `://` that the previous part already had, a value was written as
+  JSON or XML, and Bun wrote its raw report into the uploaded directory. Redact
+  whole lines per stream, cut only where a match starts, and compare the divided
+  result with redacting the text at once, at every position around the cut
+  (`are stripped wherever a long line is divided` in `test/run-tests.test.ts`).
 - **Equal words do not prove who answered.** Both models ended a turn with
   "done", so the latest answer passed for Cursor's and the old checkpoint
   resumed without the other model's edit. A text match also needs the turn's
@@ -1147,7 +1155,17 @@ These are failure lessons shared by both hosts, not a replacement for
   in [Pricing](pricing.md).
 - **Make tests capable of failing.** Type guards once sat outside tsc's include;
   root ignored permission fixtures. Use real usages, deterministic faults and
-  independent host/frame evidence (`test/workspace-facts.test.ts`).
+  independent host/frame evidence (`test/workspace-facts.test.ts`). Put each
+  guarded defect back, one at a time: three new guards of #353 passed with theirs.
+- **A test's text does not show what it depends on.** A proof that a scenario
+  catches its error first covered the test's file, then the files it named; a
+  helper behind a computed path escaped both (#353). A proof is for one working
+  tree (`counts only for the working tree it ran on` in
+  `test/review-upkeep.test.ts`).
+- **A short deadline races the start of a shell.** With test files in parallel, a
+  300 ms deadline stopped a command before its first `printf`. Give a real
+  deadline `SHELL_DEADLINE_MS` (`test/short-timers.ts`) when the test needs what
+  the command does before it.
 - **A Stop in the request's millisecond is not after it.** Stop handling cancels
   only a call with `requestedAt < at`, both `Date.now()`. Over a local stub a
   summary Run can open within the compaction's millisecond, so a test's Stop
@@ -1233,8 +1251,11 @@ These are failure lessons shared by both hosts, not a replacement for
   silently permit removal (`test/process-cleanup.test.ts`). `spawnSync`'s
   timeout has the same gap: it stopped a copied build's bun parent while `tsc`
   went on writing `dist/`. Build copies with `buildSubject`
-  (`test/build-subject.test.ts`), and never test against the root's `dist/`:
-  CI runs tests before building it. Test log content
+  (`test/build-subject.test.ts`), and use the root's `dist/` only through
+  `provideBuild`, which checks that it is current. A killed test process has the
+  gap too: Bun asks its process group to end, so a detached child, or one that
+  ignores TERM, went on writing into the TMPDIR the runner removed. Stop both
+  first (`ownProcesses` in `scripts/run-tests.ts`). Test log content
   separately from its path-bearing diagnostic header (`test/debug.test.ts`).
   A fixture writer that opens its file with create can bring it back between
   a remover's unlink and rmdir: the review fixture's defective runner then

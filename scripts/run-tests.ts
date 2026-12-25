@@ -25,10 +25,11 @@
  * This file depends only on scripts/lib, so the review harness can run its own
  * trusted copy against another checkout: the current directory is the subject.
  */
-import { spawn, spawnSync } from "node:child_process"
+import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { listProcesses, type ProcessEntry, stopProcesses, usersOf, withDescendants } from "./lib/processes.js"
 import { lineRedactor, redactor } from "./lib/redact.js"
 
 const TIMINGS = "test/timings.json"
@@ -39,6 +40,8 @@ const SAMPLE_MS = 2_000
 const LIMIT_MINUTES = Number(process.env.CURSOR_TEST_LIMIT_MINUTES) || 20
 /** How long output may stay open after `bun test` ended. */
 const OUTPUT_GRACE_MS = 5_000
+/** How long to try to stop what the run started. */
+const STOP_LIMIT_MS = 15_000
 /** File times come from a coarser clock: up to one 4 ms kernel tick behind, and saved without its fraction. */
 const FILE_CLOCK_LAG_MS = 5
 const OUTPUT_LIMIT = 64 * 1024 * 1024
@@ -52,6 +55,13 @@ export interface Failure {
   type: string
   detail: string
   ms: number
+}
+
+export interface Results {
+  failures: Failure[]
+  /** Milliseconds by test file. */
+  fileTimes: Map<string, number>
+  tests: number
 }
 
 export interface Event {
@@ -92,9 +102,9 @@ function attributes(tag: string): Record<string, string> {
 const fileName = (file: string) => file.replaceAll("\\", "/")
 
 /** The failures and per-file times in Bun's JUnit report. */
-export function readJunit(xml: string): { failures: Failure[]; files: Map<string, number>; tests: number } {
+export function readJunit(xml: string): Results {
   const failures: Failure[] = []
-  const files = new Map<string, number>()
+  const fileTimes = new Map<string, number>()
   const suites: Record<string, string>[] = []
   let tests = 0
   const tag = /<(\/?)(testsuite|testcase)\b((?:"[^"]*"|[^">])*?)(\/?)>/g
@@ -107,7 +117,7 @@ export function readJunit(xml: string): { failures: Failure[]; files: Map<string
     const found = attributes(rest!)
     if (element === "testsuite") {
       // The outer suite of a file is the file itself; the inner ones are describe blocks.
-      if (suites.length === 0) files.set(fileName(found.file ?? found.name ?? ""), Number(found.time) * 1000)
+      if (suites.length === 0) fileTimes.set(fileName(found.file ?? found.name ?? ""), Number(found.time) * 1000)
       if (!empty) suites.push(found)
       continue
     }
@@ -128,37 +138,66 @@ export function readJunit(xml: string): { failures: Failure[]; files: Map<string
       ms: Number(found.time) * 1000,
     })
   }
-  return { failures, files, tests }
+  return { failures, fileTimes, tests }
+}
+
+export interface Printed {
+  file: string
+  result: string
+  /** As Bun prints it: describe blocks and test joined by ` > `. */
+  name: string
+  ms: number
+  text: string
 }
 
 /**
- * What Bun printed for one failed test: its file's lines between the previous
- * result and its own. Bun repeats a file's name whenever another file's output
- * came in between, so the lines are collected per file. In GitHub Actions a file
- * is a `::group::`, and an `::error` line repeats the failure. A printed line can
- * belong to a neighbouring test: test/diagnostics.ts records whose it was.
+ * Each result in Bun's output with what was printed for it: its file's lines
+ * since that file's previous result. Bun repeats a file's name whenever another
+ * file's output came in between, so the lines are collected per file. In GitHub
+ * Actions a file is a `::group::`, and an `::error` line repeats the failure. A
+ * printed line can belong to a neighbouring test: test/diagnostics.ts records
+ * whose it was.
  */
-export function outputOf(log: string, file: string, name: string): string {
-  const plain = (text: string) => text.replaceAll(" > ", " ")
+export function printedResults(log: string): Printed[] {
   const header = /^(?:::group::)?(\S.*\.(?:test|spec|fixture)\.[cm]?[jt]sx?):$/
   const since = new Map<string, string[]>()
-  let current = ""
+  const found: Printed[] = []
+  let file = ""
   for (const line of log.split("\n")) {
     const started = header.exec(line)
     if (started) {
-      current = fileName(started[1]!)
+      file = fileName(started[1]!)
       continue
     }
     if (/^::(?:endgroup::|error )/.test(line)) continue
-    const lines = since.get(current) ?? []
-    since.set(current, lines)
+    const lines = since.get(file) ?? []
+    since.set(file, lines)
     lines.push(line)
-    const result = /^\((pass|fail|skip|todo)\) (.*?)(?: \[[\d.]+m?s\])?$/.exec(line)
+    const [, result, name, time, unit] = /^\((pass|fail|skip|todo)\) (.*?)(?: \[([\d.]+)(m?s)\])?$/.exec(line) ?? []
     if (!result) continue
-    if (result[1] === "fail" && current === file && plain(result[2]!) === plain(name)) return lines.join("\n").trim()
-    since.delete(current)
+    found.push({ file, result, name: name!, ms: Number(time ?? 0) * (unit === "s" ? 1000 : 1), text: lines.join("\n").trim() })
+    since.delete(file)
   }
-  return ""
+  return found
+}
+
+const unjoined = (name: string) => name.replaceAll(" > ", " ")
+
+/** What Bun printed for one failed test. */
+export function outputOf(printed: Printed[], file: string, name: string): string {
+  return printed.find((one) => one.result === "fail" && one.file === file && unjoined(one.name) === unjoined(name))?.text ?? ""
+}
+
+/** The results in the output of a run that ended before Bun wrote its JUnit report. */
+export function readOutput(printed: Printed[], logs: FileLog[]): Results {
+  const failures = printed.filter(({ result }) => result === "fail").map(({ file, name, ms }): Failure => {
+    // The file's own log has the name as `-t` matches it.
+    const recorded = logs.find((one) => one.file === file)?.events.find((event) => event.test !== undefined && unjoined(event.test) === unjoined(name))
+    return { file, name: recorded?.test ?? unjoined(name), type: "Failed", detail: "(only in the output below: the run ended before Bun's report)", ms }
+  })
+  // Bun prints no passed test when it detects an agent.
+  const ended = logs.reduce((sum, log) => sum + log.events.filter(({ event }) => event === "end").length, 0)
+  return { failures, fileTimes: new Map(), tests: Math.max(ended, printed.length) }
 }
 
 export function readFileLogs(directory: string): FileLog[] {
@@ -196,23 +235,29 @@ function clip(text: string, limit: number): string {
 
 const shellWord = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`
 
-export interface Run {
+export interface Run extends Results {
   command: string
-  reason: string
+  /** Why the run was ended from outside, as in "was cancelled by SIGTERM". */
+  cut?: string
   exitCode: number | null
   signal: string | null
   startedAt: number
   ms: number
-  failures: Failure[]
   logs: FileLog[]
   output: string
+  printed: Printed[]
   samples: Sample[]
-  fileTimes: Map<string, number>
   recorded: Record<string, number>
-  tests: number
+  /** Processes the run left behind and the runner stopped, as rows. */
+  stopped: string[]
+  /** Those it could not stop, or why it does not know. */
+  unstopped: string[]
   /** What killed test processes left in their TMPDIR, by test file. */
   abandoned: Map<string, string[]>
 }
+
+const passed = (run: Run) => run.exitCode === 0 && !run.cut
+const resultOf = (run: Run) => run.cut ?? (passed(run) ? "passed" : "failed")
 
 /** Everything known about one failure, for someone who was not there. */
 function describeFailure(run: Run, failure: Failure, index: number): string {
@@ -261,7 +306,7 @@ function describeFailure(run: Run, failure: Failure, index: number): string {
   parts.push("", "   Error:", indent(clip(failure.detail, 8_000)))
   const printed = (log?.events ?? []).filter((event) => event.event === "printed" && mine(event)).map((event) => String(event.text))
   if (printed.length) parts.push("", "   Printed by the test:", indent(clip(printed.join("\n"), 12_000)))
-  const output = outputOf(run.output, failure.file, failure.name)
+  const output = outputOf(run.printed, failure.file, failure.name)
   if (output) parts.push("", "   Output of the run at that point:", indent(clip(output, 12_000)))
   for (const event of log?.events ?? []) {
     if (event.event === "note" && mine(event)) {
@@ -295,15 +340,14 @@ function describeFailure(run: Run, failure: Failure, index: number): string {
 }
 
 export function report(run: Run): string {
-  const cut = run.reason !== "failed"
   const parts = [
-    `${run.failures.length} failure(s) in ${run.tests} tests; the run ${run.reason} after ${seconds(run.ms)} (exit ${run.exitCode ?? "none"}${run.signal ? `, ${run.signal}` : ""}).`,
+    `${run.failures.length} failure(s) in ${run.tests} tests; the run ${resultOf(run)} after ${seconds(run.ms)} (exit ${run.exitCode ?? "none"}${run.signal ? `, ${run.signal}` : ""}).`,
     `Command: ${run.command}`,
   ]
   for (const [index, failure] of run.failures.entries()) parts.push("", describeFailure(run, failure, index + 1))
   const running = unfinished(run.logs)
   if (running.length) {
-    parts.push("", cut ? "Running when the run was cut:" : "Started and never ended (its process died, or the file stopped):")
+    parts.push("", run.cut ? "Running when the run was cut:" : "Started and never ended (its process died, or the file stopped):")
     for (const { file, test, at } of running) {
       parts.push(`  ${file} - ${test} (for ${seconds(run.startedAt + run.ms - at)})`)
       for (const event of run.logs.find((log) => log.file === file)!.events) {
@@ -311,8 +355,12 @@ export function report(run: Run): string {
       }
     }
   }
+  if (run.stopped.length) {
+    parts.push("", run.cut ? "Processes when it was cut:" : "Stopped, because a killed test process had left them running:", indent(run.stopped.join("\n")))
+  }
+  if (run.unstopped.length) parts.push("", "Could not be stopped, so the files below were kept:", indent(run.unstopped.join("\n")))
   for (const [file, entries] of run.abandoned) {
-    parts.push("", `Removed from the TMPDIR of ${file}, whose process was killed:`, indent(entries.join("\n") || "(empty)"))
+    parts.push("", `${run.unstopped.length ? "Still in" : "Removed from"} the TMPDIR of ${file}, whose process was killed:`, indent(entries.join("\n") || "(empty)"))
   }
   if (run.failures.length === 0) {
     parts.push("", "No test reported a failure. The end of the output:", indent(run.output.trimEnd().split("\n").slice(-60).join("\n")))
@@ -326,60 +374,44 @@ export function report(run: Run): string {
   return `${parts.join("\n")}\n`
 }
 
-/** Processes this run started, as `pid parent ... command` rows. */
-function descendants(root: number): { pid: number; row: string }[] {
-  const listing = process.platform === "win32"
-    ? spawnSync("powershell", ["-NoProfile", "-Command",
-      "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }"], { encoding: "utf8", timeout: 20_000, windowsHide: true })
-    : spawnSync("ps", ["-A", "-o", "pid=,ppid=,pgid=,stat=,etime=,args="], { encoding: "utf8", timeout: 5_000 })
-  const rows = (listing.stdout ?? "").split("\n").map((row) => row.trim()).filter(Boolean).map((row) => {
-    const [pid, parent] = row.split(/\s+/).map(Number)
-    return { pid: pid!, parent: parent!, row: row.slice(0, 400) }
-  })
-  const owned = new Set([root])
-  for (let grew = true; grew;) {
-    grew = false
-    for (const { pid, parent } of rows) {
-      if (owned.has(parent) && !owned.has(pid)) {
-        owned.add(pid)
-        grew = true
-      }
-    }
-  }
-  return rows.filter(({ pid }) => owned.has(pid))
+/** The TMPDIR root of a test file's process. test/preload.ts makes it; any other path is ignored. */
+function tmpOf(log: FileLog): string | undefined {
+  const tmp = log.events.find((event) => event.event === "file")?.tmp
+  return typeof tmp === "string" && path.dirname(tmp) === path.resolve(os.tmpdir()) && /^cursor-test-\w+$/.test(path.basename(tmp)) ? tmp : undefined
 }
 
 /**
- * Removes the TMPDIR of each test process that was killed before it could, and
- * says what was in it. test/preload.ts makes these directories; a path that
- * does not look like one of them is left alone.
+ * What the run started and still runs. Bun gives each test process its own
+ * group, which it asks to end when the process dies, and Windows ends all of
+ * it with `bun test`. What was started detached stays, and so does what ignores
+ * the request: they are known by that group and by the TMPDIR they use.
  */
-export function removeAbandoned(logs: FileLog[]): Map<string, string[]> {
+function ownProcesses(testRunner: number | undefined, logs: FileLog[]): ProcessEntry[] {
+  const all = listProcesses()
+  const groups = new Set(logs.map(({ pid }) => pid))
+  const users = new Set(usersOf(logs.flatMap((log) => tmpOf(log) ?? []).map((tmp) => path.basename(tmp)), all))
+  return withDescendants(all.filter((one) => one.pid === testRunner || groups.has(one.pgid) || users.has(one)), all)
+}
+
+/**
+ * Lists what killed test processes left in their TMPDIR, by test file, and
+ * removes it unless something may still use it.
+ */
+export function clearAbandoned(logs: FileLog[], remove: boolean): Map<string, string[]> {
   const found = new Map<string, string[]>()
   for (const log of logs) {
-    const tmp = log.events.find((event) => event.event === "file")?.tmp
-    if (typeof tmp !== "string" || path.dirname(tmp) !== path.resolve(os.tmpdir()) || !path.basename(tmp).startsWith("cursor-test-") || !fs.existsSync(tmp)) continue
-    const real = path.join(tmp, "real")
+    const tmp = tmpOf(log)
+    if (!tmp || !fs.existsSync(tmp)) continue
     let entries: string[] = []
     try {
-      entries = (fs.readdirSync(real, { recursive: true }) as string[]).sort().slice(0, 50)
-      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+      entries = (fs.readdirSync(path.join(tmp, "real"), { recursive: true }) as string[]).sort().slice(0, 50)
+      if (remove) fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     } catch (error) {
       entries.push(`(not removed: ${error instanceof Error ? error.message : String(error)})`)
     }
     found.set(log.file, entries)
   }
   return found
-}
-
-function stop(pids: number[]): void {
-  for (const pid of pids) {
-    try {
-      process.kill(pid, "SIGKILL")
-    } catch {
-      // Already gone.
-    }
-  }
 }
 
 function version(command: string, args = ["--version"]): string | null {
@@ -468,6 +500,102 @@ export function cleanLines(save: (text: string) => void, environment?: Record<st
   return { write, end: () => { if (partial) write("\n") } }
 }
 
+/** Passes the child's output on, and saves it without credentials. */
+function keepOutput(child: ChildProcess, file: string) {
+  const saved = fs.openSync(file, "w")
+  const chunks: string[] = []
+  let size = 0
+  let problem = ""
+  const save = (clean: string): void => {
+    if (size > OUTPUT_LIMIT) return
+    size += clean.length
+    if (size > OUTPUT_LIMIT) clean += `[output after the first ${OUTPUT_LIMIT / 1048576} MiB was not saved]\n`
+    chunks.push(clean)
+    try {
+      if (!problem) fs.writeSync(saved, clean)
+    } catch (error) {
+      // A full disk must not end the runner while its tests run.
+      problem = `output.log is incomplete: ${String(error)}`
+    }
+  }
+  const pass = (stream: NodeJS.ReadableStream, target: NodeJS.WriteStream) => {
+    const lines = cleanLines(save)
+    stream.setEncoding("utf8")
+    stream.on("data", (text: string) => {
+      target.write(text)
+      lines.write(text)
+    })
+    return lines.end
+  }
+  const ends = [pass(child.stdout!, process.stdout), pass(child.stderr!, process.stderr)]
+  return {
+    finish(): { output: string; problem: string } {
+      child.stdout!.destroy()
+      child.stderr!.destroy()
+      for (const end of ends) end()
+      fs.closeSync(saved)
+      return { output: chunks.join(""), problem }
+    },
+  }
+}
+
+/** Records the machine's load until it is stopped. */
+function sampleMachine(): { samples: Sample[]; stop: () => void } {
+  const samples: Sample[] = []
+  let last = cpuTimes()
+  const timer = setInterval(() => {
+    const next = cpuTimes()
+    const total = next.total - last.total
+    samples.push({
+      at: now(),
+      cpu: total > 0 ? 100 * (1 - (next.idle - last.idle) / total) : 0,
+      freeMb: Math.round(os.freemem() / 1048576),
+    })
+    last = next
+  }, SAMPLE_MS)
+  return { samples, stop: () => clearInterval(timer) }
+}
+
+/** Shows the report of a run that did not pass, and saves everything about it in `directory`. */
+function saveRun(run: Run, directory: string, xml: string, redact: (text: string) => string): void {
+  const text = redact(report(run))
+  if (!passed(run)) {
+    // Shown before it is saved, so a full disk cannot take both.
+    const shown = clip(text, PRINT_LIMIT)
+    process.stdout.write(`\nTEST_REPORT_BEGIN\n${shown}TEST_REPORT_END\n`)
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Test failures\n\n\`\`\`\`text\n${shown}\n\`\`\`\`\n`)
+    }
+  }
+  fs.writeFileSync(path.join(directory, "report.txt"), text)
+  if (xml) fs.writeFileSync(path.join(directory, "junit.xml"), xml)
+  const about = {
+    command: run.command, result: resultOf(run), exitCode: run.exitCode, signal: run.signal,
+    started: new Date(run.startedAt).toISOString(), ms: Math.round(run.ms),
+    ...environment(),
+    fileTimes: Object.fromEntries([...run.fileTimes].sort(([, a], [, b]) => b - a)
+      .map(([file, took]) => [file, { ms: Math.round(took), recorded: run.recorded[file] ?? null }])),
+    samples: run.samples.map((sample) => ({ at: Math.round(sample.at - run.startedAt), cpu: Math.round(sample.cpu), freeMb: sample.freeMb })),
+  }
+  fs.writeFileSync(path.join(directory, "run.json"), `${redact(JSON.stringify(about, null, 2))}\n`)
+}
+
+/** Removes a passing run's directory, and the one around it only if nothing else is in it. */
+function discard(directory: string): void {
+  fs.rmSync(directory, { recursive: true, force: true })
+  try {
+    fs.rmdirSync(path.dirname(directory))
+  } catch {
+    // It holds earlier runs, or belongs to the caller.
+  }
+}
+
+/** Keeps the newest runs. Only names this file gives are touched: the directory can be anyone's. */
+function removeOldRuns(results: string): void {
+  const runs = fs.readdirSync(results).filter((name) => /^run-\d{4}-\d\d-\d\dT[\d-]+Z-\d+$/.test(name)).sort()
+  for (const old of runs.slice(0, -KEEP_RUNS)) fs.rmSync(path.join(results, old), { recursive: true, force: true })
+}
+
 async function main(extra: string[]): Promise<number> {
   const results = path.resolve(process.env.CURSOR_TEST_RESULTS || "test-results")
   const directory = path.join(results, `run-${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`)
@@ -478,56 +606,33 @@ async function main(extra: string[]): Promise<number> {
   const rawJunit = path.join(raw, "junit.xml")
   const args = testArguments(extra, rawJunit)
   const redact = redactor()
+
   const startedAt = now()
-
   const child = spawn(process.execPath, args, { env: { ...process.env, CURSOR_TEST_DIAGNOSTICS: files }, stdio: ["inherit", "pipe", "pipe"], windowsHide: true })
+  const kept = keepOutput(child, path.join(directory, "output.log"))
+  const machine = sampleMachine()
 
-  const kept = fs.openSync(path.join(directory, "output.log"), "w")
-  const chunks: string[] = []
-  let size = 0
-  const save = (clean: string): void => {
-    if (size > OUTPUT_LIMIT) return
-    size += clean.length
-    if (size > OUTPUT_LIMIT) clean += `[output after the first ${OUTPUT_LIMIT / 1048576} MiB was not saved]\n`
-    chunks.push(clean)
-    fs.writeSync(kept, clean)
+  const running = () => child.exitCode === null && child.signalCode === null ? child.pid : undefined
+  const stop = async (): Promise<{ stopped: string[]; unstopped: string[] }> => {
+    try {
+      const { stopped, left } = await stopProcesses(() => ownProcesses(running(), readFileLogs(files)), STOP_LIMIT_MS)
+      return { stopped: stopped.map(({ row }) => row), unstopped: left.map(({ row }) => row) }
+    } catch (error) {
+      // What the run started may still run; `bun test` itself must not.
+      child.kill("SIGKILL")
+      return { stopped: [], unstopped: [error instanceof Error ? error.message : String(error)] }
+    }
   }
-  const streams = [[child.stdout, process.stdout], [child.stderr, process.stderr]] as const
-  const ends = streams.map(([stream, target]) => {
-    const lines = cleanLines(save)
-    stream.setEncoding("utf8")
-    stream.on("data", (text: string) => {
-      target.write(text)
-      lines.write(text)
-    })
-    return lines.end
-  })
-
-  const samples: Sample[] = []
-  let last = cpuTimes()
-  const sampler = setInterval(() => {
-    const next = cpuTimes()
-    const total = next.total - last.total
-    samples.push({
-      at: now(),
-      cpu: total > 0 ? 100 * (1 - (next.idle - last.idle) / total) : 0,
-      freeMb: Math.round(os.freemem() / 1048576),
-    })
-    last = next
-  }, SAMPLE_MS)
-
-  let reason = "failed"
-  let stuck: string[] = []
-  const cut = (why: string) => {
-    if (reason !== "failed") return
-    reason = why
-    const running = descendants(child.pid!)
-    stuck = running.map(({ row }) => redact(row))
-    stop([child.pid!, ...running.map(({ pid }) => pid)])
+  let cut: string | undefined
+  let ended = false
+  let stopping: ReturnType<typeof stop> | undefined
+  const end = (why: string) => {
+    if (cut || ended) return
+    cut = why
+    stopping = stop()
   }
-  const limit = setTimeout(() => cut(`was stopped at its ${LIMIT_MINUTES}-minute limit`), LIMIT_MINUTES * 60_000)
-  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const
-  for (const signal of signals) process.on(signal, () => cut(`was cancelled by ${signal}`))
+  const limit = setTimeout(() => end(`was stopped at its ${LIMIT_MINUTES}-minute limit`), LIMIT_MINUTES * 60_000)
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => end(`was cancelled by ${signal}`))
 
   const [exitCode, signal] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve, reject) => {
     child.once("error", reject)
@@ -535,63 +640,36 @@ async function main(extra: string[]): Promise<number> {
     // A process a test left behind can hold the output open; the run is over.
     child.once("exit", (code, by) => setTimeout(() => resolve([code, by]), OUTPUT_GRACE_MS).unref())
   })
-  child.stdout.destroy()
-  child.stderr.destroy()
-  clearInterval(sampler)
+  ended = true
   clearTimeout(limit)
-  for (const end of ends) end()
-  fs.closeSync(kept)
+  machine.stop()
   const ms = now() - startedAt
+  const { output, problem } = kept.finish()
   const xml = fs.existsSync(rawJunit) ? redact(fs.readFileSync(rawJunit, "utf8")) : ""
   fs.rmSync(raw, { recursive: true, force: true })
   const logs = readFileLogs(files)
-  const abandoned = removeAbandoned(logs)
+  // A killed test process leaves its TMPDIR, and what it started can still write there.
+  if (logs.some((log) => fs.existsSync(tmpOf(log) ?? ""))) stopping ??= stop()
+  const { stopped, unstopped } = await stopping ?? { stopped: [], unstopped: [] }
+  const abandoned = clearAbandoned(logs, unstopped.length === 0)
 
-  if (exitCode === 0 && reason === "failed" && process.env.CURSOR_TEST_KEEP !== "1") {
-    fs.rmSync(directory, { recursive: true, force: true })
-    // Only an empty one: it can hold earlier runs, or belong to the caller.
-    try {
-      fs.rmdirSync(results)
-    } catch {
-      // Not empty.
-    }
-    return 0
-  }
-
-  if (xml) fs.writeFileSync(path.join(directory, "junit.xml"), xml)
-  const { failures, files: fileTimes, tests } = readJunit(xml)
+  const printed = printedResults(output)
   const run: Run = {
+    ...(xml ? readJunit(xml) : readOutput(printed, logs)),
     command: ["bun", ...args.map((argument) => argument.replace(rawJunit, "junit.xml"))].join(" "),
-    reason: exitCode === 0 && reason === "failed" ? "passed" : reason,
-    exitCode, signal, startedAt, ms, failures, fileTimes, tests, samples,
-    logs, abandoned,
-    output: chunks.join(""),
+    cut, exitCode, signal, startedAt, ms, output, printed, logs, stopped, unstopped, abandoned,
+    samples: machine.samples,
     recorded: recordedTimes(),
   }
-  let text = redact(report(run))
-  if (stuck.length) text += `\nProcesses when it was cut:\n${indent(stuck.join("\n"))}\n`
-  fs.writeFileSync(path.join(directory, "report.txt"), text)
-  fs.writeFileSync(path.join(directory, "run.json"), `${redact(JSON.stringify({
-    command: run.command, reason: run.reason, exitCode, signal, started: new Date(startedAt).toISOString(), ms: Math.round(ms),
-    ...environment(),
-    fileTimes: Object.fromEntries([...fileTimes].sort(([, a], [, b]) => b - a)
-      .map(([file, took]) => [file, { ms: Math.round(took), recorded: run.recorded[file] ?? null }])),
-    samples: samples.map((sample) => ({ at: Math.round(sample.at - startedAt), cpu: Math.round(sample.cpu), freeMb: sample.freeMb })),
-  }, null, 2))}\n`)
-
-  if (run.reason !== "passed") {
-    const shown = clip(text, PRINT_LIMIT)
-    process.stdout.write(`\nTEST_REPORT_BEGIN\n${shown}TEST_REPORT_END\n`)
-    if (process.env.GITHUB_STEP_SUMMARY) {
-      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Test failures\n\n\`\`\`\`text\n${shown}\n\`\`\`\`\n`)
-    }
+  if (passed(run) && process.env.CURSOR_TEST_KEEP !== "1") {
+    discard(directory)
+    return 0
   }
+  saveRun(run, directory, xml, redact)
+  if (problem) console.log(problem)
   console.log(`Test diagnostics kept in ${directory}`)
-  for (const old of fs.readdirSync(results).filter((name) => /^run-\d{4}-/.test(name)).sort().slice(0, -KEEP_RUNS)) {
-    fs.rmSync(path.join(results, old), { recursive: true, force: true })
-  }
-  if (run.reason === "passed") return 0
-  return exitCode || 1
+  removeOldRuns(results)
+  return passed(run) ? 0 : exitCode || 1
 }
 
 if (import.meta.main) process.exitCode = await main(process.argv.slice(2))

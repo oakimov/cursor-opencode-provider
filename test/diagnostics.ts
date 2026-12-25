@@ -1,8 +1,8 @@
 import { expect } from "bun:test"
-import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import { format } from "node:util"
+import { listProcesses, withDescendants } from "../scripts/lib/processes.js"
 import { redactor } from "../scripts/lib/redact.js"
 
 /**
@@ -83,24 +83,12 @@ export function noteProcess<T extends {
   return result
 }
 
-/** The processes this test file started and that still run. */
+/** The processes this test file started and that still run. Listing them takes Windows too long. */
 function processes(): string[] {
   if (process.platform === "win32") return []
   try {
-    const rows = execFileSync("ps", ["-A", "-o", "pid=,ppid=,pgid=,stat=,etime=,args="], { encoding: "utf8", timeout: 2_000 })
-      .split("\n").map((row) => row.trim()).filter(Boolean)
-      .map((row) => ({ row: row.slice(0, 300), pid: Number(row.split(/\s+/)[0]), parent: Number(row.split(/\s+/)[1]) }))
-    const owned = new Set([process.pid])
-    for (let grew = true; grew;) {
-      grew = false
-      for (const { pid, parent } of rows) {
-        if (owned.has(parent) && !owned.has(pid)) {
-          owned.add(pid)
-          grew = true
-        }
-      }
-    }
-    return rows.filter(({ pid, row }) => owned.has(pid) && !row.includes("ps -A -o pid=")).map(({ row }) => row)
+    const all = listProcesses()
+    return withDescendants(all.filter(({ pid }) => pid === process.pid), all).map(({ row }) => row)
   } catch {
     return []
   }

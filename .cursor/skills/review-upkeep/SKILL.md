@@ -81,9 +81,9 @@ elsewhere. Work on a branch from an up-to-date `main`.
    output has to build it, or it runs without the error. Everything the command
    started is stopped before the copy is removed.
 
-   A proof counts for the test, and the review files it loads, as they were.
-   After a later edit `record` and `finish` refuse it: `reprove` repeats every
-   such proof.
+   A proof counts only for the working tree it ran on, because nothing shows
+   reliably what a test depends on. Go on editing for the next item: `finish`
+   refuses proofs of an earlier tree, and `reprove` repeats them all at the end.
 6. **Record the outcome** with what you examined:
 
    ```bash
@@ -127,12 +127,12 @@ yourself. Test the wording of a changed instruction with a fresh reviewer on an
 1. Run `bun run typecheck`, `bun run build` and `bun run test`. If you added or
    split test files, refresh their recorded times with `bun run test:timings`.
    When a run fails, read the report it prints; `test-results/` keeps the rest.
-2. Run `python3 -B scripts/review-upkeep.py reprove`.
-3. Update [review-harness.md](../../../docs/review-harness.md) when a suite, probe
+2. Update [review-harness.md](../../../docs/review-harness.md) when a suite, probe
    or eval case was added.
+3. Run `python3 -B scripts/review-upkeep.py reprove`, after the last edit.
 4. Run `python3 -B scripts/review-upkeep.py finish`. It refuses pending items,
-   proofs of a test that changed since, files outside the review components and
-   instructions that differ.
+   files outside the review components, instructions that differ and proofs of
+   an earlier working tree.
 5. Commit the changes with `state.json` only when asked, and open no pull
    request unless asked.
 

@@ -32,6 +32,7 @@ import {
 } from "../src/shell-timeout.js"
 import { reapBackgroundSpawn } from "./background-spawn.js"
 import { stopProcessesUsing } from "./process-cleanup.js"
+import { SHELL_DEADLINE_MS } from "./short-timers.js"
 import { directoryLinkType, onPlatform, posixOnly } from "./platform.js"
 
 afterEach(() => resetCursorShellCalls())
@@ -368,10 +369,10 @@ describe("Cursor shell timeout translation", () => {
 
     it("reports a foreground deadline as a timeout, but not a command that prints the same line and exits 124", async () => {
       const id = "cursor_native_foreground_deadline"
-      const { output, exit } = await runNative(id, "printf before; exec sleep 30", 400)
-      expect({ output, exit }).toEqual({ output: "before\nTimed out after 400ms.\n", exit: 124 })
+      const { output, exit } = await runNative(id, "printf before; exec sleep 30", SHELL_DEADLINE_MS)
+      expect({ output, exit }).toEqual({ output: `before\nTimed out after ${SHELL_DEADLINE_MS}ms.\n`, exit: 124 })
       expect(captureCursorShellResult(id, output, { exit: 124 })).toBe(output)
-      expect(consumeCursorShellResult(id, output).outcome).toEqual({ kind: "timeout", timeoutMs: 400 })
+      expect(consumeCursorShellResult(id, output).outcome).toEqual({ kind: "timeout", timeoutMs: SHELL_DEADLINE_MS })
 
       const copy = "cursor_native_copied_notice"
       const copied = await runNative(copy, "printf 'before\\nTimed out after 20000ms.\\n'; exit 124", 20_000)
@@ -664,7 +665,7 @@ describe("Cursor shell timeout translation", () => {
     const root = mkdtempSync(path.join(tmpdir(), "cursor-soft-handoff-"))
     try {
       const pidFile = path.join(root, "pid")
-      const { stdout, exitCode } = await runSoftBackground(`echo $$ >'${pidFile}'; printf started; exec sleep 30`, "/bin/sh", { timeoutMs: 300 })
+      const { stdout, exitCode } = await runSoftBackground(`echo $$ >'${pidFile}'; printf started; exec sleep 30`, "/bin/sh", { timeoutMs: SHELL_DEADLINE_MS })
       process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL")
       expect(stdout).toMatch(/^started\n__CURSOR_SHELL_BACKGROUND__\d+:/)
       expect(exitCode).toBe(0)
@@ -679,8 +680,8 @@ describe("Cursor shell timeout translation", () => {
     const root = mkdtempSync(path.join(tmpdir(), "cursor-soft-timeout-"))
     try {
       const pidFile = path.join(root, "pid")
-      const result = await runSoftBackground(`echo $$ >'${pidFile}'; printf before; ${command}`, "/bin/sh", { timeoutMs: 1000, hardTimeoutMs: 300 })
-      expect(result).toEqual({ stdout: "before\n__CURSOR_SHELL_TIMEOUT__300\n", stderr: "", exitCode: 124 })
+      const result = await runSoftBackground(`echo $$ >'${pidFile}'; printf before; ${command}`, "/bin/sh", { timeoutMs: SHELL_DEADLINE_MS + 700, hardTimeoutMs: SHELL_DEADLINE_MS })
+      expect(result).toEqual({ stdout: `before\n__CURSOR_SHELL_TIMEOUT__${SHELL_DEADLINE_MS}\n`, stderr: "", exitCode: 124 })
       expect(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0)).toThrow()
     } finally { rmSync(root, { recursive: true, force: true }) }
   }, 15_000)
