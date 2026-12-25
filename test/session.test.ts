@@ -66,6 +66,38 @@ describe("SessionManager", () => {
     expect(mgr.findByExecIds(s.sessionId, [99])).toBeUndefined()
   })
 
+  it("remembers a bounded number of helper Runs, dropping the least recently used and no parent Run", () => {
+    const mgr = new SessionManager({ tombstoneLimit: 2 })
+    const [first, second, third, parent] = [fakeSession(), fakeSession(), fakeSession(), fakeSession()]
+    const deliver = (run: CursorSession, execId: number) => {
+      mgr.registerPending(execId, run, "shell_result")
+      mgr.resolve(run.sessionId, execId)
+    }
+    for (const helper of [first, second, third]) helper.sideRun = true
+    deliver(first, 1)
+    deliver(second, 1)
+    // A later result of the first helper makes the second the oldest.
+    deliver(first, 2)
+    deliver(parent, 1)
+    deliver(parent, 2)
+    expect([first, second, parent].map(run => mgr.wasSideRun(run))).toEqual([true, true, false])
+    deliver(third, 1)
+    expect([first, second, third].map(run => mgr.wasSideRun(run))).toEqual([true, false, true])
+    mgr.dispose()
+  })
+
+  it("keeps a bounded number of tool call routes, dropping the oldest binding", () => {
+    const mgr = new SessionManager({ tombstoneLimit: 2 })
+    mgr.bindToolCall("first", "run", 1)
+    mgr.bindToolCall("second", "run", 2)
+    mgr.bindToolCall("first", "run", 3)
+    mgr.bindToolCall("third", "run", 4)
+    expect(mgr.toolCallExec("second")).toBeUndefined()
+    expect(mgr.toolCallExec("first")).toEqual({ sessionId: "run", execId: 3 })
+    expect(mgr.toolCallExec("third")).toEqual({ sessionId: "run", execId: 4 })
+    mgr.dispose()
+  })
+
   it("stores optional toolName on pending for continuation unwrap gating", () => {
     const mgr = new SessionManager()
     const s = fakeSession()
