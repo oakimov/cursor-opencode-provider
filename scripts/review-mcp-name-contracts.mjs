@@ -59,20 +59,15 @@ function advertised() {
   }
 }
 
+// Descriptors keep the catalog's order. Look one up by position: a lookup by
+// name would go through the mapper under test and could pick another tool's.
 function descriptorFor(descriptors, hostName) {
-  const aliases = buildCustomWebToolAliases(CATALOG, SERVERS)
-  const advertisedName = aliases.advertisedTools.find((tool, index) =>
-    (CATALOG[index]?.name === hostName) || tool.sourceName === hostName || tool.name === hostName)?.name
-  const match = descriptors.find((descriptor, index) =>
-    CATALOG[index]?.name === hostName
-    || descriptor.tool_name === hostName
-    || mcpRealToolName(descriptor) === hostName
-    || descriptor.name === advertisedName)
-  if (!match) throw new Error(`no descriptor for ${hostName}`)
-  return match
+  const index = CATALOG.findIndex((tool) => tool.name === hostName)
+  if (index < 0 || descriptors.length !== CATALOG.length) throw new Error(`no descriptor for ${hostName}`)
+  return descriptors[index]
 }
 
-async function pumpCall(identity, { descriptors, aliases, permitted, catalog = CATALOG } = {}) {
+async function pumpCall(identity, { descriptors, aliases }) {
   const queue = [
     { flags: 0, payload: encodeMessage("AgentServerMessage", {
       exec_server_message: { id: 1, mcp_args: { ...identity, tool_call_id: "call" } },
@@ -100,11 +95,11 @@ async function pumpCall(identity, { descriptors, aliases, permitted, catalog = C
     displayToolCalls: new Map(),
     nextBridgedExecId: 900_000,
     blobs: new Map(),
-    toolCatalog: catalog,
+    toolCatalog: CATALOG,
     toolDescriptors: descriptors,
     toolAliases: aliases?.aliases,
     requestContext: {},
-    permittedToolNames: new Set(permitted ?? catalog.map((tool) => tool.name)),
+    permittedToolNames: new Set(CATALOG.map((tool) => tool.name)),
     usageEstimate: { inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, reasoningTokens: 0 },
     allowTools: true,
     pumpActive: true,
@@ -196,15 +191,16 @@ await check("dash-collision-fail-closed", async () => {
 
 await check("display-exec-agree", async () => {
   const { descriptors } = advertised()
-  const descriptor = descriptorFor(descriptors, "team-docs_list")
-  const display = parseDisplayToolCall("call", { mcp_tool_call: { args: {
-    provider_identifier: descriptor.provider_identifier, tool_name: descriptor.tool_name,
-  } } }, undefined, descriptors)
-  const parsed = parseExecServerMessage({ id: 1, mcp_args: {
-    provider_identifier: descriptor.provider_identifier, tool_name: descriptor.tool_name,
-  } }, undefined, descriptors)
-  if (display?.preferredToolName !== "team-docs_list" || parsed?.toolName !== "team-docs_list") {
-    throw new Error(`display ${display?.preferredToolName ?? "missing"} and exec ${parsed?.toolName ?? "missing"} disagree`)
+  for (const hostName of ["team-docs_team-docs_search", "slack_slack_read_channel", "linear_list_issues"]) {
+    const { name, provider_identifier, tool_name } = descriptorFor(descriptors, hostName)
+    for (const identity of [{ provider_identifier, tool_name }, { name }]) {
+      const label = identity.name ? "combined name" : "advertised identity"
+      const shown = parseDisplayToolCall("call", { mcp_tool_call: { args: identity } }, undefined, descriptors)
+      const parsed = parseExecServerMessage({ id: 1, mcp_args: identity }, undefined, descriptors)
+      if (shown?.preferredToolName !== hostName || parsed?.toolName !== hostName) {
+        throw new Error(`${label} of ${hostName}: display ${shown?.preferredToolName ?? "missing"}, exec ${parsed?.toolName ?? "missing"}`)
+      }
+    }
   }
 })
 
@@ -233,14 +229,11 @@ await check("competing-search-tools-stay-distinct", async () => {
   ]
   const catalog = buildCustomWebToolAliases(tools, ["notes"])
   const names = toolsToDescriptors(catalog.advertisedTools, "opencode", ["notes"]).map((descriptor) => descriptor.tool_name)
-  if (names.includes("custom_websearch") && names.filter((name) => name === "custom_websearch").length !== 1) {
-    throw new Error(`search aliases collided: ${names.join(",")}`)
-  }
-  if (!names.includes("notes_notes_web_search") || !names.includes("custom_websearch")) {
+  if (names.join() !== "notes_notes_web_search,custom_websearch,custom_webfetch") {
     throw new Error(`competing MCP search tools were not kept distinct: ${names.join(",")}`)
   }
-  if (catalog.aliases.has("custom_websearch") && catalog.aliases.get("custom_websearch") === "notes_notes_web_search") {
-    throw new Error("a server's own custom_websearch lost to a search alias")
+  if (catalog.aliases.has("custom_websearch")) {
+    throw new Error(`a server's own custom_websearch lost to an alias for ${catalog.aliases.get("custom_websearch")}`)
   }
 })
 

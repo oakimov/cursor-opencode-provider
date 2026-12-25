@@ -3,31 +3,19 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { buildSubject } from "./build-subject.js"
 
 const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/review-helper-isolation-contracts.mjs")
 
-function run(subject: string, env: NodeJS.ProcessEnv = process.env) {
+function run(subject: string, env: NodeJS.ProcessEnv) {
   const next = { ...env }
   delete next.CURSOR_API_KEY
   delete next.OPENCODE_AUTH_CONTENT
-  return spawnSync("node", [script, subject], { cwd: root, encoding: "utf8", timeout: 90_000, env: next })
+  return spawnSync("node", [script, subject], { cwd: root, encoding: "utf8", timeout: 20_000, env: next })
 }
 
-test("helper isolation contracts accept this tree", () => {
-  const result = run(root)
-  expect(result.status, result.stdout + result.stderr).toBe(0)
-  for (const scenario of [
-    "title-retry-keeps-parent", "reduced-catalog-retry-isolated", "parent-finishes-during-lookup",
-    "late-helper-result-isolated", "helper-retry-budget-separate", "summary-retry-same-seed",
-    "undrained-summary-keeps-result", "title-does-not-restore-parent-budget",
-  ]) {
-    expect(result.stdout).toContain(`HELPER_ISOLATION_CONTRACT=${scenario}:passed`)
-  }
-  expect(result.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=HELPER_ISOLATION_CONTRACTS:passed")
-}, 90_000)
-
-test("helper isolation contracts flag a recover that drops isolation, a shared retry budget and a lost side-run tombstone", () => {
+test("helper isolation contracts accept this tree and flag each missed bug by what it broke", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "helper-isolation-contract-"))
   try {
     const scratch = path.join(directory, "tmp")
@@ -44,8 +32,19 @@ test("helper isolation contracts flag a recover that drops isolation, a shared r
     fs.cpSync(path.join(root, "src"), path.join(directory, "src"), { recursive: true })
     fs.symlinkSync(path.join(root, "node_modules"), path.join(directory, "node_modules"), process.platform === "win32" ? "junction" : "dir")
     for (const file of ["tsconfig.json", "package.json"]) fs.copyFileSync(path.join(root, file), path.join(directory, file))
-    const build = spawnSync(process.execPath, ["run", "build"], { cwd: directory, encoding: "utf8", timeout: 45_000, env })
-    expect(build.status, build.stdout + build.stderr).toBe(0)
+    // Not the root's dist/: CI runs tests before building it, and it can be stale.
+    await buildSubject(directory, env)
+
+    const baseline = run(directory, env)
+    expect(baseline.status, baseline.stdout + baseline.stderr).toBe(0)
+    for (const scenario of [
+      "title-retry-keeps-parent", "reduced-catalog-retry-isolated", "parent-finishes-during-lookup",
+      "late-helper-result-isolated", "helper-retry-budget-separate", "summary-retry-same-seed",
+      "undrained-summary-keeps-result", "title-does-not-restore-parent-budget",
+    ]) {
+      expect(baseline.stdout).toContain(`HELPER_ISOLATION_CONTRACT=${scenario}:passed`)
+    }
+    expect(baseline.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=HELPER_ISOLATION_CONTRACTS:passed")
 
     const language = path.join(directory, "dist/language-model.js")
     const session = path.join(directory, "dist/session.js")
@@ -53,21 +52,29 @@ test("helper isolation contracts flag a recover that drops isolation, a shared r
     const sessionSource = fs.readFileSync(session, "utf8")
     const mutations = [
       [language, languageSource, "recover: (recovery) => openSession({ recovery, isolate: activeSession.sideRun })",
-        "recover: (recovery) => openSession({ recovery })", "title-retry-keeps-parent"],
-      [language, languageSource, '(admission.sideRun ? "helper:" : "")', '("")', "helper-retry-budget-separate"],
+        "recover: (recovery) => openSession({ recovery })", "title-retry-keeps-parent", "parent conversation stays bound"],
+      [language, languageSource, '(admission.sideRun ? "helper:" : "")', '("")', "title-does-not-restore-parent-budget", "Missing expected rejection: parent keeps its spent retry allowance"],
+      [language, languageSource, "if (reducedHelper || (busyPrior", "if ((busyPrior",
+        "parent-finishes-during-lookup", "Run 1 leaves the parent conversation"],
+      [language, languageSource, "const replayHelper = sideRun", "const replayHelper = false",
+        "summary-retry-same-seed", "helper retry resends the same seed"],
+      [language, languageSource, "admission.includePriorResults = true", "admission.includePriorResults = false",
+        "undrained-summary-keeps-result", "helper seed holds build output"],
       [session, sessionSource, "return this.getTombstone(this.key(result.sessionId, result.execId))?.sideRun === true;",
-        "return false;", "late-helper-result-isolated"],
+        "return false;", "late-helper-result-isolated", "parent conversation stays bound"],
     ] as const
-    for (const [file, source, before, after, scenario] of mutations) {
+    for (const [file, source, before, after, scenario, claim] of mutations) {
       expect(source.split(before), before).toHaveLength(2)
       fs.writeFileSync(file, source.replace(before, after))
       const result = run(directory, env)
       fs.writeFileSync(file, source)
       expect(result.status, result.stdout + result.stderr).toBe(1)
-      expect(result.stderr).toContain(`HELPER_ISOLATION_CONTRACT=${scenario}:failed`)
+      // The base comparison reads this line only, so it has to name the failed claim.
+      expect(result.stderr.split("\n")).toContain(`HELPER_ISOLATION_CONTRACT=${scenario}:failed ${claim}`)
       expect(result.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=HELPER_ISOLATION_CONTRACTS:failed")
     }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
-}, 120_000)
+  // The build limit plus all seven contract runs at theirs.
+}, 240_000)

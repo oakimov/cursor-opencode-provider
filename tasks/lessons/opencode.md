@@ -1230,7 +1230,11 @@ These are failure lessons shared by both hosts, not a replacement for
   background shell's marker PID leaves compound-command descendants alive;
   stop its tree and await exit (`test/background-spawn.test.ts`). A failed
   process listing or a writer surviving termination must fail cleanup, not
-  silently permit removal (`test/process-cleanup.test.ts`). Test log content
+  silently permit removal (`test/process-cleanup.test.ts`). `spawnSync`'s
+  timeout has the same gap: it stopped a copied build's bun parent while `tsc`
+  went on writing `dist/`. Build copies with `buildSubject`
+  (`test/build-subject.test.ts`), and never test against the root's `dist/`:
+  CI runs tests before building it. Test log content
   separately from its path-bearing diagnostic header (`test/debug.test.ts`).
   A fixture writer that opens its file with create can bring it back between
   a remover's unlink and rmdir: the review fixture's defective runner then

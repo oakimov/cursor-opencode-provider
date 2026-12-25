@@ -35,18 +35,18 @@ test("MCP name contracts accept this tree", () => {
   expect(result.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=MCP_NAME_CONTRACTS:passed")
 })
 
-test("MCP name contracts flag prefix stripping, dash collisions and alias suffix theft", () => {
+test("MCP name contracts flag prefix stripping, dash collisions, alias suffix theft and a display without the catalog", () => {
   const directory = copySubject()
   try {
-    const tools = path.join(directory, "src/protocol/tools.ts")
-    const original = fs.readFileSync(tools, "utf8")
     const mutations = [
       [
+        "src/protocol/tools.ts",
         "toolName: bare.startsWith(prefix) ? opencodeName : bare,",
         "toolName: bare,",
         "prefix-repeat-roundtrip",
       ],
       [
+        "src/protocol/tools.ts",
         `    const matches = descriptors.filter(d => d.name === args.name && d.tool_name)
     if (matches.length) {
       const candidates = args.provider_identifier
@@ -58,15 +58,25 @@ test("MCP name contracts flag prefix stripping, dash collisions and alias suffix
         "dash-collision-fail-closed",
       ],
       [
+        "src/protocol/tools.ts",
         "  if (hostNames?.has(toolName)) return toolName\n",
         "",
         "alias-suffix-keeps-exact-host-id",
       ],
+      [
+        "src/protocol/tool-call-bridge.ts",
+        "mcpCallToolName(args, descriptors)",
+        "mcpRealToolName(args)",
+        "display-exec-agree",
+      ],
     ] as const
-    for (const [before, after, scenario] of mutations) {
+    for (const [name, before, after, scenario] of mutations) {
+      const file = path.join(directory, name)
+      const original = fs.readFileSync(file, "utf8")
       expect(original.split(before), before).toHaveLength(2)
-      fs.writeFileSync(tools, original.replace(before, after))
+      fs.writeFileSync(file, original.replace(before, after))
       const result = run(directory)
+      fs.writeFileSync(file, original)
       expect(result.status, result.stdout + result.stderr).toBe(1)
       expect(result.stderr).toContain(`MCP_NAME_CONTRACT=${scenario}:failed`)
       expect(result.stdout).toContain("MCP_NAME_CONTRACT=ordinary-mcp-control:passed")
@@ -75,4 +85,4 @@ test("MCP name contracts flag prefix stripping, dash collisions and alias suffix
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
-})
+}, 60_000)

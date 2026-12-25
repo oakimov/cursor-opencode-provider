@@ -3,11 +3,12 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { buildSubject } from "./build-subject.js"
 
 const root = path.resolve(import.meta.dir, "..")
 const windows = process.platform === "win32"
 
-test("the trusted Run check detects cache-root and file-generation mutants", () => {
+test("the trusted Run check detects cache-root and file-generation mutants", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-cache-contract-"))
   try {
     const env = { ...process.env, NODE_COMPILE_CACHE: path.join(directory, "node-cache"), XDG_CACHE_HOME: path.join(directory, "cache") }
@@ -15,8 +16,7 @@ test("the trusted Run check detects cache-root and file-generation mutants", () 
     fs.cpSync(path.join(root, "src"), path.join(directory, "src"), { recursive: true })
     for (const file of ["tsconfig.json", "package.json"]) fs.copyFileSync(path.join(root, file), path.join(directory, file))
     fs.symlinkSync(path.join(root, "node_modules"), path.join(directory, "node_modules"), windows ? "junction" : "dir")
-    const built = spawnSync(process.execPath, ["run", "build"], { cwd: directory, encoding: "utf8", timeout: 20_000, env })
-    expect(built.status, built.stderr).toBe(0)
+    await buildSubject(directory, env)
     const file = path.join(directory, "dist/language-model.js")
     const original = fs.readFileSync(file, "utf8")
     const condition = "availableModelsCache?.filePath === filePath && availableModelsCache.generation === generation"
@@ -46,4 +46,5 @@ test("the trusted Run check detects cache-root and file-generation mutants", () 
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
-}, windows ? 150_000 : 60_000)
+  // The build limit plus all four contract runs at theirs.
+}, windows ? 240_000 : 180_000)

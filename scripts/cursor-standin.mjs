@@ -181,7 +181,7 @@ const toolNames = (servers) => Object.fromEntries((servers ?? []).map((server) =
 function advertisedTool(call, catalog) {
   const names = catalog?.[call.server] ?? []
   const host = `${call.server}_${call.tool}`
-  return names.find((name) => name === call.tool || name === host || name.endsWith(`_${call.tool}`)) ?? call.tool
+  return names.includes(host) ? host : call.tool
 }
 
 function callResult(result) {

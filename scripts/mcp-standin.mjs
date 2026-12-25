@@ -2,10 +2,11 @@
 //
 //   node scripts/mcp-standin.mjs <server name> [extra tool ...]
 //
-// `echo` answers "<server name> received <text>", so a result shows which
-// server ran the call. An extra tool whose name repeats the server id covers
-// MCP tools whose own name starts with their server's. It stops when the host
-// closes stdin.
+// `echo` answers "<server name> received <text>" and an extra tool
+// "<server name> <tool> received <text>", so a result shows which server and
+// tool ran the call. An extra tool whose name repeats the server id covers MCP
+// tools whose own name starts with their server's. It stops when the host closes
+// stdin.
 
 import { createInterface } from "node:readline"
 
@@ -33,7 +34,7 @@ function answer({ method, params }) {
       return { tools }
     case "tools/call":
       return names.has(params.name)
-        ? { content: [{ type: "text", text: `${server} received ${params.arguments?.text}` }] }
+        ? { content: [{ type: "text", text: `${params.name === echo.name ? server : `${server} ${params.name}`} received ${params.arguments?.text}` }] }
         : undefined
     default:
       return undefined

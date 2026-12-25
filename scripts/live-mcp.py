@@ -228,8 +228,8 @@ def prefix_calls():
 
 
 def prefix_results():
-    return [[f"direct.docs received direct_docs {PREFIX_TOOL}"],
-            [f"direct.docs received direct_docs {PREFIX_TOOL}"]]
+    # The answer names the tool that ran, so a call routed to `echo` fails.
+    return [[f"direct.docs {PREFIX_TOOL} received direct_docs {PREFIX_TOOL}"]] * 2
 
 
 def every_direct(server, standin, peer, agent="build"):

@@ -31,6 +31,21 @@ async function check(name, run) {
   }
 }
 
+// isolated-check.sh compares only the first line of a failure with the merge
+// base's. Node's own messages start alike for every assertion, so a new failure
+// would pass for the old one: start each with what it checks, without run ids.
+function claim(assertion, actual, expected, what) {
+  try {
+    assertion(actual, expected)
+  } catch (error) {
+    throw new Error(`${what}\n${error.message.replace(/^/gm, "  ")}`)
+  }
+}
+const same = (actual, expected, what) => claim(assert.equal, actual, expected, what)
+const differs = (actual, expected, what) => claim(assert.notEqual, actual, expected, what)
+const matches = (actual, pattern, what) => claim(assert.match, actual, pattern, what)
+const lacks = (actual, pattern, what) => claim(assert.doesNotMatch, actual, pattern, what)
+
 function seedText(action) {
   const parts = (action?.prepend_user_messages ?? []).map((part) => part.text ?? "")
   return [...parts, action?.user_message?.text ?? ""].join("\n\n")
@@ -230,15 +245,15 @@ async function checkHelperIsolation() {
       })
       const prompt = [user("Run make")]
       const call = callOf(await read(prompt))
-      assert.equal(textOf(await read([user("Name this session")], { tools: [] })), "A title")
-      assert.equal(runs.length, 3)
-      assert.equal(conversation(), runs[0].request.conversation_id)
-      assert.notEqual(runs[1].request.conversation_id, runs[0].request.conversation_id)
-      assert.notEqual(runs[2].request.conversation_id, runs[0].request.conversation_id)
-      assert.equal(runs[1].request.action.resume_action, undefined)
-      assert.equal(runs[2].request.action.resume_action, undefined)
-      assert.equal(seedText(runs[2].request.action.user_message_action), seedText(runs[1].request.action.user_message_action))
-      assert.equal(textOf(await read(withResult(prompt, call, "ok"))), "Built.")
+      same(textOf(await read([user("Name this session")], { tools: [] })), "A title", "helper answer")
+      same(runs.length, 3, "number of Runs")
+      same(conversation(), runs[0].request.conversation_id, "parent conversation stays bound")
+      differs(runs[1].request.conversation_id, runs[0].request.conversation_id, "Run 1 leaves the parent conversation")
+      differs(runs[2].request.conversation_id, runs[0].request.conversation_id, "Run 2 leaves the parent conversation")
+      same(runs[1].request.action.resume_action, undefined, "Run 1 is not a resume")
+      same(runs[2].request.action.resume_action, undefined, "Run 2 is not a resume")
+      same(seedText(runs[2].request.action.user_message_action), seedText(runs[1].request.action.user_message_action), "helper retry resends the same seed")
+      same(textOf(await read(withResult(prompt, call, "ok"))), "Built.", "parent answer after the helper")
     })
 
     await scenario("reduced-catalog-retry-isolated", async ({ runs, read, textOf, callOf, withResult, receive, conversation, refuse, parentHold }) => {
@@ -249,10 +264,10 @@ async function checkHelperIsolation() {
       })
       const prompt = [user("Run make")]
       const call = callOf(await read(prompt))
-      assert.equal(textOf(await read([user("Check the docs")], { tools: [tool("read")] })), "A title")
-      assert.equal(conversation(), runs[0].request.conversation_id)
-      assert.equal(seedText(runs[2].request.action.user_message_action), "Check the docs")
-      assert.equal(textOf(await read(withResult(prompt, call, "ok"))), "Built.")
+      same(textOf(await read([user("Check the docs")], { tools: [tool("read")] })), "A title", "helper answer")
+      same(conversation(), runs[0].request.conversation_id, "parent conversation stays bound")
+      same(seedText(runs[2].request.action.user_message_action), "Check the docs", "helper retry resends its own request")
+      same(textOf(await read(withResult(prompt, call, "ok"))), "Built.", "parent answer after the helper")
     })
 
     await scenario("parent-finishes-during-lookup", async ({ runs, read, textOf, callOf, withResult, receive, conversation, refuse, parentHold }) => {
@@ -269,16 +284,16 @@ async function checkHelperIsolation() {
         generate: true,
         getAccessToken: async () => {
           if (!finished) {
-            assert.equal(textOf(await read(withResult(prompt, call, "ok"))), "Built.")
+            same(textOf(await read(withResult(prompt, call, "ok"))), "Built.", "parent answer after the helper")
             finished = true
           }
           return "review-fixture-token"
         },
       })
-      assert.ok(answer.content.some((part) => part.type === "text" && part.text === "A title"))
-      assert.notEqual(runs[1].request.conversation_id, runs[0].request.conversation_id)
-      assert.equal(seedText(runs[2].request.action.user_message_action), "Check the docs")
-      assert.equal(conversation(), runs[0].request.conversation_id)
+      same(textOf(answer.content.map((part) => ({ ...part, type: `${part.type}-delta`, delta: part.text }))), "A title", "helper answer")
+      differs(runs[1].request.conversation_id, runs[0].request.conversation_id, "Run 1 leaves the parent conversation")
+      same(seedText(runs[2].request.action.user_message_action), "Check the docs", "helper retry resends its own request")
+      same(conversation(), runs[0].request.conversation_id, "parent conversation stays bound")
     })
 
     await scenario("late-helper-result-isolated", async ({ runs, read, textOf, callOf, withResult, receive, conversation, parentHold }) => {
@@ -302,11 +317,11 @@ async function checkHelperIsolation() {
       for (const held of sessions.sessionManager.openSessionsStoppedWith(SESSION)) {
         if (held.conversationId !== parentId) sessions.sessionManager.close(held, "remote-error")
       }
-      assert.equal(textOf(await read(withResult(prompt, call, "ok"))), "Built.")
-      assert.equal(textOf(await read(withResult(helper, helperCall, "helper output"), { tools: [tool("bash")] })), "A title")
-      assert.match(seedText(runs[2].request.action.user_message_action), /helper output/)
-      assert.equal(conversation(), parentId)
-      assert.notEqual(runs[2].request.conversation_id, parentId)
+      same(textOf(await read(withResult(prompt, call, "ok"))), "Built.", "parent answer after the helper")
+      same(textOf(await read(withResult(helper, helperCall, "helper output"), { tools: [tool("bash")] })), "A title", "helper answer")
+      matches(seedText(runs[2].request.action.user_message_action), /helper output/, "helper seed holds helper output")
+      same(conversation(), parentId, "parent conversation stays bound")
+      differs(runs[2].request.conversation_id, parentId, "Run 2 leaves the parent conversation")
     })
 
     await scenario("helper-retry-budget-separate", async ({ runs, read, textOf, callOf, withResult, receive, refuse, parentHold, titleAnswer }) => {
@@ -318,24 +333,24 @@ async function checkHelperIsolation() {
       })
       const prompt = [user("Run make")]
       const call = callOf(await read(prompt, { retry: { maxAttempts: 2 } }))
-      assert.equal(textOf(await read([{ role: "system", content: "Name the session" }, ...prompt], {
+      same(textOf(await read([{ role: "system", content: "Name the session" }, ...prompt], {
         tools: [], retry: { maxAttempts: 2 },
-      })), "A title")
-      assert.equal(runs.length, 4)
-      assert.equal(textOf(await read(withResult(prompt, call, "ok"))), "Built.")
+      })), "A title", "helper answer")
+      same(runs.length, 4, "number of Runs")
+      same(textOf(await read(withResult(prompt, call, "ok"))), "Built.", "parent answer after the helper")
     })
 
-    await scenario("summary-retry-same-seed", async ({ runs, read, receive, refuse }) => {
+    await scenario("summary-retry-same-seed", async ({ runs, read, withResult, receive, refuse }) => {
       receive((run, message, stream) => {
         if (run.index === 0 && message.run_request) { refuse(stream); return true }
         return false
       })
-      const history = withResultPlaceholder([user("Run make")], "previous", "old tool output")
+      const history = withResult([user("Run make")], "previous", "old tool output")
       await read([...history, user("Summarize this session")], { tools: [] })
       const first = seedText(runs[0].request.action.user_message_action)
-      assert.match(first, /Summarize this session/)
-      assert.doesNotMatch(first, /old tool output/)
-      assert.equal(seedText(runs[1].request.action.user_message_action), first)
+      matches(first, /Summarize this session/, "helper seed holds Summarize this session")
+      lacks(first, /old tool output/, "helper seed leaves out old tool output")
+      same(seedText(runs[1].request.action.user_message_action), first, "helper retry resends the same seed")
     })
 
     await scenario("undrained-summary-keeps-result", async ({ runs, read, callOf, withResult, receive, conversation, refuse, parentHold }) => {
@@ -356,9 +371,9 @@ async function checkHelperIsolation() {
       const call = callOf(await read(prompt))
       await read([...withResult(prompt, call, "build output"), user("Summarize the result")], { tools: [] })
       const summary = seedText(runs[1].request.action.user_message_action)
-      assert.match(summary, /build output/)
-      assert.equal(seedText(runs[2].request.action.user_message_action), summary)
-      assert.equal(conversation(), runs[0].request.conversation_id)
+      matches(summary, /build output/, "helper seed holds build output")
+      same(seedText(runs[2].request.action.user_message_action), summary, "helper retry resends the same seed")
+      same(conversation(), runs[0].request.conversation_id, "parent conversation stays bound")
     })
 
     await scenario("title-does-not-restore-parent-budget", async ({ runs, read, textOf, callOf, withResult, receive, refuse, parentHold }) => {
@@ -370,12 +385,13 @@ async function checkHelperIsolation() {
       })
       const prompt = [user("Run make")]
       const call = callOf(await read(prompt, { retry: { maxAttempts: 2 } }))
-      assert.equal(textOf(await read([{ role: "system", content: "Name the session" }, ...prompt], { tools: [] })), "A title")
+      same(textOf(await read([{ role: "system", content: "Name the session" }, ...prompt], { tools: [] })), "A title", "helper answer")
       await assert.rejects(
         () => read(withResult(prompt, call, "ok"), { retry: { maxAttempts: 2 }, toolChoice: { type: "none" } }),
         /failed after 2 attempts/,
+        "parent keeps its spent retry allowance",
       )
-      assert.equal(runs.length, 3)
+      same(runs.length, 3, "number of Runs")
     })
   } finally {
     transport.routeHttp2ConnectionsForTests()
@@ -386,12 +402,6 @@ async function checkHelperIsolation() {
       else process.env[key] = savedProxy[key]
     }
   }
-}
-
-function withResultPlaceholder(prompt, toolCallId, value) {
-  return [...prompt,
-    { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
-    { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value } }] }]
 }
 
 await checkHelperIsolation()
