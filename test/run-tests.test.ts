@@ -335,6 +335,11 @@ test("every automated run uses the runner and keeps its diagnostics", () => {
       if (job.includes("- name: Build")) expect(job.indexOf("- name: Build")).toBeLessThan(job.indexOf("- name: Test\n"))
       expect(job).toMatch(/- name: Keep test diagnostics\n +if: \$\{\{ failure\(\) \|\| cancelled\(\) \}\}\n +uses: actions\/upload-artifact@[0-9a-f]{40} /)
       expect(job).toContain("path: test-results/")
+      // A step after the upload would lose its report, and so would one whose
+      // report stays in the tree that it removes.
+      const [before, after] = job.split("- name: Keep test diagnostics\n") as [string, string]
+      expect(after).not.toMatch(/bun run test\n|check_unit_tests|test_harness_test/)
+      if (before.includes("check_unit_tests")) expect(before).toMatch(/trap check_cleanup EXIT\n[\s\S]*check_open_logs [\s\S]*check_unit_tests/)
     }
     // Only a head without the runner starts `bun test` itself.
     const direct = read(file).split("\n").filter((line) => /^\s*(run: )?bun test\b/.test(line)).map((line) => line.trim())

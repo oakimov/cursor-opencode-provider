@@ -56,15 +56,6 @@ jobs:
       - name: Test
         run: bun run test
 
-      - name: Keep test diagnostics
-        if: ${{ failure() || cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-diagnostics-macos-${{ github.run_attempt }}
-          path: test-results/
-          if-no-files-found: ignore
-          retention-days: 14
-
       - name: Test native harness selection and lifecycle
         if: ${{ !cancelled() }}
         run: python3 -B test/test_harness_test.py
@@ -77,9 +68,22 @@ jobs:
           source scripts/isolated-check.sh
           trap check_cleanup EXIT
           worktree="$(mktemp -d "${TMPDIR:-/tmp}/cursor-sandbox-tests.XXXXXX")"
+          compare_dir="$(mktemp -d "${TMPDIR:-/tmp}/cursor-sandbox-logs.XXXXXX")"
+          pr=sandbox
+          check_open_logs "$GITHUB_SHA"
           git archive HEAD | tar -x -C "$worktree"
           check_step INSTALL bun install --frozen-lockfile --ignore-scripts
           check_unit_tests isolated-check check-cancellation review-scripts run-tests
+
+      # After every step that runs tests: a failure of any of them is kept.
+      - name: Keep test diagnostics
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-diagnostics-macos-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The full suite on native Windows: file replacement and path rules, hidden
   # child processes under a console-less host, and the device id from the real

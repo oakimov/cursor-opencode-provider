@@ -737,6 +737,60 @@ exit 0
     }
   })
 
+  it.skipIf(posixOnly)("keeps the test runner's report of a failed check, and nothing from outside the tree", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-kept-")))
+    const outside = path.join(directory, "outside")
+    fs.mkdirSync(outside)
+    fs.writeFileSync(path.join(outside, "private.txt"), "private")
+    const report = `
+      mkdir -p "$worktree/test-results/run-1/files"
+      cd "$worktree/test-results/run-1"
+      echo why > report.txt
+      echo events > files/1.jsonl
+      ln -s "${outside}/private.txt" linked.txt
+      ln -s "${outside}" linked
+      mkfifo pipe`
+    const listed = (logs: string) => (fs.readdirSync(logs, { recursive: true }) as string[]).sort()
+    try {
+      const failed = keptCheck(directory, `${report}; return 5`, 'exit "$code"')
+      expect(failed.status, failed.stderr).toBe(5)
+      expect(failed.stderr).toBe("")
+      const logs = failed.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!
+      expect(listed(logs)).toEqual(["STEP.log", "test-results", "test-results/run-1", "test-results/run-1/files", "test-results/run-1/files/1.jsonl", "test-results/run-1/report.txt"])
+      expect(fs.readFileSync(path.join(logs, "test-results/run-1/report.txt"), "utf8")).toBe("why\n")
+      expect(fs.readdirSync(path.join(directory, "trees"))).toEqual([])
+
+      // The whole directory can be a link as well.
+      const linked = keptCheck(directory, `ln -s "${outside}" "$worktree/test-results"; return 5`, 'exit "$code"')
+      expect(linked.status, linked.stderr).toBe(5)
+      expect(listed(linked.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!)).toEqual(["STEP.log"])
+      expect(fs.readdirSync(outside)).toEqual(["private.txt"])
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(posixOnly)("bounds the test reports it keeps", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-kept-")))
+    const source = path.join(directory, "source")
+    fs.mkdirSync(source)
+    for (const name of ["a", "b", "c"]) fs.writeFileSync(path.join(source, name), "12345")
+    const kept = (target: string, limits: string) => {
+      const result = spawnSync("python3", ["-B", "-c",
+        `import sys; sys.path.insert(0, sys.argv[1]); from keep_files import Copier; c = Copier(${limits}); c.tree(sys.argv[2], sys.argv[3]); print(c.problems)`,
+        path.join(root, "scripts/lib"), source, path.join(directory, target)], { encoding: "utf8", env: { PATH: SYSTEM_PATH } })
+      expect(result.status, result.stderr).toBe(0)
+      return [result.stdout.trim(), ...fs.readdirSync(path.join(directory, target)).sort().map((name) => fs.readFileSync(path.join(directory, target, name), "utf8"))]
+    }
+    try {
+      expect(kept("all", "")).toEqual(["[]", "12345", "12345", "12345"])
+      expect(kept("files", "files=2")).toEqual(["['too many files; the rest is left out']", "12345", "12345"])
+      expect(kept("size", "size=7")).toEqual(["['too large; the rest is left out']", "12345", "12"])
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it.skipIf(posixOnly)("does not archive a commit other than the trusted one", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-trust-"))
     const log = path.join(directory, "git.log")

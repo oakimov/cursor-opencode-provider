@@ -170,7 +170,7 @@ macOS a detached process is found only when its command names that directory.
 | Your checkout | `test-results/run-<time>/`: `report.txt`, `output.log`, `junit.xml`, `run.json` (commit, versions, load, file times) and `files/` (what each test file did, and copies of its leftovers); the last ten runs |
 | CI and publish | the same directory as the `test-diagnostics-<job>-<attempt>` artifact for 14 days, and the report in the job summary |
 | `scripts/test-harness.py` | `HARNESS_LOGS=` names it: every check's output, and on the native backend the run directory |
-| `scripts/isolated-check.sh` | `CHECK_LOGS=` names it: the output of every step, the contract probes and live runs included |
+| `scripts/isolated-check.sh` | `CHECK_LOGS=` names it: the output of every step, the contract probes and live runs included, and in `test-results/` the run directory of the unit tests |
 
 The logs are written while the tests run, so they also explain a worker that
 crashed, a cancelled job and a run stopped at its limit of 20 minutes

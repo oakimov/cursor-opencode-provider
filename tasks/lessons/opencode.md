@@ -1245,6 +1245,8 @@ These are failure lessons shared by both hosts, not a replacement for
   or the disk was full, the closed pipe killed the whole check. A tool on PATH is
   not a tool that runs: try it before relying on it, and let a copy fail without
   its source (`check_open_logs`, `Keeper` in `scripts/lib/keep_output.py`).
+  Before a tree is removed, copy out the report written into it, and upload a
+  job's diagnostics after its last test step.
 - **`/usr/bin` is not where every Linux keeps its tools.** NixOS has only `env`
   there and `sh` in `/bin`, so the boundary and every test with a fixed
   `/usr/bin:/bin` failed. Detect it by the missing tools, not by `/nix/store`,

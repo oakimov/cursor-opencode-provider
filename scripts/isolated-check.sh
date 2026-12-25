@@ -65,7 +65,8 @@
 #
 # The complete output of every step, with credentials stripped, is kept in
 # test-results/check-<pr>-<commit>-<time>/ (or under $CURSOR_TEST_RESULTS)
-# when anything fails. CHECK_LOGS names the directory.
+# when anything fails, with the test runner's own report in its test-results/.
+# CHECK_LOGS names the directory.
 #
 # Exit 0 when install, build, typecheck, unit tests, and any contract failure
 # the pull request introduces all pass. A contract diagnostic that already
@@ -535,6 +536,10 @@ check_close_logs() {
     rm -rf "$check_log_dir"
     rmdir "${check_log_dir%/*}" 2>/dev/null || true
   else
+    # The test runner writes its report into the tree, which goes away next.
+    if [[ -n "$worktree" && -d "$worktree/test-results" ]]; then
+      python3 -B "$ROOT/scripts/lib/keep_files.py" "$worktree/test-results" "$check_log_dir/test-results" || true
+    fi
     echo "CHECK_LOGS=$check_log_dir" >&"$check_stdout"
   fi
   check_log_dir=""
