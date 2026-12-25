@@ -6,6 +6,7 @@ import path from "node:path"
 import { text } from "node:stream/consumers"
 import { lineRedactor, redactor } from "../scripts/lib/redact.js"
 import { outputOf, readFileLogs, readJunit, testArguments } from "../scripts/run-tests.js"
+import { projectPath } from "./diagnostics.js"
 import { directoryLinkType, posixOnly } from "./platform.js"
 
 setDefaultTimeout(60_000)
@@ -281,6 +282,21 @@ describe("reading a run", () => {
       fs.rmSync(directory, { recursive: true, force: true })
     }
   })
+})
+
+test("a file keeps its project name when only one of the two paths goes through another name", () => {
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "run-tests-")))
+  try {
+    const [real, other] = [path.join(directory, "real"), path.join(directory, "other")]
+    fs.mkdirSync(path.join(real, "test"), { recursive: true })
+    fs.writeFileSync(path.join(real, "test/a.test.ts"), "")
+    fs.symlinkSync(real, other, directoryLinkType)
+    expect(projectPath(other, path.join(real, "test/a.test.ts"))).toBe("test/a.test.ts")
+    expect(projectPath(real, path.join(other, "test", "a.test.ts"))).toBe("test/a.test.ts")
+    expect(projectPath(other, path.join(real, "test/gone.test.ts"))).toContain("gone.test.ts")
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 describe("credentials in kept output", () => {

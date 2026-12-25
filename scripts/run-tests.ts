@@ -237,6 +237,8 @@ function describeFailure(run: Run, failure: Failure, index: number): string {
     parts.push(`   Worker process ${log.pid}${earlier.length ? `, which had run ${earlier.length} file(s), last ${earlier.slice(-3).map((other) => other.file).join(", ")}` : ", as its first file"}.`)
     const before = log.events.filter((event) => event.event === "end" && (!start || event.at < start.at)).slice(-3)
     if (before.length) parts.push(`   Tests just before it in the file: ${before.map((event) => event.test).join(" | ")}`)
+  } else {
+    parts.push(`   No diagnostics were recorded for this file; recorded: ${run.logs.map((other) => other.file).slice(0, 10).join(", ") || "none"}`)
   }
   if (failure.name === "(worker crashed)" && log) {
     parts.push(`   Test it was running: ${unfinished([log])[0]?.test ?? "none"}`)

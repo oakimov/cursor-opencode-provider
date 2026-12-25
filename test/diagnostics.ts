@@ -23,6 +23,7 @@ delete process.env[DIAGNOSTICS_ENV]
 
 // Kept from before any test replaces them.
 const { appendFileSync, mkdirSync, writeFileSync, readFileSync, readdirSync, lstatSync } = fs
+const longPath = fs.realpathSync.native
 const redact = redactor()
 const stem = `${process.pid}-${Math.round(performance.now() * 1000)}`
 
@@ -201,9 +202,24 @@ function recordConsole(): void {
   }
 }
 
+/**
+ * A file as the runner names it. On Windows one of the two paths can use short
+ * names (`C:\\Users\\RUNNER~1`) and the other long ones; `native` expands them.
+ */
+export function projectPath(directory: string, file: string): string {
+  const resolved = (name: string) => {
+    try {
+      return longPath(name)
+    } catch {
+      return name
+    }
+  }
+  return path.relative(resolved(directory), resolved(file)).split(path.sep).join("/")
+}
+
 export function fileStarted(): void {
   if (directory) recordConsole()
-  write("file", { file: path.relative(process.cwd(), Bun.main).split(path.sep).join("/"), pid: process.pid })
+  write("file", { file: projectPath(process.cwd(), Bun.main), pid: process.pid })
 }
 
 export function fileEnded(): void {
