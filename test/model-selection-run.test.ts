@@ -3,6 +3,7 @@ import { selectTurnVideos } from "../src/opencode2/native-video.js"
 import type { SessionContext } from "../src/opencode2/types.js"
 import { afterAll, afterEach, beforeAll, expect, it } from "bun:test"
 import { APICallError, type JSONValue } from "@ai-sdk/provider"
+import { existsSync } from "node:fs"
 import fs from "node:fs/promises"
 import http2 from "node:http2"
 import os from "node:os"
@@ -137,6 +138,21 @@ it("delivers original mixed media through the SDK and warns when the checkpoint 
     expect(JSON.stringify(action())).toContain("lookup")
   }))
 
+it("has its cache directory created once the saves are settled, so removing it is final", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-model-cache-"))
+  // Many levels take a while to create. Windows limits the length of a path.
+  const cacheDir = path.join(directory, ...Array<string>(process.platform === "win32" ? 20 : 300).fill("d"))
+  try {
+    createCursor({ name: "cursor", accessToken: "example-token", cacheDir, agentBaseURL: origin }).languageModel("grok-4.7")
+    await settleRunSavesForTests()
+    // Read at once: an asynchronous read would give the directory time to appear.
+    expect(existsSync(path.join(cacheDir, "cursor-conversations"))).toBe(true)
+  } finally {
+    await settleRunSavesForTests()
+    await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
 it("keeps cache roots and atomic generations distinct even when timestamps match", async () => {
   const directories = await Promise.all([0, 1].map(() => fs.mkdtemp(path.join(os.tmpdir(), "cursor-cache-identity-"))))
   const timestamp = 1_800_000_000_000
@@ -254,6 +270,7 @@ it.each(scenarios)("sends cached selection $context fast=$fast max=$max through 
       parameters: parameters(scenario.context, scenario.fast === "true"),
     })
   } finally {
+    await settleRunSavesForTests()
     sessionManager.dispose()
     await fs.rm(directory, { recursive: true, force: true })
   }

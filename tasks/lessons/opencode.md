@@ -1176,6 +1176,11 @@ These are failure lessons shared by both hosts, not a replacement for
   code that would do what the test expects of an event, such as the 3 s model
   retry in `test/plugin-opencode2.test.ts`. To find such tests, starve them:
   `taskset -c 0 bun run test --parallel=10 <files>`.
+- **A new model writes before its first call.** `languageModel()` starts creating
+  its cache directory without waiting, so a test that removed the directory early
+  got it back and failed the run now and then (#353). `settleRunSavesForTests`
+  waits for it too: call it before removing a `cacheDir`, or use
+  `withTempHostCache`.
 - **A wait that only catches a stuck command needs a wide margin.** Setting up
   one macOS boundary took 11 to 15 s beside other test files, 8 to 11 s alone,
   and a test gave it 15 s (#353). Take the limit from loaded runs, several times
@@ -1230,7 +1235,8 @@ These are failure lessons shared by both hosts, not a replacement for
   a local fetch included, and the macOS CI job runs the review script tests in the
   sandbox (`isolate_darwin_launched_file`). Its first run found that Homebrew's
   node could not start there: it finds libnode through `@rpath`, which the
-  profile left out (`isolate_darwin_rpaths`).
+  profile left out (`isolate_darwin_rpaths`), and its OpenSSL ends the program
+  when it may not read `openssl.cnf`.
 - **A helper on the side must not end the work.** `isolated-check.sh` piped each
   step through a Python process that saves its output. When that could not start,
   or the disk was full, the closed pipe killed the whole check. A tool on PATH is

@@ -884,6 +884,17 @@ isolate_darwin_note_dependencies() {
     return 0
   fi
   darwin_noted+=("$real")
+  case "${real##*/}" in
+    libcrypto.*)
+      # OpenSSL ends a program that is refused its configuration; a missing one
+      # is fine. The library names the directory; nothing else there is allowed.
+      dir="$(LC_ALL=C grep -a -o 'OPENSSLDIR: "[^"]*"' "$real" || true)"
+      dir="${dir%%$'\n'*}"
+      dir="${dir#*\"}"
+      dir="${dir%\"}"
+      [[ "$dir" != /* ]] || isolate_darwin_allow_file "$dir/openssl.cnf" || return 2
+      ;;
+  esac
   listing=""
   if command -v otool >/dev/null 2>&1; then
     listing="$(otool -L "$real" 2>/dev/null || true)"
