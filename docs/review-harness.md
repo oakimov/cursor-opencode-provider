@@ -53,7 +53,7 @@ That path is not the untrusted-PR boundary.
 | `scripts/live-read.py` | a PNG, a PDF and (2.x) a WAV read in one step through each major's native read tool, against a local Cursor stand-in: the image reaches Cursor with its read, the others as text |
 | `scripts/live-error.py` | Cursor errors before the stream opens and inside it, on both majors, against the same stand-in: a final one ends the turn after its one Run with Cursor's message and class, a transient one is sent again, a Run cut after a tool result, or lost while the host runs a command, is rebuilt from history |
 | `scripts/cursor-standin.mjs` | loopback stand-in for Cursor's API and agent host, used by `live-read.py`, `live-error.py` and `live-mcp.py`; it needs no account |
-| `scripts/live-mcp.py`, `scripts/mcp-standin.mjs` | MCP tools of four local servers on both majors: Cursor and another provider get the placement the host chose, and Cursor calls them directly and through Code Mode |
+| `scripts/live-mcp.py`, `scripts/mcp-standin.mjs` | MCP tools of four local servers on both majors: Cursor and another provider get the placement the host chose, and Cursor calls them directly and through Code Mode, including a tool whose own name repeats its server and a call that sends only the combined name |
 | `scripts/live-host-versions.txt` | the OpenCode releases every live run last passed on |
 | `scripts/review-model-contracts.mjs` | catalog invariants and OpenCode 2.x alias selection against archived source |
 | `scripts/review-model-cache-contract.mjs` | Node localhost Run capture across equal-timestamp cache generations and recovery after corrupt metadata |
@@ -62,6 +62,8 @@ That path is not the untrusted-PR boundary.
 | `scripts/review-compaction-contracts.mjs` | summarize wire shape, history cap, persistence, host hook registration, and Cursor's edit rows in another model's request |
 | `scripts/review-compaction-retry.mjs` | history-import replay, shared retry budget, native Stop during backoff, usage settlement, checkpoint preservation, and model switches in repeated words or after a summary, in Node against the archived build |
 | `scripts/review-plan-contracts.mjs` | a later CreatePlan write keeps its own failure after a parallel refusal, and a remote close during receipt cleanup still settles the queued terminal frames |
+| `scripts/review-mcp-name-contracts.mjs` | advertised MCP identities, combined names, hyphenated servers, dash collisions, display versus exec reconstruction, and web-alias suffix matches against archived source |
+| `scripts/review-helper-isolation-contracts.mjs` | helper retries, reduced catalogs, lookup races, late helper results, retry budgets and summary seeds against the archived build |
 | `scripts/complete-resolutions.py` | finish approved thread resolves after a confirmed review |
 | `scripts/cloud-agent-install.sh` | Cloud Agent bootstrap |
 | `eval/review/` | offline detection fixtures and scorer |
@@ -76,7 +78,7 @@ Cursor. Passing tests do **not** mean the review skill finds real defects.
 |-------|------|-------|
 | Publication | `test/review-publish.test.ts` | App/PAT auth, preview approval, native inline re-review anchors and recovery, privacy refusals, artifact retention, thread resolve, evidence/ledger gate |
 | Isolation / live scripts | `test/review-scripts.test.ts` | Cloud install string, isolated-check targets, sandbox PATH/secrets, live-test skip/deadline/cleanup, pid-targeted cancel |
-| Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts`, `test/review-compaction-contracts.test.ts`, `test/review-plan-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, compaction retry, later CreatePlan outcomes, independent phase results and broken controls |
+| Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts`, `test/review-compaction-contracts.test.ts`, `test/review-plan-contracts.test.ts`, `test/review-mcp-name-contracts.test.ts`, `test/review-helper-isolation-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, compaction retry, later CreatePlan outcomes, MCP name routing, helper isolation, independent phase results and broken controls |
 | Eval fixtures / scorer | `test/review-eval.test.ts` | Case orchestration fixtures, mount excludes answer keys, ledger compare, score detection vs false positives |
 | Documentation links | `test/doc-links.test.ts` | Every in-repository Markdown link opens an existing file and GitHub heading anchor; whether the section supports the link is the review's documentation check |
 
@@ -87,7 +89,8 @@ fails that test and is cleared before the next one. Subprocess regressions in
 `test/test-isolation.test.ts` exercise inherited settings and that recovery.
 
 After build and typecheck, isolated PR checks run the harness's catalog,
-model-cache, retention, supervisor, compaction, compaction-retry, and CreatePlan probes and the subject unit suite independently. A contract failure
+model-cache, retention, supervisor, compaction, compaction-retry, CreatePlan,
+MCP-name and helper-isolation probes and the subject unit suite independently. A contract failure
 stays visible while the other checks run; an unavailable boundary stops them.
 Each contract also runs on the merge base. A failure with the same scenario
 and diagnostic on a completed base run is reported as pre-existing and leaves
@@ -534,7 +537,11 @@ host's shared tool list changes the other provider's too
 A direct tool must be in its server's namespace, in the request and in the
 catalog Cursor asks for. The rules sent to Cursor must name the servers with
 direct tools, and explain `execute` only where it is offered. Every call must
-return its own server's answer. The fourth server's tool is denied and must
+return its own server's answer. One direct server also lists a tool whose own
+name repeats that server's id. Cursor calls that tool by the advertised
+identity and again with only the combined name. Ordinary `echo` tools, or a
+call that always sends `provider_identifier` and `tool_name`, do not cover
+those names. The fourth server's tool is denied and must
 not be listed or found. The servers are configured in `OPENCODE_CONFIG_DIR`,
 and two names contain a dot, so the provider can only place their tools by
 reading that config.

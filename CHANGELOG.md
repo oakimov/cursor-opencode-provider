@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- MCP tools whose names start with their server's name, such as `slack_read_channel` on `slack`, now reach the correct tool. Calls with an ambiguous combined name ask for the server and tool separately ([#347](https://github.com/oakimov/cursor-opencode-provider/issues/347), [#348](https://github.com/oakimov/cursor-opencode-provider/pull/348), [@nkoynov](https://github.com/nkoynov)).
+- Retrying a session title, summary or other helper request no longer replaces the conversation or uses up the main turn's retries. Your next message keeps the previous turn's context ([#349](https://github.com/oakimov/cursor-opencode-provider/issues/349), [#350](https://github.com/oakimov/cursor-opencode-provider/pull/350), [@nkoynov](https://github.com/nkoynov)).
+
 ## [0.11.0] - 2026-12-25
 
 ### Breaking Changes
@@ -31,8 +36,6 @@
 
 ### Fixed
 
-- MCP tools whose names start with their server's name, such as `slack_read_channel` on `slack`, now reach the correct tool. Calls with an ambiguous combined name ask for the server and tool separately ([#347](https://github.com/oakimov/cursor-opencode-provider/issues/347), [#348](https://github.com/oakimov/cursor-opencode-provider/pull/348), [@nkoynov](https://github.com/nkoynov)).
-- Retrying a session title, summary or other helper request no longer replaces the conversation or uses up the main turn's retries. Your next message keeps the previous turn's context ([#349](https://github.com/oakimov/cursor-opencode-provider/issues/349), [#350](https://github.com/oakimov/cursor-opencode-provider/pull/350), [@nkoynov](https://github.com/nkoynov)).
 - Reloading OpenCode now rechecks Cursor's model list even when `cursor-models.json` is still inside its 24-hour lifetime, so a newly listed model or effort level shows up without waiting for that cache to expire. A failed or empty recheck keeps the last good list ([#301](https://github.com/oakimov/cursor-opencode-provider/issues/301)).
 - A background shell the model starts by calling OpenCode's `shell` tool directly over MCP (`background: true`) can now be awaited with Cursor's `AwaitShell`. The provider reported its numeric shell id but kept no terminal record for it, so `AwaitShell` answered `No shell found for id …` ([#303](https://github.com/oakimov/cursor-opencode-provider/issues/303)).
 - Plugin opt-out entries (`"-<id>"`) and OpenCode selectors (`*`, `<prefix>.*`, `opencode.*`) are no longer reported to Cursor as loaded `opencode-plugin:npm:` packages in `hooks_additional_context`, and option-form entries report their package instead of `[object Object]`. Add/remove entries replay in OpenCode's order, so a repeat after an opt-out re-enables, and a held Run's overlay regrowth keeps the Run's plugin entries ([#294](https://github.com/oakimov/cursor-opencode-provider/issues/294)).

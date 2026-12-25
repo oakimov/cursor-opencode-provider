@@ -111,6 +111,8 @@ CHECK_CONTRACTS=(
   "COMPACTION_CONTRACTS:bun:review-compaction-contracts.mjs"
   "COMPACTION_RETRY_CONTRACTS:node:review-compaction-retry.mjs"
   "CREATE_PLAN_CONTRACTS:bun:review-plan-contracts.mjs"
+  "MCP_NAME_CONTRACTS:bun:review-mcp-name-contracts.mjs"
+  "HELPER_ISOLATION_CONTRACTS:node:review-helper-isolation-contracts.mjs"
 )
 
 # The shell modules, every source file that imports one, and the parser of the
@@ -238,6 +240,7 @@ CHECK_MCP_PATHS=(
   src/context/rules.ts
   src/language-model.ts
   src/plugin-opencode2.ts
+  src/protocol/tool-call-bridge.ts
   src/protocol/tools.ts
 )
 
@@ -904,7 +907,7 @@ check_write_signatures() {
       next
     }
     /^MODEL_CONTRACT_CASE=/ { print $0; next }
-    /^(MODEL_CACHE_CONTRACT|MODEL_ALIAS_CONTRACT|RETENTION_CONTRACT|RETENTION_TEMP|RETENTION_ENV|RETENTION_QUARANTINE|SUPERVISOR_CONTRACT|COMPACTION_CONTRACT|COMPACTION_RETRY_CONTRACT|CREATE_PLAN_CONTRACT)=[^[:space:]]+:failed([[:space:]]|$)/ { print $0; next }
+    /^(MODEL_CACHE_CONTRACT|MODEL_ALIAS_CONTRACT|RETENTION_CONTRACT|RETENTION_TEMP|RETENTION_ENV|RETENTION_QUARANTINE|SUPERVISOR_CONTRACT|COMPACTION_CONTRACT|COMPACTION_RETRY_CONTRACT|CREATE_PLAN_CONTRACT|MCP_NAME_CONTRACT|HELPER_ISOLATION_CONTRACT)=[^[:space:]]+:failed([[:space:]]|$)/ { print $0; next }
     /^RETENTION_CLEANUP=failed([[:space:]]|$)/ { print $0; next }
     /; count=/ {
       line = $0

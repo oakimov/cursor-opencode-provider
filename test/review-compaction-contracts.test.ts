@@ -325,6 +325,8 @@ test.skipIf(posixOnly)("isolated review boundary stages node-tmpdir.mjs alongsid
       local host="\${bind%%:*}" dest="\${bind#*:}"
       printf 'DEST=%s\\n' "$dest"
       test -f "$host/scripts/review-compaction-retry.mjs"
+      test -f "$host/scripts/review-mcp-name-contracts.mjs"
+      test -f "$host/scripts/review-helper-isolation-contracts.mjs"
       test -f "$host/test/node-tmpdir.mjs"
       echo STAGED_OK
     }
