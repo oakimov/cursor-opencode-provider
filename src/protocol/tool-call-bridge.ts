@@ -3,6 +3,7 @@ import {
   OPENCODE_1_TOOL_DIALECT,
   mapCursorArgsToOpencode,
   mapCursorSubagentTypeToOpenCode,
+  mcpCallToolName,
   mcpRealToolName,
 } from "./tools.js"
 import { decodeStructEntriesToJson } from "./struct.js"
@@ -337,6 +338,7 @@ export function parseDisplayToolCall(
   callId: string,
   toolCall: Record<string, unknown> | undefined,
   priorMirroredTodos?: ReadonlyArray<Record<string, unknown>>,
+  descriptors?: ReadonlyArray<Record<string, unknown>>,
 ): DisplayToolCall | undefined {
   if (!toolCall || !callId) return undefined
   const variant = findToolVariant(toolCall)
@@ -347,7 +349,8 @@ export function parseDisplayToolCall(
   const args = unwrapArgs(payload)
 
   if (variant === "mcp_tool_call") {
-    const name = mcpRealToolName(args)
+    const name = mcpCallToolName(args, descriptors)
+    if (!name) return undefined
     let mcpArgs = asRecord(args.args) ?? {}
     if (Array.isArray(args.args)) {
       mcpArgs = decodeStructEntriesToJson(args.args as Uint8Array[])
@@ -633,15 +636,7 @@ function openCodeSubagentType(raw: unknown): string | undefined {
 export function advertisedToolNamesFromDescriptors(
   descriptors: Array<Record<string, unknown>>,
 ): string[] {
-  const out: string[] = []
-  for (const d of descriptors) {
-    const toolName = typeof d.tool_name === "string" ? d.tool_name : undefined
-    const provider = typeof d.provider_identifier === "string" ? d.provider_identifier : "opencode"
-    if (!toolName) continue
-    if (provider && provider !== "opencode") out.push(`${provider}_${toolName}`)
-    else out.push(toolName)
-  }
-  return out
+  return descriptors.flatMap((d) => (typeof d.tool_name === "string" && d.tool_name ? [mcpRealToolName(d)] : []))
 }
 
 

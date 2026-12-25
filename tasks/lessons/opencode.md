@@ -82,6 +82,11 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Aliases need execution mappings and capability flags.** Wording alone did
   not prevent native web/resource collisions. Unknown underscore names are not
   MCP server ids (`resolveToolServerIdentity`, `test/tools.test.ts`).
+  An MCP tool can repeat its server prefix, contain a dash or end in a web
+  alias. Splitting a combined name or matching a suffix routed calls to a
+  different tool. Protect exact host ids from suffix guesses after resolving
+  explicit aliases (`test/opencode2-mcp-direct.test.ts`,
+  `test/display-bridge-pump.test.ts`).
   Producer-local uniqueness also misses host control ids. PR #183's short
   effort aliases admitted the schema-valid value `default`, which both hosts
   interpret as no explicit variant. Its equal-settings assertions never
