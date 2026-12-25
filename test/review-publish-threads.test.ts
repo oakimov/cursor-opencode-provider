@@ -39,14 +39,15 @@ describe.skipIf(posixOnly)("review thread resolution", () => {
     const fixture = freshReview("review-resolve-")
     const { directory, payload, approval, state } = fixture
     try {
-      const { env } = resolutionDraft(fixture, ["fixed", "refuted"], { GH_THREAD_PAGE_SIZE: "1", ...realGh })
+      const { env } = resolutionDraft(fixture, ["fixed", "refuted"], { GH_THREAD_PAGE_SIZE: "1" })
       const before = callsOf(state)
       expect(run(["post", payload, approval], env).status).toBe(4)
       expect(callsOf(state)).toEqual(before)
       expect(postsOf(state)).toBe(0)
       expect(resolutionsOf(state)).toEqual([])
       expect(approve(payload, approval, env).status).toBe(0)
-      const posted = run(["post", payload, approval], env)
+      // The run that posts and resolves shows what reaches `gh`.
+      const posted = run(["post", payload, approval], { ...env, ...realGh })
       expect(posted.status, posted.stderr).toBe(0)
       expect(posted.stdout).toContain("REVIEW_URL=")
       expect(posted.stdout).toContain("THREAD_RESOLVED=PRRT_fixture0")
@@ -294,14 +295,14 @@ describe.skipIf(posixOnly)("review thread resolution", () => {
     const fixture = freshReview("review-complete-resolutions-")
     const { directory, payload, approval, state } = fixture
     try {
-      const { env } = resolutionDraft(fixture, ["fixed", "refuted"], realGh)
+      const { env } = resolutionDraft(fixture, ["fixed", "refuted"])
       expect(approve(payload, approval, env).status).toBe(0)
       const denied = run(["post", payload, approval], { ...env, GH_RESOLVE_FORBIDDEN_THREAD: "PRRT_fixture1" })
       expect(denied.status).not.toBe(0)
       expect(denied.stdout).toContain("REVIEW_URL=")
       expect(denied.stdout).toContain("THREAD_RESOLVED=PRRT_fixture0")
       expect(denied.stdout).not.toContain("THREAD_RESOLVED=PRRT_fixture1")
-      const finished = runComplete(env, payload, approval)
+      const finished = runComplete({ ...env, ...realGh }, payload, approval)
       expect(finished.status, finished.stderr).toBe(0)
       expect(finished.stdout).toContain("THREAD_RESOLVED=PRRT_fixture0")
       expect(finished.stdout).toContain("THREAD_RESOLVED=PRRT_fixture1")

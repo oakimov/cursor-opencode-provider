@@ -47,7 +47,7 @@ function repository() {
   write("src/sum.sh", '# checked\necho "$(($1 + $2))"\n')
   commit("work")
   git("checkout", "-q", "main")
-  git("merge", "-q", "--no-ff", "change", "-m", "Merge pull request #7 from someone/change", "-m", "Keep the sum exact")
+  git("merge", "-q", "--no-ff", "change", "-m", "Merge pull request #7 from someone/change", "-m", "* Keep the sum exact")
   write("test/other.txt", "fixed directly\n")
   commit("fix: a direct correction")
   write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-02-01\n\n- Sums stay exact\n\n## [0.1.0] - 2026-01-01\n\n- Old entry\n")

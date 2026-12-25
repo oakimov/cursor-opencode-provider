@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { emitSubject } from "./build-subject.js"
+import { provideBuild } from "./build-subject.js"
 import { noteProcess } from "./diagnostics.js"
 
 const root = path.resolve(import.meta.dir, "..")
@@ -33,8 +33,7 @@ test("helper isolation contracts accept this tree and flag each missed bug by wh
     fs.cpSync(path.join(root, "src"), path.join(directory, "src"), { recursive: true })
     fs.symlinkSync(path.join(root, "node_modules"), path.join(directory, "node_modules"), process.platform === "win32" ? "junction" : "dir")
     for (const file of ["tsconfig.json", "package.json"]) fs.copyFileSync(path.join(root, file), path.join(directory, file))
-    // Not the root's dist/: a job may test without building it, and it can be stale.
-    await emitSubject(directory)
+    await provideBuild(root, directory)
 
     const baseline = run(directory, env)
     expect(baseline.status, baseline.stdout + baseline.stderr).toBe(0)

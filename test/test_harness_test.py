@@ -218,9 +218,11 @@ class Execution(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "Native checks use POSIX process groups; Windows owns containers.")
 class Lifecycles(unittest.TestCase):
-    def wait_for(self, predicate):
-        deadline = time.monotonic() + 10
+    def wait_for(self, predicate, harness=None):
+        deadline = time.monotonic() + 30
         while not predicate():
+            if harness is not None and harness.poll() is not None and not predicate():
+                self.fail(f"The harness exited {harness.returncode} without the lifecycle acknowledgement: {harness.stderr.read()}")
             if time.monotonic() >= deadline:
                 self.fail("No lifecycle acknowledgement")
             time.sleep(0.01)
@@ -239,11 +241,11 @@ class Lifecycles(unittest.TestCase):
             env = dict(os.environ, TMPDIR=str(state / "snapshots"))
             child = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
             try:
-                self.wait_for(lambda: (state / "leader.ready").exists())
+                self.wait_for(lambda: (state / "leader.ready").exists(), child)
                 if cancellation:
                     child.send_signal(cancellation)
                 if again:
-                    self.wait_for(lambda: (state / "term-seen").exists())
+                    self.wait_for(lambda: (state / "term-seen").exists(), child)
                     child.send_signal(again)
                 _, stderr = child.communicate(timeout=10)
                 self.assertEqual(child.returncode, 128 + cancellation if cancellation else (7 if mode == "failure" else 0), stderr)
@@ -290,7 +292,7 @@ class Lifecycles(unittest.TestCase):
                 ]
                 child = subprocess.Popen(command, cwd=state, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                 try:
-                    self.wait_for(lambda: (state / "leader.ready").exists())
+                    self.wait_for(lambda: (state / "leader.ready").exists(), child)
                     if stop:
                         child.send_signal(stop)
                     _, stderr = child.communicate(timeout=10)

@@ -2,6 +2,7 @@ import { expect } from "bun:test"
 import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
+import { format } from "node:util"
 import { redactor } from "../scripts/lib/redact.js"
 
 /**
@@ -25,13 +26,14 @@ const { appendFileSync, mkdirSync, writeFileSync, readFileSync, readdirSync, lst
 const redact = redactor()
 const stem = `${process.pid}-${Math.round(performance.now() * 1000)}`
 
-/** A test at least this long has its processes and temp files saved: the default limit is 5 s. */
+/** A test at least this long has its processes and temp files saved. */
 const SLOW_MS = 4_500
 const NOTE_LIMIT = 16 * 1024
 const COPY_LIMIT = 256 * 1024
 const ENTRY_LIMIT = 200
+const PRINT_LIMIT = 200
 
-let current: { name: string; startedAt: number } | undefined
+let current: { name: string; startedAt: number; printed: number } | undefined
 
 const now = () => performance.timeOrigin + performance.now()
 
@@ -156,7 +158,7 @@ export function saveLeftovers(root: string, names: string[]): void {
 export function testStarted(): void {
   if (!directory) return
   const state = (expect as unknown as { getState?: () => { currentTestName?: string } }).getState?.()
-  current = { name: state?.currentTestName ?? "(unnamed)", startedAt: performance.now() }
+  current = { name: state?.currentTestName ?? "(unnamed)", startedAt: performance.now(), printed: 0 }
   write("start", { test: current.name })
 }
 
@@ -176,7 +178,31 @@ export function testEnded(tmp: string): void {
   current = undefined
 }
 
+/**
+ * Save what the code prints with the test that ran. Bun's parallel output can
+ * show a line under a neighbouring test. Output of `process.stdout` and of
+ * child processes is only in output.log.
+ */
+function recordConsole(): void {
+  for (const method of ["log", "info", "warn", "error", "debug"] as const) {
+    const print = console[method]
+    console[method] = (...args: unknown[]) => {
+      if (current && current.printed++ < PRINT_LIMIT) {
+        let text: string
+        try {
+          text = shorten(redact(format(...args)))
+        } catch {
+          text = "(an argument could not be formatted)"
+        }
+        write("printed", { test: current.name, text })
+      }
+      print.apply(console, args)
+    }
+  }
+}
+
 export function fileStarted(): void {
+  if (directory) recordConsole()
   write("file", { file: path.relative(process.cwd(), Bun.main).split(path.sep).join("/"), pid: process.pid })
 }
 

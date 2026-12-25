@@ -366,7 +366,8 @@ def checks_main(argv: list[str] | None = None) -> int:
             for number, check in enumerate(CHECKS, 1):
                 checkpoint()
                 print("CHECK=" + " ".join(check), flush=True)
-                name = "-".join(part.replace("/", "-") for part in check if not part.startswith("--")).replace(":", "-")
+                # A file name holds 255 bytes, and an argument can be a long path.
+                name = "-".join(Path(part).name for part in check if not part.startswith("--")).replace(":", "-")[:80]
                 status = run(check, source, env=env, log=logs / f"{number}-{name}.log")
                 if status:
                     return status

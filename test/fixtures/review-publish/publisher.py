@@ -26,7 +26,8 @@ code = {}
 
 def compiled(file):
     """The code of a file. What `serve` compiled before it forked is not compiled again."""
-    source = Path(file).read_bytes()
+    with open(file, "rb") as handle:
+        source = handle.read()
     known = code.get(str(file))
     if known is None or known[0] != source:
         known = code[str(file)] = source, compile(source, str(file), "exec")
@@ -34,7 +35,8 @@ def compiled(file):
 
 
 def siblings(script):
-    return list(Path(script).parent.glob("review-*.py"))
+    folder = os.path.dirname(script)
+    return [os.path.join(folder, name) for name in os.listdir(folder) if name.startswith("review-") and name.endswith(".py")]
 
 
 def is_fake(command, env):
@@ -95,9 +97,12 @@ class Connection:
 
 def execute(script, args):
     subprocess.run = run
-    # The scripts load each other by path, without a bytecode cache.
+    # The scripts load each other by path, without a bytecode cache. The hook also
+    # sees the standard library's own imports, which Python 3.15 leaves until a
+    # name is used: it must not use anything that could import.
+    own = set(siblings(script))
     importlib.machinery.SourceFileLoader.get_code = lambda loader, name: (
-        compiled(loader.path) if Path(loader.path) in siblings(script) else get_code(loader, name))
+        compiled(loader.path) if loader.path in own else get_code(loader, name))
     http.client.HTTPSConnection = Connection
     wait_marker = os.environ.get("REVIEW_TEST_LOCK_WAIT")
     if wait_marker:

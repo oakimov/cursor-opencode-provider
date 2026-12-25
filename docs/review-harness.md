@@ -79,7 +79,9 @@ Cursor. Passing tests do **not** mean the review skill finds real defects.
 | Suite | File | Focus |
 |-------|------|-------|
 | Publication | `test/review-publish.test.ts`, `test/review-publish-updates.test.ts`, `test/review-publish-threads.test.ts` | App/PAT auth, preview approval, privacy refusals, artifact retention; summary updates in place; native inline re-review anchors and recovery, thread resolve, evidence/ledger gate |
-| Isolation / live scripts | `test/review-scripts.test.ts` | Cloud install string, isolated-check targets, sandbox PATH/secrets, live-test skip/deadline/cleanup, pid-targeted cancel |
+| Isolated check | `test/isolated-check.test.ts` | targets, sandbox PATH and secrets, step and live-run selection, kept logs |
+| Cancellation | `test/check-cancellation.test.ts` | live-test deadlines and cleanup, a signal to only the script's pid, effective OpenCode permissions |
+| Live scripts | `test/review-scripts.test.ts` | cloud install, live-test and its graders, review rule scopes, OpenCode configuration |
 | Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts`, `test/review-compaction-contracts.test.ts`, `test/review-plan-contracts.test.ts`, `test/review-mcp-name-contracts.test.ts`, `test/review-helper-isolation-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, compaction retry, later CreatePlan outcomes, MCP name routing, helper isolation, independent phase results and broken controls |
 | Eval fixtures / scorer | `test/review-eval.test.ts` | Case orchestration fixtures, mount excludes answer keys, ledger compare, score detection vs false positives |
 | Test runner | `test/run-tests.test.ts` | parallel arguments, the failure report and what survives a crash, a timeout or a cancelled run, redaction |
@@ -154,7 +156,7 @@ A failure prints a report between `TEST_REPORT_BEGIN` and `TEST_REPORT_END`.
 For each failed test it has the error, that test's output, how the child
 processes it started ended, the command that runs it again, the tests that ran
 before and beside it, the machine's load, and the file's time against its
-recorded one. A test near the 5 s limit adds the processes, handles and files it
+recorded one. A test of 4.5 s or longer adds the processes, handles and files it
 still had. Files left in TMPDIR are listed with the test that last changed them.
 
 | Where it ran | What is kept |

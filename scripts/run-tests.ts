@@ -39,6 +39,8 @@ const SAMPLE_MS = 2_000
 const LIMIT_MINUTES = Number(process.env.CURSOR_TEST_LIMIT_MINUTES) || 20
 /** How long output may stay open after `bun test` ended. */
 const OUTPUT_GRACE_MS = 5_000
+/** File times come from a coarser clock: up to one 4 ms kernel tick behind, and saved without its fraction. */
+const FILE_CLOCK_LAG_MS = 5
 const OUTPUT_LIMIT = 64 * 1024 * 1024
 const PRINT_LIMIT = 48 * 1024
 
@@ -86,6 +88,9 @@ function attributes(tag: string): Record<string, string> {
   return Object.fromEntries([...tag.matchAll(/([\w:-]+)="([^"]*)"/g)].map(([, name, value]) => [name, decode(value!)]))
 }
 
+/** A test file as test/timings.json and the file logs name it; Bun prints `\\` on Windows. */
+const fileName = (file: string) => file.replaceAll("\\", "/")
+
 /** The failures and per-file times in Bun's JUnit report. */
 export function readJunit(xml: string): { failures: Failure[]; files: Map<string, number>; tests: number } {
   const failures: Failure[] = []
@@ -102,7 +107,7 @@ export function readJunit(xml: string): { failures: Failure[]; files: Map<string
     const found = attributes(rest!)
     if (element === "testsuite") {
       // The outer suite of a file is the file itself; the inner ones are describe blocks.
-      if (suites.length === 0) files.set(found.file ?? found.name ?? "", Number(found.time) * 1000)
+      if (suites.length === 0) files.set(fileName(found.file ?? found.name ?? ""), Number(found.time) * 1000)
       if (!empty) suites.push(found)
       continue
     }
@@ -115,7 +120,7 @@ export function readJunit(xml: string): { failures: Failure[]; files: Map<string
     if (!failure) continue
     const about = attributes(failure[1]!)
     failures.push({
-      file: found.file ?? suites[0]?.file ?? "",
+      file: fileName(found.file ?? suites[0]?.file ?? ""),
       line: found.line,
       name: [...suites.slice(1).map((suite) => suite.name ?? ""), found.name ?? ""].join(" "),
       type: about.type ?? "Error",
@@ -129,18 +134,22 @@ export function readJunit(xml: string): { failures: Failure[]; files: Map<string
 /**
  * What Bun printed for one failed test: its file's lines between the previous
  * result and its own. Bun repeats a file's name whenever another file's output
- * came in between, so the lines are collected per file.
+ * came in between, so the lines are collected per file. In GitHub Actions a file
+ * is a `::group::`, and an `::error` line repeats the failure. A printed line can
+ * belong to a neighbouring test: test/diagnostics.ts records whose it was.
  */
 export function outputOf(log: string, file: string, name: string): string {
   const plain = (text: string) => text.replaceAll(" > ", " ")
-  const isHeader = (text: string) => /^\S.*\.(?:test|spec|fixture)\.[cm]?[jt]sx?:$/.test(text)
+  const header = /^(?:::group::)?(\S.*\.(?:test|spec|fixture)\.[cm]?[jt]sx?):$/
   const since = new Map<string, string[]>()
   let current = ""
   for (const line of log.split("\n")) {
-    if (isHeader(line)) {
-      current = line.slice(0, -1)
+    const started = header.exec(line)
+    if (started) {
+      current = fileName(started[1]!)
       continue
     }
+    if (/^::(?:endgroup::|error )/.test(line)) continue
     const lines = since.get(current) ?? []
     since.set(current, lines)
     lines.push(line)
@@ -246,8 +255,10 @@ function describeFailure(run: Run, failure: Failure, index: number): string {
     if (beside.length) parts.push(`   Running beside it: ${beside.join(" | ")}`)
   }
   parts.push("", "   Error:", indent(clip(failure.detail, 8_000)))
+  const printed = (log?.events ?? []).filter((event) => event.event === "printed" && mine(event)).map((event) => String(event.text))
+  if (printed.length) parts.push("", "   Printed by the test:", indent(clip(printed.join("\n"), 12_000)))
   const output = outputOf(run.output, failure.file, failure.name)
-  if (output) parts.push("", "   Output:", indent(clip(output, 12_000)))
+  if (output) parts.push("", "   Output of the run at that point:", indent(clip(output, 12_000)))
   for (const event of log?.events ?? []) {
     if (event.event === "note" && mine(event)) {
       parts.push("", `   Note, ${String(event.label)}:`, indent(clip(String(event.detail), 8_000)))
@@ -270,8 +281,9 @@ function describeFailure(run: Run, failure: Failure, index: number): string {
       // The test that was running when an entry was last changed probably wrote it.
       for (const entry of entries.slice(0, 5)) {
         const at = Date.parse(entry.modified)
-        const writer = log!.events.filter((candidate) => candidate.event === "start" && candidate.at <= at + 1).at(-1)
-        if (writer) parts.push(`   ${entry.path} last changed during: ${writer.test}`)
+        const starts = log!.events.filter((candidate) => candidate.event === "start" && candidate.at <= at + FILE_CLOCK_LAG_MS)
+        const running = starts.filter((candidate, index) => candidate.at > at || (starts[index + 1]?.at ?? Infinity) > at)
+        if (running.length) parts.push(`   ${entry.path} last changed during: ${running.map((candidate) => candidate.test).join(" or ")}`)
       }
     }
   }

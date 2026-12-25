@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { text } from "node:stream/consumers"
 import { lineRedactor, redactor } from "../scripts/lib/redact.js"
 import { outputOf, readFileLogs, readJunit, testArguments } from "../scripts/run-tests.js"
 import { directoryLinkType, posixOnly } from "./platform.js"
@@ -28,6 +29,14 @@ function project(files: Record<string, string>): { directory: string; results: s
   delete env.GITHUB_STEP_SUMMARY
   delete env.CURSOR_TEST_KEEP
   return { directory, results, env }
+}
+
+/** A killed worker cannot remove its own TMPDIR. */
+function removeProject(directory: string): void {
+  fs.rmSync(directory, { recursive: true, force: true })
+  for (const entry of fs.readdirSync(os.tmpdir())) {
+    if (entry.startsWith("cursor-test-")) fs.rmSync(path.join(os.tmpdir(), entry), { recursive: true, force: true })
+  }
 }
 
 function kept(results: string): { report: string; all: string; read: (name: string) => string; names: string[] } {
@@ -62,29 +71,45 @@ describe("group (one)", () => {
 `
 
 describe("a failed run", () => {
-  test("explains each failure after its processes and TMPDIR are gone, without credentials", () => {
-    const { directory, results, env } = project({
-      "failing.test.ts": failing,
-      "crash.test.ts": `import { test } from "bun:test"
+  // Bun prints groups and annotations in GitHub Actions, except to an agent.
+  test("explains each failure after its processes and TMPDIR are gone, without credentials", async () => {
+    const projects: string[] = []
+    try {
+      const modes = await Promise.allSettled([explains({ GITHUB_ACTIONS: "" }), explains({ GITHUB_ACTIONS: "true", AGENT: "0" })])
+      for (const mode of modes) if (mode.status === "rejected") throw mode.reason
+    } finally {
+      for (const directory of projects) removeProject(directory)
+    }
+
+    async function explains(mode: NodeJS.ProcessEnv) {
+      const { directory, results, env } = project({
+        "failing.test.ts": failing,
+        "crash.test.ts": `import { test } from "bun:test"
 import { note } from "./diagnostics.js"
 test("kills its own process", () => { note("state", "about to stop"); process.kill(process.pid, "SIGKILL") })
 `,
-      "broken.test.ts": `import { missing } from "./not-there.js"\nmissing()\n`,
-    })
-    try {
-      const summary = path.join(directory, "summary.md")
-      const run = spawnSync(process.execPath, [path.join(root, "scripts/run-tests.ts"), "--parallel=3", "--timeout=5000"], {
-        cwd: directory, env: { ...env, GITHUB_STEP_SUMMARY: summary }, encoding: "utf8",
+        "broken.test.ts": `import { missing } from "./not-there.js"\nmissing()\n`,
       })
-      const output = run.stdout + run.stderr
-      expect(run.status, output).toBe(1)
+      projects.push(directory)
+      const summary = path.join(directory, "summary.md")
+      const runner = spawn(process.execPath, [path.join(root, "scripts/run-tests.ts"), "--parallel=3", "--timeout=5000"], {
+        cwd: directory, env: { ...env, ...mode, GITHUB_STEP_SUMMARY: summary }, stdio: ["ignore", "pipe", "pipe"],
+      })
+      const [stdout, stderr, status] = await Promise.all([
+        text(runner.stdout), text(runner.stderr), new Promise((resolve) => runner.once("close", resolve)),
+      ])
+      const output = stdout + stderr
+      expect(status, output).toBe(1)
+      expect(output.includes("::group::test")).toBe(mode.GITHUB_ACTIONS === "true")
       const { report, all, read, names } = kept(results)
 
       const child = report.slice(report.indexOf("group (one) sees a child fail"), report.indexOf("group (one) hangs"))
       expect(child).toContain("Rerun: bun test ./test/failing.test.ts -t '^group \\(one\\) sees a child fail$'")
       expect(child).toContain("Expected: 0")
       expect(child).toContain("Received: 3")
-      expect(child).toContain("printed [redacted] [redacted]")
+      expect(child).toContain("Printed by the test:\n    printed [redacted] [redacted]\n")
+      expect(child).toMatch(/Output of the run at that point:\n[\s\S]*\(fail\) group \(one\) > sees a child fail/)
+      expect(report.match(/Printed by the test:/g)).toHaveLength(1)
       expect(child).toMatch(/Note, process: child:\n\s+status=3 signal=none[\s\S]*child said \[redacted\]/)
       expect(child).toContain("Tests just before it in the file: group (one) passes first")
 
@@ -93,7 +118,7 @@ test("kills its own process", () => { note("state", "about to stop"); process.ki
       expect(hang).toContain("In TMPDIR: stray.txt")
 
       expect(report).toMatch(/Left in TMPDIR:\n.* file \d+ stray\.txt/)
-      expect(report).toContain("stray.txt last changed during: group (one) hangs")
+      expect(report).toMatch(/stray\.txt last changed during: (?:group \(one\) sees a child fail or )?group \(one\) hangs\n/)
       const copy = names.find((name) => name.endsWith("-left/stray.txt"))!
       expect(read(copy)).toBe("written by [redacted] late")
 
@@ -114,8 +139,6 @@ test("kills its own process", () => { note("state", "about to stop"); process.ki
         expect(all).not.toContain(secret)
         expect(output.slice(output.indexOf("TEST_REPORT_BEGIN"), output.indexOf("TEST_REPORT_END"))).not.toContain(secret)
       }
-    } finally {
-      fs.rmSync(directory, { recursive: true, force: true })
     }
   })
 
@@ -155,12 +178,8 @@ test("waits for a peer", async () => {
       expect(report).toMatch(/Processes when it was cut:[\s\S]*sleep 300/)
       const child = Number(fs.readFileSync(pid, "utf8"))
       expect(() => process.kill(child, 0)).toThrow()
-      // The killed worker could not remove its own TMPDIR.
     } finally {
-      fs.rmSync(directory, { recursive: true, force: true })
-      for (const entry of fs.readdirSync(os.tmpdir())) {
-        if (entry.startsWith("cursor-test-")) fs.rmSync(path.join(os.tmpdir(), entry), { recursive: true, force: true })
-      }
+      removeProject(directory)
     }
   })
 })
@@ -247,6 +266,8 @@ describe("reading a run", () => {
     const split = "t/a.test.ts:\nprinted\nt/b.test.ts:\nother\n(fail) two [1.00ms]\nt/a.test.ts:\nerror\n(fail) two [2.00ms]\n"
     expect(outputOf(split, "t/a.test.ts", "two")).toBe("printed\nerror\n(fail) two [2.00ms]")
     expect(outputOf(split, "t/b.test.ts", "two")).toBe("other\n(fail) two [1.00ms]")
+    const actions = "::group::t\\a.test.ts:\nprinted\n::error file=t/a.test.ts,line=1::two\n(fail) two [2.00ms]\n\n::endgroup::\n"
+    expect(outputOf(actions, "t/a.test.ts", "two")).toBe("printed\n(fail) two [2.00ms]")
   })
 
   test("keeps the events before a line cut short by a killed process", () => {

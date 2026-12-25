@@ -78,3 +78,10 @@ export async function emitSubject(directory: string, out = path.join(directory, 
     fs.writeFileSync(target, outputText)
   }
 }
+
+/** Give an unchanged copy of `root`'s `src/` its `dist/`: the checkout's own when it is current, else emitted. */
+export async function provideBuild(root: string, directory: string): Promise<void> {
+  const built = freshBuild(root)
+  if (built) fs.cpSync(built, path.join(directory, "dist"), { recursive: true })
+  else await emitSubject(directory)
+}

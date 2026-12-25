@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { emitSubject } from "./build-subject.js"
+import { provideBuild } from "./build-subject.js"
 import { noteProcess } from "./diagnostics.js"
 import { posixOnly } from "./platform.js"
 
@@ -237,7 +237,7 @@ test("compaction contracts flag independent import failures even when ordinary r
     delete env.CURSOR_API_KEY
     delete env.OPENCODE_AUTH_CONTENT
     for (const file of ["tsconfig.json", "package.json"]) fs.copyFileSync(path.join(root, file), path.join(directory, file))
-    await emitSubject(directory)
+    await provideBuild(root, directory)
     const runRetryContract = () => spawnSync("node", [path.join(root, "scripts/review-compaction-retry.mjs"), directory], {
       cwd: root, encoding: "utf8", timeout: 20_000, env,
     })

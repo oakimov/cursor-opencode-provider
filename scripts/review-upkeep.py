@@ -53,9 +53,10 @@ COMPONENTS = {
     "publication": ["scripts/review-publish.py", "scripts/review-ledger.py", "scripts/complete-resolutions.py",
                     "test/review-publish*.ts", "test/fixtures/review-publish/**", "docs/pr-review.md"],
     "isolation": ["scripts/isolate-run.sh", "scripts/isolated-check.sh", "scripts/sandbox-tmpdir-preload.ts",
-                  "test/review-scripts.test.ts"],
+                  "test/isolated-check.test.ts", "test/check-cancellation.test.ts"],
     "contracts": ["scripts/review-*-contract*.mjs", "scripts/review-compaction-retry.mjs", "test/review-*-contract*.test.ts"],
-    "live-runs": ["scripts/live-*", "scripts/*-standin.mjs", "scripts/lib/**", "test/live_*_test.py"],
+    "live-runs": ["scripts/live-*", "scripts/*-standin.mjs", "scripts/lib/**", "test/live_*_test.py",
+                  "test/review-scripts*.ts"],
     "evals": ["eval/**", "scripts/review-eval.py", "scripts/compaction-eval*", "scripts/narration-eval.mjs",
               "test/review-eval.test.ts", "test/compaction-eval*.test.ts"],
     "instructions": [".greptile/**", ".cursor/BUGBOT.md", ".cursor/config/bugbot.yaml", ".cursor/rules/**",
@@ -152,7 +153,7 @@ def merged_work(repo: Repo, base: str, head: str) -> list[dict]:
         files = [name for name in files if name]
         if pull:
             identity = f"pr-{pull[1]}"
-            title = next((line.strip() for line in body.split("\n") if line.strip()), subject)
+            title = next((line.strip().removeprefix("* ") for line in body.split("\n") if line.strip()), subject)
         else:
             if subject.startswith("release: ") or not files:
                 continue
