@@ -11,7 +11,7 @@ import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { closeCachedHttp2SessionsForTests, routeHttp2ConnectionsForTests } from "../src/transport/connect.js"
 import { sessionManager } from "../src/session.js"
 import { resetTurnStateForTests, settleRunSavesForTests } from "../src/language-model.js"
-import { peekLostRequest, rememberLostRequest } from "../src/lost-request.js"
+import { peekLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
 import { peekConversationId, resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
@@ -114,6 +114,7 @@ beforeEach(() => { previousCache = getHostCacheDirOverride() })
 function resetProcessState(): void {
   sessionManager.dispose()
   resetTurnStateForTests()
+  resetLostRequestsForTests()
   resetConversationPersistenceForTests()
   resetConversationBindingsForTests()
   resetCheckpointsForTests()
@@ -131,9 +132,9 @@ afterEach(() => {
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] }) as LanguageModelV3Prompt[number]
 
 type Part = { type: string; toolCallId?: string; delta?: string }
-async function streamParts(root: string, options: Partial<LanguageModelV3CallOptions>): Promise<Part[]> {
+async function streamParts(root: string, options: Partial<LanguageModelV3CallOptions>, maxAttempts?: number): Promise<Part[]> {
   const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
-    retry: { baseDelayMs: 1, maxDelayMs: 1 } })
+    retry: { baseDelayMs: 1, maxDelayMs: 1, maxAttempts } })
     .languageModel("composer-2.5")
   const { stream } = await model.doStream({
     headers: { "x-opencode-session-id": "ses_lifecycle_parent" },
@@ -267,6 +268,146 @@ describe("a side request whose Run is replaced", () => {
       }), 30_000)
     }
   }
+
+  it("keeps a retried helper with a smaller tool catalog off the held parent", () => inTempRoot(async (root) => {
+    script = (run, message, send, stream) => {
+      if (run === 1) return parentRun(message, send, stream)
+      if (run === 2 && message.run_request) refuse(stream)
+      return run === 2
+    }
+    const prompt = [user("Run make")]
+    const call = callOf(await streamParts(root, { prompt, tools: parentTools }))
+    await streamParts(root, { prompt: [user("Check the docs")], tools: [tool("read")] })
+    expect(peekConversationId(SESSION)).toBe(requests[0]!.conversation_id)
+    expect(seedText(requests[2]!.action.user_message_action)).toBe("Check the docs")
+    expect(textOf(await streamParts(root, { prompt: withResult(prompt, call, "ok"), tools: parentTools }))).toBe("Built.")
+  }), 30_000)
+
+  for (const lookup of ["normal", "offline"]) {
+    it(`keeps a helper isolated when the parent finishes during ${lookup} credential lookup`, () => inTempRoot(async (root) => {
+      script = (run, message, send, stream) => {
+        if (run === 1) return parentRun(message, send, stream)
+        if (run === 2 && message.run_request) refuse(stream)
+        return run === 2
+      }
+      const prompt = [user("Run make")]
+      const call = callOf(await streamParts(root, { prompt, tools: parentTools }))
+      let finished = false
+      const model = createCursor({
+        name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, retry: { baseDelayMs: 1, maxDelayMs: 1 },
+        async getAccessToken() {
+          if (!finished) {
+            const parts = await streamParts(root, { prompt: withResult(prompt, call, "ok"), tools: parentTools })
+            expect(textOf(parts)).toBe("Built.")
+            finished = true
+            if (lookup === "offline") throw Object.assign(new Error("network unreachable"), { code: "ENETUNREACH" })
+          }
+          return "example-token"
+        },
+      }).languageModel("composer-2.5")
+      const answer = await model.doGenerate({ headers: { "x-opencode-session-id": SESSION },
+        prompt: [user("Check the docs")], tools: [tool("read")] })
+      expect(answer.content).toContainEqual({ type: "text", text: "A title" })
+      expect(requests[1]!.conversation_id).not.toBe(requests[0]!.conversation_id)
+      expect(seedText(requests[2]!.action.user_message_action)).toBe("Check the docs")
+      expect(peekConversationId(SESSION)).toBe(requests[0]!.conversation_id)
+    }), 30_000)
+  }
+
+  for (const cut of ["before", "after"] as const) {
+    it(`keeps a helper isolated when it disconnects ${cut} tool delivery`, () => inTempRoot(async (root) => {
+      script = (run, message, send, stream) => {
+        if (run === 1) return parentRun(message, send, stream)
+        if (run !== 2) return false
+        if (message.run_request) {
+          send({ exec_server_message: { id: 2, shell_args: { command: "make", tool_call_id: "helper-call" } } })
+        } else if (message.exec_client_message) refuse(stream)
+        return true
+      }
+      const prompt = [user("Run make")]
+      const call = callOf(await streamParts(root, { prompt, tools: parentTools }))
+      const helper = [user("Check the docs")]
+      const tools = [tool("bash")]
+      const helperCall = callOf(await streamParts(root, { prompt: helper, tools }))
+      if (cut === "before") {
+        const held = sessionManager.openSessionsStoppedWith(SESSION).find(run => run.conversationId === requests[1]!.conversation_id)
+        sessionManager.close(held!, "remote-error")
+      }
+      await streamParts(root, { prompt: withResult(helper, helperCall, "helper output"), tools })
+      expect(seedText(requests[2]!.action.user_message_action)).toContain("helper output")
+      expect(peekConversationId(SESSION)).toBe(requests[0]!.conversation_id)
+      expect(textOf(await streamParts(root, { prompt: withResult(prompt, call, "ok"), tools: parentTools }))).toBe("Built.")
+    }), 30_000)
+  }
+
+  it("does not charge a title for retries of the same user message on the parent", () => inTempRoot(async (root) => {
+    script = (run, message, send, stream) => {
+      if (run === 2) return parentRun(message, send, stream)
+      if (run !== 1 && run !== 3) return false
+      if (message.run_request) refuse(stream)
+      return true
+    }
+    const prompt = [user("Run make")]
+    const call = callOf(await streamParts(root, { prompt, tools: parentTools }, 2))
+    const title = await streamParts(root, { prompt: [{ role: "system", content: "Name the session" }, ...prompt] }, 2)
+    expect(textOf(title)).toBe("A title")
+    expect(requests).toHaveLength(4)
+    expect(textOf(await streamParts(root, { prompt: withResult(prompt, call, "ok"), tools: parentTools }))).toBe("Built.")
+  }), 30_000)
+
+  it("keeps an undrained result in the summary on every attempt", () => inTempRoot(async (root) => {
+    script = (run, message, send, stream) => {
+      if (run === 1) {
+        if (message.run_request) return parentRun(message, send, stream)
+        if (message.exec_client_message) send({ interaction_update: { text_delta: { text: "Still running" } } })
+        if (message.conversation_action) stream.end()
+        return true
+      }
+      if (run === 2 && message.run_request) refuse(stream)
+      return run === 2
+    }
+    const prompt = [user("Run make")]
+    const call = callOf(await streamParts(root, { prompt, tools: parentTools }))
+    await streamParts(root, { prompt: [...withResult(prompt, call, "build output"), user("Summarize the result")] })
+    const summary = seedText(requests[1]!.action.user_message_action)
+    expect(summary).toContain("build output")
+    expect(seedText(requests[2]!.action.user_message_action)).toBe(summary)
+    expect(peekConversationId(SESSION)).toBe(requests[0]!.conversation_id)
+  }), 30_000)
+
+  it("retries a summary with the same history it sent the first time", () => inTempRoot(async (root) => {
+    script = (run, message, _send, stream) => {
+      if (run === 1 && message.run_request) refuse(stream)
+      return run === 1
+    }
+    const history = withResult([user("Run make")], "previous", "old tool output")
+    await streamParts(root, { prompt: [...history, user("Summarize this session")] })
+    expect(seedText(requests[0]!.action.user_message_action)).toContain("Summarize this session")
+    expect(seedText(requests[0]!.action.user_message_action)).not.toContain("old tool output")
+    expect(seedText(requests[1]!.action.user_message_action)).toBe(seedText(requests[0]!.action.user_message_action))
+  }), 30_000)
+
+  it("keeps the parent's spent allowance when a title finishes before a tool-free final step", () => inTempRoot(async (root) => {
+    const endless = process.env.CURSOR_ENDLESS_RETRIES
+    try {
+      delete process.env.CURSOR_ENDLESS_RETRIES
+      script = (run, message, send, stream) => {
+        if (run === 1 && message.run_request) refuse(stream)
+        if (run === 2 && message.exec_client_message) refuse(stream)
+        if (run === 2 && message.run_request) return parentRun(message, send, stream)
+        return run <= 2
+      }
+      const prompt = [user("Run make")]
+      const call = callOf(await streamParts(root, { prompt, tools: parentTools }, 2))
+      await streamParts(root, { prompt: [{ role: "system", content: "Name the session" }, ...prompt] })
+      await expect(streamParts(root, { prompt: withResult(prompt, call, "ok"), tools: parentTools,
+        toolChoice: { type: "none" } }, 2)).rejects.toThrow("failed after 2 attempts")
+      expect(requests).toHaveLength(3)
+    } finally {
+      if (endless === undefined) delete process.env.CURSOR_ENDLESS_RETRIES
+      else process.env.CURSOR_ENDLESS_RETRIES = endless
+    }
+  }), 30_000)
 
   it("still rebuilds a turn whose last step has no tools as the session's own", () => inTempRoot(async (root) => {
     script = (run, message, send, stream) => {

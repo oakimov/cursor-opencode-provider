@@ -1276,13 +1276,24 @@ export function createCursorLanguageModel(
     const retryPolicy = resolveRetryPolicy(options.retry)
     const sessionGenerate = isSessionGenerateCall(callOptions)
     const budgetSessionKey = sessionGenerate ? undefined : opencodeSessionKey(callOptions)
-    const retryBudget = turnRetryBudget(budgetSessionKey, retryTurnKey(callOptions.prompt))
+    // A title can have the same user messages as the parent. Select the budget
+    // once we know which Run owns the step, including tool-free continuations.
+    // Keep ownership across offline setup retries even if the parent finishes
+    // while we wait for the network.
+    const admission = {
+      sideRun: false,
+      includePriorResults: false,
+      budget: (): RetryBudget => turnRetryBudget(
+        budgetSessionKey, (admission.sideRun ? "helper:" : "") + retryTurnKey(callOptions.prompt),
+      ),
+    }
     const requestedAt = Date.now()
     let outage: OfflineWait | undefined
     for (;;) {
       try {
-        return await doStreamImpl(modelId, options, callOptions, retryPolicy, retryBudget, requestedAt)
+        return await doStreamImpl(modelId, options, callOptions, retryPolicy, admission, requestedAt)
       } catch (error) {
+        const retryBudget = admission.budget()
         try {
           if (error instanceof CursorLocalCancellationError || callOptions.abortSignal?.aborted) {
             forgetRetryBudget(budgetSessionKey, retryBudget)
@@ -2281,7 +2292,7 @@ async function doStreamImpl(
   options: CreateCursorOptions,
   callOptions: LanguageModelV3CallOptions,
   retryPolicy: CursorRetryPolicy,
-  retryBudget: RetryBudget,
+  admission: { sideRun: boolean; includePriorResults: boolean; budget(): RetryBudget },
   requestedAt: number,
 ): Promise<LanguageModelV3StreamResult> {
   const sessionKeyForCall = opencodeSessionKey(callOptions)
@@ -2295,13 +2306,17 @@ async function doStreamImpl(
   }
   const rewriteSessionKey = sessionKeyForCall
   const rewriteTools = extractTools(callOptions)
+  const reducedHelper = admission.sideRun || (
+    !sessionGenerate && !!rewriteSessionKey && rewriteTools.length > 0
+    && shouldIsolateInSessionHelper(rewriteSessionKey, rewriteTools, extractToolResults(callOptions.prompt))
+  )
   const hostHistoryRewrite = rewriteSessionKey
     && !sessionGenerate
     && !isCompactionCall(callOptions, rewriteSessionKey)
     && computeAllowTools(rewriteTools.length, callOptions.toolChoice)
     // An in-session helper is isolated below and must leave the held parent,
     // and the rebase, to the main turn.
-    && !shouldIsolateInSessionHelper(rewriteSessionKey, rewriteTools, extractToolResults(callOptions.prompt))
+    && !reducedHelper
     && await awaitHostHistoryRewrite(opencodeGlobalCacheDir(), rewriteSessionKey)
   if (hostHistoryRewrite) {
     // A held exec belongs to the history the host just replaced. Its results
@@ -2336,7 +2351,9 @@ async function doStreamImpl(
   const openSession = async (startOptions?: { recovery?: CursorRunRecovery; isolate?: boolean }) => {
     const token = prefetchedToken ?? await credential.token()
     prefetchedToken = undefined
-    const opened = await startSession(modelId, token, credential, { ...callOptions, abortSignal: runSignal }, options, { ...startOptions, requestedAt })
+    const opened = await startSession(modelId, token, credential, { ...callOptions, abortSignal: runSignal }, options, {
+      ...startOptions, requestedAt, includePriorResults: admission.includePriorResults,
+    })
     cancelIfHostStoppedSince(opened)
     return opened
   }
@@ -2408,6 +2425,10 @@ async function doStreamImpl(
   if (!session && interruptedPlanContinuation(prompt, opencodeSessionKey(callOptions), mayStartPlanTurn)) {
     return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
   }
+  const lastResult = trailingToolResults.at(-1)
+  admission.sideRun ||= session ? !!session.sideRun
+    : lastResult ? sessionManager.wasSideRun(lastResult)
+    : reducedHelper || !mayStartPlanTurn
   // A call that must open a Run gets its credential before it changes any
   // session state (plan mode, finishing the prior held Run), so a login that
   // cannot be renewed fails the turn without side effects.
@@ -2416,7 +2437,7 @@ async function doStreamImpl(
   // tool after the Cursor Run has ended. The next call carries that tool result
   // without a Cursor exec id; reconcile the approved mode before a fresh Run.
   if (
-    hasApprovedUncorrelatedPlanStageResult(prompt)
+    !admission.sideRun && hasApprovedUncorrelatedPlanStageResult(prompt)
     && !sessionEditsDeniedFromCallOptions(callOptions)
     && !sessionPermissionsUnavailableFromCallOptions(callOptions)
   ) {
@@ -2488,7 +2509,7 @@ async function doStreamImpl(
         `continuation: ${trailingToolResults.length} interrupted trailing tool result(s) [${ids}] ` +
           `heldRun=${describeHeldRunLoss(trailingToolResults)} — rebasing fresh Run`,
       )
-      session = await openSession({ recovery: { kind: "rebase" } })
+      session = await openSession({ recovery: { kind: "rebase" }, isolate: admission.sideRun })
     } else {
       // Fresh turn (prompt ends with user/assistant text). Historical tool
       // results may exist mid-prompt; they are not live exec replies.
@@ -2512,15 +2533,17 @@ async function doStreamImpl(
         && !isCompactionCall(callOptions, sessionKey)
         && !historicalResults.some((result) =>
           result.sessionId === busyPrior?.sessionId && busyPrior.pending.has(result.execId))
-      if (
-        busyPrior
-        && (lifecycleCall || shouldIsolateInSessionHelper(sessionKey, incomingTools, historicalResults))
-      ) {
+      // The parent can finish while we fetch the credential. Keep the helper
+      // decision made at admission and also protect a newly held parent.
+      if (reducedHelper || (busyPrior && (
+        lifecycleCall || shouldIsolateInSessionHelper(sessionKey, incomingTools, historicalResults)
+      ))) {
         trace(
-          `fresh turn: isolating in-session ${lifecycleCall ? "tool-less lifecycle call" : "helper — incomingTools subset of"} ` +
-            `parentTools=${busyPrior.toolCatalog?.length ?? 0} ` +
-            `priorSession=${busyPrior.sessionId} pending=${busyPrior.pending.size}`,
+          `fresh turn: isolating in-session ${lifecycleCall ? "tool-less lifecycle call" : "helper"} ` +
+            `parentTools=${busyPrior?.toolCatalog?.length ?? 0} ` +
+            `priorSession=${busyPrior?.sessionId ?? "-"} pending=${busyPrior?.pending.size ?? 0}`,
         )
+        admission.sideRun = true
         session = await openSession({ isolate: true })
       } else {
         // Host may start a new user turn while the prior Run still has pending
@@ -2564,6 +2587,9 @@ async function doStreamImpl(
         if (!lifecycleCall && newUserTurn && newUserTurn.text !== ".") {
           clearPlanOperations(sessionKey)
         }
+        // The drain can only happen once. A summary retry still needs the
+        // results the prior checkpoint missed, even after its Run has closed.
+        if (unfinishedPrior && admission.sideRun) admission.includePriorResults = true
         session = await openSession(unfinishedPrior
           ? { recovery: { kind: "rebase", reason: "unfinished-prior-run" } }
           : undefined)
@@ -2580,6 +2606,7 @@ async function doStreamImpl(
   }
   }
 
+  const retryBudget = admission.budget()
   let activeSession = session!
   let pumpingThisStream = false
   const budgetSessionKey = sessionGenerate ? undefined : sessionKeyForCall
@@ -2635,7 +2662,7 @@ async function doStreamImpl(
                   `results=${completed.size} pending=${failed.pending.size}`)
                 return reason === "completed-tool-results"
               },
-              recover: (recovery) => openSession({ recovery, ...(activeSession.sideRun ? { isolate: true } : {}) }),
+              recover: (recovery) => openSession({ recovery, isolate: activeSession.sideRun }),
               onSession: (next) => { activeSession = next },
               renewRejectedCredential: credential.renewRejected,
             })
@@ -3419,6 +3446,7 @@ async function startSession(
   startOptions?: {
     recovery?: CursorRunRecovery
     isolate?: boolean
+    includePriorResults?: boolean
     requestedAt?: number
     /**
      * A history-import turn (compaction, Decision B): reseed the host history
@@ -3489,7 +3517,8 @@ async function startSession(
   // parent's openCodeSessionId or mutate its sticky conversation: registerSession
   // would otherwise supersede a held Run and turn provenance would advance past
   // the host's history.
-  const ephemeralRun = lifecycle || isolateHelper || sessionGenerate
+  const sideRun = lifecycle || isolateHelper
+  const ephemeralRun = sideRun || sessionGenerate
   const warmCandidate = sessionGenerate && !resuming && !isolateHelper && recovery?.kind !== "rebase"
     ? resolveWarmGenerateCandidate({
         sessionKey,
@@ -3589,8 +3618,11 @@ async function startSession(
     : undefined
   const useUnsentWaiting = !!unsentWaiting && hasLiveUserMessage && !summaryAnsweredInPrompt
   // An import retry seeds the same transcript and keeps the acknowledgment as its action.
+  // Retry the helper's own request with the same seed. Only a helper that
+  // already ran tools needs to continue from their completed results.
+  const replayHelper = sideRun && recovery?.kind === "rebase" && !extractTrailingToolResults(prompt).length
   const continueInterruptedTurn = recovery?.kind === "rebase"
-    && !isCompaction && !sessionGenerate && !lifecycle && !checkpointUnusable && !unfinishedPriorRun && !useUnsentWaiting
+    && !isCompaction && !sessionGenerate && !replayHelper && !checkpointUnusable && !unfinishedPriorRun && !useUnsentWaiting
   if (sessionKey && !ephemeralRun && !isCompaction) {
     if (bound.reset) acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
     if (bound.reset && recovery?.kind === "rebase") noteConversationRebuilt(sessionKey, bound.conversationId)
@@ -3726,7 +3758,7 @@ async function startSession(
         latest: liveText,
       })
     }
-  } else if (sessionKey && !isCompaction && !sessionGenerate && !lifecycle && recovery?.kind === "rebase" && !hasCompactionTurnRequest(sessionKey)) {
+  } else if (sessionKey && !isCompaction && !ephemeralRun && recovery?.kind === "rebase" && !hasCompactionTurnRequest(sessionKey)) {
     dropLostRequest(sessionKey)
   }
   // The turn held nothing but the summary copy. This text is the provider's
@@ -3737,7 +3769,7 @@ async function startSession(
   if (startedWithCheckpoint && !sessionGenerate) {
     userText = groundCheckpointTurnText(userText, true, workspaceRoot, cursorTools)
   }
-  if (!isCompaction && !lifecycle && !sessionGenerate && sessionKey) {
+  if (!isCompaction && !ephemeralRun && sessionKey) {
     const previousHostAgent = promptIdentityBySession.get(sessionKey)?.hostAgent
     const followed = followHostPlanAgent(sessionKey, previousHostAgent, hostAgent)
     if (followed) {
@@ -3753,7 +3785,7 @@ async function startSession(
   // Mode reminders are chronological Mid-Conversation updates (V2), including on
   // checkpoint Turns — never folded into the frozen system baseline.
   const seeds = historyImport ? new Map<number, SeedHistoryMessage>() : undefined
-  const missingTurnRequest = continueInterruptedTurn
+  const missingTurnRequest = continueInterruptedTurn && !sideRun
     ? missingCompactionTurnRequest(sessionKey, prompt)
     : historyImport?.missingTurnRequest
   let history = extractPromptHistory(prompt, {
@@ -3767,7 +3799,8 @@ async function startSession(
     // An isolated `session.generate` Run (e.g. `/btw` while a Run is held or
     // after another provider answered) has no checkpoint and must retain
     // completed tool results so the side answer sees what earlier tools returned.
-    toolResults: videoHandoff || resetState.reset || foreignHistory || recovery?.kind === "rebase"
+    toolResults: videoHandoff || resetState.reset || foreignHistory || startOptions?.includePriorResults
+      || (recovery?.kind === "rebase" && !replayHelper)
       || (sessionGenerate && !conversationState)
       ? "all" : "omit",
     seeds,
@@ -3791,7 +3824,7 @@ async function startSession(
         carriesEditDeny: userTurnHostNotes.carriedNotes.some(batch =>
           batch.notes.some(note => note.includes(SESSION_EDITS_DENIED_REMINDER))),
       })
-  const modeReminder = isCompaction || lifecycle || sessionGenerate || resuming
+  const modeReminder = isCompaction || ephemeralRun || resuming
     ? undefined
     : nativePlanPromptOwnsMode
       ? takeActiveCursorModeReminder(undefined, { sessionEditsDenied: editGuidance })
@@ -3800,7 +3833,7 @@ async function startSession(
           ...(hostAgent ? { hostAgent } : {}),
           sessionEditsDenied: editGuidance,
         })
-  const hostPlanAgentNote = isCompaction || lifecycle || sessionGenerate || resuming
+  const hostPlanAgentNote = isCompaction || ephemeralRun || resuming
     ? undefined
     : takeHostPlanAgentNote(sessionKey, conversationId, hostAgent, cursorTools, {
         ...(hostPlanFileFor(sessionKey) ? { hostPlanFile: hostPlanFileFor(sessionKey)! } : {}),
@@ -3865,7 +3898,7 @@ async function startSession(
     // the checkpoint snapshot so this turn's TurnEnded save does not drop it.
     const previousIdentity = sessionKey ? promptIdentityBySession.get(sessionKey) : undefined
     frozenSystemPromptHash = admitted.epoch.baselineHash.trim() || previousIdentity?.systemPromptHash
-    if (sessionKey && !isCompaction) {
+    if (sessionKey && !isCompaction && !ephemeralRun) {
       rememberPromptIdentity(sessionKey, {
         hostAgent: hostAgent || previousIdentity?.hostAgent,
         systemPromptHash: frozenSystemPromptHash,
@@ -4096,7 +4129,7 @@ async function startSession(
     signal: callOptions.abortSignal,
     stoppedWithSessionId: lifecycle || sessionGenerate ? undefined : sessionKey,
     requestedAt,
-    preserveLostRequest: isCompaction || sessionGenerate,
+    preserveLostRequest: isCompaction || ephemeralRun,
     verifiedConnection: isCompaction,
   })
   const stream = await openRun(token).catch(async (error: unknown) => {
@@ -4160,7 +4193,7 @@ async function startSession(
     openCodeSessionId: ephemeralRun || isCompaction ? undefined : sessionKey,
     stoppedWithSessionId: lifecycle || sessionGenerate ? undefined : sessionKey,
     ...(sessionGenerate ? { readOnlyConversation: true } : {}),
-    ...(lifecycle ? { sideRun: true } : {}),
+    ...(sideRun ? { sideRun: true } : {}),
     checkpointRebaseEligible: (!ephemeralRun || warmGenerate) && !resuming && !recovery && !!conversationState,
     hostAgent,
     ...(sessionEditsDenied ? { sessionEditsDenied: true } : {}),
@@ -4233,7 +4266,7 @@ async function startSession(
       signal,
       stoppedWithSessionId: session.stoppedWithSessionId ?? session.openCodeSessionId,
       requestedAt: session.requestedAt ?? session.createdAt,
-      preserveLostRequest: isCompaction || sessionGenerate,
+      preserveLostRequest: isCompaction || ephemeralRun,
       verifiedConnection: isCompaction,
     })
     abortIfNeeded(signal, next)
