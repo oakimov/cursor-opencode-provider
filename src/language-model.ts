@@ -2635,7 +2635,7 @@ async function doStreamImpl(
                   `results=${completed.size} pending=${failed.pending.size}`)
                 return reason === "completed-tool-results"
               },
-              recover: (recovery) => openSession({ recovery }),
+              recover: (recovery) => openSession({ recovery, ...(activeSession.sideRun ? { isolate: true } : {}) }),
               onSession: (next) => { activeSession = next },
               renewRejectedCredential: credential.renewRejected,
             })
@@ -3484,7 +3484,7 @@ async function startSession(
   let resumeRecovery = recovery?.kind === "resume" ? recovery : undefined
   let resuming = !!resumeRecovery
   const lifecycle = !toolState.allowTools && !isCompaction && !sessionGenerate
-    && (!recovery || unfinishedPriorRun)
+    && (!recovery || unfinishedPriorRun || isolateHelper)
   // Isolated helpers and non-mutating `session.generate` Runs must not own the
   // parent's openCodeSessionId or mutate its sticky conversation: registerSession
   // would otherwise supersede a held Run and turn provenance would advance past
@@ -3590,7 +3590,7 @@ async function startSession(
   const useUnsentWaiting = !!unsentWaiting && hasLiveUserMessage && !summaryAnsweredInPrompt
   // An import retry seeds the same transcript and keeps the acknowledgment as its action.
   const continueInterruptedTurn = recovery?.kind === "rebase"
-    && !isCompaction && !sessionGenerate && !checkpointUnusable && !unfinishedPriorRun && !useUnsentWaiting
+    && !isCompaction && !sessionGenerate && !lifecycle && !checkpointUnusable && !unfinishedPriorRun && !useUnsentWaiting
   if (sessionKey && !ephemeralRun && !isCompaction) {
     if (bound.reset) acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
     if (bound.reset && recovery?.kind === "rebase") noteConversationRebuilt(sessionKey, bound.conversationId)
@@ -3726,7 +3726,7 @@ async function startSession(
         latest: liveText,
       })
     }
-  } else if (sessionKey && !isCompaction && !sessionGenerate && recovery?.kind === "rebase" && !hasCompactionTurnRequest(sessionKey)) {
+  } else if (sessionKey && !isCompaction && !sessionGenerate && !lifecycle && recovery?.kind === "rebase" && !hasCompactionTurnRequest(sessionKey)) {
     dropLostRequest(sessionKey)
   }
   // The turn held nothing but the summary copy. This text is the provider's
@@ -4160,6 +4160,7 @@ async function startSession(
     openCodeSessionId: ephemeralRun || isCompaction ? undefined : sessionKey,
     stoppedWithSessionId: lifecycle || sessionGenerate ? undefined : sessionKey,
     ...(sessionGenerate ? { readOnlyConversation: true } : {}),
+    ...(lifecycle ? { sideRun: true } : {}),
     checkpointRebaseEligible: (!ephemeralRun || warmGenerate) && !resuming && !recovery && !!conversationState,
     hostAgent,
     ...(sessionEditsDenied ? { sessionEditsDenied: true } : {}),

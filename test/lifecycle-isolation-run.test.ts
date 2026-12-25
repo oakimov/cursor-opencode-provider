@@ -8,23 +8,33 @@ import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/
 import { createCursor } from "../src/index.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
-import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { closeCachedHttp2SessionsForTests, routeHttp2ConnectionsForTests } from "../src/transport/connect.js"
 import { sessionManager } from "../src/session.js"
 import { resetTurnStateForTests, settleRunSavesForTests } from "../src/language-model.js"
-import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
+import { peekLostRequest, rememberLostRequest } from "../src/lost-request.js"
+import { peekConversationId, resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
 import { hostReader } from "./host-reader.js"
+import { seedText } from "./seed-text.js"
 
 const ORIGIN = "https://agentn.lifecycle-isolation-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
 
 let server: http2.Http2Server
-let client: http2.ClientHttp2Session
 let runs = 0
 /** Client messages on the first (parent) Run after its run_request. */
 let parentWrites: string[] = []
+type RunRequest = {
+  conversation_id: string
+  conversation_state?: Uint8Array
+  action: { resume_action?: unknown; user_message_action?: { user_message: { text: string } } }
+}
+let requests: RunRequest[] = []
+type Send = (message: Record<string, unknown>) => void
+/** Answers a client message of a Run in place of the replies below; false leaves it to them. */
+let script: ((run: number, message: Record<string, unknown>, send: Send, stream: http2.ServerHttp2Stream) => boolean) | undefined
 const savedProxy: Record<string, string | undefined> = {}
 
 function frame(payload: Uint8Array, flags = 0): Buffer {
@@ -52,11 +62,15 @@ beforeAll(async () => {
         if (pending.length < 5 + length) break
         const message = decodeMessage<Record<string, unknown>>("AgentClientMessage", decodeFramePayload({ flags: pending[0]!, payload: pending.subarray(5, 5 + length) }))
         pending = pending.subarray(5 + length)
+        const send: Send = (value) => { stream.write(frame(encodeMessage("AgentServerMessage", value))) }
         if (!message.run_request) {
           if (run === 1) parentWrites.push(Object.keys(message).join(","))
+          script?.(run, message, send, stream)
           continue
         }
         run = ++runs
+        requests.push(message.run_request as RunRequest)
+        if (script?.(run, message, send, stream)) continue
         if (run === 1) {
           // The parent asks the host to run a long shell command and waits on it.
           stream.write(frame(encodeMessage("AgentServerMessage", {
@@ -79,16 +93,12 @@ beforeAll(async () => {
     server.listen(0, "127.0.0.1", resolve)
   })
   const address = server.address() as net.AddressInfo
-  client = http2.connect(`http://127.0.0.1:${address.port}`)
-  await new Promise<void>((resolve, reject) => {
-    client.once("connect", () => resolve())
-    client.once("error", reject)
-  })
+  routeHttp2ConnectionsForTests(() => net.connect(address.port, "127.0.0.1"))
 })
 
 afterAll(async () => {
   closeCachedHttp2SessionsForTests()
-  client?.destroy()
+  routeHttp2ConnectionsForTests()
   await new Promise<void>((resolve) => server.close(() => resolve()))
   for (const key of PROXY_KEYS) {
     if (savedProxy[key] === undefined) delete process.env[key]
@@ -101,33 +111,40 @@ afterAll(async () => {
 let previousCache: string | undefined
 beforeEach(() => { previousCache = getHostCacheDirOverride() })
 
-afterEach(() => {
-  setHostCacheDirOverride(previousCache)
+function resetProcessState(): void {
   sessionManager.dispose()
   resetTurnStateForTests()
   resetConversationPersistenceForTests()
   resetConversationBindingsForTests()
   resetCheckpointsForTests()
+}
+
+afterEach(() => {
+  setHostCacheDirOverride(previousCache)
+  resetProcessState()
   runs = 0
   parentWrites = []
+  requests = []
+  script = undefined
 })
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] }) as LanguageModelV3Prompt[number]
 
-async function streamParts(root: string, options: Partial<LanguageModelV3CallOptions>): Promise<Array<{ type: string }>> {
-  cacheHttp2SessionForTests(ORIGIN, client)
-  const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root })
+type Part = { type: string; toolCallId?: string; delta?: string }
+async function streamParts(root: string, options: Partial<LanguageModelV3CallOptions>): Promise<Part[]> {
+  const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
+    retry: { baseDelayMs: 1, maxDelayMs: 1 } })
     .languageModel("composer-2.5")
   const { stream } = await model.doStream({
     headers: { "x-opencode-session-id": "ses_lifecycle_parent" },
     ...options,
   } as LanguageModelV3CallOptions)
-  const parts: Array<{ type: string }> = []
+  const parts: Part[] = []
   const reader = hostReader(stream)
   for (;;) {
     const { done, value } = await reader.read()
     if (done) return parts
-    parts.push(value as { type: string })
+    parts.push(value as Part)
   }
 }
 
@@ -161,4 +178,122 @@ describe("tool-less lifecycle call beside a held Run", () => {
       fs.rmSync(root, { recursive: true, force: true })
     }
   }, 30_000)
+})
+
+describe("a side request whose Run is replaced", () => {
+  const SESSION = "ses_lifecycle_parent"
+  const tool = (name: string) => ({ type: "function" as const, name, description: name,
+    inputSchema: { type: "object" as const, properties: { command: { type: "string" as const } } } })
+  const parentTools = [tool("bash"), tool("read")]
+  const checkpoint = (id: number) => Uint8Array.of(10, 1, id)
+  const refuse = (stream: http2.ServerHttp2Stream) =>
+    stream.end(frame(Buffer.from(JSON.stringify({ error: { code: "unavailable", message: "try again" } })), 2))
+  const textOf = (parts: Part[]) => parts.flatMap((part) => part.type === "text-delta" ? [part.delta] : []).join("")
+  const callOf = (parts: Part[]) => parts.find((part) => part.type === "tool-call")!.toolCallId!
+  const withResult = (prompt: LanguageModelV3Prompt, toolCallId: string, value: string): LanguageModelV3Prompt => [...prompt,
+    { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value } }] }]
+  const parentRun = (message: Record<string, unknown>, send: Send, stream: http2.ServerHttp2Stream) => {
+    if (message.run_request) {
+      send({ conversation_checkpoint_update: checkpoint(11) })
+      send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+    } else if (message.exec_client_message) {
+      send({ interaction_update: { tool_call_completed: {
+        call_id: "call-make", tool_call: { shell_tool_call: { args: { command: "make" } } } } } })
+      send({ interaction_update: { text_delta: { text: "Built." } } })
+      send({ conversation_checkpoint_update: checkpoint(12) })
+      send({ interaction_update: { turn_ended: {} } })
+      stream.end()
+    }
+    return true
+  }
+  const inTempRoot = async (use: (root: string) => Promise<void>) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-side-request-"))
+    try {
+      await use(root)
+    } finally {
+      sessionManager.dispose()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }
+
+  for (const cut of ["refused", "cut after a checkpoint"] as const) {
+    for (const when of ["held", "ended"] as const) {
+      it(`leaves the session's conversation alone (${cut}, main turn ${when})`, () => inTempRoot(async (root) => {
+        script = (run, message, send, stream) => {
+          if (run === 1) return parentRun(message, send, stream)
+          if (!message.run_request) return false
+          if (run === 2 && cut === "cut after a checkpoint") send({ conversation_checkpoint_update: checkpoint(21) })
+          if (run === 2) refuse(stream)
+          if (run === 3) {
+            send({ interaction_update: { text_delta: { text: "A title" } } })
+            send({ conversation_checkpoint_update: checkpoint(22) })
+            send({ interaction_update: { turn_ended: {} } })
+            stream.end()
+          }
+          return run === 2 || run === 3
+        }
+        const side = async () => {
+          const parts = await streamParts(root, { prompt: [user("Name this session")] })
+          expect(textOf(parts)).toBe("A title")
+        }
+        const prompt: LanguageModelV3Prompt = [user("Run make")]
+        const toolCallId = callOf(await streamParts(root, { prompt, tools: parentTools }))
+        const step = withResult(prompt, toolCallId, "RESULT-9")
+        if (when === "held") await side()
+        expect(textOf(await streamParts(root, { prompt: step, tools: parentTools }))).toBe("Built.")
+        if (when === "ended") await side()
+
+        expect(requests).toHaveLength(3)
+        const [parent, first, retry] = requests
+        expect(peekConversationId(SESSION)).toBe(parent!.conversation_id)
+        expect([first!.conversation_id, retry!.conversation_id]).not.toContain(parent!.conversation_id)
+        if (cut === "refused") {
+          expect(retry!.action.resume_action).toBeUndefined()
+          expect(seedText(retry!.action.user_message_action)).toContain("Name this session")
+          expect(retry!.action.user_message_action!.user_message.text).toBe(first!.action.user_message_action!.user_message.text)
+        } else {
+          expect(retry!.conversation_id).toBe(first!.conversation_id)
+          expect(retry!.action.resume_action).toBeDefined()
+        }
+        // The saved conversation must be the session's own too.
+        await settleRunSavesForTests()
+        resetProcessState()
+
+        await streamParts(root, { prompt: [...step, { role: "assistant", content: [{ type: "text", text: "Built." }] }, user("Next")], tools: parentTools })
+        expect(requests[3]!.conversation_id).toBe(parent!.conversation_id)
+        expect(Buffer.from(requests[3]!.conversation_state!)).toEqual(Buffer.from(checkpoint(12)))
+      }), 30_000)
+    }
+  }
+
+  it("still rebuilds a turn whose last step has no tools as the session's own", () => inTempRoot(async (root) => {
+    script = (run, message, send, stream) => {
+      if (run !== 1) return false
+      if (message.exec_client_message) refuse(stream)
+      return message.run_request ? parentRun(message, send, stream) : true
+    }
+    const prompt: LanguageModelV3Prompt = [user("Run make")]
+    const toolCallId = callOf(await streamParts(root, { prompt, tools: parentTools }))
+    const step = withResult(prompt, toolCallId, "RESULT-9")
+    expect(textOf(await streamParts(root, { prompt: step, tools: parentTools, toolChoice: { type: "none" } }))).toBe("A title")
+    expect(requests).toHaveLength(2)
+    expect(seedText(requests[1]!.action.user_message_action)).toContain("RESULT-9")
+    expect(requests[1]!.conversation_id).not.toBe(requests[0]!.conversation_id)
+    expect(peekConversationId(SESSION)).toBe(requests[1]!.conversation_id)
+  }), 30_000)
+
+  it("keeps the request a later turn of the session still has to carry", () => inTempRoot(async (root) => {
+    script = (run, message, _send, stream) => {
+      if (run !== 1 || !message.run_request) return run === 1
+      refuse(stream)
+      return true
+    }
+    const lost = { sessionKey: SESSION, conversationId: peekConversationId(SESSION), checkpoint: checkpoint(11), text: "Deploy it" }
+    rememberLostRequest(lost)
+    await streamParts(root, { prompt: [user("Name this session")] })
+    expect(requests).toHaveLength(2)
+    expect(peekLostRequest(SESSION)?.text).toBe("Deploy it")
+  }), 30_000)
 })

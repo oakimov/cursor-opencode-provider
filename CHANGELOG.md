@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A session title or another request without tools that fails and is retried no longer takes over the session's conversation. Before, the next message could go on from the title's checkpoint, without the turn before it, and the retry asked Cursor to continue an interrupted turn instead of for a title.
+
 ## [0.11.0] - 2026-12-25
 
 ### Breaking Changes
