@@ -221,9 +221,13 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   (`test/native-media.test.ts`).
 - **A loaded catalog is not a fresh one.** The `modelsLoaded` latch let
   long-lived Locations serve the same models past the cache's 24-hour TTL
-  (#194). Recheck the published snapshot's original `fetchedAt` on activity
-  and publish through `provider.reload()`. Don't reread the shared cache to
-  timestamp the result: another credential may have written to it since.
+  (#194). A disk cache still inside that TTL is only a seed: activation must
+  recheck AvailableModels or reload keeps yesterday's models and effort
+  levels (#301). Recheck the published snapshot's original `fetchedAt` on
+  activity and publish through `provider.reload()`. Don't reread the shared
+  cache to timestamp the result: another credential may have written to it
+  since. A failed activation recheck keeps the seed and retries after
+  backoff; do not treat that seed as a successful load.
   The turn context hook also checks expiry when the event stream is unavailable.
   Reject empty discovery before replacing the disk cache. Retain the last good
   catalog and back off failures, including readiness timeouts outside the

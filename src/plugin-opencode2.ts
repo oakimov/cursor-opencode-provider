@@ -18,6 +18,7 @@ import {
   discoverModelCache,
   isCacheFresh,
   readCache,
+  revalidateModelCache,
   type ModelCache,
   type ModelInfo,
 } from "./models.js"
@@ -118,14 +119,14 @@ async function loadModels(
   accessToken: string,
   forceRefresh = false,
 ): Promise<ModelCache> {
-  const cached = forceRefresh ? null : await readCache(cacheDir)
-  if (cached?.models.length && isCacheFresh(cached)) return cached
-
-  return discoverModelCache(accessToken, cacheDir, {
-    baseURL: cursorApiBaseURL(),
-    // An empty response can be cached; it must not pin later retries to [].
-    forceRefresh: forceRefresh || cached?.models.length === 0,
-  })
+  const options = { baseURL: cursorApiBaseURL() }
+  // A credential switch or an expired published catalog must not fall back to
+  // the shared cache: another account may have written it.
+  if (forceRefresh) return discoverModelCache(accessToken, cacheDir, { ...options, forceRefresh: true })
+  // The disk snapshot is only a seed. Activation rechecks AvailableModels even
+  // when that snapshot is still inside its TTL, and throws so a failed check
+  // does not mark the seed as the loaded catalog.
+  return revalidateModelCache(accessToken, cacheDir, options)
 }
 
 function toolExecutionID(event: { readonly id?: string; readonly callID?: string }): string {
@@ -775,6 +776,9 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     let loadedCredentialGeneration = 0
     // Keep the published catalog's original age, even when it came from disk.
     let loadedCatalog: ModelCache | undefined
+    // A failed activation recheck keeps the seed visible, but that seed is not
+    // authoritative: retry after backoff even while its timestamp is still fresh.
+    let catalogNeedsRecheck = false
     let refreshRetryAt = 0
     let refreshRetryDelayMs = 0
     let ensureInflight: Promise<void> | undefined
@@ -792,7 +796,8 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     }
     const ensureModels = (timeoutMs = MODEL_READINESS_TIMEOUT_MS): Promise<void> => {
       if (disposed) return Promise.resolve()
-      if (loadedCatalog && (isCacheFresh(loadedCatalog) || Date.now() < refreshRetryAt)) return Promise.resolve()
+      if (loadedCatalog && Date.now() < refreshRetryAt) return Promise.resolve()
+      if (loadedCatalog && !catalogNeedsRecheck && isCacheFresh(loadedCatalog)) return Promise.resolve()
       // If credentials change during an existing discovery, wait for that
       // attempt and immediately run again. The generation check prevents the
       // older attempt from suppressing the account-scoped refresh.
@@ -820,6 +825,19 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
               noteRefreshFailure()
               return
             }
+            // Keep a seed the host already showed. Do not treat that seed as a
+            // successful recheck, and do not adopt the shared cache after a
+            // credential switch.
+            if (!forceRefresh) {
+              const cached = await readCache(cacheDir)
+              if (cached?.models.length && current()) {
+                loadedCatalog = cached
+                catalogNeedsRecheck = true
+                noteRefreshFailure()
+                trace(`opencode2 models: recheck failed; keeping cached count=${cached.models.length}`)
+                return
+              }
+            }
             throw error
           }
           if (!current()) continue
@@ -834,6 +852,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           if (!current()) continue
           loadedCredentialGeneration = generation
           loadedCatalog = loaded
+          catalogNeedsRecheck = false
           if (isCacheFresh(loaded)) {
             resetRefreshBackoff()
           } else {
@@ -885,6 +904,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     const onCredentialSwitch = () => {
       loadedCatalog = undefined
+      catalogNeedsRecheck = false
       resetRefreshBackoff()
       credentialGeneration++
       usage?.credentialChanged()

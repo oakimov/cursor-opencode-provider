@@ -32,7 +32,7 @@ npm install cursor-opencode-provider
 # or: bun add cursor-opencode-provider
 ```
 
-If the `cursor` provider block is omitted, the classic plugin auto-registers it on startup (as **Cursor Integration**) using this package's entry. Model entries come from the local cache, which is filled after auth and again on startup when the cache is empty but credentials remain.
+If the `cursor` provider block is omitted, the classic plugin auto-registers it on startup (as **Cursor Integration**) using this package's entry. Model entries come from the local cache. After auth, startup and reload recheck Cursor's model list even when that cache is still fresh. If the recheck fails, the cached list stays in place.
 
 ## From a local clone
 
