@@ -206,7 +206,7 @@ export type AliasedToolCatalog = {
 export type ToolServerIdentity = {
   /** Cursor MCP server id / provider_identifier (e.g. opencode, github). */
   server: string
-  /** Bare tool name inside that server (Cursor McpArgs.tool_name). */
+  /** Unambiguous tool name inside that server (Cursor McpArgs.tool_name). */
   toolName: string
   /** Full OpenCode tool id used for local execution (e.g. github_create_pull_request). */
   opencodeName: string
@@ -261,7 +261,7 @@ export function resolveToolServerIdentity(
  * Builtins and unknown plugin/custom tools are advertised under the synthetic
  * default server (`opencode`). Tools whose prefixes match configured MCP
  * servers keep those server ids (`github`, …). Composite `name` is
- * `<server>-<bareTool>`; local execution still uses the full OpenCode id
+ * `<server>-<toolName>`; local execution still uses the full OpenCode id
  * reconstructed in `mcpRealToolName`. Emit in advertised order — the epoch
  * catalog owns canonicalization; sorting here would insert on grow.
  */
@@ -340,7 +340,10 @@ const COLLISION_SAFE_ALIASES = new Set([
  * native UI-bound WebSearch/WebFetch interactions. Exact host tools win; a
  * flattened MCP suffix is accepted only when it identifies one unique tool.
  */
-export function buildCustomWebToolAliases(tools: OpencodeToolDef[]): AliasedToolCatalog {
+export function buildCustomWebToolAliases(
+  tools: OpencodeToolDef[],
+  knownMcpServers: readonly string[] = [],
+): AliasedToolCatalog {
   const aliases = new Map<string, string>()
   const ambiguous = new Map<string, string[]>()
   const replacements = new Map<string, string>()
@@ -364,6 +367,10 @@ export function buildCustomWebToolAliases(tools: OpencodeToolDef[]): AliasedTool
     }
 
     const original = candidates[0]!.name
+    // A real tool called custom_websearch on the same server already owns
+    // that wire identity. Keep both host names in this case.
+    const { server } = resolveToolServerIdentity(original, "opencode", knownMcpServers)
+    if (server !== "opencode" && tools.some(tool => tool.name === `${server}_${rule.alias}`)) continue
     aliases.set(rule.alias, original)
     replacements.set(original, rule.alias)
   }
@@ -381,9 +388,12 @@ export function buildCustomWebToolAliases(tools: OpencodeToolDef[]): AliasedTool
 export function resolveCustomWebToolAlias(
   toolName: string,
   aliases: ToolAliasRegistry | undefined,
+  hostNames?: ReadonlySet<string>,
 ): string {
   const direct = aliases?.get(toolName)
   if (direct) return direct
+  // A suffix alone must never redirect an exact MCP id to a different tool.
+  if (hostNames?.has(toolName)) return toolName
   for (const [alias, original] of aliases ?? []) {
     if (toolName.endsWith(`_${alias}`)) return original
   }
@@ -1499,6 +1509,7 @@ export function rejectPartialReadMutation(parsed: ParsedExecRequest): void {
 export function parseExecServerMessage(
   msg: Record<string, unknown>,
   dialect: HostToolDialect = OPENCODE_1_TOOL_DIALECT,
+  descriptors?: ReadonlyArray<Record<string, unknown>>,
 ): ParsedExecRequest | undefined {
   const id = msg.id as number | undefined
   if (id === undefined) return undefined
@@ -1599,8 +1610,13 @@ export function parseExecServerMessage(
     // tool name (Cursor's model may have shortened "opencode-read" → "read") and
     // decode the argument map back into JSON for opencode to execute.
     const m = (msg.mcp_args as Record<string, unknown>) ?? {}
+    const name = mcpCallToolName(m, descriptors)
+    if (!name) return {
+      id, execId, toolName: "mcp", args: {}, resultField,
+      localError: "The combined MCP name is ambiguous or conflicts with its server. Supply provider_identifier and tool_name.",
+    }
     const rawArgs = decodeMcpArgs(m.args)
-    const mapped = mapCursorArgsToOpencode(mcpRealToolName(m), rawArgs, "mcp_args", dialect)
+    const mapped = mapCursorArgsToOpencode(name, rawArgs, "mcp_args", dialect)
     // A direct host shell call that backgrounds itself needs its handle tracked
     // so AwaitShell can resolve the numeric id the result reports. The command
     // itself is forwarded unchanged: only the handle is recorded.
@@ -2034,6 +2050,27 @@ export function preferCorrelatedTaskDescription(
 
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`
+}
+
+/**
+ * A dash can belong to either half of a combined name. Resolve the name
+ * exactly as advertised before falling back to legacy spellings. Never let
+ * catalog order or a permission change break a tie between two servers.
+ */
+export function mcpCallToolName(
+  args: Record<string, unknown>,
+  descriptors?: ReadonlyArray<Record<string, unknown>>,
+): string | undefined {
+  if (!args.tool_name && args.name && descriptors) {
+    const matches = descriptors.filter(d => d.name === args.name && d.tool_name)
+    if (matches.length) {
+      const candidates = args.provider_identifier
+        ? matches.filter(d => d.provider_identifier === args.provider_identifier)
+        : matches
+      return candidates.length === 1 ? mcpRealToolName(candidates[0]!) : undefined
+    }
+  }
+  return mcpRealToolName(args)
 }
 
 /**

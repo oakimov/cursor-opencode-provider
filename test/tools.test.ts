@@ -43,7 +43,7 @@ import {
   misplacedShellCommand,
 } from "../src/protocol/tools.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
-import { advertisedToolNamesFromDescriptors } from "../src/protocol/tool-call-bridge.js"
+import { advertisedToolNamesFromDescriptors, parseDisplayToolCall } from "../src/protocol/tool-call-bridge.js"
 import { encodeJsonAsValue } from "../src/protocol/struct.js"
 
 /**
@@ -304,6 +304,14 @@ describe("custom web tool aliases", () => {
     ).toBe("brave-search_brave_web_search")
   })
 
+  it("keeps a server's own custom_websearch distinct from its web search alias", () => {
+    const tools = [{ name: "notes_notes_web_search" }, { name: "notes_custom_websearch" }]
+    const catalog = buildCustomWebToolAliases(tools, ["notes"])
+    expect(catalog.aliases.size).toBe(0)
+    expect(toolsToDescriptors(catalog.advertisedTools, "opencode", ["notes"]).map(d => d.tool_name))
+      .toEqual(["notes_notes_web_search", "custom_websearch"])
+  })
+
   it("fails closed for ambiguous search providers and preserves an existing custom alias", () => {
     const ambiguous = buildCustomWebToolAliases([
       { name: "brave_brave_web_search" },
@@ -452,11 +460,26 @@ describe("mcpRealToolName", () => {
 
   it("brings back a tool whose own name starts with its server's", () => {
     for (const name of ["slack_slack_read_channel", "slack_search", "linear_list_issues"]) {
-      const [descriptor] = toolsToDescriptors([{ name }], "opencode", ["slack", "linear"]) as Array<Record<string, string>>
+      const [descriptor] = toolsToDescriptors([{ name }], "opencode", ["slack", "linear"])
       expect(descriptor!.provider_identifier).toBe(name.split("_")[0]!)
       expect(mcpRealToolName(descriptor!)).toBe(name)
       expect(mcpRealToolName({ name: descriptor!.name })).toBe(name)
       expect(advertisedToolNamesFromDescriptors([descriptor!])).toEqual([name])
+    }
+  })
+
+  it("uses the same combined name for display and exec, independent of descriptor order", () => {
+    const tools = [{ name: "team-docs_list" }, { name: "team_docs-list" }]
+    const descriptors = toolsToDescriptors(tools, "opencode", ["team-docs", "team"])
+    const args = { name: "team-docs-list" }
+    const display = { mcp_tool_call: { args } }
+    expect(parseDisplayToolCall("call", display, undefined, [descriptors[0]!])?.preferredToolName)
+      .toBe("team-docs_list")
+    for (const catalog of [descriptors, descriptors.slice().reverse()]) {
+      expect(parseDisplayToolCall("call", display, undefined, catalog)).toBeUndefined()
+      expect(parseExecServerMessage({ id: 1, mcp_args: args }, undefined, catalog)?.localError).toContain("ambiguous")
+      expect(parseExecServerMessage({ id: 1, mcp_args: { ...args, tool_name: "list", provider_identifier: "team-docs" } },
+        undefined, catalog)?.toolName).toBe("team-docs_list")
     }
   })
 
