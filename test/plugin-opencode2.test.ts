@@ -1755,9 +1755,11 @@ describe("opencode2 setup", () => {
         const warning = spyOn(console, "warn").mockImplementation(() => {})
         let lookups = 0
         ctx.integration.connection.active = async () => {
-          // Cold discovery first needs a valid credential; only the later,
-          // optional publication lookup fails. Cache seed needs no credential.
-          if (source === "discovered" && ++lookups === 1) {
+          lookups++
+          // Discovery needs one successful credential read. Publication lookups
+          // fail so the inventory is published without sourceConnection.
+          const credentialLookup = source === "cached" ? 2 : 1
+          if (lookups === credentialLookup) {
             return { type: "credential", id: "account", label: "Cursor" }
           }
           throw new Error("connection lookup unavailable")
@@ -1770,16 +1772,16 @@ describe("opencode2 setup", () => {
         }) as typeof fetch
         try {
           await setupPlugin(ctx)
-          const id = source === "cached" ? baseModel.id : "ready-model"
+          if (source === "cached") await until(() => discoveries === 1 && inventory.models.has("cursor/ready-model"))
+          const id = "ready-model"
           expect(inventory.models.has(`cursor/${id}`)).toBe(true)
-          expect(publications).toHaveLength(1)
-          expect(publications[0]).not.toHaveProperty("sourceConnection")
+          expect(publications.length).toBe(source === "cached" ? 2 : 1)
+          expect(publications.every((publication) => !("sourceConnection" in publication))).toBe(true)
           expect(warning).not.toHaveBeenCalled()
-          expect(discoveries).toBe(source === "cached" ? 0 : 1)
+          expect(discoveries).toBe(1)
           await ctx.provider.reload()
           expect(inventory.models.has(`cursor/${id}`)).toBe(true)
-          expect(publications).toHaveLength(2)
-          expect(publications[1]).not.toHaveProperty("sourceConnection")
+          expect(publications.at(-1)).not.toHaveProperty("sourceConnection")
           // Publishing inventory without metadata must not bypass Run auth.
           const error = await requireCursorAccessToken(ctx.integration).catch((error: unknown) => error)
           expect(error).toBeInstanceOf(CursorAuthError)
@@ -1964,6 +1966,12 @@ describe("opencode2 setup", () => {
     }] })
     const activity = { type: "session.created", data: { sessionID: "catalog-session" } }
     const cachedKey = `cursor/${baseModel.id}`
+    const seedResponse = () => Response.json({ models: [{
+      name: baseModel.id,
+      client_display_name: baseModel.displayName ?? baseModel.id,
+      supports_agent: true,
+      variants: [],
+    }] })
     const seedCache = (cacheDir: string, model: ModelInfo, fetchedAt: number) =>
       writeCache(cacheDir, { models: [model], fetchedAt, schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
     const withCatalog = (
@@ -1976,19 +1984,35 @@ describe("opencode2 setup", () => {
       expiredAtStartup = false,
     ) => withTempHostCache(async (cacheDir) => {
       const start = Date.now()
-      const expiresAt = expiredAtStartup ? start : start + 3_600_000
-      await seedCache(cacheDir, baseModel, expiresAt - MODEL_CACHE_TTL_MS)
+      // A successful activation recheck stamps the catalog now, so later expiry
+      // is measured from that recheck rather than from the seed's old age.
+      const expiresAt = expiredAtStartup ? start : start + MODEL_CACHE_TTL_MS
+      await seedCache(cacheDir, baseModel, expiredAtStartup ? start - MODEL_CACHE_TTL_MS : start)
       const bus = fakeEventBus()
       const host = connectedContext()
       host.ctx.event.subscribe = bus.subscribe
       setSystemTime(new Date(start))
+      let activationRequests = 0
+      let activationSettled = false
       try {
-        await withFetch((url) => url.endsWith("/AvailableModels") ? availableModels() : Response.json({}), async () => {
+        await withFetch((url) => {
+          if (!url.endsWith("/AvailableModels")) return Response.json({})
+          // Activation rechecks even a fresh seed. Later calls are the test's.
+          if (!expiredAtStartup && activationRequests++ === 0) {
+            activationSettled = true
+            return seedResponse()
+          }
+          const response = availableModels()
+          activationSettled = true
+          return response
+        }, async () => {
           const cleanup = await setupPlugin(host.ctx)
           try {
-            // Wait for both the cache seed and the post-activation attempt.
-            await until(() => host.reloads.length === 2)
-            expect(host.inventory.models.has(cachedKey)).toBe(true)
+            // Fresh seeds publish, then the activation recheck publishes again.
+            // An expired seed whose first fetch fails keeps the seed reload only.
+            await until(() => activationSettled && host.inventory.models.has(cachedKey)
+              && (expiredAtStartup || host.reloads.length === 2))
+            if (expiredAtStartup) await Bun.sleep(20)
             await body({ ...host, cacheDir, bus, expiresAt })
           } finally { await cleanup() }
         })
@@ -2071,11 +2095,74 @@ describe("opencode2 setup", () => {
       })
     })
 
+    test("a fresh cache recheck publishes a model Cursor added since the seed", async () => {
+      await withTempHostCache(async (cacheDir) => {
+        await writeCache(cacheDir, {
+          models: [baseModel],
+          fetchedAt: Date.now(),
+          schemaVersion: MODEL_CACHE_SCHEMA_VERSION,
+        })
+        const { ctx, inventory, reloads } = connectedContext()
+        let requests = 0
+        await withFetch((url) => {
+          if (!url.endsWith("/AvailableModels")) return Response.json({})
+          requests++
+          return modelResponse()
+        }, async () => {
+          const cleanup = await setupPlugin(ctx)
+          try {
+            expect(inventory.models.has(cachedKey)).toBe(true)
+            await until(() => inventory.models.has("cursor/new-model"))
+            expect(requests).toBe(1)
+            expect(reloads.length).toBe(2)
+            expect(inventory.models.has(cachedKey)).toBe(false)
+            expect((await readCache(cacheDir))?.models.map(({ id }) => id)).toEqual(["new-model"])
+          } finally { await cleanup() }
+        })
+      })
+    })
+
+    test("a failed fresh-cache recheck keeps the seed and retries after backoff", async () => {
+      await withTempHostCache(async (cacheDir) => {
+        const start = Date.now()
+        await writeCache(cacheDir, {
+          models: [baseModel],
+          fetchedAt: start,
+          schemaVersion: MODEL_CACHE_SCHEMA_VERSION,
+        })
+        const bus = fakeEventBus()
+        const { ctx, inventory } = connectedContext()
+        ctx.event.subscribe = bus.subscribe
+        let requests = 0
+        setSystemTime(new Date(start))
+        try {
+          await withFetch((url) => {
+            if (!url.endsWith("/AvailableModels")) return Response.json({})
+            requests++
+            return requests === 1 ? new Response("unavailable", { status: 503 }) : modelResponse()
+          }, async () => {
+            const cleanup = await setupPlugin(ctx)
+            try {
+              await until(() => requests === 1)
+              await Bun.sleep(20)
+              expect(inventory.models.has(cachedKey)).toBe(true)
+              await bus.publish(activity)
+              expect(requests).toBe(1)
+              setSystemTime(new Date(start + 60_000))
+              await bus.publish(activity)
+              await until(() => inventory.models.has("cursor/new-model"))
+              expect(requests).toBe(2)
+            } finally { await cleanup() }
+          })
+        } finally { setSystemTime() }
+      })
+    })
+
     test("a turn rechecks the expired catalog when the event stream has closed", async () => {
       await withTempHostCache(async (cacheDir) => {
         const start = Date.now()
-        const expiresAt = start + 3_600_000
-        await seedCache(cacheDir, baseModel, expiresAt - MODEL_CACHE_TTL_MS)
+        const expiresAt = start + MODEL_CACHE_TTL_MS
+        await seedCache(cacheDir, baseModel, start)
         const { ctx, hooks, inventory, reloads } = connectedContext()
         const streamEnded = deferred()
         ctx.event.subscribe = async function* () { streamEnded.release() }
@@ -2083,7 +2170,10 @@ describe("opencode2 setup", () => {
         await withFetch((url) => {
           if (!url.endsWith("/AvailableModels")) return Response.json({})
           requests++
-          return modelResponse()
+          // Activation republishes the seed. Only the expired turn adds new-model.
+          return requests === 1 ? Response.json({ models: [{
+            name: baseModel.id, client_display_name: baseModel.displayName, supports_agent: true, variants: [],
+          }] }) : modelResponse()
         }, async () => {
           setSystemTime(new Date(start))
           const cleanup = await setupPlugin(ctx)
@@ -2093,11 +2183,12 @@ describe("opencode2 setup", () => {
             const turn = hooks.get("session.context")!
             const event = { sessionID: "catalog-session", agent: "build", model: { providerID: "openai" } }
             await turn(event)
-            expect(requests).toBe(0)
+            expect(requests).toBe(1)
+            expect(inventory.models.has(cachedKey)).toBe(true)
             setSystemTime(new Date(expiresAt))
             await turn(event)
             await until(() => inventory.models.has("cursor/new-model"))
-            expect(requests).toBe(1)
+            expect(requests).toBe(2)
           } finally {
             await cleanup()
             setSystemTime()
@@ -2133,7 +2224,7 @@ describe("opencode2 setup", () => {
         async ({ bus, expiresAt, inventory, reloads }) => {
           await bus.publish(activity)
           expect(requests).toBe(1)
-          expect(reloads).toHaveLength(2)
+          expect(reloads).toHaveLength(1)
           setSystemTime(new Date(expiresAt + 60_000))
           await bus.publish(activity)
           await until(() => inventory.models.has("cursor/new-model"))

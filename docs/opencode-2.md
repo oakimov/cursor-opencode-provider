@@ -14,16 +14,20 @@ for fixes that require a rebuilt local install until the next release.
 Discovered Cursor models are published **in memory** through `ctx.provider.transform` → `editor.add({ info, models })` → `ctx.provider.reload()`. The plugin does **not** write a model list into `opencode.json`.
 
 The cache seeds the inventory, and `/connect` refreshes it for the selected
-credential. After the loaded catalog's 24-hour expiry, host activity triggers
-discovery without reloading the Location. A turn also triggers this check if
-the event stream is unavailable. Failed, timed-out, or empty refreshes keep
-the last good picker. An empty discovery response also leaves the disk cache
-intact. Later activity retries with a delay from one minute to 15 minutes.
+credential. After that seed is published, activation rechecks Cursor's model
+list even when the cache is still inside its 24-hour lifetime, and publishes
+the live catalog when the check succeeds. After the loaded catalog's 24-hour
+expiry, host activity triggers discovery without reloading the Location. A
+turn also triggers this check if the event stream is unavailable. Failed,
+timed-out, or empty refreshes keep the last good picker. An empty discovery
+response also leaves the disk cache intact. Later activity retries with a
+delay from one minute to 15 minutes.
 
 On OpenCode 2.1.4, session requests wait for plugin activation before resolving
 their model. With no usable cache, setup waits for authenticated discovery and
 inventory publication, sharing a 10-second readiness budget. A populated cache
-publishes immediately without waiting for credential renewal or fresh discovery.
+publishes immediately without waiting for credential renewal or the live
+recheck. That recheck then updates the picker if Cursor's list changed.
 Endpoint warmup runs separately from catalog readiness.
 
 A temporary connection-metadata lookup failure does not hide saved or discovered

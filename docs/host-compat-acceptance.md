@@ -33,6 +33,9 @@ operator's store. Enable provider debug logs for each run.
    Run and the response completes without `provider.no-route`.
 2. Repeat with the populated cache and compare startup with the cold run.
    Continue a conversation to verify checkpoint and frozen context continuity.
+   With a cache younger than 24 hours, reload and confirm a model or effort
+   level that Cursor now lists appears in the picker. A failed recheck must
+   leave the cached models visible.
 3. Delay AvailableModels and publication independently. Activation must remain
    pending until both finish, bounded by the readiness deadline. A pending
    GetServerConfig warmup must not postpone catalog readiness.

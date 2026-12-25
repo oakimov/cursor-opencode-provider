@@ -29,6 +29,7 @@
 
 ### Fixed
 
+- Reloading OpenCode now rechecks Cursor's model list even when `cursor-models.json` is still inside its 24-hour lifetime, so a newly listed model or effort level shows up without waiting for that cache to expire. A failed or empty recheck keeps the last good list ([#301](https://github.com/oakimov/cursor-opencode-provider/issues/301)).
 - A Run cut after Cursor saved a large tool output to its own file is now rebuilt from host history, instead of stopping with "automatic retry unsafe" ([#336](https://github.com/oakimov/cursor-opencode-provider/issues/336), [@nkoynov](https://github.com/nkoynov)).
 - When the connection to Cursor drops while OpenCode runs a tool and you send another message, the next turn gets that tool's finished result. Before, the model did not see it and could run the tool again. That turn starts a new Cursor conversation once, so less of it may come from the prompt cache ([#337](https://github.com/oakimov/cursor-opencode-provider/issues/337), [@nkoynov](https://github.com/nkoynov)).
 - When the connection to Cursor drops while OpenCode runs a tool, the rebuilt turn keeps the results of all its earlier tool calls. Before, it kept only the last step's ([#338](https://github.com/oakimov/cursor-opencode-provider/pull/338), [@nkoynov](https://github.com/nkoynov)).

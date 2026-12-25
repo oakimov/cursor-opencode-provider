@@ -1785,6 +1785,62 @@ describe("loadModels on cache miss", () => {
     expect(prompt.validate?.("other_key")).toBe("API key should start with crsr_ or grok_")
   })
 
+  it("rechecks a fresh cache during config and publishes the live catalog", async () => {
+    await writeCache(cacheDir, {
+      fetchedAt: Date.now(),
+      schemaVersion: MODEL_CACHE_SCHEMA_VERSION,
+      models: [{ id: "cached-model", displayName: "Cached", variants: [] }],
+    })
+    await writeAuth({
+      type: "oauth",
+      access: sessionJwt(DAY_S),
+      refresh: "refresh-tok",
+      expires: Date.now() + 59 * DAY_S * 1000,
+    })
+
+    const plugin = await CursorPlugin(pluginInput())
+    const config: { provider?: Record<string, { models?: Record<string, unknown> }> } = {}
+    await plugin.config?.(config as never)
+
+    expect(config.provider?.cursor?.models).toHaveProperty("fetched-model")
+    expect(config.provider?.cursor?.models).not.toHaveProperty("cached-model")
+    expect(availableModelsCalls).toBe(1)
+    expect((await readCache(cacheDir))?.models[0]?.id).toBe("fetched-model")
+
+    await runLoader(plugin, async () => ({ type: "oauth", access: sessionJwt(DAY_S), refresh: "refresh-tok", expires: 0 }))
+    expect(availableModelsCalls).toBe(1)
+  })
+
+  it("keeps a fresh cache when the startup recheck fails", async () => {
+    await writeCache(cacheDir, {
+      fetchedAt: Date.now(),
+      schemaVersion: MODEL_CACHE_SCHEMA_VERSION,
+      models: [{ id: "cached-model", displayName: "Cached", variants: [] }],
+    })
+    await writeAuth({
+      type: "oauth",
+      access: sessionJwt(DAY_S),
+      refresh: "refresh-tok",
+      expires: Date.now() + 59 * DAY_S * 1000,
+    })
+    const previousFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("AvailableModels")) {
+        availableModelsCalls += 1
+        return new Response("unavailable", { status: 503 })
+      }
+      return previousFetch(input, init)
+    }) as typeof fetch
+
+    const plugin = await CursorPlugin(pluginInput())
+    const config: { provider?: Record<string, { models?: Record<string, unknown> }> } = {}
+    await plugin.config?.(config as never)
+
+    expect(config.provider?.cursor?.models).toHaveProperty("cached-model")
+    expect(availableModelsCalls).toBe(1)
+    expect((await readCache(cacheDir))?.models[0]?.id).toBe("cached-model")
+  })
+
   it("loader skips discoverModels when config already wrote a fresh cache", async () => {
     const live = sessionJwt(DAY_S)
     await writeAuth({ type: "oauth", access: live, refresh: "refresh-tok", expires: 0 })
@@ -1796,7 +1852,7 @@ describe("loadModels on cache miss", () => {
 
     await runLoader(plugin, async () => ({ type: "oauth", access: live, refresh: "refresh-tok", expires: 0 }))
 
-    // Fresh cache from config — no second AvailableModels (and no background kick).
+    // Fresh cache from config's recheck — no second AvailableModels.
     expect(availableModelsCalls).toBe(1)
     expect(serverConfigCalls).toBe(1)
     expect(JSON.parse(serverConfigBodies[0])).toEqual({ telem_enabled: false })

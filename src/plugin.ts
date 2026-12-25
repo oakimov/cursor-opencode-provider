@@ -26,7 +26,7 @@ import {
 import { CursorAuthError } from "./errors.js"
 import { errorMessage, trace } from "./debug.js"
 import { classicInterruptedCalls, normalizeClassicInterruptedResults, replayClassicCursorRows } from "./classic-tool-results.js"
-import { readCache, discoverModels, isCacheFresh } from "./models.js"
+import { readCache, discoverModels, isCacheFresh, revalidateModelCache } from "./models.js"
 import { modelsToConfig } from "./model-config.js"
 import { loadClassicTools } from "./classic-tools.js"
 import { opencodeGlobalCacheDir } from "./context/paths.js"
@@ -497,22 +497,20 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
 
   async function loadModels(): Promise<Record<string, any>> {
     const cached = await readCache(cacheDir)
-    if (cached?.models.length && isCacheFresh(cached)) {
-      return modelsToConfig(cached.models)
-    }
 
     // Config runs before auth.loader and has no getAuth(); read the durable
-    // store (normally the same source getAuth() uses). Refresh missing, expired,
-    // or old-schema caches here so this process materializes the new model set.
+    // store (normally the same source getAuth() uses). The host publishes this
+    // returned list, so a still-fresh cache is rechecked here too. A failed
+    // check keeps the cached models.
     const auth = await authFromStore()
     if (auth) {
       const accessToken = await startupAccessToken(auth, authFromStore)
       if (accessToken) {
         try {
-          const models = await discoverModels(accessToken, cacheDir, { baseURL: apiBaseURL })
-          return modelsToConfig(models)
+          const snapshot = await revalidateModelCache(accessToken, cacheDir, { baseURL: apiBaseURL })
+          return modelsToConfig(snapshot.models)
         } catch {
-          // No usable cache and discovery failed — leave the list empty.
+          // Keep the last good cache; an empty failure leaves the list empty.
         }
       }
     }
@@ -777,8 +775,9 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
         // that renews a due session (or expiring API-key JWT) first.
         const accessToken = auth ? await startupAccessToken(auth, readCurrent) : undefined
         if (accessToken) {
-          // Skip when config already filled a fresh cache (avoids a second
-          // AvailableModels round-trip + background refresh on cold start).
+          // Skip when config already wrote a fresh cache (avoids a second
+          // AvailableModels round-trip on startup). Config rechecks a fresh
+          // cache itself, so this only covers a cache config could not refresh.
           const cached = await readCache(cacheDir)
           if (!cached || cached.models.length === 0 || !isCacheFresh(cached)) {
             // Await so an empty/missing cache is written before the loader returns

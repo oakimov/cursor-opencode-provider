@@ -6,6 +6,7 @@ import {
   mapAvailableModelsResponse,
   discoverModels,
   discoverModelCache,
+  revalidateModelCache,
   isCacheFresh,
   cacheFilePath,
   normalizeModelCache,
@@ -1623,6 +1624,37 @@ describe("model cache integrity", () => {
     }
     expect(models.map(({ id }) => id)).toEqual(["replacement"])
     expect((await readCache(directory))?.models).toEqual(models)
+  })
+
+  it("revalidates a fresh cache and keeps the previous file when discovery fails", async () => {
+    const directory = await tempDir()
+    const cached = testCache("cached-account")
+    await writeCache(directory, cached)
+    const path = cacheFilePath(directory)
+    const before = await fs.readFile(path, "utf8")
+    let requests = 0
+    using server = Bun.serve({
+      port: 0,
+      fetch() {
+        requests++
+        if (requests === 1) return Response.json({ models: [{ name: "replacement" }] })
+        if (requests === 2) return new Response("unavailable", { status: 503 })
+        return Response.json({ models: [] })
+      },
+    })
+    const options = { baseURL: server.url.origin }
+
+    const live = await revalidateModelCache("token", directory, options)
+    expect(requests).toBe(1)
+    expect(live.models.map((model) => model.id)).toEqual(["replacement"])
+    expect((await readCache(directory))?.models.map((model) => model.id)).toEqual(["replacement"])
+
+    await writeCache(directory, cached)
+    await expect(revalidateModelCache("token", directory, options)).rejects.toThrow()
+    expect(await fs.readFile(path, "utf8")).toBe(before)
+    await expect(revalidateModelCache("token", directory, options))
+      .rejects.toMatchObject({ code: "CURSOR_EMPTY_MODEL_CATALOG" })
+    expect(await readCache(directory)).toEqual(cached)
   })
 
   it("returns the fresh cache entry before its background refresh completes", async () => {

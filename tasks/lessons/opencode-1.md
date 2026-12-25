@@ -6,6 +6,12 @@ Operator setup: [OpenCode 1.x](../../docs/opencode-1.md).
 
 ## Plugin loading and request hooks
 
+- **The config hook is the 1.x model list.** OpenCode publishes whatever
+  `config()` writes into `provider.cursor.models`. A fresh `cursor-models.json`
+  still has to be rechecked there, or reload keeps the cached list (#301).
+  `auth.loader` runs later and cannot replace that list. A failed recheck
+  keeps the cached models (`src/plugin.ts`, `test/plugin.test.ts`).
+
 - **The 1.18 v2 API is not OpenCode 2.x.** Similar names hid incompatible hook
   signatures and provider schemas. Keep separate entrypoints and check the
   installed declarations (`src/plugin-v2.ts`).

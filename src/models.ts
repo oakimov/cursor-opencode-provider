@@ -803,3 +803,21 @@ export async function discoverModelCache(
     return cached
   }
 }
+
+/**
+ * Ask Cursor for the current catalog even when the disk snapshot is still
+ * inside its TTL. Callers that already showed that snapshot keep it when this
+ * throws: an empty or failed response does not replace the cache file.
+ * `forceAfterInflight` avoids joining a refresh started for another credential.
+ */
+export async function revalidateModelCache(
+  token: string,
+  cacheDir: string,
+  options: Omit<DiscoverModelsOptions, "forceRefresh"> = {},
+): Promise<ModelCache> {
+  return refreshModelCacheSnapshot(
+    cacheDir,
+    () => fetchModels(token, options),
+    { forceAfterInflight: true },
+  )
+}
