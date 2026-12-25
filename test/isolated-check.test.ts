@@ -747,8 +747,8 @@ exit 0
       cd "$worktree/test-results/run-1"
       echo why > report.txt
       echo events > files/1.jsonl
-      ln -s "${outside}/private.txt" linked.txt
-      ln -s "${outside}" linked
+      ln -s "$TREES/../outside/private.txt" linked.txt
+      ln -s "$TREES/../outside" linked
       mkfifo pipe`
     const listed = (logs: string) => (fs.readdirSync(logs, { recursive: true }) as string[]).sort()
     try {
@@ -761,7 +761,7 @@ exit 0
       expect(fs.readdirSync(path.join(directory, "trees"))).toEqual([])
 
       // The whole directory can be a link as well.
-      const linked = keptCheck(directory, `ln -s "${outside}" "$worktree/test-results"; return 5`, 'exit "$code"')
+      const linked = keptCheck(directory, `ln -s "$TREES/../outside" "$worktree/test-results"; return 5`, 'exit "$code"')
       expect(linked.status, linked.stderr).toBe(5)
       expect(listed(linked.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!)).toEqual(["STEP.log"])
       expect(fs.readdirSync(outside)).toEqual(["private.txt"])
