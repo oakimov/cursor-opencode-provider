@@ -390,7 +390,13 @@ These are failure lessons shared by both hosts, not a replacement for
   a helper despite carrying the parent's pending result. Reconcile that result
   first; isolate genuine helpers (`test/fresh-turn-drain.test.ts`). An empty
   catalog is a helper too: OpenCode 2.x's tool-less call during a running shell
-  cancelled the parent Run (`test/lifecycle-isolation-run.test.ts`).
+  cancelled the parent Run. Reopening a helper as a normal turn replaced the
+  parent's checkpoint, and a title with the same user text spent its retry
+  allowance. Preserve the helper decision across offline setup retries even
+  if the parent finishes. A summary retry must keep exactly the tool results
+  its initial seed needed, including those from an unfinished drain. Check the
+  seed and the parent's next Run after restart
+  (`test/lifecycle-isolation-run.test.ts`).
 - **Drain before replacing a held Run.** Cancellation preserves warmth only with
   a valid terminal acknowledgement and fresh checkpoint. An incomplete drain
   must rebuild without losing the new request (`test/host-interrupt.test.ts`).

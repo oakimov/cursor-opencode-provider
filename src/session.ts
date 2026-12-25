@@ -341,6 +341,8 @@ export type CursorSession = {
    * continuity, but must never overwrite its stored checkpoint or blob store.
    */
   readOnlyConversation?: boolean
+  /** An isolated title, summary or reduced-catalog helper. Replacements keep its isolation. */
+  sideRun?: boolean
   /** OpenCode session whose own or descendant activity renews tool leases. */
   openCodeSessionId?: string
   /** OpenCode session whose Stop cancels this Run, also for a helper isolated from it. */
@@ -491,6 +493,7 @@ export function stoppedWith(session: CursorSession): string | undefined {
 type Tombstone = {
   reason: ContinuationTerminalReason | "delivered"
   expiresAt: number
+  sideRun?: boolean
   settled?: SettledToolTurn
 }
 
@@ -662,7 +665,7 @@ export class SessionManager {
       if (typeof directory === "string") releaseUnstartedTerminal(directory)
       const key = this.key(session.sessionId, execId)
       this.byExecId.delete(key)
-      this.putTombstone(key, "host-interrupted")
+      this.putTombstone(key, "host-interrupted", session)
     }
     session.pending.clear()
     session.deliveredExecIds = undefined
@@ -712,7 +715,7 @@ export class SessionManager {
       if (!pending.bridged && !pending.aborted && !pending.answered) continue
       if (pending.state === "claimed") continue
       const key = this.key(session.sessionId, execId)
-      this.putTombstone(key, "delivered")
+      this.putTombstone(key, "delivered", session)
       session.pending.delete(execId)
       this.byExecId.delete(key)
       settled++
@@ -921,7 +924,7 @@ export class SessionManager {
 
     pending.state = "delivered"
     if (pending.answered) session.answeredContinuation = true
-    this.putTombstone(key, "delivered")
+    this.putTombstone(key, "delivered", session)
     ;(session.deliveredExecIds ??= new Set()).add(execId)
     session.pending.delete(execId)
     this.byExecId.delete(key)
@@ -943,7 +946,7 @@ export class SessionManager {
     for (const execId of session.deliveredExecIds) {
       const key = this.key(session.sessionId, execId)
       if (this.getTombstone(key)?.reason === "delivered") {
-        this.putTombstone(key, "delivered", settled)
+        this.putTombstone(key, "delivered", session, settled)
       }
     }
     session.deliveredExecIds = undefined
@@ -955,6 +958,11 @@ export class SessionManager {
   ): SettledToolTurn | undefined {
     const settled = this.getTombstone(this.key(result.sessionId, result.execId))?.settled
     return settled && settled.hostSessionId === hostSessionId ? settled : undefined
+  }
+
+  /** A delayed result must rebuild the helper that requested it, even after its stream closed. */
+  wasSideRun(result: { sessionId: string; execId: number }): boolean {
+    return this.getTombstone(this.key(result.sessionId, result.execId))?.sideRun === true
   }
 
   /** Find the live session awaiting one of the given exec ids. */
@@ -972,7 +980,7 @@ export class SessionManager {
     const s = this.byExecId.get(k)
     if (s) {
       s.pending.delete(execId)
-      this.putTombstone(k, "delivered")
+      this.putTombstone(k, "delivered", s)
       this.scheduleHardDeadline(s)
     }
     this.byExecId.delete(k)
@@ -1109,7 +1117,7 @@ export class SessionManager {
       if (typeof directory === "string") releaseUnstartedTerminal(directory)
       const key = this.key(session.sessionId, id)
       this.byExecId.delete(key)
-      if (this.isTerminalReason(reason)) this.putTombstone(key, reason)
+      if (this.isTerminalReason(reason)) this.putTombstone(key, reason, session)
     }
     session.pending.clear()
     session.deliveredExecIds = undefined
@@ -1284,12 +1292,14 @@ export class SessionManager {
   private putTombstone(
     key: string,
     reason: ContinuationTerminalReason | "delivered",
+    session: CursorSession,
     settled?: Tombstone["settled"],
   ): void {
     this.tombstones.delete(key)
     this.tombstones.set(key, {
       reason,
       settled,
+      sideRun: session.sideRun,
       expiresAt: this.now() + this.tombstoneTtlMs,
     })
     while (this.tombstones.size > this.tombstoneLimit) {
