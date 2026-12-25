@@ -3468,17 +3468,8 @@ async function startSession(
     abortSignal: callOptions.abortSignal,
   })
   const tools = nativeVideoTurn ? [] : toolState.advertisedTools
-  const webToolAliases = buildCustomWebToolAliases(tools)
-  const cursorTools = webToolAliases.advertisedTools
-  for (const [alias, candidates] of webToolAliases.ambiguous) {
-    trace(`web tool alias skipped: alias=${alias} ambiguous=[${candidates.join(",")}]`)
-  }
-  for (const [alias, original] of webToolAliases.aliases) {
-    trace(`web tool alias: ${alias} -> ${original}`)
-  }
   const allowTools = !nativeVideoTurn && toolState.allowTools
   const currentToolNames = new Set(incomingTools.map((tool) => tool.name).filter(Boolean))
-  const discoveredSubagentCatalog = extractHostSubagentCatalog(cursorTools)
   let recovery = startOptions?.recovery
   const unfinishedPriorRun = recovery?.kind === "rebase" && recovery.reason === "unfinished-prior-run"
   let resumeRecovery = recovery?.kind === "resume" ? recovery : undefined
@@ -3522,6 +3513,15 @@ async function startSession(
   // and warm turns must not pay for a second disk read.
   const mergedConfig = await loadMergedConfig(workspaceRoot)
   const knownMcpServers = Object.keys(mergedConfig.mcp ?? {})
+  const webToolAliases = buildCustomWebToolAliases(tools, knownMcpServers)
+  const cursorTools = webToolAliases.advertisedTools
+  for (const [alias, candidates] of webToolAliases.ambiguous) {
+    trace(`web tool alias skipped: alias=${alias} ambiguous=[${candidates.join(",")}]`)
+  }
+  for (const [alias, original] of webToolAliases.aliases) {
+    trace(`web tool alias: ${alias} -> ${original}`)
+  }
+  const discoveredSubagentCatalog = extractHostSubagentCatalog(cursorTools)
   // An import turn starts the conversation the next turns continue, so its
   // frozen baseline carries the ordinary guidance.
   // A video restriction is turn-local. Never freeze title instructions into
@@ -7035,9 +7035,9 @@ export async function pump(
   let endedSpans = 0
   const nextSpanId = (id: string) => `${id}:${++endedSpans}`
   const advertisedToolNames = advertisedToolNamesFromDescriptors(session.toolDescriptors)
-  const advertisedToolNameSet = new Set(
-    advertisedToolNames.map((name) => resolveCustomWebToolAlias(name, session.toolAliases)),
-  )
+  const hostNames = new Set(session.toolCatalog?.map(tool => tool.name))
+  const resolveAlias = (name: string) => resolveCustomWebToolAlias(name, session.toolAliases, hostNames)
+  const advertisedToolNameSet = new Set(advertisedToolNames.map(resolveAlias))
   // The epoch catalog still lists `edit`/`write` after a switch to a GPT model; this turn's host list picks the file tool.
   const fileToolNames = (): ReadonlySet<string> =>
     session.permittedToolNames && session.permittedToolNames.size > 0
@@ -8383,7 +8383,7 @@ export async function pump(
       if (callId && toolCall) {
         session.displayToolCalls.set(callId, toolCall)
         const variant = Object.keys(toolCall).find((k) => k.endsWith("_tool_call")) ?? "?"
-        const display = parseDisplayToolCall(callId, toolCall)
+        const display = parseDisplayToolCall(callId, toolCall, undefined, session.toolDescriptors)
         const editPath = display?.variant === "edit_tool_call"
           && typeof display.args.path === "string"
           ? display.args.path
@@ -8450,7 +8450,7 @@ export async function pump(
           disposeParallelCall(callId)
           if (closeIfParallelStepComplete()) return
         } else {
-          const display = parseDisplayToolCall(callId, toolCall, session.mirroredTodos)
+          const display = parseDisplayToolCall(callId, toolCall, session.mirroredTodos, session.toolDescriptors)
           const allAdvertised = advertisedToolNamesFromDescriptors(session.toolDescriptors)
           const advertised = session.permittedToolNames && session.permittedToolNames.size > 0
             ? allAdvertised.filter(name => session.permittedToolNames!.has(name))
@@ -8669,7 +8669,7 @@ export async function pump(
           return replyExecRefusal(parsed, reason, label)
         }
         if (isPlanTurnEnding()) {
-          const parsed = parseExecServerMessage(esm, session.hostToolDialect)
+          const parsed = parseExecServerMessage(esm, session.hostToolDialect, session.toolDescriptors)
           if (parsed) {
             await rejectExec(parsed, session.planReviewDeclined
               ? CREATE_PLAN_NOT_APPROVED_REASON
@@ -8683,7 +8683,7 @@ export async function pump(
         // Task prerequisites take precedence over the runtime-file reader:
         // even a terminal/catalog attachment must keep its Task's display owner.
         if (session.allowTools && esm.read_args) {
-          const parsedRead = parseExecServerMessage(esm, session.hostToolDialect)
+          const parsedRead = parseExecServerMessage(esm, session.hostToolDialect, session.toolDescriptors)
           if (parsedRead && await answerTaskAttachmentRead(parsedRead, displayCallId)) continue
         }
         let completedTerminal: string | undefined
@@ -8711,7 +8711,7 @@ export async function pump(
         // Provider-owned runtime files are answered above. Image bytes stay
         // unordered: Cursor does not wait for an input image's copy.
         if (session.allowTools) {
-          const request = parseExecServerMessage(esm, session.hostToolDialect)
+          const request = parseExecServerMessage(esm, session.hostToolDialect, session.toolDescriptors)
           if (request && !binaryWritePayload(request)) {
             const order = session.stepOrder ??= createStepOrder()
             const callId = orderedCallId
@@ -8747,7 +8747,7 @@ export async function pump(
             runExec(order, callId, request.id, isFileChangeCall(order, callId) && request.resultField === "read_result")
           }
         }
-        const parsed = parseExecServerMessage(esm, session.hostToolDialect)
+        const parsed = parseExecServerMessage(esm, session.hostToolDialect, session.toolDescriptors)
         if (parsed) {
           // The model can reach the same internal file through an advertised
           // canonical read over MCP. It still must not ask the host to approve
@@ -8776,7 +8776,7 @@ export async function pump(
               continue
             }
           }
-          const executableToolName = resolveCustomWebToolAlias(parsed.toolName, session.toolAliases)
+          const executableToolName = resolveAlias(parsed.toolName)
           if (executableToolName !== parsed.toolName) {
             trace(`web tool alias resolved: ${parsed.toolName} -> ${executableToolName}`)
             parsed.toolName = executableToolName
@@ -10715,9 +10715,9 @@ export async function refreshHeldSessionToolCatalog(
   const advertisedTools = cachedTools.length > 0
     ? [...cachedTools, ...toolState.advertisedTools.filter(tool => !cachedNames.has(tool.name))]
     : toolState.advertisedTools
-  const webToolAliases = buildCustomWebToolAliases(advertisedTools)
-  const cursorTools = webToolAliases.advertisedTools
   const knownMcpServers = session.knownMcpServers ?? []
+  const webToolAliases = buildCustomWebToolAliases(advertisedTools, knownMcpServers)
+  const cursorTools = webToolAliases.advertisedTools
   const discoveredSubagentCatalog = extractHostSubagentCatalog(cursorTools)
   const contextSubagents = Array.isArray(session.requestContext.custom_subagents)
     ? session.requestContext.custom_subagents

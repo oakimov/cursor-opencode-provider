@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test"
-import { buildOpenCodeInteractionGuidance, extractTools } from "../src/language-model.js"
-import { decodeMessage } from "../src/protocol/messages.js"
+import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { buildOpenCodeInteractionGuidance, extractTools, pump } from "../src/language-model.js"
+import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { decodeValueToJson, encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
 import {
+  buildCustomWebToolAliases,
   buildMcpStateResult,
   buildToolCallPart,
   OPENCODE_2_TOOL_DIALECT,
@@ -10,6 +12,8 @@ import {
   toolsToDescriptors,
   toolsToMcpDescriptors,
 } from "../src/protocol/tools.js"
+import { sessionManager, type Frame } from "../src/session.js"
+import { sessionFixture } from "./session-fixture.js"
 
 const codeSchema = { type: "object", properties: { code: { type: "string" } }, required: ["code"] } as const
 const execute = { type: "function", name: "execute", inputSchema: codeSchema } as const
@@ -53,6 +57,71 @@ describe("OpenCode 2 MCP discovery", () => {
     const code = 'return await tools.nested["lookup-item"]({ id: "example" })'
     expect(call(run!, { code })).toMatchObject({ toolName: "execute", input: JSON.stringify({ code }) })
     expect(call(lookup!, { id: "example" })).toMatchObject({ toolName: "my_docs_lookup", input: '{"id":"example"}' })
+  })
+
+  test("a Run routes the advertised identity and refuses ambiguous combined names", async () => {
+    const tools = [
+      "slack_slack_read_channel", "slack_read_channel", "linear_list_issues",
+      "team-docs_team-docs_search", "team-docs_list", "team_docs-list",
+      "slack_slack_custom_websearch", "websearch",
+    ].map((name) => ({ name, inputSchema: { type: "object" } }))
+    const { advertisedTools, aliases } = buildCustomWebToolAliases(tools)
+    const descriptors = toolsToDescriptors(advertisedTools, "opencode", ["slack", "linear", "team", "team-docs"])
+    for (const [index, { name }] of tools.entries()) {
+      const { provider_identifier, tool_name } = descriptors[index]!
+      expect(await run({ provider_identifier, tool_name })).toEqual([name])
+    }
+    expect(await run({ name: "team-docs-team-docs_team-docs_search" })).toEqual(["team-docs_team-docs_search"])
+    expect(await run({ name: "team-docs-list", provider_identifier: "team-docs" })).toEqual(["team-docs_list"])
+    expect(await run({ name: "team-docs-list" }, "ambiguous")).toEqual([])
+    expect(await run({ name: "team-docs-list", provider_identifier: "linear" }, "ambiguous")).toEqual([])
+    expect(await run({ name: "team-docs-team-docs_team-docs_search" }, "not permitted", ["team-docs_list"])).toEqual([])
+
+    async function run(identity: Record<string, unknown>, refusal?: string, permitted = tools.map(t => t.name)) {
+      const queue: Frame[] = [{ flags: 0, payload: encodeMessage("AgentServerMessage", {
+        exec_server_message: { id: 1, mcp_args: { ...identity, tool_call_id: "call" } },
+      }) }, { flags: 0, payload: encodeMessage("AgentServerMessage", { interaction_update: { turn_ended: {} } }) }]
+      const frames: AsyncIterator<Frame> = {
+        next: async () => queue.length ? { done: false, value: queue.shift()! } : { done: true, value: undefined },
+      }
+      const replies: unknown[] = []
+      const session = sessionFixture({
+        sessionId: "mcp-routing", conversationId: "mcp-conversation",
+        stream: {
+          write: bytes => { replies.push(decodeMessage("AgentClientMessage", bytes)); return true },
+          end() {}, destroy() {}, isClosed: () => false,
+          frames: () => ({ [Symbol.asyncIterator]: () => frames }), onTerminal: () => () => {},
+        },
+        frames, pending: new Map(), displayToolCalls: new Map(), nextBridgedExecId: 900_000, blobs: new Map(),
+        toolCatalog: tools, toolDescriptors: descriptors, toolAliases: aliases, requestContext: {},
+        permittedToolNames: new Set(permitted),
+        usageEstimate: { inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, reasoningTokens: 0 },
+        allowTools: true, pumpActive: true, heartbeat: null,
+      })
+      const calls: string[] = []
+      try {
+        const stream = new ReadableStream<LanguageModelV3StreamPart>({
+          async start(controller) {
+            await pump(session, controller, { textId: "text", reasoningId: "reasoning" })
+            controller.close()
+          },
+        })
+        const reader = stream.getReader()
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          if (value.type === "tool-call") calls.push(value.toolName)
+        }
+        if (refusal) expect(replies).toContainEqual(expect.objectContaining({
+          exec_client_message: expect.objectContaining({
+            id: 1, mcp_result: { error: expect.objectContaining({ error: expect.stringContaining(refusal) }) },
+          }),
+        }))
+        return calls
+      } finally {
+        sessionManager.close(session)
+      }
+    }
   })
 
   test("the lookup example targets an advertised tool with valid arguments", () => {
