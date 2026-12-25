@@ -60,7 +60,7 @@ test("helper isolation contracts accept this tree and flag each missed bug by wh
         "summary-retry-same-seed", "helper retry resends the same seed"],
       [language, languageSource, "admission.includePriorResults = true", "admission.includePriorResults = false",
         "undrained-summary-keeps-result", "helper seed holds build output"],
-      [session, sessionSource, "return this.getTombstone(this.key(result.sessionId, result.execId))?.sideRun === true;",
+      [session, sessionSource, "return this.sideRunIds.has(result.sessionId);",
         "return false;", "late-helper-result-isolated", "parent conversation stays bound"],
     ] as const
     for (const [file, source, before, after, scenario, claim] of mutations) {

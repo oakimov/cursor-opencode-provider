@@ -6926,13 +6926,15 @@ async function nextFrameWithSemanticDeadline(
     `Cursor Run sent no frames for ${session.policy.semanticIdleMs}ms`,
     { transient: true, replaySafe: true, code: "CURSOR_SEMANTIC_IDLE_TIMEOUT" },
   )
-  const remainingMs = session.semanticDeadlineAt - Date.now()
-  if (remainingMs <= 0) throw idleTimeout()
+  // This process may have been the slow one (a held write, a suspended laptop).
+  // Past the deadline, still take a frame that already arrived, and let one
+  // round of socket reads run before calling Cursor silent.
+  const remainingMs = Math.max(0, session.semanticDeadlineAt - Date.now())
   let timer: ReturnType<typeof setTimeout> | undefined
   let rejectCancelled: ((error: CursorProviderError) => void) | undefined
   const deadline = new Promise<never>((_, reject) => {
     rejectCancelled = reject
-    timer = setTimeout(() => reject(idleTimeout()), remainingMs)
+    timer = setTimeout(() => setImmediate(() => reject(idleTimeout())), remainingMs)
     timer.unref?.()
   })
   session.semanticDeadlineCancel = () => {
