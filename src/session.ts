@@ -493,7 +493,6 @@ export function stoppedWith(session: CursorSession): string | undefined {
 type Tombstone = {
   reason: ContinuationTerminalReason | "delivered"
   expiresAt: number
-  sideRun?: boolean
   settled?: SettledToolTurn
 }
 
@@ -527,6 +526,11 @@ export class SessionManager {
   // of continuing the held-open one — the prior entry is stale and superseded.
   private byOpenCodeSessionId = new Map<string, CursorSession>()
   private tombstones = new Map<string, Tombstone>()
+  /**
+   * Helper Runs that asked for a host tool. Bounded by count and not by age: a
+   * host tool may run for hours, and its result must not reach the parent.
+   */
+  private sideRunIds = new Set<string>()
   /** Early-row tool call id → the exec that bound it. Bounded like the tombstones. */
   private toolCallRoutes = new Map<string, { sessionId: string; execId: number }>()
   private readonly now: () => number
@@ -961,8 +965,8 @@ export class SessionManager {
   }
 
   /** A delayed result must rebuild the helper that requested it, even after its stream closed. */
-  wasSideRun(result: { sessionId: string; execId: number }): boolean {
-    return this.getTombstone(this.key(result.sessionId, result.execId))?.sideRun === true
+  wasSideRun(result: { sessionId: string }): boolean {
+    return this.sideRunIds.has(result.sessionId)
   }
 
   /** Find the live session awaiting one of the given exec ids. */
@@ -1295,11 +1299,17 @@ export class SessionManager {
     session: CursorSession,
     settled?: Tombstone["settled"],
   ): void {
+    if (session.sideRun) {
+      this.sideRunIds.delete(session.sessionId)
+      this.sideRunIds.add(session.sessionId)
+      while (this.sideRunIds.size > this.tombstoneLimit) {
+        this.sideRunIds.delete(this.sideRunIds.values().next().value!)
+      }
+    }
     this.tombstones.delete(key)
     this.tombstones.set(key, {
       reason,
       settled,
-      sideRun: session.sideRun,
       expiresAt: this.now() + this.tombstoneTtlMs,
     })
     while (this.tombstones.size > this.tombstoneLimit) {

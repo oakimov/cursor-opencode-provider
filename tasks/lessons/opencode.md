@@ -86,7 +86,12 @@ These are failure lessons shared by both hosts, not a replacement for
   alias. Splitting a combined name or matching a suffix routed calls to a
   different tool. Protect exact host ids from suffix guesses after resolving
   explicit aliases (`test/opencode2-mcp-direct.test.ts`,
-  `test/display-bridge-pump.test.ts`).
+  `test/display-bridge-pump.test.ts`). A review that only round-trips
+  `provider_identifier` plus `tool_name`, or a live MCP run whose servers
+  only offer ordinary `echo` tools, missed those names. Independent
+  `MCP_NAME_CONTRACTS` and a live call with the advertised identity and with
+  the combined name alone cover them (`scripts/review-mcp-name-contracts.mjs`,
+  `scripts/live-mcp.py`).
   Producer-local uniqueness also misses host control ids. PR #183's short
   effort aliases admitted the schema-valid value `default`, which both hosts
   interpret as no explicit variant. Its equal-settings assertions never
@@ -396,7 +401,11 @@ These are failure lessons shared by both hosts, not a replacement for
   if the parent finishes. A summary retry must keep exactly the tool results
   its initial seed needed, including those from an unfinished drain. Check the
   seed and the parent's next Run after restart
-  (`test/lifecycle-isolation-run.test.ts`).
+  (`test/lifecycle-isolation-run.test.ts`). A review that only isolated the
+  first helper attempt missed the retry, the smaller catalog, the lookup
+  race, the late result and the shared budget. Independent
+  `HELPER_ISOLATION_CONTRACTS` cover those retries
+  (`scripts/review-helper-isolation-contracts.mjs`).
 - **Drain before replacing a held Run.** Cancellation preserves warmth only with
   a valid terminal acknowledgement and fresh checkpoint. An incomplete drain
   must rebuild without losing the new request (`test/host-interrupt.test.ts`).
@@ -1221,7 +1230,11 @@ These are failure lessons shared by both hosts, not a replacement for
   background shell's marker PID leaves compound-command descendants alive;
   stop its tree and await exit (`test/background-spawn.test.ts`). A failed
   process listing or a writer surviving termination must fail cleanup, not
-  silently permit removal (`test/process-cleanup.test.ts`). Test log content
+  silently permit removal (`test/process-cleanup.test.ts`). `spawnSync`'s
+  timeout has the same gap: it stopped a copied build's bun parent while `tsc`
+  went on writing `dist/`. Build copies with `buildSubject`
+  (`test/build-subject.test.ts`), and never test against the root's `dist/`:
+  CI runs tests before building it. Test log content
   separately from its path-bearing diagnostic header (`test/debug.test.ts`).
   A fixture writer that opens its file with create can bring it back between
   a remover's unlink and rmdir: the review fixture's defective runner then

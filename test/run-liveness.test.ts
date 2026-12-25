@@ -121,10 +121,12 @@ describe("Run liveness", () => {
   it("keeps a Run alive on heartbeats alone for longer than the idle limit", async () => {
     const parts: Array<{ type: string; delta?: string }> = []
     const session = livenessSession([
-      ...Array.from({ length: 6 }, () => ({ afterMs: 25, frame: heartbeat() })),
+      // Together longer than the idle limit, each gap far shorter: a loaded
+      // suite can delay a timer by more than the 35 ms this once allowed.
+      ...Array.from({ length: 6 }, () => ({ afterMs: 60, frame: heartbeat() })),
       { afterMs: 0, frame: serverFrame({ interaction_update: { text_delta: { text: "answer" } } }) },
       { afterMs: 0, frame: turnEnded() },
-    ], 60)
+    ], 250)
     live.push(session)
 
     await pump(session, collect(parts), { textId: "t", reasoningId: "r" })
@@ -154,6 +156,36 @@ describe("Run liveness", () => {
     await pump(session, collect(parts), { textId: "t", reasoningId: "r" })
 
     expect(parts.some((part) => part.type === "text-delta" && part.delta === "written")).toBe(true)
+  })
+
+  it("reads a frame that arrived while this process was busy past the idle limit", async () => {
+    const parts: Array<{ type: string; delta?: string }> = []
+    const session = livenessSession([
+      { afterMs: 0, frame: serverFrame({ interaction_update: { text_delta: { text: "answer" } } }) },
+      { afterMs: 0, frame: turnEnded() },
+    ], 60)
+    const frames = session.frames
+    session.frames = { next: async () => {
+      // Both already arrived: the wait below is this process's, not Cursor's.
+      const result = await frames.next()
+      Bun.sleepSync(80)
+      return result
+    } } as never
+    session.semanticDeadlineAt = Date.now() - 1
+    live.push(session)
+
+    await pump(session, collect(parts), { textId: "t", reasoningId: "r" })
+
+    expect(parts.some((part) => part.type === "text-delta" && part.delta === "answer")).toBe(true)
+    expect(parts.at(-1)?.type).toBe("finish")
+  })
+
+  it("still fails a silent Run whose idle limit passed while this process was busy", async () => {
+    const session = livenessSession([], 60)
+    session.semanticDeadlineAt = Date.now() - 1
+    live.push(session)
+    await expect(pump(session, collect([]), { textId: "t", reasoningId: "r" }))
+      .rejects.toMatchObject({ code: "CURSOR_SEMANTIC_IDLE_TIMEOUT" })
   })
 
   it("fails a Run that sends no frame within the idle limit, replay-safe before any output", async () => {

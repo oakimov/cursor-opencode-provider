@@ -27,7 +27,10 @@
 // a checkpoint. "refuseServerConfig": true
 // answers GetServerConfig with HTTP 401. With "calls": [{"server": ...,
 // "tool": ..., "args": {...}}, ...] the Run asks for the MCP catalog and then
-// makes those calls, each after the last one's result. One line for the Run goes
+// makes those calls, each after the last one's result. A call uses the
+// advertised provider and tool names from that catalog. `"identity":
+// "combined"` sends only the combined `<server>-<tool>` name, without
+// provider_identifier or tool_name. One line for the Run goes
 // to <state>/mcp.jsonl: the tools and rules in its request, the catalog's
 // tools and each result. Any other
 // Run, such as a title, answers "ok". Messages are encoded with the subject's
@@ -174,6 +177,13 @@ function summary(path, result) {
 const toolNames = (servers) => Object.fromEntries((servers ?? []).map((server) =>
   [server.server_identifier, (server.tools ?? []).map((tool) => tool.tool_name)]))
 
+/** Catalog name Cursor advertised for a planned host tool. */
+function advertisedTool(call, catalog) {
+  const names = catalog?.[call.server] ?? []
+  const host = `${call.server}_${call.tool}`
+  return names.includes(host) ? host : call.tool
+}
+
 function callResult(result) {
   const success = result?.success
   return {
@@ -224,10 +234,15 @@ function run(stream) {
     }
     mcp.id += 1
     send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
-    send({ exec_server_message: { id: mcp.id, mcp_args: {
-      name: `${call.server}-${call.tool}`, args: stringArgs(call.args), tool_call_id: `standin-mcp-${mcp.id}`,
-      provider_identifier: call.server, tool_name: call.tool,
-    } } })
+    const advertised = advertisedTool(call, mcp.catalog)
+    const mcpArgs = {
+      name: `${call.server}-${advertised}`, args: stringArgs(call.args), tool_call_id: `standin-mcp-${mcp.id}`,
+    }
+    if (call.identity !== "combined") {
+      mcpArgs.provider_identifier = call.server
+      mcpArgs.tool_name = advertised
+    }
+    send({ exec_server_message: { id: mcp.id, mcp_args: mcpArgs } })
   }
   stream.on("data", (chunk) => {
     buffer = Buffer.concat([buffer, chunk])

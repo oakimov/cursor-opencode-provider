@@ -1,18 +1,28 @@
-// A stdio MCP server for live-mcp.py, with one tool and no dependencies.
+// A stdio MCP server for live-mcp.py, with one or more tools and no dependencies.
 //
-//   node scripts/mcp-standin.mjs <server name>
+//   node scripts/mcp-standin.mjs <server name> [extra tool ...]
 //
-// `echo` answers "<server name> received <text>", so a result shows which
-// server ran the call. It stops when the host closes stdin.
+// `echo` answers "<server name> received <text>" and an extra tool
+// "<server name> <tool> received <text>", so a result shows which server and
+// tool ran the call. An extra tool whose name repeats the server id covers MCP
+// tools whose own name starts with their server's. It stops when the host closes
+// stdin.
 
 import { createInterface } from "node:readline"
 
 const server = process.argv[2] ?? "standin"
+const extras = process.argv.slice(3)
 const echo = {
   name: "echo",
   description: `Echo text through the ${server} review server.`,
   inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
 }
+const tools = [echo, ...extras.map((name) => ({
+  name,
+  description: `Echo text through the ${server} ${name} tool.`,
+  inputSchema: echo.inputSchema,
+}))]
+const names = new Set(tools.map((tool) => tool.name))
 
 function answer({ method, params }) {
   switch (method) {
@@ -21,10 +31,10 @@ function answer({ method, params }) {
     case "ping":
       return {}
     case "tools/list":
-      return { tools: [echo] }
+      return { tools }
     case "tools/call":
-      return params.name === echo.name
-        ? { content: [{ type: "text", text: `${server} received ${params.arguments?.text}` }] }
+      return names.has(params.name)
+        ? { content: [{ type: "text", text: `${params.name === echo.name ? server : `${server} ${params.name}`} received ${params.arguments?.text}` }] }
         : undefined
     default:
       return undefined

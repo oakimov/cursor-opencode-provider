@@ -114,25 +114,27 @@ describe("live MCP scenario", () => {
 import copy, runpy
 scenario = runpy.run_path("scripts/live-mcp.py")
 check = scenario["check_placement"]
-servers = {"opencode": ["read", "execute"], "direct_docs": ["echo"]}
+prefix = scenario["PREFIX_HOST"]
+servers = {"opencode": ["read", "execute"], "direct_docs": ["echo", prefix]}
 good = {"offered": servers, "catalog": servers,
         "rules": "servers such as \`direct_docs\` " + scenario["EXECUTE_RULE"]}
-peer = ["read", "execute", "direct_docs_echo"]
+peer = ["read", "execute", "direct_docs_echo", prefix]
 check(good, peer, ["direct_docs"], True)
 def changed(edit):
     run = copy.deepcopy(good)
     edit(run)
     return run
-flat = {"opencode": ["read", "direct_docs_echo", "execute"]}
+flat = {"opencode": ["read", "direct_docs_echo", prefix, "execute"]}
 for case, tools in (
         # A tool moved onto every provider's list.
-        (good, [*peer, "nested_echo"]), (good, ["read", "direct_docs_echo"]),
+        (good, [*peer, "nested_echo"]), (good, ["read", "direct_docs_echo", prefix]),
         # Lost, extra or misplaced for Cursor alone.
         (changed(lambda run: run.update(offered=flat)), peer),
         (changed(lambda run: run.update(catalog=flat)), peer),
         (changed(lambda run: run["offered"].update(nested=["echo"])), peer),
         (changed(lambda run: run["offered"]["opencode"].append("denied_echo")), peer),
         (changed(lambda run: run["catalog"]["opencode"].remove("execute")), peer),
+        (changed(lambda run: run["catalog"].update(direct_docs=["echo"])), peer),
         # Rules that miss a route or name a server without direct tools.
         (changed(lambda run: run.update(rules="\`direct_docs\`")), peer),
         (changed(lambda run: run.update(rules=scenario["EXECUTE_RULE"])), peer),
@@ -2628,7 +2630,7 @@ exit 0
       ["CHECK_READ_PATHS", ["image-input", "host-tail-note"], []],
       ["CHECK_ERROR_PATHS", ["errors", "lost-run-calls"], ["src/protocol/framing.ts", "src/protocol/messages.ts",
         "src/protocol/struct.ts", "src/runtime-files.ts"]],
-      ["CHECK_MCP_PATHS", ["rules", "dynamic-catalog"], ["src/context/paths.ts", "src/plugin-opencode2.ts", "src/protocol/tools.ts"]],
+      ["CHECK_MCP_PATHS", ["rules", "dynamic-catalog"], ["src/context/paths.ts", "src/plugin-opencode2.ts", "src/protocol/tool-call-bridge.ts", "src/protocol/tools.ts"]],
     ])("%s lists its modules and every file that imports one", (variable, modules, extra) => {
       const listed = bashHere(`source scripts/isolated-check.sh; printf '%s\\n' "\${${variable}[@]}"`, {})
       expect(listed.status, listed.stderr).toBe(0)

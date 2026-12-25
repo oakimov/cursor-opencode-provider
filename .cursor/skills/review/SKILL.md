@@ -54,6 +54,20 @@ outside `src/`.
    attempt can be false on the next. "The new caller changes no state" and
    "its result is complete" are separate claims, each needing its own
    experiment.
+   Where the change maps a generated name back to a host id, send the
+   advertised identity, the combined name alone, a hyphenated server, two
+   tools that share a combined name, and an exact host id that also matches a
+   web-alias suffix. Display and execution must agree. A round trip that
+   always supplies `provider_identifier` and `tool_name` does not cover a
+   combined-name-only call.
+   Where the change isolates a title, summary or other helper from its parent
+   conversation, retry that helper after a refusal, including with a smaller
+   catalog, while the parent finishes during credential lookup, and after a
+   late helper tool result. Keep the helper retry budget separate when the
+   title's user text matches the parent. A summary retry must resend the same
+   seed, including an undrained result. A finished title must not restore the
+   parent's spent allowance. First-attempt isolation does not cover those
+   retries.
    Where the change records an outcome that a later notice, replay, or
    settlement consumes, deliver that result after a sibling result in the
    same step has already closed a gate, and check that the recorded outcome
@@ -465,6 +479,24 @@ being persisted. The later result must keep its own error, and queued terminal
 frames must still settle that result. Read each scenario's head result. The
 subject's isolated write-failure tests do not cover those orders.
 
+`MCP_NAME_CONTRACTS` runs the harness-owned
+`scripts/review-mcp-name-contracts.mjs` against the archived subject source.
+It round-trips advertised MCP identities, combined names, hyphenated servers,
+ambiguous dash collisions, display versus exec reconstruction, exact host ids
+beside web-alias suffixes, and competing search tools. Expected host ids come
+from the catalog fixture. A subject test that only round-trips
+`provider_identifier` plus `tool_name`, or a live MCP run whose servers only
+offer ordinary `echo` tools and whose stand-in always sends both identity
+fields, does not cover those names.
+
+`HELPER_ISOLATION_CONTRACTS` opens the archived subject's built provider in
+Node against a localhost HTTP/2 peer. It retries a refused title, a helper
+with a smaller catalog, a helper whose parent finishes during credential
+lookup, a late helper tool result after disconnect, a title whose user text
+matches the parent, a summary retry, an undrained summary result, and a title
+that finishes before the parent's next tool-free step. The parent conversation
+must stay bound. A first-attempt isolation test does not cover those retries.
+
 `COMPACTION_RETRY_CONTRACTS` opens the archived subject's built provider in Node
 against a synthetic Cursor peer. It checks the classic transcript and 2.x hook
 projections, the reopened action and seed, the shared setup and stream retry
@@ -597,7 +629,11 @@ For a diff that touches how MCP tools reach Cursor, the check prints
 `LIVE_MCP_DIFF` and runs the MCP placement scenario the same way, against the
 same stand-in and without the key; `--live-mcp` runs it for any other diff.
 Record each `LIVE_MCP_<major>_<CASE>` result. A failed case names the tools
-Cursor or the other provider got, or the call that failed. See
+Cursor or the other provider got, or the call that failed. The scenario also
+calls a tool whose own name repeats its server's id, once with the advertised
+identity and once with only the combined name. Ordinary `echo` tools, or a
+call that always sends `provider_identifier` and `tool_name`, do not establish
+that routing. See
 [the MCP placement scenario](../../../docs/review-harness.md#mcp-placement-scenario).
 
 When a `LIVE_HOSTS=changed` line reports an installed OpenCode release other

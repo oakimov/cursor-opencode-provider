@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime } from "bun:test"
 import fs from "node:fs"
 import http2 from "node:http2"
 import net from "node:net"
@@ -339,6 +339,34 @@ describe("a side request whose Run is replaced", () => {
       expect(textOf(await streamParts(root, { prompt: withResult(prompt, call, "ok"), tools: parentTools }))).toBe("Built.")
     }), 30_000)
   }
+
+  it("keeps a disconnected helper isolated when its tool returns hours later", () => inTempRoot(async (root) => {
+    script = (run, message, send, stream) => {
+      if (run === 1) return parentRun(message, send, stream)
+      if (run !== 2) return false
+      if (message.run_request) send({ exec_server_message: { id: 2, shell_args: { command: "make", tool_call_id: "helper-call" } } })
+      return true
+    }
+    const prompt = [user("Run make")]
+    const call = callOf(await streamParts(root, { prompt, tools: parentTools }))
+    const helper = [user("Check the docs")]
+    const tools = [tool("bash")]
+    const helperCall = callOf(await streamParts(root, { prompt: helper, tools }))
+    const parentId = requests[0]!.conversation_id
+    const held = sessionManager.openSessionsStoppedWith(SESSION).find(run => run.conversationId !== parentId)
+    sessionManager.close(held!, "remote-error")
+    expect(textOf(await streamParts(root, { prompt: withResult(prompt, call, "ok"), tools: parentTools }))).toBe("Built.")
+    // Host tools may run for four hours, far longer than a delivery record is kept.
+    setSystemTime(new Date(Date.now() + 3 * 60 * 60_000))
+    try {
+      await streamParts(root, { prompt: withResult(helper, helperCall, "helper output"), tools })
+    } finally {
+      setSystemTime()
+    }
+    expect(seedText(requests[2]!.action.user_message_action)).toContain("helper output")
+    expect(requests[2]!.conversation_id).not.toBe(parentId)
+    expect(peekConversationId(SESSION)).toBe(parentId)
+  }), 30_000)
 
   it("does not charge a title for retries of the same user message on the parent", () => inTempRoot(async (root) => {
     script = (run, message, send, stream) => {

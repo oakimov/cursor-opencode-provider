@@ -645,6 +645,17 @@ against the archived subject. It delivers a failed plan write after a parallel
 SwitchMode refusal, and closes the remote stream while a completed plan receipt
 is persisted. The later write must keep its own error, and the next pump must
 still settle the queued terminal frames.
+`MCP_NAME_CONTRACTS` runs the harness-owned `scripts/review-mcp-name-contracts.mjs`
+against the archived subject. It checks advertised MCP identities, combined
+names, hyphenated servers, ambiguous dash collisions, display versus exec
+reconstruction, exact host ids beside web-alias suffixes, and competing search
+tools. Expected host ids come from the catalog fixture.
+`HELPER_ISOLATION_CONTRACTS` opens the archived subject's built provider in
+Node against a localhost HTTP/2 peer. It retries a refused helper and checks
+that the parent conversation stays bound, including a smaller catalog, a
+parent that finishes during credential lookup, a late helper result, a
+separate retry budget, a summary retry seed, an undrained summary result, and
+a title that must not restore the parent's spent allowance.
 Each contract also runs on the merge base of the archived head and the pull
 request's base. That base tree is installed and built inside the same
 secret-free boundary. A head failure whose diagnostic signatures already fail
