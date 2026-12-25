@@ -995,8 +995,10 @@ These are failure lessons shared by both hosts, not a replacement for
   `done` marker before reading that bound in the soft-handoff regression
   (`test/terminal-runner.test.ts`, finalized record footer; soft handoff).
 - **Read native execution before emulating it.** Both hosts own shell choice,
-  permission and process-group cancellation. Preserve native background support;
-  the remaining 2.x timeout wrapper is tracked in [todo](../todo.md).
+  permission and process-group cancellation. Preserve native background support.
+  The 2.x timeout wrapper (`nativeDeadlineMs`, `src/shell-timeout.ts`) stays only
+  because a plugin cannot stop a foreground command, or have the host stop it, at
+  its timeout (checked in 2.6.7). Drop it when a release allows either.
 - **Use clocks and retain real outcomes.** Poll counts exceeded promised
   deadlines; stdout markers impersonated timeout/exit records. Pick the owning
   outcome across marker types (`test/shell-timeout.test.ts`).
