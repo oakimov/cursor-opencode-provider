@@ -841,11 +841,42 @@ isolate_darwin_noted() {
   return 1
 }
 
-# Record absolute shared libraries the binary names, following symlinks and
+# Print the directories where FILE tells dyld to look for @rpath libraries.
+#
+#   isolate_darwin_rpaths FILE EXECUTABLE_DIR
+isolate_darwin_rpaths() {
+  local line entry in_rpath="" commands
+  command -v otool >/dev/null 2>&1 || return 0
+  commands="$(otool -l "$1" 2>/dev/null || true)"
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      "cmd LC_RPATH") in_rpath=1 ;;
+      "cmd "*) in_rpath="" ;;
+      "path "*)
+        [[ -n "$in_rpath" ]] || continue
+        entry="${line#path }"
+        entry="${entry%% (offset *}"
+        case "$entry" in
+          @loader_path|@loader_path/*) entry="${1%/*}${entry#@loader_path}" ;;
+          @executable_path|@executable_path/*) entry="$2${entry#@executable_path}" ;;
+        esac
+        [[ "$entry" != /* ]] || printf '%s\n' "$entry"
+        ;;
+    esac
+  done <<< "$commands"
+}
+
+# Record the shared libraries the binary names, following symlinks and
 # the libraries those files name. /usr and /System are already readable.
 # Do not infer a prefix.
+#
+#   isolate_darwin_note_dependencies FILE [EXECUTABLE_DIR RPATHS]
+#
+# The recursion passes the last two: dyld searches the @rpath directories of
+# every file on the way from the executable, one per line here.
 isolate_darwin_note_dependencies() {
-  local bin="$1" real listing line dep
+  local bin="$1" main="${2:-}" rpaths="${3:-}" real listing line dep dir
   [[ -e "$bin" ]] || return 0
   real="$(isolate_realpath "$bin" || true)"
   [[ -n "$real" && -f "$real" ]] || return 0
@@ -860,6 +891,8 @@ isolate_darwin_note_dependencies() {
     listing="$(ldd "$real" 2>/dev/null || true)"
   fi
   [[ -n "$listing" ]] || return 0
+  main="${main:-${real%/*}}"
+  rpaths="$(isolate_darwin_rpaths "$real" "$main")"$'\n'"$rpaths"
   while IFS= read -r line; do
     if [[ "$line" == *"=>"* ]]; then
       dep="${line#*=>}"
@@ -870,13 +903,23 @@ isolate_darwin_note_dependencies() {
     dep="${dep#"${dep%%[![:space:]]*}"}"
     dep="${dep%"${dep##*[![:space:]]}"}"
     case "$dep" in
-      @executable_path/*|@loader_path/*) dep="${real%/*}/${dep#*/}" ;;
+      @loader_path/*) dep="${real%/*}/${dep#*/}" ;;
+      @executable_path/*) dep="${main}/${dep#*/}" ;;
+      @rpath/*)
+        # Like dyld, take the first directory that has it.
+        while IFS= read -r dir; do
+          if [[ -n "$dir" && -e "${dir}/${dep#*/}" ]]; then
+            dep="${dir}/${dep#*/}"
+            break
+          fi
+        done <<< "$rpaths"
+        ;;
     esac
     case "$dep" in
       /usr/*|/System/*|/bin/*) ;;
       /*)
         isolate_darwin_allow_file "$dep" || return 2
-        isolate_darwin_note_dependencies "$dep" || return 2
+        isolate_darwin_note_dependencies "$dep" "$main" "$rpaths" || return 2
         ;;
     esac
   done <<< "$listing"

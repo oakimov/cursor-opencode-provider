@@ -1228,7 +1228,9 @@ These are failure lessons shared by both hosts, not a replacement for
   tests failed later, and only on a reviewer's Mac, because CI never ran a test in
   that sandbox (#353). `systemPath` now links working ones, `git-upload-pack` for
   a local fetch included, and the macOS CI job runs the review script tests in the
-  sandbox (`isolate_darwin_launched_file`).
+  sandbox (`isolate_darwin_launched_file`). Its first run found that Homebrew's
+  node could not start there: it finds libnode through `@rpath`, which the
+  profile left out (`isolate_darwin_rpaths`).
 - **A helper on the side must not end the work.** `isolated-check.sh` piped each
   step through a Python process that saves its output. When that could not start,
   or the disk was full, the closed pipe killed the whole check. A tool on PATH is

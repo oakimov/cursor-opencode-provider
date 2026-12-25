@@ -1459,6 +1459,48 @@ exit 0
     }
   })
 
+  it.skipIf(posixOnly)("allows the libraries a tool finds through its search paths", () => {
+    // Homebrew's node: bin/node names @rpath/libnode, and libnode names others.
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-rpath-")))
+    const files = ["src/", "bin/", "keg/bin/node", "keg/lib/libnode.dylib", "keg/lib/credential", "keg/lib/libside.dylib",
+      "keg/plugins/libinherited.dylib", "keg/bin/libmain.dylib", "wrong/libnode.dylib"]
+    for (const file of files) {
+      fs.mkdirSync(path.join(directory, path.dirname(`${file}x`)), { recursive: true })
+      if (!file.endsWith("/")) fs.writeFileSync(path.join(directory, file), "data\n", { mode: 0o755 })
+    }
+    fs.symlinkSync("../keg/bin/node", path.join(directory, "bin", "node"))
+    // As otool prints them; the last search path is after the one that has libnode.
+    fs.writeFileSync(path.join(directory, "bin", "otool"), `#!/bin/sh
+echo "$2:"
+rpath() { printf '          cmd LC_RPATH\\n      cmdsize 32\\n         path %s (offset 12)\\n' "$1"; }
+library() { printf '\\t%s (compatibility version 1.0.0, current version 1.0.0)\\n' "$1"; }
+case "$1 $2" in
+  "-l "*/bin/node)
+    printf '          cmd LC_LOAD_DYLINKER\\n         path /not/a/search/path (offset 12)\\n'
+    rpath @loader_path/../none; rpath @loader_path/../lib; rpath @executable_path/../plugins; rpath '${directory}/wrong' ;;
+  "-L "*/bin/node) library @rpath/libnode.dylib; library @rpath/libabsent.dylib; library /usr/lib/libSystem.B.dylib ;;
+  "-L "*/libnode.dylib) library @loader_path/libside.dylib; library @rpath/libinherited.dylib; library @executable_path/libmain.dylib ;;
+esac
+`, { mode: 0o755 })
+    try {
+      const result = bash(["-c", `
+        set -euo pipefail
+        source scripts/isolate-run.sh
+        darwin_files=()
+        darwin_noted=()
+        isolate_darwin_note_dependencies "$(command -v node)"
+        printf '%s\n' "\${darwin_files[@]}"
+      `], { shell: "/bin/bash", env: { PATH: `${path.join(directory, "bin")}:${process.env.PATH ?? SYSTEM_PATH}` } })
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout.trim().split("\n").sort()).toEqual(
+        ["keg/bin/libmain.dylib", "keg/lib/libnode.dylib", "keg/lib/libside.dylib", "keg/plugins/libinherited.dylib"]
+          .map((file) => path.join(directory, file)))
+      expect(result.stderr).toBe("")
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it.skipIf(posixOnly)("allows Python's standard library without its install prefix", () => {
     // The host's own Python can be under /usr, which the profile always allows.
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-py-")))
