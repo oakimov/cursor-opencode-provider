@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""State, proofs and sync checks for the review-upkeep skill.
+
+    review-upkeep.py start [--since REF]   open an audit and list its work
+    review-upkeep.py status                what the open audit still has to do
+    review-upkeep.py prove ID --mutation PATCH --expect TEXT -- COMMAND...
+    review-upkeep.py record ID --outcome OUTCOME [--test FILE::NAME] [--file PATH] --note TEXT
+    review-upkeep.py sync                  compare the copies of the review instructions
+    review-upkeep.py finish                close the audit; the next one starts from it
+
+The state file holds the previous audit and the open one. An audit covers the
+commits since the previous one, the changelog sections they changed, the review
+components they touched, and defects an earlier audit reported and nobody
+closed. Work already recorded is never listed again, and an interrupted audit
+continues where it stopped.
+
+Everything here is local: git, the working tree and temporary copies. It calls
+no model, no GitHub API and no Cursor service.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+STATE = Path(".cursor/skills/review-upkeep/state.json")
+PROOF_SECONDS = 900
+MUTATION_LIMIT = 16 * 1024
+
+# outcome: (needs a test, needs a proof, meaning)
+OUTCOMES = {
+    "covered": (True, False, "an existing scenario already catches it"),
+    "added": (True, True, "a new scenario catches it"),
+    "changed": (True, True, "an existing scenario was changed to catch it"),
+    "instructions": (False, False, "review instructions were changed"),
+    "reported": (False, False, "a defect outside the review components, left for its owner"),
+    "closed": (False, False, "a defect reported earlier is fixed"),
+    "not-applicable": (False, False, "nothing here a test, probe, eval or instruction could catch"),
+}
+
+# What the audit examines, and re-examines only after it changed.
+COMPONENTS = {
+    "publication": ["scripts/review-publish.py", "scripts/review-ledger.py", "scripts/complete-resolutions.py",
+                    "test/review-publish*.ts", "test/fixtures/review-publish/**", "docs/pr-review.md"],
+    "isolation": ["scripts/isolate-run.sh", "scripts/isolated-check.sh", "scripts/sandbox-tmpdir-preload.ts",
+                  "test/review-scripts.test.ts"],
+    "contracts": ["scripts/review-*-contract*.mjs", "scripts/review-compaction-retry.mjs", "test/review-*-contract*.test.ts"],
+    "live-runs": ["scripts/live-*", "scripts/*-standin.mjs", "scripts/lib/**", "test/live_*_test.py"],
+    "evals": ["eval/**", "scripts/review-eval.py", "scripts/compaction-eval*", "scripts/narration-eval.mjs",
+              "test/review-eval.test.ts", "test/compaction-eval*.test.ts"],
+    "instructions": [".greptile/**", ".cursor/BUGBOT.md", ".cursor/config/bugbot.yaml", ".cursor/rules/**",
+                     ".cursor/skills/review/**", "docs/review-rules.md", "docs/review-harness.md",
+                     "scripts/review-prompt-injection.py", "test/fixtures/prompt-injection-cases.json"],
+    "test-runs": ["scripts/run-tests.ts", "scripts/lib/redact.ts", "scripts/lib/keep_output.py",
+                  "scripts/lib/secret-patterns.json", "scripts/test-harness*", "test/preload.ts", "test/diagnostics.ts",
+                  "test/network-guard.ts", "test/test-isolation.test.ts", "test/test_harness_test.py", ".github/workflows/*"],
+    "upkeep": ["scripts/review-upkeep.py", ".cursor/skills/review-upkeep/SKILL.md", "test/review-upkeep.test.ts"],
+}
+
+# What an audit may modify. Product code and releases are not review components.
+WRITABLE = [
+    "test/**", "eval/**", ".greptile/**", ".cursor/BUGBOT.md", ".cursor/config/bugbot.yaml", ".cursor/rules/**",
+    ".cursor/skills/review/**", ".cursor/skills/review-upkeep/**", ".github/workflows/ci.yml",
+    "docs/review-rules.md", "docs/review-harness.md", "docs/pr-review.md", "docs/host-compat-acceptance.md",
+    "AGENTS.md", "CONTRIBUTING.md", "tasks/**",
+    "scripts/review-*", "scripts/isolate*", "scripts/live-*", "scripts/*-standin.mjs", "scripts/*-eval*",
+    "scripts/complete-resolutions.py", "scripts/sandbox-tmpdir-preload.ts", "scripts/run-tests.ts",
+    "scripts/test-harness*", "scripts/strip-copied-coverage.ts", "scripts/lib/**", "bunfig.toml", "codecov.yml",
+]
+
+
+class Refused(Exception):
+    """A request the audit's rules do not allow. The message says what to do."""
+
+
+def matches(name: str, patterns: list[str]) -> bool:
+    for pattern in patterns:
+        expression = re.escape(pattern).replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
+        if re.fullmatch(expression, name):
+            return True
+    return False
+
+
+class Repo:
+    def __init__(self, root: Path):
+        self.root = root
+        self.state_path = root / STATE
+
+    def git(self, *args: str) -> str:
+        done = subprocess.run(["git", *args], cwd=self.root, capture_output=True, text=True)
+        if done.returncode:
+            raise Refused(f"git {args[0]} failed: {done.stderr.strip()}")
+        return done.stdout
+
+    def commit(self, ref: str) -> str:
+        return self.git("rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+
+    def load(self) -> dict:
+        if not self.state_path.exists():
+            return {"version": 1, "previous": None, "current": None}
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        if state.get("version") != 1:
+            raise Refused(f"{STATE} has an unknown version.")
+        return state
+
+    def save(self, state: dict) -> None:
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        fresh = self.state_path.with_suffix(".tmp")
+        fresh.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(fresh, self.state_path)
+
+    def files(self) -> list[str]:
+        listed = self.git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")
+        return sorted({name for name in listed if name and (self.root / name).is_file()})
+
+
+def digest(repo: Repo, patterns: list[str], files: list[str]) -> str:
+    total = hashlib.sha256()
+    for name in files:
+        if matches(name, patterns):
+            total.update(name.encode() + b"\0" + hashlib.sha256((repo.root / name).read_bytes()).digest())
+    return total.hexdigest()[:16]
+
+
+def first_base(repo: Repo) -> str:
+    """The release before the latest: its successor's pull requests are the newest complete set."""
+    tags = [tag for tag in repo.git("tag", "--merged", "HEAD", "--sort=-v:refname", "v*").split() if re.fullmatch(r"v\d+\.\d+\.\d+", tag)]
+    if len(tags) < 2:
+        raise Refused("There is no earlier release to start from. Pass --since REF.")
+    return tags[1]
+
+
+def merged_work(repo: Repo, base: str, head: str) -> list[dict]:
+    """One item per pull request, and one per direct commit that is not only a release."""
+    items: dict[str, dict] = {}
+    log = repo.git("log", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%s%x1f%b%x1e", f"{base}..{head}")
+    for entry in filter(str.strip, log.split("\x1e")):
+        commit, parents, subject, body = entry.strip("\n").split("\x1f")
+        pull = re.match(r"Merge pull request #(\d+)", subject) or re.search(r"\(#(\d+)\)$", subject)
+        first = parents.split()[0]
+        files = repo.git("diff", "--name-only", first, commit).split("\n")
+        files = [name for name in files if name]
+        if pull:
+            identity = f"pr-{pull[1]}"
+            title = next((line.strip() for line in body.split("\n") if line.strip()), subject)
+        else:
+            if subject.startswith("release: ") or not files:
+                continue
+            identity, title = f"commit-{commit[:12]}", subject
+        item = items.setdefault(identity, {"id": identity, "kind": "change", "title": title[:200], "commits": [], "files": []})
+        item["commits"].append(commit[:12])
+        item["files"] = sorted({*item["files"], *files})[:60]
+    return list(items.values())
+
+
+def changelog_sections(text: str) -> dict[str, str]:
+    parts = re.split(r"^## \[([^\]]+)\].*$", text, flags=re.M)
+    return {name: body.strip() for name, body in zip(parts[1::2], parts[2::2])}
+
+
+def changelog_work(repo: Repo, base: str) -> list[dict]:
+    now = repo.root / "CHANGELOG.md"
+    if not now.exists():
+        return []
+    shown = subprocess.run(["git", "show", f"{base}:CHANGELOG.md"], cwd=repo.root, capture_output=True, text=True)
+    before = changelog_sections(shown.stdout if shown.returncode == 0 else "")
+    known = {line for body in before.values() for line in body.split("\n") if line.startswith("- ")}
+    items = []
+    for name, body in changelog_sections(now.read_text(encoding="utf-8")).items():
+        fresh = [line for line in body.split("\n") if line.startswith("- ") and line not in known]
+        if fresh:
+            items.append({"id": f"changelog-{name.lower()}", "kind": "changelog",
+                          "title": f"{len(fresh)} new entries in [{name}]", "commits": [], "files": ["CHANGELOG.md"]})
+    return items
+
+
+def start(repo: Repo, since: str | None) -> dict:
+    state = repo.load()
+    if state["current"]:
+        raise Refused(f"An audit is open since {state['current']['started']}. Continue it (`status`) or `finish` it.")
+    previous = state["previous"]
+    base = repo.commit(since or (previous["commit"] if previous else first_base(repo)))
+    head = repo.commit("HEAD")
+    if subprocess.run(["git", "merge-base", "--is-ancestor", base, head], cwd=repo.root).returncode:
+        raise Refused(f"{base[:12]} is not in this branch's history. Update the branch, or pass --since REF.")
+    files = repo.files()
+    digests = {name: digest(repo, patterns, files) for name, patterns in COMPONENTS.items()}
+    audited = (previous or {}).get("components", {})
+    items = merged_work(repo, base, head) + changelog_work(repo, base)
+    items += [{"id": f"component-{name}", "kind": "component", "title": "changed since its last audit" if name in audited else "never audited",
+               "commits": [], "files": COMPONENTS[name]} for name in COMPONENTS if audited.get(name) != digests[name]]
+    for item in (previous or {}).get("items", []):
+        if item.get("outcome") == "reported":
+            identity = item["id"] if item["id"].startswith("open-") else f"open-{item['id']}"
+            items.append({"id": identity, "kind": "open", "title": item["note"][:200], "commits": [], "files": item.get("files", [])})
+    state["current"] = {"commit": head, "since": base, "started": today(), "items": items}
+    repo.save(state)
+    return state["current"]
+
+
+def today() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def open_audit(state: dict) -> dict:
+    if not state["current"]:
+        raise Refused("No audit is open. Run `start`.")
+    return state["current"]
+
+
+def item_of(audit: dict, identity: str) -> dict:
+    for item in audit["items"]:
+        if item["id"] == identity:
+            return item
+    raise Refused(f"The open audit has no item {identity}. `status` lists them.")
+
+
+def check_test(repo: Repo, reference: str) -> None:
+    name, _, title = reference.partition("::")
+    path = repo.root / name
+    if not title or not path.is_file():
+        raise Refused(f"--test {reference}: name an existing file and a test in it, as FILE::NAME.")
+    if title not in path.read_text(encoding="utf-8", errors="replace"):
+        raise Refused(f"--test {reference}: the file does not contain that name.")
+
+
+def record(repo: Repo, identity: str, outcome: str, tests: list[str], files: list[str], note: str) -> None:
+    state = repo.load()
+    item = item_of(open_audit(state), identity)
+    needs_test, needs_proof, _ = OUTCOMES[outcome]
+    if not note.strip():
+        raise Refused("--note must say what was examined and why this outcome is right.")
+    if needs_test and not tests:
+        raise Refused(f"{outcome} needs at least one --test FILE::NAME.")
+    for reference in tests:
+        check_test(repo, reference)
+    if needs_proof and not item.get("proofs"):
+        raise Refused(f"{outcome} needs a proof that the scenario catches the error. Run `prove {identity}` first.")
+    if outcome == "instructions" and not files:
+        raise Refused("instructions needs the changed --file paths.")
+    if outcome == "closed" and item["kind"] != "open":
+        raise Refused("closed is only for a defect an earlier audit reported.")
+    for name in files:
+        if outcome == "instructions" and not matches(name, WRITABLE):
+            raise Refused(f"{name} is not a review component.")
+    item.update({"outcome": outcome, "note": note.strip()})
+    for key, value in (("tests", tests), ("changed", files)):
+        if value:
+            item[key] = value
+        else:
+            item.pop(key, None)
+    repo.save(state)
+
+
+def harness_snapshot():
+    path = Path(__file__).resolve().parent / "test-harness.py"
+    spec = importlib.util.spec_from_file_location("test_harness", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.snapshot
+
+
+def prove(repo: Repo, identity: str, mutation: str, expect: str, command: list[str]) -> None:
+    """The command passes on the working tree and fails, saying `expect`, once the error is put back."""
+    state = repo.load()
+    item = item_of(open_audit(state), identity)
+    if not command:
+        raise Refused("Give the test command after --.")
+    if not expect.strip():
+        raise Refused("--expect must name what the failure says, such as the test's name.")
+    if not mutation.strip() or len(mutation) > MUTATION_LIMIT:
+        raise Refused(f"The mutation must be a patch of at most {MUTATION_LIMIT} characters.")
+    environment = {name: value for name, value in os.environ.items()
+                   if not re.search(r"KEY|TOKEN|SECRET|CREDENTIAL", name) and not name.startswith("REVIEW_APP_")}
+    copy = Path(tempfile.mkdtemp(prefix="review-upkeep-")).resolve()
+    try:
+        harness_snapshot()(repo.root, copy)
+        for name in ("node_modules", "dist"):
+            if (repo.root / name).is_dir():
+                (copy / name).symlink_to(repo.root / name, target_is_directory=True)
+
+        def attempt() -> tuple[int, str]:
+            try:
+                done = subprocess.run(command, cwd=copy, env=environment, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=PROOF_SECONDS)
+            except subprocess.TimeoutExpired as error:
+                raise Refused(f"The command did not end within {PROOF_SECONDS} seconds.") from error
+            return done.returncode, done.stdout.decode("utf-8", "replace")
+
+        code, output = attempt()
+        if code:
+            raise Refused(f"The command fails without the mutation (exit {code}), so it proves nothing:\n{output[-4000:]}")
+        applied = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=copy, input=mutation, text=True,
+                                 capture_output=True, env={**environment, "GIT_CEILING_DIRECTORIES": str(copy.parent)})
+        if applied.returncode:
+            raise Refused(f"The mutation does not apply: {applied.stderr.strip()}")
+        code, broken = attempt()
+        if not code:
+            raise Refused("The command still passes with the error put back. The scenario does not catch it.")
+        if expect not in broken:
+            raise Refused(f"The command fails, but not with {expect!r}:\n{broken[-4000:]}")
+        if re.search(rf"^\(pass\) .*{re.escape(expect)}", broken, re.M):
+            raise Refused(f"{expect!r} names a test that passed.")
+    finally:
+        shutil.rmtree(copy)
+    proof = {"command": command, "mutation": mutation, "expect": expect, "at": today()}
+    item["proofs"] = [old for old in item.get("proofs", []) if old["mutation"] != mutation or old["command"] != command] + [proof]
+    repo.save(state)
+
+
+def plain(text: str) -> str:
+    return re.sub(r"\s+", " ", text.replace("`", "")).strip()
+
+
+def names_in(text: str) -> set[str]:
+    return set(re.findall(r"`([^`]+)`", text))
+
+
+def sync_problems(root: Path) -> list[str]:
+    """Differences between .greptile, .cursor/rules, .cursor/BUGBOT.md and the review skill.
+
+    .greptile/config.json and .greptile/files.json are the originals.
+    """
+    def read(name: str) -> str:
+        return (root / name).read_text(encoding="utf-8")
+
+    problems = []
+    config = json.loads(read(".greptile/config.json"))
+    rules = {rule["id"]: rule for rule in config["rules"]}
+    bugbot = read(".cursor/BUGBOT.md")
+    severity, listed = "", {}
+    for line in bugbot.split("\n"):
+        heading = re.match(r"## (\w+)$", line)
+        if heading:
+            severity = heading[1].lower()
+        entry = re.match(r"`([a-z][a-z-]*)` \((.*?)\)\. (.*)$", line)
+        if entry:
+            listed[entry[1]] = (severity, entry[2], entry[3])
+    folder = root / ".cursor/rules"
+    # greptile-context.mdc is the copy of files.json, not a rule.
+    copies = {path.stem for path in folder.glob("*.mdc")} - {"greptile-context"}
+    for place, found in ((".cursor/rules", copies), (".cursor/BUGBOT.md", set(listed))):
+        problems += [f"{place} lacks the rule {name}" for name in sorted(set(rules) - found)]
+        problems += [f"{place} has the rule {name}, which .greptile/config.json lacks" for name in sorted(found - set(rules))]
+    for name, rule in rules.items():
+        scope = rule.get("scope")
+        if name in copies:
+            text = read(f".cursor/rules/{name}.mdc")
+            header, _, body = text.partition("\nScope: ")
+            where, _, body = body.partition("\n")
+            fields = dict(re.findall(r"^(\w[\w ]*): (.*)$", header, re.M))
+            if fields.get("Greptile id") != name:
+                problems.append(f".cursor/rules/{name}.mdc names another rule id")
+            if fields.get("Severity") != rule["severity"]:
+                problems.append(f".cursor/rules/{name}.mdc has another severity than .greptile/config.json")
+            if scope and (fields.get("globs", "").split(",") != scope or where.split(", ") != scope):
+                problems.append(f".cursor/rules/{name}.mdc has another scope than .greptile/config.json")
+            if (fields.get("alwaysApply") == "true") != (not scope):
+                problems.append(f".cursor/rules/{name}.mdc: alwaysApply does not fit the rule's scope")
+            if plain(body) != plain(rule["rule"]):
+                problems.append(f".cursor/rules/{name}.mdc has another text than .greptile/config.json")
+        if name in listed:
+            level, where, body = listed[name]
+            if level != rule["severity"]:
+                problems.append(f".cursor/BUGBOT.md lists {name} under another severity than .greptile/config.json")
+            if scope and not set(scope) <= names_in(where) or not scope and where != "all files":
+                problems.append(f".cursor/BUGBOT.md has another scope for {name} than .greptile/config.json")
+            # Bugbot may add a sentence for its own runs, never drop or reword the rule.
+            if not plain(body).startswith(plain(rule["rule"])):
+                problems.append(f".cursor/BUGBOT.md has another text for {name} than .greptile/config.json")
+    readers = {".cursor/BUGBOT.md": bugbot, ".cursor/rules/greptile-context.mdc": read(".cursor/rules/greptile-context.mdc"),
+               ".cursor/skills/review/SKILL.md": read(".cursor/skills/review/SKILL.md")}
+    for file in json.loads(read(".greptile/files.json"))["files"]:
+        if not (root / file["path"]).exists():
+            problems.append(f".greptile/files.json names a missing file: {file['path']}")
+        wanted = {file["path"], *file.get("scope", [])}
+        for place, text in readers.items():
+            if place.endswith("SKILL.md") and file["path"].startswith(".cursor/rules/"):
+                continue  # The skill applies every rule file.
+            if not any(wanted <= names_in(line) for line in text.split("\n")):
+                problems.append(f"{place} does not load {file['path']} for the same files as .greptile/files.json")
+    return problems
+
+
+def touched(repo: Repo) -> list[str]:
+    listing = repo.git("status", "--porcelain", "-z", "--untracked-files=all").split("\0")
+    names, skip = [], False
+    for entry in listing:
+        if skip:  # The old name of a rename.
+            names.append(entry)
+            skip = False
+        elif entry:
+            names.append(entry[3:])
+            skip = entry[0] in "RC"
+    return names
+
+
+def finish(repo: Repo) -> dict:
+    state = repo.load()
+    audit = open_audit(state)
+    pending = [item["id"] for item in audit["items"] if "outcome" not in item]
+    if pending:
+        raise Refused(f"{len(pending)} item(s) have no outcome: {', '.join(pending[:20])}")
+    foreign = [name for name in touched(repo) if not matches(name, WRITABLE)]
+    if foreign:
+        raise Refused("The working tree changes files an audit may not modify: " + ", ".join(foreign[:20]))
+    problems = sync_problems(repo.root)
+    if problems:
+        raise Refused("The review instructions are not in sync:\n- " + "\n- ".join(problems))
+    files = repo.files()
+    audit["finished"] = today()
+    # Taken now, so the audit's own changes are not the next audit's work.
+    audit["components"] = {name: digest(repo, patterns, files) for name, patterns in COMPONENTS.items()}
+    state["previous"], state["current"] = audit, None
+    repo.save(state)
+    return audit
+
+
+def show(audit: dict) -> None:
+    done = [item for item in audit["items"] if "outcome" in item]
+    print(f"Audit of {audit['since'][:12]}..{audit['commit'][:12]}, started {audit['started']}: "
+          f"{len(done)} of {len(audit['items'])} items done.")
+    for item in audit["items"]:
+        state = item.get("outcome", "PENDING" + (" (proved)" if item.get("proofs") else ""))
+        print(f"  {item['id']}: {state} - {item['title']}")
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--root", type=Path, default=ROOT, help=argparse.SUPPRESS)
+    commands = parser.add_subparsers(dest="action", required=True)
+    begin = commands.add_parser("start")
+    begin.add_argument("--since", metavar="REF")
+    commands.add_parser("status")
+    commands.add_parser("sync")
+    commands.add_parser("finish")
+    proof = commands.add_parser("prove")
+    proof.add_argument("id")
+    proof.add_argument("--mutation", required=True, type=Path)
+    proof.add_argument("--expect", required=True)
+    note = commands.add_parser("record")
+    note.add_argument("id")
+    note.add_argument("--outcome", required=True, choices=OUTCOMES,
+                      help="; ".join(f"{name}: {meaning}" for name, (_, _, meaning) in OUTCOMES.items()))
+    note.add_argument("--test", action="append", default=[], metavar="FILE::NAME")
+    note.add_argument("--file", action="append", default=[], metavar="PATH")
+    note.add_argument("--note", required=True)
+    command: list[str] = []
+    if "--" in argv:
+        split = argv.index("--")
+        argv, command = argv[:split], argv[split + 1:]
+    args = parser.parse_args(argv)
+    repo = Repo(args.root.resolve())
+    try:
+        if args.action == "start":
+            show(start(repo, args.since))
+        elif args.action == "status":
+            show(open_audit(repo.load()))
+        elif args.action == "prove":
+            prove(repo, args.id, args.mutation.read_text(encoding="utf-8"), args.expect, command)
+            print(f"PROVED={args.id}")
+        elif args.action == "record":
+            record(repo, args.id, args.outcome, args.test, args.file, args.note)
+            print(f"RECORDED={args.id} {args.outcome}")
+        elif args.action == "finish":
+            audit = finish(repo)
+            print(f"FINISHED={audit['commit']} items={len(audit['items'])}")
+        else:
+            problems = sync_problems(repo.root)
+            for problem in problems:
+                print(problem)
+            print("INSTRUCTIONS=" + ("different" if problems else "in-sync"))
+            return 1 if problems else 0
+    except Refused as error:
+        print(error, file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError) as error:
+        print(f"{type(error).__name__}: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
