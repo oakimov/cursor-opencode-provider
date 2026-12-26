@@ -852,6 +852,119 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     jobs.pop()
   }, 20_000)
 
+  it("stops collector, watchdog, and command group before releasing a failed start when the supervisor is killed while the helper is delayed", async () => {
+    const watchdogSeconds = 53
+    const beforeWatchdog = new Set(listProcesses().filter(entry => entry.command.includes(`sleep ${watchdogSeconds}`)).map(entry => entry.pid))
+    const terminal = job("bash -c 'set -m; sleep 30 & echo $! > daemon.pid'; sleep 30", {
+      backgroundSpawn: true,
+      hardTimeoutMs: watchdogSeconds * 1000,
+    })
+    const runner = path.join(terminal.directory, "runner.sh")
+    const helper = 'if [ "$aborted" = 0 ]; then\n  (\n  while'
+    const script = fs.readFileSync(runner, "utf8")
+    expect(script.split(helper)).toHaveLength(2)
+    const delayFile = path.join(root, "delay.pid")
+    fs.writeFileSync(
+      runner,
+      script.replace(helper, `sleep 5 4>&- 7>&- & printf '%s\\n' "$!" >${JSON.stringify(delayFile)}; wait "$!"\n${helper}`),
+    )
+    const launcher = launchAsGroupLeader(terminal)
+    let daemon = 0
+    let delayPid = 0
+    const leakedWatchdogs = () => listProcesses().filter(entry => entry.command.includes(`sleep ${watchdogSeconds}`) && !beforeWatchdog.has(entry.pid))
+    try {
+      await waitUntil(() =>
+        fs.existsSync(path.join(terminal.directory, "group-ready"))
+        && fs.existsSync(path.join(root, "daemon.pid"))
+        && fs.existsSync(delayFile)
+        && leakedWatchdogs().length > 0
+      )
+      expect(fs.existsSync(path.join(terminal.directory, "ready"))).toBe(false)
+      expect(processesFor(terminal).some(line => line.includes("collector.cjs"))).toBe(true)
+      const supervisor = Number(/\npid: (\d+)\n/.exec(fs.readFileSync(terminal.file, "utf8"))?.[1])
+      expect(supervisor).toBeGreaterThan(1)
+      daemon = Number(fs.readFileSync(path.join(root, "daemon.pid"), "utf8"))
+      expect(daemon).toBeGreaterThan(1)
+      delayPid = Number(fs.readFileSync(delayFile, "utf8"))
+
+      process.kill(supervisor, "SIGKILL")
+      await waitUntil(() => !alive(supervisor))
+
+      // Releasing while failed-start teardown is still stopping the command group
+      // must not remove the job directory out from under a live process.
+      if (processesFor(terminal).length > 0) {
+        releaseUnstartedTerminal(terminal.directory)
+        expect(fs.existsSync(terminal.directory)).toBe(true)
+      }
+
+      const result = await launcher.exited
+      expect(result.code).toBe(1)
+      expect(result.stdout).not.toContain("__CURSOR_BACKGROUND_SHELL__")
+      expect(result.stdout).toContain("Background terminal failed to initialize")
+
+      // Nothing from the failed start may still be alive when the launcher hands back `claimed`
+      // and exits, so releasing the unstarted directory never deletes it under a live process.
+      expect(processesFor(terminal)).toEqual([])
+      expect(leakedWatchdogs()).toEqual([])
+
+      releaseUnstartedTerminal(terminal.directory)
+      expect(fs.existsSync(terminal.directory)).toBe(false)
+      expect(fs.existsSync(terminal.file)).toBe(false)
+      expect(processesFor(terminal)).toEqual([])
+      expect(alive(daemon)).toBe(true)
+    } finally {
+      if (delayPid && alive(delayPid)) process.kill(delayPid, "SIGKILL")
+      if (daemon && alive(daemon)) process.kill(daemon, "SIGKILL")
+      for (const entry of leakedWatchdogs()) if (alive(entry.pid)) process.kill(entry.pid, "SIGKILL")
+      await stopProcessesUsing(root)
+    }
+    jobs.pop()
+  }, 20_000)
+
+  it("stops collector and watchdog on abrupt supervisor death even if the helper never started and the launcher already exited", async () => {
+    const watchdogSeconds = 54
+    const beforeWatchdog = new Set(listProcesses().filter(entry => entry.command.includes(`sleep ${watchdogSeconds}`)).map(entry => entry.pid))
+    const terminal = job("bash -c 'set -m; sleep 30 & echo $! > daemon.pid'; sleep 30", {
+      backgroundSpawn: true,
+      hardTimeoutMs: watchdogSeconds * 1000,
+    })
+    const runner = path.join(terminal.directory, "runner.sh")
+    const helper = 'if [ "$aborted" = 0 ]; then\n  (\n  while'
+    const readyBlock = 'if [ "$group_started" = 1 ]; then\n  printf \'%s\\n\' "$supervisor" >"$job/ready"\nfi'
+    const script = fs.readFileSync(runner, "utf8")
+    expect(script.split(helper)).toHaveLength(2)
+    expect(script.split(readyBlock)).toHaveLength(2)
+    const delayFile = path.join(root, "delay.pid")
+    // Simulate the base ordering where `ready` is reported before the delayed cleanup helper starts,
+    // so the launcher exits 0 and is gone when the supervisor is killed.
+    fs.writeFileSync(
+      runner,
+      script.replace(readyBlock, "").replace(
+        helper,
+        `${readyBlock}\nsleep 5 4>&- 7>&- & printf '%s\\n' "$!" >${JSON.stringify(delayFile)}; wait "$!"\n${helper}`,
+      ),
+    )
+    const launched = await launch(terminal)
+    const supervisor = Number(/__CURSOR_BACKGROUND_SHELL__\d+:(\d+):/.exec(launched.stdout)![1])
+    let daemon = 0
+    let delayPid = 0
+    const leakedWatchdogs = () => listProcesses().filter(entry => entry.command.includes(`sleep ${watchdogSeconds}`) && !beforeWatchdog.has(entry.pid))
+    try {
+      await waitUntil(() => fs.existsSync(path.join(root, "daemon.pid")) && fs.existsSync(delayFile) && leakedWatchdogs().length > 0)
+      daemon = Number(fs.readFileSync(path.join(root, "daemon.pid"), "utf8"))
+      delayPid = Number(fs.readFileSync(delayFile, "utf8"))
+      process.kill(supervisor, "SIGKILL")
+      await waitUntil(() => processesFor(terminal).length === 0 && leakedWatchdogs().length === 0, 12_000)
+      expect(alive(daemon)).toBe(true)
+    } finally {
+      if (delayPid && alive(delayPid)) process.kill(delayPid, "SIGKILL")
+      if (daemon && alive(daemon)) process.kill(daemon, "SIGKILL")
+      for (const entry of leakedWatchdogs()) if (alive(entry.pid)) process.kill(entry.pid, "SIGKILL")
+      await stopProcessesUsing(root)
+    }
+    jobs.pop()
+  }, 20_000)
+
   it("stops a killed supervisor's helpers when the idle pipe never reports its end", async () => {
     const terminal = job("sleep 30", { backgroundSpawn: true })
     const readNap = trackSupervisorNap(terminal)
