@@ -5,8 +5,8 @@
 #   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--commit SHA] [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read] [--live-error] [--live-mcp]
 #
 # The pull request is fetched and copied with git archive of that commit id,
-# not the moving FETCH_HEAD name. There is no linked worktree and no parent
-# git directory. scripts/isolate-run.sh runs the
+# not a moving name. Checks can run side by side in one checkout. There is no
+# linked worktree and no parent git directory. scripts/isolate-run.sh runs the
 # commands. A URL whose owner or repository is not this checkout's origin is
 # refused before fetch.
 #
@@ -453,12 +453,16 @@ check_live_action() {
 # The commit asked for with --commit, or empty for the newest one.
 check_pin=""
 
-# Print the commit to check, from the pull request head just fetched. A pinned
-# commit is named by its content, so later pushes cannot change it. It must be
-# in that head's history: another commit's result is not this pull request's.
-check_selected_commit() {
-  local head
-  head="$(git -C "$ROOT" rev-parse --verify FETCH_HEAD)" || return 1
+# Fetch the pull request and print the commit to check. FETCH_HEAD is not used:
+# a checkout has only one, and another check or a git command of the reviewer
+# can write it at any time. A pinned commit is named by its content, so later
+# pushes cannot change it. It must be in the pull request's history: another
+# commit's result is not this pull request's.
+check_fetch_commit() {
+  local head ref="refs/cursor-check/$$"
+  git -C "$ROOT" fetch --no-tags --no-write-fetch-head origin "+pull/${pr}/head:${ref}" >&2 || return 1
+  head="$(git -C "$ROOT" rev-parse --verify "$ref")" || return 1
+  git -C "$ROOT" update-ref -d "$ref" >/dev/null 2>&1 || true
   if [[ -z "$check_pin" || "$check_pin" == "$head" ]]; then
     printf '%s\n' "$head"
     return 0
@@ -471,11 +475,11 @@ check_selected_commit() {
   printf '%s\n' "$check_pin"
 }
 
-# Refuse to pass the key unless the commit to check is still the one that was
-# archived and the trusted one. Prints the commit on success.
+# Fetch again and refuse to pass the key unless the commit to check is still
+# the one that was archived and the trusted one. Prints the commit on success.
 check_refuse_moved_commit() {
   local archived="$1" again
-  again="$(check_selected_commit)" || return 2
+  again="$(check_fetch_commit)" || return 2
   if [[ "$again" != "$archived" ]] || [[ "$again" != "${CURSOR_REVIEW_TRUST_SHA:-}" ]]; then
     echo "Refusing to forward the key. Fetched ${again}; trusted ${CURSOR_REVIEW_TRUST_SHA:-}; archived ${archived}." >&2
     return 2
@@ -668,7 +672,6 @@ check_run_live_question() {
   local worktree="$1"
   # The control may take minutes. Verify the head again before forwarding
   # the key to a second boundary, even when the control failed.
-  git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head" || return 2
   check_refuse_moved_commit "$check_fetched" || return 2
   TMPDIR=/tmp check_supervise --src "$worktree" \
     --tool bun --tool node --tool git --tool python3 --tool ps --tool opencode --tool opencode1 \
@@ -833,11 +836,11 @@ check_compaction_touching() {
     echo "LIVE_COMPACTION_DIFF=base-unavailable"
     return 2
   fi
-  if ! git -C "$ROOT" fetch --no-tags origin "$base_sha"; then
+  if ! git -C "$ROOT" fetch --no-tags --no-write-fetch-head origin "$base_sha"; then
     echo "LIVE_COMPACTION_DIFF=base-unavailable"
     return 2
   fi
-  merge="$(git -C "$ROOT" merge-base "$head" FETCH_HEAD 2>/dev/null || true)"
+  merge="$(git -C "$ROOT" merge-base "$head" "$base_sha" 2>/dev/null || true)"
   if [[ ! "$merge" =~ ^[0-9a-f]{40}$ ]]; then
     echo "LIVE_COMPACTION_DIFF=base-unavailable"
     return 2
@@ -939,7 +942,6 @@ check_live_scenario() {
     run)
       echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
       # The caller reads the exit code, so set -e does not apply here.
-      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head" || exit 2
       check_refuse_moved_commit "$check_fetched" || exit 2
       check_kept "$label" "check_run_live_${name}" "$worktree"
       ;;
@@ -1003,7 +1005,7 @@ check_prepare_base() {
     echo "BASE_TREE=unavailable"
     return 1
   fi
-  if ! git -C "$ROOT" fetch --no-tags origin "$base_sha"; then
+  if ! git -C "$ROOT" fetch --no-tags --no-write-fetch-head origin "$base_sha"; then
     echo "BASE_TREE=unavailable"
     return 1
   fi
@@ -1334,9 +1336,8 @@ check_main() {
   fi
 
   trap check_cleanup EXIT
-  git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
   local fetched
-  fetched="$(check_selected_commit)" || exit 2
+  fetched="$(check_fetch_commit)" || exit 2
   check_fetched="$fetched"
   echo "Check commit: $fetched"
   if [[ -n "${CURSOR_REVIEW_TRUST_SHA:-}" ]]; then
@@ -1350,7 +1351,7 @@ check_main() {
     fi
   fi
   worktree="$(mktemp -d "${TMPDIR:-/tmp}/cursor-pr-check-${pr}.XXXXXX")"
-  # Archive the recorded commit. FETCH_HEAD can move while git archive runs.
+  # Archive the recorded commit: the pull request can move while git archive runs.
   git -C "$ROOT" archive "$fetched" | tar -x -C "$worktree"
   if [[ -e "$worktree/.git" ]]; then
     echo "The fetched tree contains git metadata. Refusing to run it." >&2
@@ -1441,9 +1442,7 @@ check_main() {
       echo "Loading /src/dist/plugin.js with opencode1 and /src/dist/plugin-opencode2.js with opencode."
       echo "The PLUGIN_LOADED lines of these runs are the review's plugin proof. A config generated for a worktree is not."
       echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
-      # Classifying the merge base fetches that commit and moves FETCH_HEAD.
       # Fetch the reviewed head again so a concurrent push is still refused.
-      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
       check_refuse_moved_commit "$fetched"
       set +e
       check_kept LIVE_TEST check_run_live "$worktree"
@@ -1460,7 +1459,6 @@ check_main() {
   if [[ "$live_narration" -eq 1 ]]; then
     action="$(check_live_action "$live_narration" "$checks")"
     if [[ "$action" == run ]]; then
-      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
       check_refuse_moved_commit "$fetched"
       local narration_code=0
       check_kept NARRATION_EVAL check_run_live_narration "$worktree" || narration_code=$?
@@ -1528,7 +1526,6 @@ check_main() {
         check_note_live_needed LIVE_COMPACTION
       elif [[ "$touched" -eq 0 ]]; then
         echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
-        git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
         check_refuse_moved_commit "$fetched"
         set +e
         check_kept LIVE_COMPACTION check_run_live_compaction "$worktree"

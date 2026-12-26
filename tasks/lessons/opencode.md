@@ -1255,6 +1255,10 @@ These are failure lessons shared by both hosts, not a replacement for
 - **A gate must not block the report of what it caught.** A defect that fails the
   isolated check also withholds the live run, and the publisher refused a review
   without live evidence, so such a finding could never be posted (`withheldBy`).
+- **`FETCH_HEAD` belongs to every command in a checkout.** Two checks started at
+  once in one checkout read each other's commit from it: four of four checks of
+  one pull request ran another's. Fetch into a ref of your own, or name the
+  commit (`check_fetch_commit`).
 - **`/usr/bin` is not where every Linux keeps its tools.** NixOS has only `env`
   there and `sh` in `/bin`, so the boundary and every test with a fixed
   `/usr/bin:/bin` failed. Detect it by the missing tools, not by `/nix/store`,

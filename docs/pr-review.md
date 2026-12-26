@@ -611,7 +611,7 @@ scripts/isolated-check.sh <pr-number-or-url>
 scripts/isolated-check.sh <pr-number-or-url> --live
 ```
 
-A number uses this checkout's `origin`. A pull URL must name that same owner and repository; a different repository is refused before `git fetch`. The script fetches `pull/<n>/head`, records that commit, and extracts `git archive` of that commit id into a temporary directory. It does not archive the moving `FETCH_HEAD` name. `--commit <sha>` checks that commit instead of the newest one, as long as the pull request still contains it, so a push during a review does not change what is checked. That directory is not a linked worktree and has no `.git`. For a checkout of your own, see [where a review checkout goes](review-harness.md#where-a-review-checkout-goes).
+A number uses this checkout's `origin`. A pull URL must name that same owner and repository; a different repository is refused before `git fetch`. The script fetches `pull/<n>/head`, records that commit, and extracts `git archive` of that commit id into a temporary directory. It never reads `FETCH_HEAD`, which every fetch in a checkout overwrites, so checks can run side by side in one checkout. `--commit <sha>` checks that commit instead of the newest one, as long as the pull request still contains it, so a push during a review does not change what is checked. That directory is not a linked worktree and has no `.git`. For a checkout of your own, see [where a review checkout goes](review-harness.md#where-a-review-checkout-goes).
 
 The copy is removed on every exit path. When a step fails, its complete output stays in the directory `CHECK_LOGS=` names; see [diagnosing a failed run](review-harness.md#diagnosing-a-failed-run).
 

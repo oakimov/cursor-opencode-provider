@@ -6,9 +6,12 @@ understand what GitHub receives.
 Agents follow the detailed procedure in [pr-review.md](pr-review.md). Review
 criteria are in [review-rules.md](review-rules.md).
 
-Nothing in this repository starts a review automatically. You launch one Cursor
-Cloud Agent (or run the publisher locally), read the preview, then approve a
-send. Approval to post is not approval to merge.
+Nothing in this repository starts a review automatically. The default way is one
+Cursor Cloud Agent for each pull request, on its Linux machine: you launch it,
+read the preview, then approve a send. Running the same scripts on your own Linux
+or macOS machine is the alternative. Each check has its own copy of the commit,
+temporary folders and logs, and each review its own artifact directory, so runs
+do not disturb each other, also in one checkout. Approval to post is not approval to merge.
 
 ## Harness architecture
 
@@ -280,8 +283,8 @@ one under `/agent`, which can belong to root on a cloud agent:
 
 ```bash
 review_tree="$(mktemp -d "${TMPDIR:-/tmp}/pr-review.XXXXXX")/tree"
-git fetch origin pull/<n>/head
-git worktree add --detach "$review_tree" FETCH_HEAD
+git fetch origin <head-sha>
+git worktree add --detach "$review_tree" <head-sha>
 # when the review ends, also after a failure:
 git worktree remove --force "$review_tree" && rmdir "$(dirname "$review_tree")"
 git worktree list   # the review tree must be gone
@@ -820,7 +823,7 @@ first approved `post` does.
 Review https://github.com/oakimov/cursor-opencode-provider/pull/N.
 Follow .cursor/skills/review/SKILL.md and docs/pr-review.md.
 Read the diff, the files it changes, their callers, docs/review-rules.md, and the existing review threads.
-Run scripts/isolated-check.sh on that pull request.
+Run scripts/isolated-check.sh on that pull request with --commit and the head that bind recorded.
 Perform the review procedure in `.cursor/skills/review/SKILL.md`: inventory behaviors, trace consumers, falsify candidates, then run the omission pass as a separate check, and run the failed-work retry check (the two-invocation sequence) for each relevant stateful operation. Keep the private ledger out of the payload.
 Record that revision, render one structured COMMENT review with scripts/review-publish.py, and show the payload.
 Use review-publish.py start for a persistent workspace. Keep the review files until confirmed publication or an explicit instruction to discard; never remove them during temporary cleanup.

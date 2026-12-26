@@ -828,7 +828,9 @@ exit 0
       const moved = bashHere(`
         set -euo pipefail
         source scripts/isolated-check.sh
+        pr=156
         git() {
+          if [[ "$*" == *fetch*pull/156/head* ]]; then return 0; fi
           if [[ "$*" == *rev-parse* ]]; then printf '%s\\n' "$MOVED"; return 0; fi
           return 1
         }
@@ -841,7 +843,9 @@ exit 0
       const same = bashHere(`
         set -euo pipefail
         source scripts/isolated-check.sh
+        pr=156
         git() {
+          if [[ "$*" == *fetch*pull/156/head* ]]; then return 0; fi
           if [[ "$*" == *rev-parse* ]]; then printf '%s\\n' "$MOVED"; return 0; fi
           return 1
         }
@@ -1067,6 +1071,23 @@ exit 0
         expect(result.stdout).toContain("check_run_live_shell tree=reviewed key=present")
         expect(result.stderr).toContain(`The pull request is now at ${result.pushed}. Checking the requested ${result.reviewed}.`)
       }
+    })
+
+    it("is not misled by what others fetch into the same checkout", () => {
+      // Another check writes the checkout's one FETCH_HEAD after each fetch.
+      const result = checkLive(["--live-shell"], { before: `
+        git() {
+          local code=0
+          command git "$@" || code=$?
+          if [[ " $* " == *" fetch "* ]]; then command git -C "$CHECKOUT" fetch -q origin main; fi
+          return "$code"
+        }
+        trap 'check_cleanup; echo "refs=$(command git -C "$CHECKOUT" for-each-ref refs/cursor-check)"' EXIT
+        trap() { [[ "$*" == "check_cleanup EXIT" ]] || builtin trap "$@"; }` })
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+      expect(result.stdout).toContain(`Check commit: ${result.reviewed}\n`)
+      expect(result.stdout).toContain("check_run_live_shell tree=reviewed key=present")
+      expect(result.stdout).toEndWith("refs=\n")
     })
 
     it("refuses a commit the pull request no longer has", () => {
