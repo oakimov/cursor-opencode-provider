@@ -1417,6 +1417,35 @@ describe("opencode2 setup", () => {
     expect(result.output).toBe("hello\n")
   })
 
+  test("subagent execute.after records the child from a completed launch only", async () => {
+    const { ctx, hooks } = fakeContext()
+    await setupPlugin(ctx)
+    const frames = { next: async () => ({ done: true as const, value: undefined }) }
+    const session = sessionFixture({
+      sessionId: "launch", conversationId: "launch-conversation", openCodeSessionId: "parent", frames,
+      stream: { write() {}, end() {}, destroy() {}, isClosed: () => false, frames: () => ({ [Symbol.asyncIterator]: () => frames }) } as any,
+      pending: new Map(), displayToolCalls: new Map(), nextBridgedExecId: 900_000, blobs: new Map(), toolDescriptors: [],
+      requestContext: {}, allowTools: true, pumpActive: false, heartbeat: null,
+      usageEstimate: { inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, reasoningTokens: 0 },
+    })
+    sessionManager.registerPending(7, session, "subagent_result", "subagent", false, {})
+    const launch = { sessionID: "ses_child", status: "running" }
+    const finish = (event: Record<string, unknown>) => hooks.get("tool.execute.after")!({
+      tool: "subagent", sessionID: "parent", agent: "build", messageID: "message", id: "cursor_launch_7", input: {}, ...event,
+    })
+    const child = () => session.pending.get(7)?.resultMetadata?.hostChildID
+    try {
+      await finish({ status: "error", error: new Error("denied"), result: { metadata: launch } })
+      expect(child()).toBeUndefined()
+      await finish({ status: "completed", tool: "read", result: { metadata: launch } })
+      expect(child()).toBeUndefined()
+      await finish({ status: "completed", result: { metadata: launch, output: { ...launch, output: "Started" } } })
+      expect(child()).toBe("ses_child")
+    } finally {
+      sessionManager.dispose()
+    }
+  })
+
   test("cleanup disposes every registration", async () => {
     const { ctx, registered, disposed } = fakeContext()
     const cleanup = await setupPlugin(ctx)

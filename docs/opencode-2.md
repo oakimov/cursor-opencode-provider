@@ -581,6 +581,26 @@ file paths, retaining Cursor's description input. The child opens each file
 through its own permission-checked tools; attachment bytes are not read into
 the parent. Choose an image-capable child model for image inspection.
 
+## Background subagents
+
+OpenCode's `subagent` tool returns at once and the child works in the
+background. The provider takes the child's id from the tool's structured
+result, never from printed text, and reports the launch to Cursor as a running
+background agent. OpenCode delivers a `<background-result>` message when the
+child goes idle.
+
+The provider also answers Cursor's `SubagentAwait` for a child that the same
+Run started. As of December 2026 Cursor's service refused `AwaitShell` on a
+subagent id itself ("You should NOT wait for subagents to complete") for every
+model tested, so a normal session relies on the `<background-result>` message.
+
+Each check confirms through OpenCode's session API that the child belongs to
+the parent, before and after reading its messages. A finished child returns
+its final text and tool call count. Its reasoning, tool output and errors stay
+in the child session. A working child reports `still_running` after at most one
+second. A check needs the `subagent` tool to be available in the current turn,
+and a replacement Run cannot look up a child the earlier Run started.
+
 ## File editing
 
 OpenCode 2.x selects `patch` (input `{ patchText }`) for eligible GPT models and

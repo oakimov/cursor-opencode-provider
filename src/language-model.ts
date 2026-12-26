@@ -85,6 +85,7 @@ import { isDebugEnabled, trace, traceRequestContextPaths, traceToolList, traceVe
 import { isStoppedShellFailure, toolResultFailure, type ToolRefusal } from "./opencode2/tool-results.js"
 import { isExchangeableApiKey } from "./auth.js"
 import { resolveBearerToken } from "./auth-renewal.js"
+import { childTaskStatus } from "./child-task.js"
 import { buildRunRequest, buildHeartbeat, buildCancelAction, buildExecHeartbeat } from "./protocol/request.js"
 import { onHostInterrupt } from "./host-interrupt.js"
 import { onRunHandoff, requestRunHandoff } from "./run-handoff.js"
@@ -110,6 +111,7 @@ import {
   buildMcpStateResult,
   buildListMcpResourcesFallback,
   buildReadMcpResourceFallback,
+  buildExecStreamClose,
   buildCustomWebToolAliases,
   extractHostSubagentCatalog,
   toolsToDescriptors,
@@ -4218,6 +4220,7 @@ async function startSession(
     toolAliases: webToolAliases.aliases,
     hostToolDialect,
     subagentCatalog,
+    readChildTask: ephemeralRun || isCompaction ? undefined : options.readChildTask,
     requestContext,
     allowTools,
     permittedToolNames: allowTools ? currentToolNames : new Set(),
@@ -5868,6 +5871,11 @@ async function deliverContinuationResultsNow(
       trace(`continuation: delivery stopped execId=${r.execId} reason=${outcome.reason}`)
       if (outcome.kind === "duplicate") continue
       return undefined
+    }
+    if (session.readChildTask && outcome.framesWritten > 0 && !pending.bridged
+      && !r.error && !r.refusal && !r.interrupted) {
+      const child = pending.resultMetadata?.hostChildID
+      if (typeof child === "string") (session.childTaskIds ??= new Set()).add(child)
     }
     deliveredResults++
     if (planWrite) session.planWrite = planWrite
@@ -8679,6 +8687,19 @@ export async function pump(
         } catch (error) {
           rethrowTransportWriteFailure(error)
           failRunProtocol("Cursor read_mcp_resource reply failed", RUN_REPLY_FAILED)
+        }
+      } else if (esm.subagent_await_args) {
+        const permitted = !isPlanTurnEnding() && advertisedToolNameSet.has("subagent")
+        const result = await childTaskStatus(session, esm.subagent_await_args as Record<string, unknown>, permitted)
+        try {
+          await writeWithBackpressure(session.stream, encodeMessage("AgentClientMessage", {
+            exec_client_message: { id: esmId, subagent_await_result: result },
+          }), `subagent-await reply id=${esmId}`)
+          await writeWithBackpressure(session.stream, buildExecStreamClose(esmId), `subagent-await close id=${esmId}`)
+          trace(`exec subagent_await: replied id=${esmId} result=${Object.keys(result)[0]}`)
+        } catch (error) {
+          rethrowTransportWriteFailure(error)
+          failRunProtocol("Cursor subagent-await reply failed", RUN_REPLY_FAILED)
         }
       } else if (esm.git_diff_request) {
         try {

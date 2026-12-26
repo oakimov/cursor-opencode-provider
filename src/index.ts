@@ -16,6 +16,8 @@ export type CursorRetryOptions = {
 export type CreateCursorOptions = {
   /** Explicit inline media support for the OpenCode 2 server plugin. */
   nativeMedia?: import("./native-media.js").NativeMediaOptions
+  /** Reads a background subagent's state for its parent; set by the OpenCode 2 server plugin. */
+  readChildTask?: import("./child-task.js").ChildTaskReader
   name: string
   /**
    * Current Cursor access token, asked for every time a Run opens. Takes

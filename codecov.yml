@@ -91,6 +91,7 @@ component_management:
         - src/parallel-step.ts
         - src/replay-safety.ts
         - src/lost-run-calls.ts
+        - src/child-task.ts
         - src/compaction-marker.ts
         - src/stream-write.ts
         - src/activity.ts
@@ -206,6 +207,7 @@ coverage:
           - src/parallel-step.ts
           - src/replay-safety.ts
           - src/lost-run-calls.ts
+          - src/child-task.ts
           - src/compaction-marker.ts
           - src/stream-write.ts
           - src/activity.ts

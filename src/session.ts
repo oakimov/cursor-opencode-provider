@@ -24,6 +24,7 @@ import type {
 } from "./protocol/tools.js"
 import type { CursorConversationTokenDetails } from "./protocol/token-details.js"
 import type { RunHistoryImages } from "./protocol/sent-history-images.js"
+import type { ChildTaskReader } from "./child-task.js"
 import type { ParallelStepState } from "./parallel-step.js"
 import type { StepOrderState } from "./step-order.js"
 import type { OpenCodeModelCost } from "./pricing.js"
@@ -429,6 +430,9 @@ export type CursorSession = {
   hostToolDialect?: HostToolDialect
   /** Spawnable host agents extracted from this turn's Task/Actor definition. */
   subagentCatalog?: HostSubagentCatalog
+  /** Background children whose launch receipt this Run delivered; only these answer SubagentAwait. */
+  childTaskIds?: Set<string>
+  readChildTask?: ChildTaskReader
   /** Full RequestContext for exec #10 replies. */
   requestContext: Record<string, unknown>
   /**

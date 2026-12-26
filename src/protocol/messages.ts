@@ -1038,13 +1038,34 @@ export function createMessageTypes(): protobuf.Root {
   addType(root, "WriteShellStdinResult", [
     { id: 2, name: "error", type: "WriteShellStdinError" },
   ], [{ name: "result", fields: ["error"] }])
+  // Cursor CLI agent.v1 ExecServerMessage / ExecClientMessage #37.
+  addType(root, "SubagentAwaitArgs", [
+    { id: 1, name: "agent_id", type: "string" },
+    { id: 2, name: "timeout_ms", type: "uint32" },
+  ])
+  addType(root, "SubagentAwaitComplete", [
+    { id: 1, name: "agent_id", type: "string" },
+    { id: 2, name: "transcript_path", type: "string" },
+    { id: 3, name: "tool_call_count", type: "int32" },
+    { id: 4, name: "final_message", type: "string" },
+  ])
+  addType(root, "SubagentAwaitStillRunning", [
+    { id: 1, name: "agent_id", type: "string" },
+    { id: 2, name: "transcript_path", type: "string" },
+  ])
+  addType(root, "SubagentAwaitNotFound", [
+    { id: 1, name: "agent_id", type: "string" },
+  ])
   addType(root, "SubagentAwaitError", [
     { id: 1, name: "agent_id", type: "string" },
     { id: 2, name: "error", type: "string" },
   ])
   addType(root, "SubagentAwaitResult", [
+    { id: 1, name: "complete", type: "SubagentAwaitComplete" },
+    { id: 2, name: "still_running", type: "SubagentAwaitStillRunning" },
+    { id: 3, name: "not_found", type: "SubagentAwaitNotFound" },
     { id: 4, name: "error", type: "SubagentAwaitError" },
-  ], [{ name: "result", fields: ["error"] }])
+  ], [{ name: "result", fields: ["complete", "still_running", "not_found", "error"] }])
   addType(root, "SmartModeClassifierError", [
     { id: 1, name: "error", type: "string" },
   ])
@@ -1613,6 +1634,7 @@ export function createMessageTypes(): protobuf.Root {
       { id: 18, name: "read_mcp_resource_exec_args", type: "ReadMcpResourceExecArgs" },
       { id: 28, name: "subagent_args", type: "SubagentArgs" },
       { id: 36, name: "mcp_state_exec_args", type: "McpStateExecArgs" },
+      { id: 37, name: "subagent_await_args", type: "SubagentAwaitArgs" },
       { id: 44, name: "git_diff_request", type: "GetDiffRequest" },
       { id: 45, name: "pi_read_args", type: "PiReadToolArgs" },
       { id: 46, name: "pi_bash_args", type: "PiBashToolArgs" },
@@ -1627,7 +1649,7 @@ export function createMessageTypes(): protobuf.Root {
       "shell_args", "write_args", "delete_args", "grep_args", "read_args", "ls_args",
       "request_context_args", "mcp_args", "shell_stream_args", "background_shell_spawn_args",
       "list_mcp_resources_exec_args", "read_mcp_resource_exec_args", "mcp_state_exec_args",
-      "subagent_args", "git_diff_request",
+      "subagent_args", "subagent_await_args", "git_diff_request",
       "pi_read_args", "pi_bash_args", "pi_edit_args", "pi_write_args",
       "pi_grep_args", "pi_find_args", "pi_ls_args",
     ] }],

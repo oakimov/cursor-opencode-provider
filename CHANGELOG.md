@@ -6,6 +6,7 @@
 
 - The review-upkeep skill audits the tests, the review harness, the evals and the reviewer instructions against the changelog and merged pull requests, and fixes the gaps it finds. It continues where the previous audit ended. `scripts/review-upkeep.py sync` checks that the Greptile, Bugbot, Cursor-rule and review-skill copies agree ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - A failed `bun run test`, `scripts/isolated-check.sh` or `scripts/test-harness.py` keeps bounded, redacted diagnostics in `test-results/` and rotates only completed reports ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- OpenCode 2.x: a background subagent now reaches Cursor as a running background agent with its real id, taken from OpenCode's structured launch receipt. The provider also answers `SubagentAwait` for a child the same Run started, with the final message of a verified child only. Cursor's service currently refuses to wait on subagents itself, so results still arrive through OpenCode's background notice ([discussion #317](https://github.com/oakimov/cursor-opencode-provider/discussions/317), [@lazyalex616](https://github.com/lazyalex616)).
 
 ### Changed
 
