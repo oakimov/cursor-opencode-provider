@@ -82,7 +82,7 @@ export function hostChildTasks(host: Pick<SessionDomain, "get" | "context" | "li
       const info = await host.get({ sessionID: child })
       return info.id === child && info.parentID === parent ? info : undefined
     } catch (error) {
-      if (record(error)?._tag === "Session.NotFoundError") return undefined
+      if (record(error)?._tag === "SessionNotFoundError") return undefined
       throw error
     }
   }

@@ -618,7 +618,9 @@ OpenCode compacted the child, its summary stands for the earlier messages. The
 file is rewritten before each reply that names it and before each Cursor
 request that mentions the folder, so a command that keeps following the file
 does not see later messages. Reading it needs no permission prompt and works
-only from the parent session. Unused transcripts are deleted after seven days.
+only from the parent session. Unused transcripts are deleted after seven days. A
+launch the model makes through a dynamic tool call instead of Cursor's own
+subagent request returns OpenCode's text and names no transcript.
 
 OpenCode's session API confirms that the child belongs to the waiting session,
 before and after its messages are read. This also holds for a child that an
@@ -655,8 +657,9 @@ before new output; missing results or unrepresented activity remain final.
 Polls of a background shell's terminal record, which the provider
 answers itself, need no result in history, and polls of an AwaitShell that is
 still open or timed out do not block the rebuild. A poll that showed the
-shell's end, a wait that ended any other way, or a record the model read itself
-does, until the next tool result. Nor is a result needed for the provider's bare-status
+shell's end, a wait that ended any other way, a wait that started after the
+last tool result, or a record the model read itself does, until the next tool
+result. Nor is a result needed for the provider's bare-status
 refusal of Cursor's request to move a running shell or subagent to the
 background, or an AwaitShell Cursor ran that slept its whole length or timed
 out with the shell still running.

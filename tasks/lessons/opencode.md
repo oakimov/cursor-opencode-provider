@@ -173,6 +173,10 @@ These are failure lessons shared by both hosts, not a replacement for
   wait loop needed an explicit abort check: a lookup that settles at once wins
   every `Promise.race` against an abort already resolved, and the loop never
   yields to the event loop (`test/child-task.test.ts`).
+  Take the host's error shape from what its plugin API throws, not from its core:
+  OpenCode 2's plugin adapter turns `Session.NotFoundError` into the client's
+  `SessionNotFoundError`. The fixture repeated the wrong tag, so only a real host
+  showed that an unknown id was never reported as not found.
 - **Every inbound request needs a typed answer.** Ignoring an interaction
   deadlocked both peers. Known unsupported variants need a correlated refusal;
   unknown fields remain protocol drift (`test/interactions.test.ts`).

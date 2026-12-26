@@ -166,7 +166,7 @@ describe("background child reader", () => {
     expect(await read([info({ parentID: "other" })])).toEqual({ state: "missing" })
     expect(await read([info({ id: "ses_other" })])).toEqual({ state: "missing" })
     expect(await read([info(), info({ parentID: "other" })])).toEqual({ state: "missing" })
-    const gone = hostChildTasks({ get: async () => { throw Object.assign(new Error("gone"), { _tag: "Session.NotFoundError" }) } })
+    const gone = hostChildTasks({ get: async () => { throw Object.assign(new Error("gone"), { _tag: "SessionNotFoundError" }) } })
     expect(await gone.read("parent", CHILD)).toEqual({ state: "missing" })
     // OpenCode rejects an id of another shape as an invalid request, which is not "not found".
     const strict = hostChildTasks({ get: async () => { throw new Error("invalid id") } })
