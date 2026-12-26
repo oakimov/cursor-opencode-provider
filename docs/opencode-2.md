@@ -484,7 +484,7 @@ Cursor uses the returned path in a subsequent `execute` call. For a direct tool,
 | `chat.params` flags compaction turns and names the current agent | `session.hook("context")` / `"compaction"` sets `options.opencodeCompaction`, `options.opencodeHostAgent`, and the session marker |
 | `plan_enter` / `plan_exit` | OpenCode 2.x's primary `plan` / `build` agents are selected through `session.switchAgent`. Cursor mode entry is applied after its Run reaches a safe terminal boundary. CreatePlan persists the plan through an advertised host `write` or `patch` into the Plan directory, shows it, and asks through `question` whether to switch to `build` and start implementing; Yes ends the plan Run before selecting `build` and continuing. No or dismissal ends the current turn, keeps `plan`, and requires a new user message before further work. Typed freeform feedback continues the same turn in plan mode with that text as the CreatePlan reply. |
 | Host `todowrite` builtin | OpenCode 2.x dropped host todo tools. Plugin-owned `todowrite`/`todoread` stay **off** unless `CURSOR_OPENCODE2_TODOS=1` (or `true`). When enabled they register as **direct** catalog tools (`codemode: false` + `output` schema, in-memory per session) unless `editor.get`/`list` already owns those names. With the flag unset, no provider todo tools are registered. Cursor TodoWrite/TodoRead mirror into them only when they are advertised. OpenCode 1.x still uses the host builtin and is not gated. |
-| Host `task` tool | Native Cursor Task remaps onto advertised `task`, or onto OpenCode 2.x `subagent` (`agent` / `sessionID` / `background`) when `task` is absent |
+| Host `task` tool | Native Cursor Task remaps onto advertised `task`, or onto OpenCode 2.x `subagent` (`agent` / `sessionID`) when `task` is absent |
 | — | `credential.switched` clears the token cache and reloads models |
 | — | `editor.add({ sourceConnection })` binds inventory to the active Cursor connection |
 | — | `ctx.websearch.transform` publishes Exa results as `{url,title,content,time}` for OpenCode 2.x's native permission-gated `websearch` tool |
@@ -581,6 +581,89 @@ file paths, retaining Cursor's description input. The child opens each file
 through its own permission-checked tools; attachment bytes are not read into
 the parent. Choose an image-capable child model for image inspection.
 
+## Background subagents
+
+OpenCode's `subagent` tool returns at once and the child works in the
+background. The provider takes the child's id from the tool's structured
+result, never from printed text, and reports the launch to Cursor as a running
+background agent. OpenCode's launch text, which tells the model not to poll the
+child or duplicate its work, goes with that result as hook context, as Cursor
+CLI sends a tool hook's additional context. OpenCode delivers a
+`<background-result>` message when the child goes idle.
+
+### Child IDs and follow-ups
+
+Use the ID in `subagent_result.success.agent_id` to address the child. It
+is the OpenCode session ID even when there is no transcript. In a
+[live Composer 2.5 check](https://github.com/oakimov/cursor-opencode-provider/pull/354#issuecomment-8094512632),
+the parent repeated a random ID verbatim. The simulated launch supplied
+the ID only in that field, with no transcript path or final message.
+
+Cursor IDE 3.35.11 takes the local child's composer ID from
+`createOrResumeSession` and puts it in `SubagentSuccess.agent_id` (field 1).
+The background handoff supplies the reason and zero tool calls. It can
+omit `transcript_path` (field 5) and leaves `final_message` unset
+(`subagentExecutor.js`, `handoffToBackground` and `subagent_exec_pb.js`).
+
+For a follow-up, send the ID in `resume_agent_id` with a prompt and subagent
+type. The [provider maps it to `sessionID`](../test/child-task.test.ts#L142-L159).
+[OpenCode 2.x checks the parent](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/tool/plugin/subagent.ts#L118-L192)
+and accepts a prompt while the child is running. Cursor IDE's ordinary
+resume path rejects a prompt for a running background child unless an
+interrupt is requested and authorized (`handleRunningBackgroundResume`).
+
+### Waiting for a child
+
+OpenCode's session API confirms that the child belongs to the waiting session
+before and after its messages are read. This also holds for a child that an
+earlier turn or Run started. A wait needs the `subagent` tool in the current turn.
+Each Run accepts up to 16 simultaneous waits across both request types.
+Additional waits receive an error. The children keep running.
+
+Cursor can wait for a background subagent with the request Cursor CLI also
+answers: a subagent resume that is read-only and has no prompt. The provider
+replies once the child settles, with its final text and tool call count or the
+reason it failed, the same text OpenCode reports. If Cursor ends the wait
+first, the reply says that the child is still running. The Run keeps answering
+Cursor's other requests meanwhile. As of December 2026 Cursor's service refused
+`AwaitShell` on a subagent id itself ("You should NOT wait for subagents to
+complete") for every model tested, so a normal session relies on the
+`<background-result>` message.
+
+`SubagentAwait`, which only Cursor IDE answers, is answered as Cursor IDE does.
+The provider replies when the child settles or when the time Cursor asked for
+has passed, whichever comes first, and a time of zero only checks. If the
+deadline expires before OpenCode confirms ownership, the reply says the
+child could not be checked. An unknown ID is reported as not found, a wait
+Cursor aborts as aborted, and the parent's
+own id stands for its first child that is still working. Two things differ:
+Cursor IDE forgets a finished child once it has reported it, while OpenCode
+keeps the session, so a later wait still returns the answer. Cursor IDE's
+switch for this request is off by default, and Cursor's service has not been
+seen sending it to this provider.
+
+### Transcripts and cleanup
+
+Like Cursor IDE, the launch and `SubagentAwait`'s replies can name a transcript of
+the child, `agent-transcripts/<parent>/subagents/<child>.jsonl` in the project
+cache folder. It is written from the child's OpenCode session in Cursor's
+format: one JSON line per message with its text, thinking, tool names and tool
+inputs, without tool output, and a last line saying how the turn ended. When
+OpenCode compacted the child, its summary stands for the earlier messages. The
+launch creates an empty file. The provider refreshes it before a wait reply
+that names it (allowing up to 1.5 seconds) and before each Cursor request
+that mentions the folder. A command that keeps following the old file does
+not see later messages. The provider answers direct transcript reads only
+for the parent session, without a permission prompt. Shell commands still
+go through the host. A launch through a dynamic tool call returns OpenCode's
+text and names no transcript.
+
+The parent can still read a finished child's transcript. When OpenCode deletes
+a session, the plugin removes its transcript and the transcripts of its own
+children, then removes empty session folders. If the plugin missed the event,
+project cache maintenance reclaims files last updated at least seven days ago
+in batches as the project is used. This retention policy belongs to the provider.
+
 ## File editing
 
 OpenCode 2.x selects `patch` (input `{ patchText }`) for eligible GPT models and
@@ -609,8 +692,12 @@ partial inputs renew that deadline, while client heartbeats do not. The 120 s
 transport read-idle watchdog remains a backstop. A drop immediately after
 completed tool results can rebuild from complete host history
 before new output; missing results or unrepresented activity remain final.
-Earlier polls of a background shell's terminal record, which the provider
-answers itself, need no result in history; nor does the provider's bare-status
+Polls of a background shell's terminal record, which the provider
+answers itself, need no result in history, and polls of an AwaitShell that is
+still open or timed out do not block the rebuild. A poll that showed the
+shell's end, a wait that ended any other way, a wait that started after the
+last tool result, or a record the model read itself does, until the next tool
+result. Nor is a result needed for the provider's bare-status
 refusal of Cursor's request to move a running shell or subagent to the
 background, or an AwaitShell Cursor ran that slept its whole length or timed
 out with the shell still running.

@@ -24,6 +24,7 @@ import type {
 } from "./protocol/tools.js"
 import type { CursorConversationTokenDetails } from "./protocol/token-details.js"
 import type { RunHistoryImages } from "./protocol/sent-history-images.js"
+import type { ChildTasks } from "./child-task.js"
 import type { ParallelStepState } from "./parallel-step.js"
 import type { StepOrderState } from "./step-order.js"
 import type { OpenCodeModelCost } from "./pricing.js"
@@ -429,6 +430,12 @@ export type CursorSession = {
   hostToolDialect?: HostToolDialect
   /** Spawnable host agents extracted from this turn's Task/Actor definition. */
   subagentCatalog?: HostSubagentCatalog
+  /** Reads this session's background children; OpenCode 2 only. */
+  childTasks?: ChildTasks
+  /** Cursor's open waits for a background child by exec id; calling one ends its wait as Cursor's abort does. */
+  childWaits?: Map<number, () => void>
+  /** Resume the current frame read's idle timer after the last child reply drains. */
+  resumeAfterChildWait?: () => void
   /** Full RequestContext for exec #10 replies. */
   requestContext: Record<string, unknown>
   /**
@@ -1096,6 +1103,8 @@ export class SessionManager {
   ): void {
     if (session.closed) return
     session.closed = true
+    for (const abort of session.childWaits?.values() ?? []) abort()
+    session.childWaits?.clear()
     releaseRunAwaitShellCalls(session.sessionId)
     session.closeError = error ?? session.closeError ?? null
     trace(`sessionManager.close: reason=${reason} pendingCount=${session.pending.size} blobs=${session.blobs.size}`)

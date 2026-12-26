@@ -317,8 +317,12 @@ partial inputs renew that deadline, while client heartbeats do not. The 120 s
 transport read-idle watchdog remains a backstop. A drop immediately after
 completed tool results can rebuild from complete host history
 before new output; missing results or unrepresented activity remain final.
-Earlier polls of a background shell's terminal record, which the provider
-answers itself, need no result in history; nor does the provider's bare-status
+Polls of a background shell's terminal record, which the provider
+answers itself, need no result in history, and polls of an AwaitShell that is
+still open or timed out do not block the rebuild. A poll that showed the
+shell's end, a wait that ended any other way, a wait that started after the
+last tool result, or a record the model read itself does, until the next tool
+result. Nor is a result needed for the provider's bare-status
 refusal of Cursor's request to move a running shell or subagent to the
 background, or an AwaitShell Cursor ran that slept its whole length or timed
 out with the shell still running.

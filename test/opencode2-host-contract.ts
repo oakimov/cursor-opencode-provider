@@ -260,6 +260,18 @@ export type HostPluginContext = {
         readonly effect: "allow" | "deny" | "ask"
       }[]
     }>
+    // OpenCode 2.6.7, packages/protocol/src/groups/session.ts (`session.list`, `session.context`).
+    readonly list: (input?: { parentID?: string | null; order?: "asc" | "desc"; limit?: number; cursor?: string }) => Promise<{
+      readonly data: readonly {
+        readonly id: string
+        readonly parentID?: string
+        readonly outcome?: "succeeded" | "failed" | "interrupted"
+        readonly time: { readonly created: number; readonly updated: number; readonly busy?: number; readonly idle?: number }
+        readonly location: { readonly directory: string }
+      }[]
+      readonly cursor: { readonly previous?: string | null; readonly next?: string | null }
+    }>
+    readonly context: (input: { sessionID: string }) => Promise<readonly { readonly id: string; readonly type: string }[]>
     readonly switchAgent: (input: { sessionID: string; agent: string }) => Promise<void>
     readonly synthetic: (input: {
       sessionID: string

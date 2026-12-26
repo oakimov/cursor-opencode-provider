@@ -993,6 +993,29 @@ else:
     expect(result.status, result.stderr).toBe(0)
   })
 
+  it("keeps both classic jobs concurrent but releases each while the session is idle", () => {
+    const result = run("python3", ["-B", "-c", `
+from runpy import run_path
+from types import SimpleNamespace
+
+parallel = run_path("scripts/live-shell.py")["parallel"]
+events = []
+def probe(name):
+    return SimpleNamespace(marker=name, release=SimpleNamespace(touch=lambda: events.append(name)),
+                           finished=SimpleNamespace(exists=lambda: name in events))
+
+server = SimpleNamespace(major=1, probes={key: probe(key) for key in ("first", "second")},
+                         create_session=lambda *_: "owner",
+                         prompt=lambda session, *jobs: events.append(tuple(job.marker for job in jobs)))
+parallel.__globals__["initiating_turn_ended"] = lambda *_: events.append("idle")
+parallel.__globals__["assert_notice"] = lambda host, session, job, handle=None: events.append("checked " + job.marker)
+parallel(server)
+assert events == [("first", "second"), "idle", "second", "checked second", "first", "checked first",
+                  "checked first", "checked second"], events
+`], { env: without(["CURSOR_API_KEY"]) })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
   it("records one model-stats entry per transcript call and a missing one when unreadable", () => {
     const result = run("python3", ["-B", "-c", `
 from pathlib import Path

@@ -36,6 +36,10 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Observe races while active.** Completed-file checks missed transient growth;
   a shell trace disproved a lost-TERM diagnosis. Stress the producer and inspect
   its actual wait/state transitions (`test/terminal-runner.test.ts`).
+  The classic parallel shell probe expected two synthetic parts even when
+  the second completion could reach an active Run directly. Finish each
+  follow-up before releasing the next job when testing idle delivery
+  (`test/review-scripts.test.ts`).
 - **Keep the live failure before deleting its session.** `scripts/live-shell.py`
   printed only a generic compaction or probe failure and then removed the
   temporary session, so the host error and transcript were gone. Print the
@@ -163,6 +167,26 @@ These are failure lessons shared by both hosts, not a replacement for
   protobufjs encodes explicitly owned zero values; omission assertions need raw
   field inspection or sparse decoding. Fragmented varints also need a streaming
   prefix parser (`test/request.test.ts`, `test/conversation-maintenance.test.ts`).
+- **Find which Cursor client answers a request before implementing it.** The
+  shared proto lists Cursor IDE's execs too. A first version of background waits
+  answered `SubagentAwait` (#37), which Cursor CLI never registers; the CLI waits
+  through a prompt-less, read-only resume on exec #28. This provider identifies
+  as the CLI, so the CLI's request comes first; answer each request with the
+  results and texts of the client that owns it, including optional fields such
+  as the IDE's `transcript_path` ([#354](https://github.com/oakimov/cursor-opencode-provider/pull/354)). Its
+  wait loop needed an explicit abort check: a lookup that settles at once wins
+  every `Promise.race` against an abort already resolved, and the loop never
+  yields to the event loop (`test/child-task.test.ts`). Include in-flight host
+  lookups in the deadline and restart the pending frame's idle timer after the
+  last wait drains. The held-frame limit does not cover waits running beside
+  the pump. Bound their admission and drain refusals before reading more.
+  Access and file ownership can change while a lookup or a
+  queued reply waits. Recheck before writing so a stale refresh cannot undo
+  a session deletion or overwrite a newer transcript.
+  Take the host's error shape from what its plugin API throws, not from its core:
+  OpenCode 2's plugin adapter turns `Session.NotFoundError` into the client's
+  `SessionNotFoundError`. The fixture repeated the wrong tag, so only a real host
+  showed that an unknown id was never reported as not found.
 - **Every inbound request needs a typed answer.** Ignoring an interaction
   deadlocked both peers. Known unsupported variants need a correlated refusal;
   unknown fields remain protocol drift (`test/interactions.test.ts`).
@@ -315,6 +339,14 @@ These are failure lessons shared by both hosts, not a replacement for
   must not count as that call's owner: it would pass off a call Cursor ran itself
   as held by history. Check the claim in both places that read it
   (`claimsCall`), and keep reads of the file refused.
+  All this covered polls answered before the last host result only. A wait beside
+  another call goes on polling after that result, inside the attempt that is cut
+  ([#355](https://github.com/oakimov/cursor-opencode-provider/issues/355)). Such a
+  poll tells the model nothing while its wait is open, so exempt it there too, and
+  make the wait's end the barrier instead: the poll had claimed the wait's call, so
+  its completion used to add none. Record an answer before writing it, and apply
+  the attempt's barriers to a failed reply (`held-wait*` in
+  `test/run-error-host.test.ts`).
   A failed replacement open moves a Run's injected notes into the deferred
   store before retrying. The rebuild guard must recognize that retained copy
   too: recomputing recovery from the emptied injection registry otherwise

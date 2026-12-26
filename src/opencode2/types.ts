@@ -363,6 +363,11 @@ export type SessionHooks = {
 export type SessionInfo = {
   readonly agent?: string
   readonly id: string
+  readonly parentID?: string
+  /** Outcome of the last completed execution, recorded at `time.idle`. */
+  readonly outcome?: "succeeded" | "failed" | "interrupted"
+  /** While an execution runs, `idle` still holds the previous one's end. */
+  readonly time?: { readonly busy?: unknown; readonly idle?: unknown }
   readonly location: { readonly directory: string }
   /** The session's selected model; absent until one is chosen. */
   readonly model?: { readonly providerID: string; readonly id: string; readonly variant?: string }
@@ -380,9 +385,15 @@ export type SessionInfo = {
 export type SessionDomain = {
   readonly hook: ModelHooks<SessionHooks>
   readonly get: (input: { sessionID: string }) => Promise<SessionInfo>
+  /** One page; `cursor.next` carries the filters and order to the next one. */
+  readonly list?: (input: { parentID?: string; order?: "asc" | "desc"; cursor?: string }) => Promise<{
+    readonly data: readonly SessionInfo[]
+    readonly cursor: { readonly next?: string | null }
+  }>
   /**
    * The session's current context messages (stored `SessionMessage.Info`).
-   * Read only for their `id`, `type`, `model.providerID`, `tokens` and `error`.
+   * Read only for their `id`, `type`, `model.providerID`, `tokens` and `error`,
+   * and for a background child's final text, tool call count and transcript.
    */
   readonly context?: (input: { sessionID: string }) => Promise<readonly unknown[]>
   readonly switchAgent?: (input: { sessionID: string; agent: string }) => Promise<void>
