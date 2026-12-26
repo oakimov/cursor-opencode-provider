@@ -114,6 +114,7 @@ test.skipIf(process.platform !== "linux")("the supervisor probe rejects an orpha
     const result = run(subject)
     expect(result.status, result.stdout + result.stderr).toBe(1)
     expect(result.stdout).toContain("SUPERVISOR_CONTRACT=supervisor-death:failed job processes survived supervisor death")
+    expect(result.stdout).toMatch(/SUPERVISOR_CONTRACT=supervisor-death:failed job processes survived supervisor death \(pid=\d+ ppid=\d+ pgid=\d+ state=\S+ cmdline="[^"]+"/)
     expect(result.stdout).toContain("SUPERVISOR_CONTRACT=leader-death-record:failed terminal record did not finalize")
     expect(result.stdout).not.toContain("SUPERVISOR_CONTRACT=cleanup:failed")
     expect(result.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=SUPERVISOR_CONTRACTS:failed")

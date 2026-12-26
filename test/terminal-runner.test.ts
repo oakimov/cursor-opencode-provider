@@ -1246,6 +1246,36 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     jobs.pop()
   }, 20_000)
 
+  it.skipIf(process.platform !== "linux")("stops abrupt supervisor-death helpers without spawning tr per /proc process", async () => {
+    const realTr = Bun.which("tr")
+    expect(realTr).toBeTruthy()
+    const bin = path.join(root, "tr-shim")
+    fs.mkdirSync(bin)
+    const trLog = path.join(root, "tr-calls.log")
+    fs.writeFileSync(path.join(bin, "tr"), `#!/bin/sh\nprintf '1\\n' >>${JSON.stringify(trLog)}\nexec ${JSON.stringify(realTr!)} "$@"\n`, { mode: 0o700 })
+    const fillers = Array.from({ length: 20 }, () => Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" }))
+    try {
+      const terminal = job("sleep 30", { backgroundSpawn: true })
+      const launched = await launch(terminal, "/bin/sh", { ...process.env, PATH: `${bin}:${process.env.PATH}` })
+      const supervisor = Number(/__CURSOR_BACKGROUND_SHELL__\d+:(\d+):/.exec(launched.stdout)![1])
+      fs.rmSync(path.join(terminal.directory, "collector.pid"), { force: true })
+      process.kill(supervisor, "SIGKILL")
+      await waitUntil(() => processesFor(terminal).length === 0, 8_000)
+      const calls = fs.existsSync(trLog) ? fs.readFileSync(trLog, "utf8").trim().split("\n").filter(Boolean).length : 0
+      // Without single-process /proc scanning, 6 find_ours passes in group.sh spawn
+      // one tr per /proc entry (>= 120 calls with 20 fillers); with grep -laFf -,
+      // only the handful of direct is_ours PID checks invoke tr.
+      expect(calls).toBeLessThan(40)
+    } finally {
+      for (const filler of fillers) {
+        try { filler.kill("SIGKILL") } catch {}
+        await filler.exited.catch(() => {})
+      }
+      await stopProcessesUsing(root)
+    }
+    jobs.pop()
+  }, 20_000)
+
   it("stops a killed supervisor's helpers when the idle pipe never reports its end", async () => {
     const terminal = job("sleep 30", { backgroundSpawn: true })
     const readNap = trackSupervisorNap(terminal)
