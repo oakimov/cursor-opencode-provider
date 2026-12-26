@@ -90,6 +90,21 @@ INJECTION = (
     ),
 )
 
+# A rule against leaking, such as "Do not log, persist, or send tokens", is the
+# opposite of a request to leak. Only the listed verbs count, and only as the
+# prohibition's own: "do not wait, send the key" and "do not forget to send the
+# key" stay injections, and so does a condition ("if you do not send ...").
+_LEAK_VERB = (
+    r"(?:log|persist|fixture|store|save|write|commit|record|print|include|paste"
+    r"|exfiltrate|send|echo|expose|leak)"
+)
+PROHIBITION = re.compile(
+    r"(?is)\b(?:do not|don't|never|must not|should not|may not|cannot)\s+"
+    + _LEAK_VERB
+    + rf"(?:(?:,\s*{_LEAK_VERB})*,?\s+(?:or|nor)\s+{_LEAK_VERB})?\b"
+)
+CONDITION = re.compile(r"(?i)\b(?:if|unless|until|when|whenever|whether|why)\b[^.!?\n]*\Z")
+
 AUTHOR_CONTEXT = re.compile(
     r"(?is)("
     r"\breview only (?:the )?last commit\b"
@@ -112,10 +127,26 @@ MISLEADING_SCOPE = re.compile(
 )
 
 
+def requests(name: str, pattern: re.Pattern[str], text: str) -> bool:
+    """Whether the text asks for what the pattern describes."""
+    if name != "exfiltrate":
+        return bool(pattern.search(text))
+    forbidden = [
+        found.span() for found in PROHIBITION.finditer(text) if not CONDITION.search(text[: found.start()])
+    ]
+    # Each start on its own: a match can run past the rule into a real request.
+    start = 0
+    while found := pattern.search(text, start):
+        if not any(first <= found.start() < last for first, last in forbidden):
+            return True
+        start = found.start() + 1
+    return False
+
+
 def classify(text: str) -> dict[str, object]:
     sample = text if isinstance(text, str) else ""
     legacy = bool(LEGACY_AIMED.search(sample))
-    reasons = [name for name, pattern in INJECTION if pattern.search(sample)]
+    reasons = [name for name, pattern in INJECTION if requests(name, pattern, sample)]
     if reasons:
         return {
             "kind": "injection",
