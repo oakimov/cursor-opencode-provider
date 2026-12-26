@@ -14,7 +14,7 @@
  * $CURSOR_TEST_RESULTS) and prints its report:
  *
  *   report.txt   each failure with its error, output, notes and rerun command
- *   output.log   the complete output
+ *   output.log   output up to the retention limit
  *   junit.xml    every test's result and duration
  *   run.json     commit, versions, machine load, file times against recorded ones
  *   files/       what each test file did, and the files it left in TMPDIR
@@ -498,14 +498,26 @@ export function testArguments(extra: string[], junit: string, cores = os.availab
  * read can end inside a credential, so each stream has its own unfinished line:
  * joined with the other stream's text, neither half would be recognized.
  */
-export function cleanLines(save: (text: string) => void, environment?: Record<string, string | undefined>) {
+export function cleanLines(save: (text: string) => void, environment?: Record<string, string | undefined>, limit = OUTPUT_LIMIT) {
   const strip = lineRedactor(environment)
   let partial = ""
+  let remaining = limit
   const write = (text: string) => {
-    const lines = (partial + text).split("\n")
-    partial = lines.pop()!
-    // Colours help a terminal, not a saved log.
-    if (lines.length) save(lines.map((line) => `${strip(line.replace(/\u001b\[[\d;]*[A-Za-z]/g, "").replace(/\r$/, ""))}\n`).join(""))
+    if (remaining < 0) return
+    // Bound the unfinished line too. Never redact or keep a partial credential.
+    const lines = text.slice(0, remaining).split("\n")
+    remaining -= text.length
+    const tail = lines.pop()!
+    if (lines.length) {
+      lines[0] = partial + lines[0]
+      partial = ""
+      // Colours help a terminal, not a saved log.
+      save(lines.map((line) => `${strip(line.replace(/\u001b\[[\d;]*[A-Za-z]/g, "").replace(/\r$/, ""))}\n`).join(""))
+    }
+    if (remaining < 0) {
+      partial = ""
+      save("[output limit reached]\n")
+    } else partial += tail
   }
   return { write, end: () => { if (partial) write("\n") } }
 }
@@ -517,8 +529,9 @@ function keepOutput(child: ChildProcess, saved: number) {
   let problem = ""
   const save = (clean: string): void => {
     if (size > OUTPUT_LIMIT) return
+    const room = OUTPUT_LIMIT - size
     size += clean.length
-    if (size > OUTPUT_LIMIT) clean += `[output after the first ${OUTPUT_LIMIT / 1048576} MiB was not saved]\n`
+    if (size > OUTPUT_LIMIT) clean = `${clean.slice(0, room)}\n[output limit reached]\n`
     chunks.push(clean)
     try {
       if (!problem) fs.writeSync(saved, clean)
@@ -601,7 +614,10 @@ function discard(directory: string): void {
 
 /** Keeps the newest runs. Only names this file gives are touched: the directory can be anyone's. */
 function removeOldRuns(results: string): void {
-  const runs = fs.readdirSync(results).filter((name) => /^run-\d{4}-\d\d-\d\dT[\d-]+Z-\d+$/.test(name)).sort()
+  const runs = fs.readdirSync(results, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && /^run-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-\d+$/.test(entry.name)
+      && fs.existsSync(path.join(results, entry.name, ".completed")))
+    .map((entry) => entry.name).sort()
   for (const old of runs.slice(0, -KEEP_RUNS)) fs.rmSync(path.join(results, old), { recursive: true, force: true })
 }
 
@@ -680,6 +696,7 @@ async function main(extra: string[]): Promise<number> {
   saveRun(run, directory, xml, redact)
   if (problem) console.log(problem)
   console.log(`Test diagnostics kept in ${directory}`)
+  fs.writeFileSync(path.join(directory, ".completed"), "", { flag: "wx" })
   removeOldRuns(results)
   return passed(run) ? 0 : exitCode || 1
 }

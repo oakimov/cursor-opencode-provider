@@ -31,11 +31,12 @@ export function heldTimers(matches: (ms: number) => boolean): { delays: number[]
   const delays: number[] = []
   const held = new Map<unknown, () => void>()
   const set = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms = 0, ...args: []) => {
-    const timer = realSet(run, ms, ...args)
-    if (matches(ms)) {
-      delays.push(ms)
-      held.set(timer, run)
-    }
+    if (!matches(ms)) return realSet(run, ms, ...args)
+    // Keep a native handle for clearTimeout and unref, but no wall-clock callback.
+    const timer = realSet(() => {}, ms)
+    realClear(timer)
+    delays.push(ms)
+    held.set(timer, () => run(...args))
     return timer
   }) as typeof setTimeout)
   const clear = spyOn(globalThis, "clearTimeout").mockImplementation(((timer) => {
@@ -45,11 +46,8 @@ export function heldTimers(matches: (ms: number) => boolean): { delays: number[]
   return {
     delays,
     elapse() {
-      const due = [...held]
-      held.clear()
-      for (const [timer, run] of due) {
-        realClear(timer as Timer)
-        run()
+      for (const [timer, run] of [...held]) {
+        if (held.delete(timer)) run()
       }
     },
     [Symbol.dispose]: () => {

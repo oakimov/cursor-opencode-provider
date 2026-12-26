@@ -44,7 +44,9 @@ class Publisher {
     const made = spawnSync("mkfifo", [this.pipe], { encoding: "utf8" })
     if (made.status !== 0) throw new Error(made.stderr || "mkfifo failed")
     const log = fs.openSync(path.join(this.directory, "log"), "w")
-    this.server = spawn(python, [path.join(fixtures, "publisher.py"), "serve", this.directory], { stdio: ["ignore", log, log], detached: true })
+    this.server = spawn(python, [path.join(fixtures, "publisher.py"), "serve", this.directory], {
+      stdio: ["ignore", log, log], detached: true, env: processEnvWithoutCredentials(),
+    })
     fs.closeSync(log)
     this.requests = this.until("start", () => this.connect())
   }
@@ -188,13 +190,11 @@ export function withApp(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return next
 }
 
-export function processEnvWithoutCredentials(): NodeJS.ProcessEnv {
-  // A cloud agent injects its own REVIEW_APP_* credentials into every process,
-  // and a developer can have a GitHub token set. The fake boundary verifies
-  // against fixture values, so no ambient credential may reach the publisher; a
-  // test that names one still wins.
-  return Object.fromEntries(Object.entries(process.env)
-    .filter(([name]) => !/^REVIEW_APP_|KEY|TOKEN|SECRET|PASSW|CREDENTIAL/i.test(name)))
+export function processEnvWithoutCredentials(environment = process.env): NodeJS.ProcessEnv {
+  // Only the test can supply credentials. A denylist misses opaque names
+  // such as numbered Git configuration values and proxy URLs.
+  const allowed = new Set(["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE", "TZ"])
+  return Object.fromEntries(Object.entries(environment).filter(([name]) => allowed.has(name)))
 }
 
 export function run(

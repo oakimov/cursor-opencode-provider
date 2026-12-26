@@ -173,14 +173,22 @@ macOS a detached process is found only when its command names that directory.
 | Your checkout | `test-results/run-<time>/`: `report.txt`, `output.log`, `junit.xml`, `run.json` (commit, versions, load, file times) and `files/` (what each test file did, and copies of its leftovers); the last ten runs |
 | CI and publish | the same directory as the `test-diagnostics-<job>-<attempt>` artifact for 14 days, and the report in the job summary |
 | `scripts/test-harness.py` | `HARNESS_LOGS=` names it: every check's output, and on the native backend the run directory |
-| `scripts/isolated-check.sh` | `CHECK_LOGS=` names it: the output of every step, the contract probes and live runs included, and in `test-results/` the run directory of the unit tests |
+| `scripts/isolated-check.sh` | `CHECK_LOGS=` names it: the output of every step, the contract probes and live runs included, and the unit test reports under `test-results/` when the key was withheld |
 
 The logs are written while the tests run, so they also explain a worker that
 crashed, a cancelled job and a run stopped at its limit of 20 minutes
 (`CURSOR_TEST_LIMIT_MINUTES`); the report then has the failures up to that point
-and the tests that were still running. `CURSOR_TEST_RESULTS` moves the directory and `CURSOR_TEST_KEEP=1` keeps
-a passing run. Credentials are stripped with the patterns in
-`scripts/lib/secret-patterns.json` and the values of variables named like one.
+and the tests that were still running. A relative `CURSOR_TEST_RESULTS` starts
+in the caller's directory. `CURSOR_TEST_KEEP=1` keeps a passing Bun run.
+Each runner rotates its own ten most recent completed reports. Directories
+without its `.completed` marker stay in place, including interrupted runs.
+
+The runner limits saved output to 64 Mi characters and drops an unfinished
+line at the limit. The Python harness logs keep roughly 8 Mi characters at
+each end. The isolated check copies up to 5,000 regular files and 64 MiB
+from the unit reports, skipping links and sensitive paths. Saved text uses
+`scripts/lib/secret-patterns.json` and credential variable values for redaction.
+The terminal still receives the original test output.
 When the output cannot be saved, because the disk is full or python3 does not
 run, the check says so and goes on without the copy.
 A test adds its own evidence with `note` or `noteProcess` from
@@ -192,7 +200,7 @@ The [review-upkeep skill](../.cursor/skills/review-upkeep/SKILL.md) audits the
 tests, probes, evals and reviewer instructions against the changelog and merged
 pull requests, and changes them where an error got past. It is not tied to a
 pull request. `scripts/review-upkeep.py` lists the work since the last audit,
-proves on a disposable copy that a scenario fails when its error is put back
+compares separate disposable copies with and without the error
 (a proof counts only for the working tree it ran on), and keeps the previous and the open audit in the skill's `state.json`. Its
 `sync` command, which the unit suite also runs, compares `.greptile/`,
 `.cursor/rules/`, `.cursor/BUGBOT.md` and the review skill.

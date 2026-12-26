@@ -276,6 +276,8 @@ def item_of(audit: dict, identity: str) -> dict:
 def check_test(repo: Repo, reference: str) -> None:
     name, _, title = reference.partition("::")
     path = repo.root / name
+    if Path(name).is_absolute() or ".." in Path(name).parts or not path.resolve().is_relative_to(repo.root):
+        raise Refused("Name the test by a path inside the working tree.")
     if not title or not path.is_file():
         raise Refused(f"--test {reference}: name an existing file and a test in it, as FILE::NAME.")
     if title not in path.read_text(encoding="utf-8", errors="replace"):
@@ -384,35 +386,53 @@ def prove(repo: Repo, identity: str, reference: str, mutation: str, expect: str,
         raise Refused("--expect must name what the failure says, such as the test's name.")
     if not mutation.strip() or len(mutation) > MUTATION_LIMIT:
         raise Refused(f"The mutation must be a patch of at most {MUTATION_LIMIT} characters.")
-    if reference.partition("::")[0] in re.findall(r"^(?:---|\+\+\+) [ab]/(.+?)\t?$", mutation, re.M):
+    test = Path(reference.partition("::")[0])
+    if test.as_posix() in re.findall(r"^(?:---|\+\+\+) [ab]/(.+?)\t?$", mutation, re.M):
         raise Refused("The mutation changes the test itself. Put the error back into what the test checks.")
     harness = load_harness()
     proved = working_tree(repo)
     scratch = Path(tempfile.mkdtemp(prefix="upkeep-")).resolve()
-    copy, temporary = scratch / "tree", scratch / "t"
+    copy, control = scratch / "tree", scratch / "control"
     environment = {name: value for name, value in os.environ.items()
-                   if not harness.keep_output.names_secret(name) and not name.startswith("REVIEW_APP_")}
-    environment.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(temporary)))
+                   if not harness.keep_output.names_secret(name) and not name.startswith(("REVIEW_APP_", "GIT_CONFIG_"))}
+
+    # Keep Git independent of both operator settings and system files the
+    # macOS sandbox deliberately does not expose.
+    environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+
+    def run(tree: Path) -> tuple[int, str]:
+        temporary = scratch / (tree.name + "-tmp")
+        temporary.mkdir()
+        env = {**environment, **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(temporary))}
+        return attempt(harness, command, tree, env)
+
     removable = True
     try:
         with interruptible(harness):
             copy.mkdir()
-            temporary.mkdir()
             harness.snapshot(repo.root, copy)
-            if (repo.root / "node_modules").is_dir():
-                (copy / "node_modules").symlink_to(repo.root / "node_modules", target_is_directory=True)
-            # The command may build, with the error put back too: never into the original.
-            if (repo.root / "dist").is_dir():
-                shutil.copytree(repo.root / "dist", copy / "dist", symlinks=True)
-
-            code, output = attempt(harness, command, copy, environment)
+            # Neither attempt may inherit files written by the other, including
+            # build output and dependency caches.
+            for name in ("node_modules", "dist"):
+                if (repo.root / name).is_dir():
+                    shutil.copytree(repo.root / name, copy / name, symlinks=True)
+            original = copy / test
+            contents, mode = original.read_bytes(), original.stat().st_mode
+            shutil.copytree(copy, control, symlinks=True)
+            code, output = run(control)
             if code:
                 raise Refused(f"The command fails without the mutation (exit {code}), so it proves nothing:\n{output[-4000:]}")
             applied = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=copy, input=mutation, text=True,
                                      capture_output=True, env={**environment, "GIT_CEILING_DIRECTORIES": str(scratch)})
             if applied.returncode:
                 raise Refused(f"The mutation does not apply: {applied.stderr.strip()}")
-            code, broken = attempt(harness, command, copy, environment)
+            # Git also accepts quoted and timestamped patch paths. Check the
+            # applied result, independently of the spelling in the header.
+            changed = copy / test
+            if (not changed.resolve().is_relative_to(copy) or not changed.is_file()
+                    or changed.read_bytes() != contents or changed.stat().st_mode != mode):
+                raise Refused("The mutation changes the test itself. Put the error back into what the test checks.")
+            code, broken = run(copy)
             if not code:
                 raise Refused("The command still passes with the error put back. The scenario does not catch it.")
             if expect not in broken:
@@ -507,7 +527,8 @@ def sync_problems(root: Path) -> list[str]:
             level, where, body = listed[name]
             if level != rule["severity"]:
                 problems.append(f".cursor/BUGBOT.md lists {name} under another severity than .greptile/config.json")
-            if scope and not set(scope) <= names_in(where) or not scope and where != "all files":
+            # A semicolon introduces Bugbot's explanatory note on the lockfile.
+            if scope and set(scope) != names_in(where.partition(";")[0]) or not scope and where != "all files":
                 problems.append(f".cursor/BUGBOT.md has another scope for {name} than .greptile/config.json")
             # Bugbot may add a sentence for its own runs, never drop or reword the rule.
             if not plain(body).startswith(plain(rule["rule"])):

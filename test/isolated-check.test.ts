@@ -694,14 +694,40 @@ exit 0
     }
   })
 
+  it.skipIf(posixOnly)("anchors relative log paths before entering the disposable tree", () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "relative-results-")))
+    try {
+      const result = bashHere(`
+        cd "$START"
+        source "$HARNESS/scripts/isolated-check.sh"
+        pr=7
+        trap check_cleanup EXIT
+        worktree="$(mktemp -d "$START/tree.XXXXXX")"
+        cd "$worktree"
+        check_open_logs 1234567890abcdef
+        echo evidence > "$check_log_dir/STEP.log"
+        exit 1
+      `, { START: directory, HARNESS: root, CURSOR_TEST_RESULTS: "results" })
+      expect(result.status, result.stderr).toBe(1)
+      const logs = result.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!
+      expect(path.dirname(logs)).toBe(path.join(directory, "results"))
+      expect(fs.readFileSync(path.join(logs, "STEP.log"), "utf8")).toBe("evidence\n")
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it.skipIf(posixOnly)("keeps the output of a failed check, without credentials, after its trees are gone", () => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-kept-")))
     const results = path.join(directory, "results")
     const check = (step: string, finish: string) => keptCheck(directory, step, finish)
     // The newest ten stay, with whatever else is in the operator's directory.
     const earlier = Array.from({ length: 11 }, (_, day) => `check-6-1234567890ab-202001${10 + day}T000000Z-1`)
-    for (const [age, name] of ["check-notes", ...earlier].entries()) {
+    const unrelated = "check-notes-abcdefghijkl-20200101T000000Z-save"
+    const active = "check-6-1234567890ab-20190101T000000Z-2"
+    for (const [age, name] of ["check-notes", unrelated, active, ...earlier].entries()) {
       fs.mkdirSync(path.join(results, name), { recursive: true })
+      if (earlier.includes(name)) fs.writeFileSync(path.join(results, name, ".completed"), "")
       fs.utimesSync(path.join(results, name), age, age)
     }
     try {
@@ -714,8 +740,8 @@ exit 0
       expect(fs.readFileSync(path.join(logs!, "STEP.log"), "utf8")).toBe("out key=[redacted]\nerr\n")
       expect(fs.readdirSync(path.join(directory, "trees"))).toEqual([])
 
-      expect(fs.readdirSync(results).sort()).toEqual([...earlier.slice(2), "check-notes", path.basename(logs!)].sort())
-      for (const name of [...earlier, "check-notes"]) fs.rmSync(path.join(results, name), { recursive: true, force: true })
+      expect(fs.readdirSync(results).sort()).toEqual([...earlier.slice(2), "check-notes", unrelated, active, path.basename(logs!)].sort())
+      for (const name of [...earlier, "check-notes", unrelated, active]) fs.rmSync(path.join(results, name), { recursive: true, force: true })
 
       // Another run's logs stay when a clean one removes its own.
       for (const code of ["0", "3"]) {
@@ -747,6 +773,9 @@ exit 0
       cd "$worktree/test-results/run-1"
       echo "why key=$CURSOR_API_KEY" > report.txt
       echo events > files/1.jsonl
+      mkdir "$CURSOR_API_KEY"
+      echo event > "$CURSOR_API_KEY/normal"
+      echo event > "$CURSOR_API_KEY.txt"
       ln -s "$TREES/../outside/private.txt" linked.txt
       ln -s "$TREES/../outside" linked
       mkfifo pipe`
@@ -756,21 +785,21 @@ exit 0
       expect(failed.status, failed.stderr).toBe(5)
       expect(failed.stderr).toBe("")
       const logs = failed.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!
-      expect(listed(logs)).toEqual(["STEP.log", "test-results", "test-results/run-1", "test-results/run-1/files", "test-results/run-1/files/1.jsonl", "test-results/run-1/report.txt"])
+      expect(listed(logs)).toEqual([".completed", "STEP.log", "test-results", "test-results/run-1", "test-results/run-1/files", "test-results/run-1/files/1.jsonl", "test-results/run-1/report.txt"])
       expect(fs.readFileSync(path.join(logs, "test-results/run-1/report.txt"), "utf8")).toBe("why key=[redacted]\n")
       expect(fs.readdirSync(path.join(directory, "trees"))).toEqual([])
 
       // The whole directory can be a link as well.
       const linked = keptCheck(directory, `ln -s "$TREES/../outside" "$worktree/test-results"; return 5`, 'exit "$code"')
       expect(linked.status, linked.stderr).toBe(5)
-      expect(listed(linked.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!)).toEqual(["STEP.log"])
+      expect(listed(linked.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!)).toEqual([".completed", "STEP.log"])
       expect(fs.readdirSync(outside)).toEqual(["private.txt"])
 
       // Once a live run had the key, no file it could write is copied.
       const live = keptCheck(directory, `${report}; cd "$ROOT"; check_run_live "$worktree"; return 5`, 'exit "$code"', { before: "ROOT_SCRIPTS=$ROOT; ROOT=$TREES/../stand-in; mkdir -p \"$ROOT/scripts\"; ln -s \"$ROOT_SCRIPTS/scripts/lib\" \"$ROOT/scripts/lib\"; printf '#!/bin/sh\\necho \"given $*\"\\n' > \"$ROOT/scripts/isolate-run.sh\"; chmod +x \"$ROOT/scripts/isolate-run.sh\"" })
       expect(live.status, live.stderr).toBe(5)
       expect(live.stdout).toContain("--env CURSOR_API_KEY")
-      expect(listed(live.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!)).toEqual(["STEP.log"])
+      expect(listed(live.stdout.match(/^CHECK_LOGS=(.+)$/m)![1]!)).toEqual([".completed", "STEP.log"])
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }

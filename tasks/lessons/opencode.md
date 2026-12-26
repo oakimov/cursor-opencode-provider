@@ -1166,7 +1166,10 @@ These are failure lessons shared by both hosts, not a replacement for
   catches its error first covered the test's file, then the files it named; a
   helper behind a computed path escaped both (#353). A proof is for one working
   tree (`counts only for the working tree it ran on` in
-  `test/review-upkeep.test.ts`).
+  `test/review-upkeep.test.ts`). Give the two attempts separate snapshots and
+  temp directories. A file the passing attempt left behind made an unrelated
+  mutation look effective. Compare the test after Git applies the patch, since
+  patch headers can spell one path several ways.
 - **A short deadline races the start of a shell.** With test files in parallel, a
   300 ms deadline stopped a command before its first `printf`. Give a real
   deadline `SHELL_DEADLINE_MS` (`test/short-timers.ts`) when the test needs what
@@ -1246,7 +1249,9 @@ These are failure lessons shared by both hosts, not a replacement for
   not a tool that runs: try it before relying on it, and let a copy fail without
   its source (`check_open_logs`, `Keeper` in `scripts/lib/keep_output.py`).
   Before a tree is removed, copy out the report written into it, and upload a
-  job's diagnostics after its last test step.
+  job's diagnostics after its last test step. Check archived names as well as
+  contents for credentials. Rotate only marked, completed runs in a shared
+  results directory. A name pattern alone also matched unrelated directories.
 - **Compare times from one clock.** The run report named the wrong test for a
   leftover file on a cloud machine, where the clock that dates files ran 5-6 ms
   behind the one that dates events. A tolerance only fits the machine it was
@@ -1255,6 +1260,7 @@ These are failure lessons shared by both hosts, not a replacement for
 - **A gate must not block the report of what it caught.** A defect that fails the
   isolated check also withholds the live run, and the publisher refused a review
   without live evidence, so such a finding could never be posted (`withheldBy`).
+  Limit the exception to the live steps the failing gate actually controls.
 - **`FETCH_HEAD` belongs to every command in a checkout.** Two checks started at
   once in one checkout read each other's commit from it: four of four checks of
   one pull request ran another's. Fetch into a ref of your own, or name the

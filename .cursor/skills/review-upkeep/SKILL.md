@@ -77,12 +77,13 @@ elsewhere. Work on a branch from an up-to-date `main`.
      bun test ./test/session.test.ts -t "keeps the queued result"
    ```
 
-   It runs the command on a copy of the working tree, which has to pass, then
-   with the patch, which has to fail and print the test's name, or the text
-   given with `--expect`. The patch may change `src/`, never the test itself.
+   The command must pass on a clean copy of your working tree. On a second
+   copy with the patch and its own temporary directory, it must fail and
+   print the test's name or the text given with `--expect`. The named test
+   must remain unchanged after Git applies the patch.
    Your tree and its `dist/` are not touched; a command that needs the built
    output has to build it, or it runs without the error. Everything the command
-   started is stopped before the copy is removed.
+   started is stopped before the copies are removed.
 
    A proof counts only for the working tree it ran on, because nothing shows
    reliably what a test depends on. Go on editing for the next item: `finish`

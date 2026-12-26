@@ -103,6 +103,9 @@ check_blocking=""
 check_live_needed=""
 # Where check_kept saves each step's output. Empty keeps none.
 check_log_dir=""
+# Resolve overrides before changing into the disposable archive.
+check_results="${CURSOR_TEST_RESULTS:-$ROOT/test-results}"
+if [[ "$check_results" != /* ]]; then check_results="$PWD/$check_results"; fi
 # The caller's output, while a step's own goes into its log.
 check_stdout=1
 check_stderr=2
@@ -541,23 +544,16 @@ check_supervise() {
 check_open_logs() {
   local commit="$1" problem
   [[ -f "$ROOT/scripts/lib/keep_output.py" ]] && command -v python3 >/dev/null 2>&1 || return 0
-  check_log_dir="${CURSOR_TEST_RESULTS:-$ROOT/test-results}/check-${pr}-${commit:0:12}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  check_log_dir="$check_results/check-${pr}-${commit:0:12}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
   if ! mkdir -p "$check_log_dir"; then
     check_log_dir=""
     return 0
   fi
-  if ! problem="$(python3 -B "$ROOT/scripts/lib/keep_output.py" "$check_log_dir/probe" </dev/null 2>&1)"; then
+  if ! problem="$(python3 -B "$ROOT/scripts/lib/keep_output.py" "$check_log_dir/.running" </dev/null 2>&1)"; then
     echo "No logs are kept, because python3 cannot save them: ${problem##*$'\n'}" >&2
     check_close_logs 0
     return 0
   fi
-  rm -f "$check_log_dir/probe"
-  # Each failed check keeps its logs. Ten are enough to compare. Only names
-  # made above are removed: $CURSOR_TEST_RESULTS can hold anything else.
-  local old
-  ls -1dt "${check_log_dir%/*}"/check-*-????????????-????????T??????Z-* 2>/dev/null | tail -n +11 | while IFS= read -r old; do
-    rm -rf "$old"
-  done || true
 }
 
 # Name the logs of a run in which something failed, and remove a clean run's.
@@ -575,6 +571,8 @@ check_close_logs() {
     if [[ "$check_key_given" -eq 0 && -n "$worktree" && -d "$worktree/test-results" ]]; then
       python3 -B "$ROOT/scripts/lib/keep_files.py" "$worktree/test-results" "$check_log_dir/test-results" || true
     fi
+    mv "$check_log_dir/.running" "$check_log_dir/.completed" || true
+    python3 -B "$ROOT/scripts/lib/keep_output.py" --rotate "$check_results" || true
     echo "CHECK_LOGS=$check_log_dir" >&"$check_stdout"
   fi
   check_log_dir=""

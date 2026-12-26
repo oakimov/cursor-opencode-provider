@@ -2285,6 +2285,18 @@ describe("opencode2 setup", () => {
         }, true)
     })
 
+    test("held deadlines wait for elapse and respect cancellation by an earlier callback", async () => {
+      using deadlines = heldTimers((ms) => ms === 3)
+      const fired: string[] = []
+      setTimeout(() => { fired.push("first"); clearTimeout(second) }, 3)
+      const second = setTimeout(() => fired.push("second"), 3)
+      await Bun.sleep(15)
+      expect(fired).toEqual([])
+      deadlines.elapse()
+      deadlines.elapse()
+      expect(fired).toEqual(["first"])
+    })
+
     test("a readiness timeout backs off and a late credential cannot publish", async () => {
       let requests = 0
       await withCatalog(() => { requests++; return modelResponse() }, async ({ bus, ctx, expiresAt, inventory, reloads }) => {

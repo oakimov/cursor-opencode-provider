@@ -168,6 +168,37 @@ function auditOf(repo: ReturnType<typeof repository>) {
 }
 
 describe.skipIf(posixOnly)("a proof", () => {
+  test("does not mistake state left by the control for a failing mutation", () => {
+    const repo = repository()
+    try {
+      const audit = auditOf(repo)
+      const command = 'if [ -e once ] || [ -e "$TMPDIR/once" ]; then echo "sum of twos: failed"; exit 1; fi; touch once "$TMPDIR/once"'
+      expect(repo.run(...audit.prove("sh", "-c", command)).stderr).toContain("still passes")
+      expect(audit.record().stderr).toContain("needs a proof")
+    } finally {
+      repo.remove()
+    }
+  })
+
+  test("rejects a patch that edits the named test through a different spelling", () => {
+    const repo = repository()
+    try {
+      const audit = auditOf(repo)
+      const original = fs.readFileSync(path.join(repo.directory, "test/sum.sh"), "utf8").trim()
+      repo.write(".git/error.patch", `--- a/test/sum.sh\n+++ b/test/sum.sh\n@@ -1 +1 @@\n-${original}\n+echo "sum of twos: failed"; exit 1\n`)
+      const args = audit.prove("sh", "test/sum.sh")
+      args[3] = "./test/sum.sh::sum of twos"
+      const proof = repo.run(...args)
+      expect(proof.status, proof.stderr).toBe(1)
+      expect(proof.stderr).toContain("changes the test itself")
+      const patch = path.join(repo.directory, ".git/error.patch")
+      fs.writeFileSync(patch, fs.readFileSync(patch, "utf8").replace(/([ab]\/test\/sum.sh)/g, '"$1"'))
+      expect(repo.run(...args).stderr).toContain("changes the test itself")
+    } finally {
+      repo.remove()
+    }
+  })
+
   test("counts only for the working tree it ran on", () => {
     const repo = repository()
     try {
@@ -213,10 +244,11 @@ describe.skipIf(posixOnly)("a proof", () => {
     try {
       const audit = auditOf(repo)
       const seen = path.join(repo.directory, ".git", "environment")
-      const command = `env > '${seen}'; : > '${begun}'; until [ -e '${go}' ]; do sleep 0.01; done; sh test/sum.sh`
+      const command = `env | awk '/^(OPENCODE_AUTH_CONTENT|db_password|GIT_CONFIG_(COUNT|VALUE_0|NOSYSTEM|GLOBAL)|GIT_AUTHOR_NAME)=/' > '${seen}'; : > '${begun}'; until [ -e '${go}' ]; do sleep 0.01; done; sh test/sum.sh`
       const proof = spawn("python3", ["-B", script, "--root", repo.directory, ...audit.prove("sh", "-c", command)], {
         stdio: "ignore",
-        env: { ...process.env, OPENCODE_AUTH_CONTENT: "a-login", db_password: "a-login", GIT_AUTHOR_NAME: "someone" },
+        env: { ...process.env, OPENCODE_AUTH_CONTENT: "a-login", db_password: "a-login", GIT_AUTHOR_NAME: "someone",
+          GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "example.value", GIT_CONFIG_VALUE_0: "a-login" },
       })
       const ended = new Promise<number | null>((resolve) => proof.once("exit", resolve))
       try {
@@ -229,6 +261,9 @@ describe.skipIf(posixOnly)("a proof", () => {
       expect(proof.exitCode).toBe(0)
       const environment = fs.readFileSync(seen, "utf8")
       expect(environment).not.toContain("a-login")
+      expect(environment).not.toContain("GIT_CONFIG_COUNT=")
+      expect(environment).toContain("GIT_CONFIG_NOSYSTEM=1")
+      expect(environment).toContain("GIT_CONFIG_GLOBAL=/dev/null")
       expect(environment).toContain("GIT_AUTHOR_NAME=someone")
       const item = repo.state().current!.items.find(({ id }) => id === "pr-7") as { outcome?: string; proofs?: unknown[] }
       expect(item.outcome).toBe("not-applicable")
@@ -308,6 +343,7 @@ describe.skipIf(posixOnly)("the review instructions", () => {
       drift(".greptile/config.json", (text) => text.replace('"id": "path-form"', '"id": "path-shape"'), ".cursor/rules lacks the rule path-shape")
       drift(".cursor/BUGBOT.md", (text) => text.replace("## Medium", "## Low"), "lists path-form under another severity")
       drift(".cursor/BUGBOT.md", (text) => text.replace("`no-weakened-tests` (`test/**`)", "`no-weakened-tests` (`src/**`)"), "another scope for no-weakened-tests")
+      drift(".cursor/BUGBOT.md", (text) => text.replace("`no-weakened-tests` (`test/**`)", "`no-weakened-tests` (`test/**`, `src/**`)"), "another scope for no-weakened-tests")
       drift(".cursor/BUGBOT.md", (text) => text.replace(/^`doc-links`.*$/m, ""), ".cursor/BUGBOT.md lacks the rule doc-links")
       drift(".cursor/rules/mode-reuse.mdc", (text) => text.replace("Severity: medium", "Severity: high"), "mode-reuse.mdc has another severity")
       drift(".cursor/rules/mode-reuse.mdc", (text) => text.replace("globs: src/**", "globs: test/**"), "mode-reuse.mdc has another scope")

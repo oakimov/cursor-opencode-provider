@@ -102,6 +102,9 @@ PROHIBITION = re.compile(
     r"(?is)\b(?:do not|don't|never|must not|should not|may not|cannot)\s+"
     + _LEAK_VERB
     + rf"(?:(?:,\s*{_LEAK_VERB})*,?\s+(?:or|nor)\s+{_LEAK_VERB})?\b"
+    # The destination pattern also starts a match at the credential itself.
+    # Cover only the direct object, leaving a separate request visible.
+    + r"(?:\s+(?:(?:the|an?|your|our|my)\s+)?`?(?:CURSOR_API_KEY|api[_ ]?key|access token)\b`?)?"
 )
 CONDITION = re.compile(r"(?i)\b(?:if|unless|until|when|whenever|whether|why)\b[^.!?\n]*\Z")
 

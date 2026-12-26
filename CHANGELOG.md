@@ -5,7 +5,7 @@
 ### Added
 
 - The review-upkeep skill audits the tests, the review harness, the evals and the reviewer instructions against the changelog and merged pull requests, and fixes the gaps it finds. It continues where the previous audit ended. `scripts/review-upkeep.py sync` checks that the Greptile, Bugbot, Cursor-rule and review-skill copies agree ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
-- A failed `bun run test`, `scripts/isolated-check.sh` or `scripts/test-harness.py` keeps its full output and a failure report in `test-results/`, with credentials removed ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- A failed `bun run test`, `scripts/isolated-check.sh` or `scripts/test-harness.py` keeps bounded, redacted diagnostics in `test-results/` and rotates only completed reports ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 
 ### Changed
 

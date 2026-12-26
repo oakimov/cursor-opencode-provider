@@ -14,7 +14,7 @@ import os
 import stat
 import sys
 
-from keep_output import LINE_LIMIT, Keeper
+from keep_output import LINE_LIMIT, Keeper, Redactor
 
 FILE_LIMIT = 5000
 DEPTH_LIMIT = 16
@@ -32,8 +32,10 @@ class Copier:
         self._size = size
 
     def tree(self, source: str, target: str) -> None:
+        redact = Redactor()
+
         def note(error: OSError) -> None:
-            self.problems.append(str(error))
+            self.problems.append(redact.text(str(error)))
         # Directories are opened by descriptor and never through a link, also
         # when one is swapped for a link meanwhile.
         try:
@@ -41,7 +43,13 @@ class Copier:
                 below = os.path.relpath(path, source)
                 if below != "." and below.count(os.sep) + 1 >= DEPTH_LIMIT:
                     directories.clear()
+                # Archive names are visible too. Skip sensitive paths rather
+                # than copying two names to the same redacted destination.
+                directories[:] = [name for name in directories if redact.text(name) == name]
                 for name in sorted(names):
+                    relative = os.path.join(below, name)
+                    if redact.text(relative) != relative:
+                        continue
                     try:
                         self._file(name, descriptor, os.path.normpath(os.path.join(target, below)))
                     except OSError as error:

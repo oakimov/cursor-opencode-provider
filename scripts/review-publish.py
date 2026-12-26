@@ -232,10 +232,13 @@ def withheld_by_failure(check: dict, checks: list) -> bool:
         check.get("withheldBy") == "isolated-check"
         and check.get("status") == "unavailable"
         and "exitCode" not in check
-        and check.get("name") not in {"diff", "adversarial", "isolated-check"}
+        and check.get("name") in (
+            "live-test", "live-compaction", "live-shell", "live-switch", "live-image",
+            "live-read", "live-error", "live-mcp", "narration-eval",
+        )
         and any(
             isinstance(other, dict) and other.get("name") == "isolated-check"
-            and other.get("status") == "failed" and "failure" not in other
+            and other.get("status") == "failed" and other.get("exitCode") == 1 and "failure" not in other
             for other in checks
         )
     )

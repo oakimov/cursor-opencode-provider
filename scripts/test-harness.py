@@ -388,8 +388,11 @@ def checks_main(argv: list[str] | None = None) -> int:
                         pass  # It holds earlier runs.
                 else:
                     print(f"HARNESS_LOGS={logs}", flush=True)
-                    for old in sorted(results.glob("harness-????????T??????Z-*"))[:-KEEP_RUNS]:
-                        shutil.rmtree(old, ignore_errors=True)
+                    try:
+                        (logs / ".completed").touch(exist_ok=False)
+                        keep_output.rotate(results, r"harness-[0-9]{8}T[0-9]{6}Z-[0-9]+", KEEP_RUNS)
+                    except OSError as error:
+                        print(f"Could not rotate logs: {error}", file=sys.stderr)
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"HARNESS=unavailable {type(error).__name__}: {error}", file=sys.stderr)

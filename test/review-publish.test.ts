@@ -49,6 +49,13 @@ import { waitUntil } from "./wait-until.js"
 usePublisher()
 
 describe.skipIf(posixOnly)("review publication", () => {
+  it("keeps inherited credentials out of the publisher process and request", () => {
+    expect(processEnvWithoutCredentials({
+      PATH: "tools", TMPDIR: "scratch", OPENCODE_AUTH_CONTENT: "login", GIT_CONFIG_VALUE_0: "login",
+      HTTPS_PROXY: "login", REVIEW_APP_ID: "123", GH_TOKEN: "login", SIGNING_PASSPHRASE: "login",
+    })).toEqual({ PATH: "tools", TMPDIR: "scratch" })
+  })
+
   it("reports App configuration without reading credentials or calling GitHub", () => {
     const { directory, bin, state } = freshReview("review-auth-info-")
     const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state, GH_TOKEN: "synthetic-user-token" }

@@ -435,6 +435,8 @@ describe.skipIf(posixOnly)("review evidence gate", () => {
       const unrelated = { ...defect, classification: "environment", candidates: [] }
       for (const [name, checks, diagnostics, problem, outcome] of [
         ["no reason", [...others, failed, unexplained], [defect], "outcome"],
+        ["an unavailable non-live check", [...others, failed, { ...live, name: "source-review" }], [defect], "withheldBy"],
+        ["a live run still needed", [...others, { ...failed, exitCode: 3 }, live], [defect], "withheldBy"],
         ["a passed check withholds nothing", [...others, { ...failed, status: "passed", exitCode: 0 }, live], [], "withheldBy"],
         ["not the revision's failure", [...others, environment, live], [unrelated], "withheldBy"],
         ["not the revision's failure, by its diagnosis", [...others, failed, live], [unrelated], "diagnostics.withheldBy"],

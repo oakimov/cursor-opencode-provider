@@ -260,9 +260,12 @@ fails it can never get live evidence. Its findings can be published anyway:
 ```
 
 This is accepted only with the outcome `findings`, a `failed` `isolated-check`
-without a `failure` attribution, and a ledger that diagnoses every failure of
+with exit code 1 and no `failure` attribution, and a ledger that diagnoses every failure of
 that check as a `defect`. The review says that the live check did not run and
-why. Once the defect is fixed, the new head needs the live run.
+why. Only `live-test`, `narration-eval`, `live-compaction`, `live-shell`,
+`live-switch`, `live-image`, `live-read`, `live-error` and `live-mcp` can be
+withheld. Exit code 3 means required live evidence is missing. Once the
+defect is fixed, the new head needs the live run.
 
 When a change generates ids or aliases, verify the receiving host's reserved
 values and selection behavior. Exercise schema-valid input beyond the current
@@ -613,7 +616,7 @@ scripts/isolated-check.sh <pr-number-or-url> --live
 
 A number uses this checkout's `origin`. A pull URL must name that same owner and repository; a different repository is refused before `git fetch`. The script fetches `pull/<n>/head`, records that commit, and extracts `git archive` of that commit id into a temporary directory. It never reads `FETCH_HEAD`, which every fetch in a checkout overwrites, so checks can run side by side in one checkout. `--commit <sha>` checks that commit instead of the newest one, as long as the pull request still contains it, so a push during a review does not change what is checked. That directory is not a linked worktree and has no `.git`. For a checkout of your own, see [where a review checkout goes](review-harness.md#where-a-review-checkout-goes).
 
-The copy is removed on every exit path. When a step fails, its complete output stays in the directory `CHECK_LOGS=` names; see [diagnosing a failed run](review-harness.md#diagnosing-a-failed-run).
+The copy is removed on every exit path. When a step fails, its bounded, redacted output stays in the directory `CHECK_LOGS=` names; see [diagnosing a failed run](review-harness.md#diagnosing-a-failed-run).
 
 `scripts/isolate-run.sh` runs the install, build, typecheck, and unit tests. On Linux it requires user, mount, and pid namespaces (`unshare`) and `pivot_root`. The calling user is mapped to UID/GID 1000 inside the namespace. `--keep-caps` preserves capabilities for setup only; before the command runs, setup drops all effective, permitted, inheritable, bounding and ambient capabilities and sets `no_new_privs`. The non-root identity lets the archived suite create its own user namespaces without retaining privileges in its parent. Mapping parent UID 0 after its capability drop would require `CAP_SETFCAP` under [Linux UID mapping rules](https://man7.org/linux/man-pages/man7/user_namespaces.7.html). PID 1 stays a reaper: it runs the command in its own session, collects orphaned zombies, and forwards termination signals to that session. The command is not PID 1, so a killed grandchild does not remain visible to `kill -0`. A read-only bind of a file the user owns cannot then be remounted writable. On macOS it requires `sandbox-exec`. The profile allows the dynamic linker, a read of the root directory itself, the source directory, the private home and temp, the timezone data, Python's standard library, and the selected tool files with the libraries they link. It does not allow a tool's parent directory or every file read. Stand-ins replace `ps` (setuid; the stand-in never prints the environment) and nested `sandbox-exec`. Tests' `/tmp` paths go to the private temp. Writes are limited to the source directory, the private home and temp, and `/dev/null`. Rules name resolved paths, because `sandbox-exec` matches those and macOS's default temp directory is a symlink into `/private`. Linux paths such as `/src`, `/tmp`, `/home/reviewer`, `/opt/tools`, and `--ro-bind` destinations are translated to those private directories. If that mechanism is unavailable the script exits 2. It does not fall back to `env -i`. Ubuntu's AppArmor restriction on unprivileged user namespaces makes `unshare` fail. CI clears `kernel.apparmor_restrict_unprivileged_userns` from the workflow itself, because the coverage job checks out the pull request head and that head may not contain `scripts/ci-enable-userns.sh`. A developer machine with that restriction needs the same change, or the isolation tests fail closed. `scripts/ci-enable-userns.sh` is the local copy of that probe.
 

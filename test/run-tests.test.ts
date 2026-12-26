@@ -91,6 +91,7 @@ describe("group (one)", () => {
   test("sees a child fail", () => {
     console.log("printed", process.env.SOME_API_KEY, "${secrets.token}")
     console.log("as JSON", JSON.stringify({ key: process.env.SOME_API_KEY }))
+    noteProcess("x".repeat(392) + process.env.SOME_API_KEY, { status: 0 })
     const child = noteProcess("child", spawnSync(process.execPath, ["-e", "console.error('child said ${secrets.key}'); process.exit(3)"], { encoding: "utf8" }))
     expect(child.status).toBe(0)
   })
@@ -102,6 +103,29 @@ describe("group (one)", () => {
 `
 
 describe("a failed run", () => {
+  test("does not copy credentials in leftover file or directory names", () => {
+    const { directory, results, env } = project({ "names.test.ts": `
+      import { test } from "bun:test"
+      import fs from "node:fs"
+      import os from "node:os"
+      import path from "node:path"
+      test("leaves files", () => {
+        fs.mkdirSync(path.join(os.tmpdir(), "${secrets.token}"))
+        fs.writeFileSync(path.join(os.tmpdir(), "${secrets.token}", "normal"), "one")
+        fs.writeFileSync(path.join(os.tmpdir(), "${secrets.key}"), "two")
+      })
+    ` })
+    try {
+      const child = spawnSync(process.execPath, [path.join(root, "scripts/run-tests.ts")], { cwd: directory, env, encoding: "utf8" })
+      expect(child.status).toBe(1)
+      const { names, report } = kept(results)
+      expect(report).toContain("Tests left 2 entries")
+      for (const secret of [secrets.key, secrets.token]) expect(names.join("\n")).not.toContain(secret)
+    } finally {
+      clear(directory)
+    }
+  })
+
   // Bun prints groups and annotations in GitHub Actions, except to an agent.
   test("explains each failure after its processes and TMPDIR are gone, without credentials", async () => {
     const projects: string[] = []
@@ -185,9 +209,11 @@ test("kills its own process", async () => {
       expect(fs.readFileSync(summary, "utf8")).toContain("group (one) sees a child fail")
       expect(names).toEqual(expect.arrayContaining(["report.txt", "output.log", "junit.xml", "run.json"]))
       const about = JSON.parse(read("run.json")) as { settingsPresent: string[]; versions: { bun: string }; fileTimes: Record<string, unknown> }
+      expect(all).not.toContain("value&of")
       expect(about.versions.bun).toBe(Bun.version)
       expect(Object.keys(about.fileTimes)).toContain("test/failing.test.ts")
       for (const secret of Object.values(secrets)) {
+        expect(names.join("\n")).not.toContain(secret)
         expect(all).not.toContain(secret)
         expect(output.slice(output.indexOf("TEST_REPORT_BEGIN"), output.indexOf("TEST_REPORT_END"))).not.toContain(secret)
       }
@@ -295,11 +321,13 @@ test("a passing run leaves nothing, and a kept one is on request", () => {
     // The newest ten stay, with whatever else the caller has there.
     const [newest] = fs.readdirSync(results)
     const earlier = Array.from({ length: 11 }, (_, day) => `run-2020-01-${10 + day}T00-00-00-000Z-1`)
-    for (const name of [...earlier, "run-2019-notes"]) fs.mkdirSync(path.join(results, name))
+    const active = "run-2018-01-01T00-00-00-000Z-2"
+    for (const name of [...earlier, "run-2019-notes", active]) fs.mkdirSync(path.join(results, name))
+    for (const name of earlier) fs.writeFileSync(path.join(results, name, ".completed"), "")
     expect(run({ CURSOR_TEST_KEEP: "1" }).status).toBe(0)
     const left = fs.readdirSync(results).sort()
-    expect(left).toHaveLength(11)
-    expect(left.slice(0, 9)).toEqual(["run-2019-notes", ...earlier.slice(3)])
+    expect(left).toHaveLength(12)
+    expect(left.slice(0, 10)).toEqual([active, "run-2019-notes", ...earlier.slice(3)])
     expect(left).toContain(newest!)
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
@@ -504,6 +532,16 @@ describe("credentials in kept output", () => {
     "[redacted]",
     "the line after it",
   ].join("\n")
+
+  test("a long unfinished line cannot fill the saved output or expose part of a credential", () => {
+    let saved = ""
+    const stream = cleanLines((text) => { saved += text }, environment, 24)
+    stream.write("start\n" + "x".repeat(10))
+    stream.write(secrets.env)
+    stream.write("y".repeat(100) + "\n")
+    stream.end()
+    expect(saved).toBe("start\n[output limit reached]\n")
+  })
 
   test("are stripped from text and from a stream of lines", () => {
     expect(redactor(environment)(text)).toBe(clean)

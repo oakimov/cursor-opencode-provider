@@ -74,7 +74,8 @@ export function noteProcess<T extends {
   stderr?: unknown
 }>(command: string, result: T): T {
   if (directory) {
-    note(`process: ${command.length > 400 ? `${command.slice(0, 400)}…` : command}`, [
+    const safe = redact(command)
+    note(`process: ${safe.length > 400 ? `${safe.slice(0, 400)}…` : safe}`, [
       `status=${result.status ?? "none"} signal=${result.signal ?? "none"}${result.error ? ` error=${result.error.message}` : ""}`,
       `stdout:\n${String(result.stdout ?? "")}`,
       `stderr:\n${String(result.stderr ?? "")}`,
@@ -130,7 +131,9 @@ export function saveLeftovers(root: string, names: string[]): void {
   const left = entries(root, names)
   const saved: string[] = []
   for (const entry of left) {
-    if (entry.type !== "file" || entry.size > COPY_LIMIT) continue
+    // Archive paths are visible too. Omit a sensitive path so two redacted
+    // names cannot overwrite each other.
+    if (entry.type !== "file" || entry.size > COPY_LIMIT || redact(entry.path) !== entry.path) continue
     try {
       const bytes = readFileSync(path.join(root, entry.path))
       if (bytes.includes(0)) continue
