@@ -40,7 +40,7 @@
 # graph includes installed packages. The archived subject is mounted at
 # /src, so the boundary also mounts this checkout's src and node_modules
 # beside the scripts. It does not execute the subject's TypeScript.
-# When this checkout's node_modules is missing or older than bun.lock,
+# Unless a completed install is recorded for this checkout's bun.lock,
 # the check runs bun install --frozen-lockfile here once, before any
 # mount of those dependencies and before CURSOR_API_KEY is passed.
 #
@@ -690,8 +690,8 @@ check_run_live_question() {
 # Same trust boundary as check_run_live. The script is this checkout's.
 # src and node_modules are mounted beside it so the context helper resolves
 # this checkout's catalog, not the archived subject at /src.
-# check_install_harness_deps runs first when those dependencies are missing
-# or older than this checkout's bun.lock.
+# check_install_harness_deps runs first unless a completed install is
+# recorded for this checkout's bun.lock.
 check_run_live_compaction() {
   local worktree="$1"
   local -a mounts=(
@@ -1300,23 +1300,30 @@ check_live_pricing() {
   check_step LIVE_PRICING bun --no-env-file scripts/generate-cursor-pricing.ts --check
 }
 
-# Install this trusted checkout's own dependencies when they are missing or
-# older than bun.lock. The archived pull-request tree is never the install
-# root: its bun install stays inside the sandbox. CURSOR_API_KEY is unset
-# for this command. A failed install returns bun's status.
+# Install this trusted checkout's own dependencies unless a completed
+# install is recorded for the current bun.lock. The archived pull-request
+# tree is never the install root: its bun install stays inside the sandbox.
+# CURSOR_API_KEY is unset for this command. A failed install returns bun's
+# status and does not record completion.
 check_harness_deps_ready=0
+check_harness_lock_hash() {
+  [[ -f "$ROOT/bun.lock" ]] || return 1
+  python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$ROOT/bun.lock"
+}
+check_harness_deps_complete() {
+  local hash recorded
+  [[ -d "$ROOT/node_modules" && -f "$ROOT/node_modules/.harness-install" ]] || return 1
+  hash="$(check_harness_lock_hash)" || return 1
+  recorded="$(cat "$ROOT/node_modules/.harness-install")" || return 1
+  [[ "$recorded" == "$hash" ]]
+}
 check_install_harness_deps() {
   [[ "$check_harness_deps_ready" -eq 1 ]] && return 0
-  local need=0 code=0
-  if [[ ! -d "$ROOT/node_modules" ]]; then
-    need=1
-  elif [[ -f "$ROOT/bun.lock" && "$ROOT/bun.lock" -nt "$ROOT/node_modules" ]]; then
-    need=1
-  fi
-  if [[ "$need" -eq 0 ]]; then
+  if check_harness_deps_complete; then
     check_harness_deps_ready=1
     return 0
   fi
+  local code=0 hash
   (cd "$ROOT" && env -u CURSOR_API_KEY bun install --frozen-lockfile) || code=$?
   if [[ "$code" -ne 0 ]]; then
     echo "bun install --frozen-lockfile failed in the harness checkout (exit ${code})." >&2
@@ -1326,6 +1333,14 @@ check_install_harness_deps() {
     echo "bun install --frozen-lockfile finished in the harness checkout but node_modules is still missing." >&2
     return 1
   fi
+  hash="$(check_harness_lock_hash)" || {
+    echo "bun install --frozen-lockfile finished in the harness checkout but bun.lock could not be hashed." >&2
+    return 1
+  }
+  printf '%s\n' "$hash" > "$ROOT/node_modules/.harness-install" || {
+    echo "bun install --frozen-lockfile finished in the harness checkout but the completion marker could not be written." >&2
+    return 1
+  }
   echo "Harness dependencies installed."
   check_harness_deps_ready=1
 }

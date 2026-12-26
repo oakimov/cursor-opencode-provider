@@ -1,5 +1,6 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -835,6 +836,7 @@ exit 0
       const mismatch = bashHere(`
         set -euo pipefail
         source scripts/isolated-check.sh
+        check_install_harness_deps() { return 0; }
         git() {
           printf '%s\\n' "$*" >> "$LOG"
           if [[ "$*" == *fetch* ]]; then return 0; fi
@@ -902,6 +904,7 @@ exit 0
       const result = bashHere(`
         set -euo pipefail
         source scripts/isolated-check.sh
+        check_install_harness_deps() { return 0; }
         check_base_commit="$OTHER"
         git() {
           printf '%s\\n' "$*" >> "$LOG"
@@ -974,7 +977,7 @@ exit 0
 
     function checkLive(
       selected: ReadonlyArray<keyof typeof runners>,
-      { pinned = false, push = "newer" as "newer" | "replaced", pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "", key = "harmless", modules = true, staleModules = false, harnessInstall = undefined as undefined | "ok" | number, hosts = undefined as { recorded?: string; installed: Record<string, string> } | undefined } = {},
+      { pinned = false, push = "newer" as "newer" | "replaced", pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "", key = "harmless", modules = true, staleModules = false, harnessInstall = undefined as undefined | "ok" | number, retryHarnessInstall = undefined as undefined | "ok", hosts = undefined as { recorded?: string; installed: Record<string, string> } | undefined } = {},
     ) {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-live-fetch-"))
       const origin = path.join(directory, "origin")
@@ -1008,9 +1011,13 @@ exit 0
         if (stubInstall) {
           fs.writeFileSync(path.join(checkout, "bun.lock"), "{}\n")
           if (staleModules) {
-            const later = new Date(Date.now() + 5_000)
-            fs.utimesSync(path.join(checkout, "bun.lock"), later, later)
+            fs.writeFileSync(path.join(checkout, "node_modules", ".harness-install"), `${"0".repeat(64)}\n`)
           }
+        } else if (modules) {
+          // A ready harness records the bun.lock hash of a completed install.
+          fs.writeFileSync(path.join(checkout, "bun.lock"), "{}\n")
+          const hash = createHash("sha256").update("{}\n").digest("hex")
+          fs.writeFileSync(path.join(checkout, "node_modules", ".harness-install"), `${hash}\n`)
         }
         // The record lives in the harness checkout; the hosts answer --version
         // with a stub on PATH and print the variables they were given.
@@ -1023,7 +1030,7 @@ exit 0
             'if [ "$1" = "--version" ]; then echo 1.5.0; exit 0; fi',
             'if [ "$1" = "install" ]; then',
             `  printf 'cwd=%s args=%s key=%s\\n' "$PWD" "$*" "\${CURSOR_API_KEY:+present}" >> "${installLog}"`,
-            fail ? `  echo bun-install-failed >&2; exit ${fail}` : "  mkdir -p node_modules; exit 0",
+            fail ? `  mkdir -p node_modules; echo bun-install-failed >&2; exit ${fail}` : "  mkdir -p node_modules; exit 0",
             "fi",
             'echo "unexpected bun $*" >&2',
             "exit 1",
@@ -1047,7 +1054,7 @@ exit 0
         const pushed = commit("pushed later")
         const replaced = git("-C", origin, "commit-tree", `${pushed}^{tree}`, "-p", base, "-m", "replaced")
         git("-C", origin, "update-ref", "refs/pull/156/head", reviewed)
-        const result = bashHere(`
+        const invoke = () => bashHere(`
           set -euo pipefail
           source scripts/isolated-check.sh
           ROOT="$CHECKOUT"
@@ -1082,12 +1089,29 @@ exit 0
           PATH: `${bin}${path.delimiter}${SYSTEM_PATH}`,
           INSTALL_LOG: installLog,
         })
+        const result = invoke()
+        const first = retryHarnessInstall === undefined ? undefined : result
+        if (retryHarnessInstall !== undefined) {
+          fs.writeFileSync(path.join(bin, "bun"), [
+            "#!/bin/sh",
+            'if [ "$1" = "--version" ]; then echo 1.5.0; exit 0; fi',
+            'if [ "$1" = "install" ]; then',
+            `  printf 'cwd=%s args=%s key=%s\\n' "$PWD" "$*" "\${CURSOR_API_KEY:+present}" >> "${installLog}"`,
+            "  mkdir -p node_modules; exit 0",
+            "fi",
+            'echo "unexpected bun $*" >&2',
+            "exit 1",
+            "",
+          ].join("\n"))
+          fs.chmodSync(path.join(bin, "bun"), 0o755)
+        }
+        const second = retryHarnessInstall === undefined ? result : invoke()
         const hostEnv = Object.fromEntries(Object.keys(hosts?.installed ?? {}).map((binary) => {
           const file = path.join(directory, `${binary}.env`)
           return [binary, fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined]
         }))
         const install = fs.existsSync(installLog) ? fs.readFileSync(installLog, "utf8") : ""
-        return { ...result, reviewed, pushed, hostEnv, install, checkout }
+        return { ...second, first, reviewed, pushed, hostEnv, install, checkout }
       } finally {
         fs.rmSync(directory, { recursive: true, force: true })
       }
@@ -1436,7 +1460,7 @@ exit 0
         expect(result.stdout).not.toContain("This checkout has no node_modules")
       })
 
-      it("installs harness dependencies when bun.lock is newer than node_modules", () => {
+      it("installs harness dependencies when the completion marker does not match bun.lock", () => {
         const result = checkLive([], { staleModules: true, harnessInstall: "ok" })
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
         expect(result.stdout).toContain("Harness dependencies installed.\n")
@@ -1453,6 +1477,17 @@ exit 0
         expect(result.stdout).not.toContain("live_needed=")
         expect(result.stdout).not.toContain("key=")
         expect(result.install).toBe(`cwd=${result.checkout} args=install --frozen-lockfile key=\n`)
+      })
+
+      it("reinstalls after a failed harness install left node_modules", () => {
+        const result = checkLive([], { modules: false, harnessInstall: 7, retryHarnessInstall: "ok" })
+        expect(result.first?.status, `${result.first?.stdout}\n${result.first?.stderr}`).toBe(7)
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.stdout).toContain("Harness dependencies installed.\n")
+        expect(result.install).toBe(
+          `cwd=${result.checkout} args=install --frozen-lockfile key=\n`.repeat(2),
+        )
+        expect(result.stdout.split("\n").filter((line) => line.includes("key="))).toEqual([ran])
       })
 
       it("does not run for a diff that does not touch compaction, flag or not", () => {

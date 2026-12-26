@@ -131,6 +131,7 @@ test.skipIf(posixOnly)("a harness contract failure preserves independent test re
     // ordering. The previous case exercises the actual isolated contract.
     const result = spawnSync("bash", ["-c", `
       source scripts/isolated-check.sh
+      check_install_harness_deps() { return 0; }
       git() {
         case "$*" in
           *fetch*) return 0 ;;
@@ -185,6 +186,7 @@ test.skipIf(posixOnly).each([
 ])("independent failures remain failures and an unavailable boundary stops checks (%j)", (scenario) => {
   const result = spawnSync("bash", ["-c", `
     source scripts/isolated-check.sh
+    check_install_harness_deps() { return 0; }
     git() {
       case "$*" in *fetch*|*archive*) return 0 ;; *rev-parse*) printf '%s\\n' "$CURSOR_REVIEW_TRUST_SHA" ;; *) return 1 ;; esac
     }
@@ -229,6 +231,7 @@ const inheritedCatalog = [
 function gateScript(body: string) {
   return `
     source scripts/isolated-check.sh
+    check_install_harness_deps() { return 0; }
     check_base_commit="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     git() {
       case "$*" in

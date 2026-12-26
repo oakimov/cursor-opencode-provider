@@ -44,6 +44,7 @@ test.skipIf(posixOnly)("live compaction follows the live trust rule and a compac
   const invoke = (diff: string | null, trust: boolean, extra: Record<string, string> = {}) => spawnSync("bash", ["-c", `
     set -euo pipefail
     source scripts/isolated-check.sh
+    check_install_harness_deps() { return 0; }
     git() {
       case "$*" in
         *fetch*|*archive*) return 0 ;;

@@ -1290,6 +1290,12 @@ These are failure lessons shared by both hosts, not a replacement for
   Name the repository in every call (`git -C "$ROOT"`), and test steps that
   depend on the directory against real repositories
   (`live re-fetch from the extracted archive` in `test/isolated-check.test.ts`).
+- **A leftover directory is not a completed install.** `bun install --frozen-lockfile`
+  can fail after creating `node_modules`. Treating that directory as ready made
+  the next `scripts/isolated-check.sh` run skip the install and continue with
+  incomplete harness dependencies. Record completion only after the install
+  exits 0, keyed to the `bun.lock` hash, and reinstall when that record is
+  missing or stale (`reinstalls after a failed harness install left node_modules`).
 - **A removed temp dir can come back.** Tests left about 200 TMPDIR entries per
   run ([#102](https://github.com/oakimov/cursor-opencode-provider/issues/102)):
   cutting the whole project-folder path put it outside a long cache root;
