@@ -1257,6 +1257,10 @@ These are failure lessons shared by both hosts, not a replacement for
   behind the one that dates events. A tolerance only fits the machine it was
   measured on. Take both times from the file system (`fileClock` in
   `test/diagnostics.ts`).
+- **A prohibition only covers its own instruction.** The classifier ignored a
+  credential across a clause boundary and missed a later request referring
+  to it by pronoun. Pair negative examples with a follow-up that says "it"
+  as well as one that repeats the credential (`prompt-injection-cases.json`).
 - **A gate must not block the report of what it caught.** A defect that fails the
   isolated check also withholds the live run, and the publisher refused a review
   without live evidence, so such a finding could never be posted (`withheldBy`).
