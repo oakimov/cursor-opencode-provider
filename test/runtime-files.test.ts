@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { childTranscripts, isSpillWrite, isTerminalRecordRead, openChildTranscript, runtimeExecMessages, writeChildTranscript, runtimeLayout, sweepRuntimeFiles, RUNTIME_FILE_TTL_MS, MAX_RUNTIME_READ_BYTES, MAX_RUNTIME_WRITE_BYTES, MAX_RUNTIME_SPILL_BYTES, MAX_RUNTIME_SPILL_FILES } from "../src/runtime-files.js"
+import { childTranscripts, isSpillWrite, isTerminalRecordRead, maintainRuntimeFiles, openChildTranscript, removeSessionTranscripts, runtimeExecMessages, writeChildTranscript, runtimeLayout, sweepRuntimeFiles, RUNTIME_FILE_TTL_MS, MAX_RUNTIME_READ_BYTES, MAX_RUNTIME_WRITE_BYTES, MAX_RUNTIME_SPILL_BYTES, MAX_RUNTIME_SPILL_FILES } from "../src/runtime-files.js"
 import { decodeMessageSparse } from "../src/protocol/messages.js"
 import { canSymlinkFiles, directoryLinkType, posixModes } from "./platform.js"
 
@@ -58,6 +58,8 @@ describe("subagent transcripts", () => {
     fs.mkdirSync(path.join(root, "agent-transcripts"), { recursive: true })
     fs.symlinkSync(elsewhere, path.join(root, "agent-transcripts", "ses_linked"), directoryLinkType)
     expect(openChildTranscript(root, "ses_linked", "ses_child")).toBeUndefined()
+    removeSessionTranscripts(root, "ses_child")
+    expect(fs.readFileSync(path.join(elsewhere, "subagents", "ses_child.jsonl"), "utf8")).toBe("private")
     expect((await read(path.join(root, "agent-transcripts", "ses_linked", "subagents", "ses_child.jsonl"), "ses_linked")).error).toBeDefined()
   })
 
@@ -66,13 +68,46 @@ describe("subagent transcripts", () => {
     const mixed = openChildTranscript(root, "ses_mixed", "ses_child")!
     const fresh = openChildTranscript(root, "ses_mixed", "ses_fresh")!
     const past = new Date(Date.now() - RUNTIME_FILE_TTL_MS - 1_000)
-    for (const file of [old, mixed]) fs.utimesSync(file, past, past)
+    const unrelated = path.join(path.dirname(mixed), "note.txt")
+    fs.writeFileSync(unrelated, "not a transcript")
+    const otherLog = path.join(path.dirname(mixed), "notes.jsonl")
+    fs.writeFileSync(otherLog, "unrelated")
+    for (const file of [old, mixed, unrelated, otherLog]) fs.utimesSync(file, past, past)
     fs.writeFileSync(path.join(root, "agent-transcripts", "note.txt"), "not ours")
-    sweepRuntimeFiles(runtimeLayout(root))
+    maintainRuntimeFiles(runtimeLayout(root), Date.now() + 60_001)
     expect(fs.existsSync(path.dirname(path.dirname(old)))).toBe(false)
     expect(fs.existsSync(mixed)).toBe(false)
     expect(fs.existsSync(fresh)).toBe(true)
+    expect(fs.existsSync(unrelated)).toBe(true)
+    removeSessionTranscripts(root, "ses_mixed")
+    expect(fs.existsSync(fresh)).toBe(false)
+    expect(fs.existsSync(otherLog)).toBe(true)
     expect(fs.existsSync(path.join(root, "agent-transcripts", "note.txt"))).toBe(true)
+  })
+
+  it("retries a busy file on the next sweep without skipping siblings or touching hard links", () => {
+    const first = openChildTranscript(root, "ses_parent", "ses_one")!
+    const second = openChildTranscript(root, "ses_parent", "ses_two")!
+    const linked = openChildTranscript(root, "ses_parent", "ses_linked")!
+    fs.linkSync(linked, path.join(root, "outside"))
+    expect(openChildTranscript(root, "ses_parent", "ses_linked")).toBeUndefined()
+    const unlink = spyOn(fs, "unlinkSync").mockImplementationOnce(() => { throw new Error("busy") })
+    try { removeSessionTranscripts(root, "ses_parent") } finally { unlink.mockRestore() }
+    expect([first, second].filter(file => fs.existsSync(file))).toHaveLength(1)
+    sweepRuntimeFiles(runtimeLayout(root), Date.now() + RUNTIME_FILE_TTL_MS + 1_000)
+    expect([first, second].filter(file => fs.existsSync(file))).toHaveLength(0)
+    expect(fs.existsSync(linked)).toBe(true)
+  })
+
+  it("rechecks the transcript directory after an asynchronous host lookup", () => {
+    const file = openChildTranscript(root, "ses_parent", "ses_child")!
+    const folder = path.dirname(file)
+    const replacement = path.join(root, "replacement")
+    fs.mkdirSync(replacement)
+    fs.renameSync(folder, folder + "-old")
+    fs.symlinkSync(replacement, folder, directoryLinkType)
+    expect(() => writeChildTranscript(file, "new")).toThrow()
+    expect(fs.readdirSync(replacement)).toEqual([])
   })
 })
 

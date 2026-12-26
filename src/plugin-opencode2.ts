@@ -14,7 +14,8 @@ import {
   CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION,
 } from "./shared.js"
 import { createSdk, cursorApiBaseURL, cursorGetServerConfigTelemetryEnabled, isCursorPackage } from "./plugin-core.js"
-import { opencode2PlanDir, opencodeGlobalCacheDir, setNativePlansDir } from "./context/paths.js"
+import { opencode2PlanDir, opencodeGlobalCacheDir, opencodeProjectDir, setNativePlansDir } from "./context/paths.js"
+import { removeSessionTranscripts } from "./runtime-files.js"
 import {
   discoverModelCache,
   isCacheFresh,
@@ -925,8 +926,10 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       if (typeof type !== "string") return
       const sessionID = eventPayload(event)?.sessionID
       if (typeof sessionID !== "string") return
-      if (type === "session.deleted") cursorPrimaries.delete(sessionID)
-      else if (EXECUTION_ENDED.has(type)) usage?.executionEnded(sessionID)
+      if (type === "session.deleted") {
+        cursorPrimaries.delete(sessionID)
+        removeSessionTranscripts(opencodeProjectDir(getSessionDirectory(sessionID) ?? workspaceRoot), sessionID)
+      } else if (EXECUTION_ENDED.has(type)) usage?.executionEnded(sessionID)
     }
 
     // Own the observer before iteration: an iterator can throw synchronously

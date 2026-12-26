@@ -172,7 +172,11 @@ These are failure lessons shared by both hosts, not a replacement for
   as the IDE's `transcript_path` ([#354](https://github.com/oakimov/cursor-opencode-provider/pull/354)). Its
   wait loop needed an explicit abort check: a lookup that settles at once wins
   every `Promise.race` against an abort already resolved, and the loop never
-  yields to the event loop (`test/child-task.test.ts`).
+  yields to the event loop (`test/child-task.test.ts`). Include in-flight host
+  lookups in the deadline and restart the pending frame's idle timer after the
+  last wait drains. Access and file ownership can change while a lookup or a
+  queued reply waits. Recheck before writing so a stale refresh cannot undo
+  a session deletion or overwrite a newer transcript.
   Take the host's error shape from what its plugin API throws, not from its core:
   OpenCode 2's plugin adapter turns `Session.NotFoundError` into the client's
   `SessionNotFoundError`. The fixture repeated the wrong tag, so only a real host

@@ -601,7 +601,9 @@ complete") for every model tested, so a normal session relies on the
 
 `SubagentAwait`, which only Cursor IDE answers, is answered as Cursor IDE does.
 The provider replies when the child settles or when the time Cursor asked for
-has passed, whichever comes first, and a time of zero only checks. An unknown
+has passed, whichever comes first, and a time of zero only checks. If the
+deadline expires before OpenCode confirms ownership, the reply says the
+child could not be checked. An unknown
 id is reported as not found, a wait Cursor aborts as aborted, and the parent's
 own id stands for its first child that is still working. Two things differ:
 Cursor IDE forgets a finished child once it has reported it, while OpenCode
@@ -615,12 +617,19 @@ cache folder. It is written from the child's OpenCode session in Cursor's
 format: one JSON line per message with its text, thinking, tool names and tool
 inputs, without tool output, and a last line saying how the turn ended. When
 OpenCode compacted the child, its summary stands for the earlier messages. The
-file is rewritten before each reply that names it and before each Cursor
-request that mentions the folder, so a command that keeps following the file
-does not see later messages. Reading it needs no permission prompt and works
-only from the parent session. Unused transcripts are deleted after seven days. A
-launch the model makes through a dynamic tool call instead of Cursor's own
-subagent request returns OpenCode's text and names no transcript.
+launch creates an empty file. The provider refreshes it before a wait reply
+that names it (allowing up to 1.5 seconds) and before each Cursor request
+that mentions the folder. A command that keeps following the old file does
+not see later messages. The provider answers direct transcript reads only
+for the parent session, without a permission prompt. Shell commands still
+go through the host. A launch through a dynamic tool call returns OpenCode's
+text and names no transcript.
+
+The parent can still read a finished child's transcript. When OpenCode deletes
+a session, the plugin removes its transcript and the transcripts of its own
+children, then removes empty session folders. If the plugin missed the event,
+project cache maintenance reclaims files last updated at least seven days ago
+in batches as the project is used.
 
 OpenCode's session API confirms that the child belongs to the waiting session,
 before and after its messages are read. This also holds for a child that an

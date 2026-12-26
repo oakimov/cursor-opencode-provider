@@ -200,6 +200,8 @@ One credential source, first wins: `getAccessToken` (renewable), then `accessTok
 
 Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCode 1.x](docs/opencode-1.md#shell-failures-and-interruption) and [OpenCode 2.x](docs/opencode-2.md#feature-parity-vs-the-classic-plugin). On OpenCode 2.x, soft-background and spawn use the host shell tool with a synthetic AwaitShell view and filtered host completion notices; OpenCode 1.x keeps the classic supervisor fallback. Retry budgets and `CURSOR_ENDLESS_RETRIES` match Cursor CLI's Run loop with the same safety cutoffs (two stream-without-checkpoint resumes; a 180 s window for stalls with no host step between them).
 
+The OpenCode 2.x plugin supplies `childTasks` to `createCursor` for [background subagent waits and transcripts](docs/opencode-2.md#background-subagents). A direct caller that omits it cannot look up child sessions.
+
 ## Environment variables
 
 | Variable | Description |

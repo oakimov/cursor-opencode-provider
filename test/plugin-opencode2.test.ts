@@ -49,7 +49,8 @@ import { listenForHostSteers, matchEarlySteers, recordEarlySteer, resetHostSteer
 import { nativeShellView, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { toolResultFailure } from "../src/opencode2/tool-results.js"
 import { discardPendingCursorImage, stageCursorImage } from "../src/image-staging.js"
-import { hostPlansDir, opencode2PlanDir, setHostCacheDirOverride, setNativePlansDir } from "../src/context/paths.js"
+import { hostPlansDir, opencode2PlanDir, opencodeProjectDir, setHostCacheDirOverride, setNativePlansDir } from "../src/context/paths.js"
+import { openChildTranscript } from "../src/runtime-files.js"
 import { hostSkillFiles, resetHostSkillFilesForTests } from "../src/context/skills.js"
 import { readCache, writeCache } from "../src/models.js"
 import { resetClientVersionCache } from "../src/protocol/client-version.js"
@@ -1416,6 +1417,29 @@ describe("opencode2 setup", () => {
     })
     expect(result.output).toBe("hello\n")
   })
+
+  test("session.deleted reclaims child and parent transcripts across plugin reloads", () => withTempHostCache(async () => {
+    const { ctx } = fakeContext()
+    const bus = fakeEventBus()
+    ctx.event.subscribe = bus.subscribe
+    const root = opencodeProjectDir(ctx.location.directory)
+    const first = openChildTranscript(root, "ses_parent", "ses_child")!
+    const sibling = openChildTranscript(root, "ses_parent", "ses_other")!
+    const nested = openChildTranscript(root, "ses_child", "ses_nested")!
+    const unrelated = openChildTranscript(root, "ses_elsewhere", "ses_keep")!
+    const cleanup = await setupPlugin(ctx)
+    try {
+      // Session.remove in OpenCode 2.6.7 packages/core/src/session.ts sends only sessionID.
+      await bus.publish({ type: "session.execution.succeeded", data: { sessionID: "ses_child" } })
+      expect(existsSync(first)).toBe(true)
+      await bus.publish({ type: "session.deleted", data: { sessionID: "ses_child" } })
+      await waitUntil(() => !existsSync(first) && !existsSync(nested))
+      expect(existsSync(sibling)).toBe(true)
+      await bus.publish({ type: "session.deleted", data: { sessionID: "ses_parent" } })
+      await waitUntil(() => !existsSync(join(root, "agent-transcripts", "ses_parent")))
+      expect(existsSync(unrelated)).toBe(true)
+    } finally { await cleanup() }
+  }))
 
   test("subagent execute.after records the child from a completed launch only", async () => {
     const { ctx, hooks } = fakeContext()

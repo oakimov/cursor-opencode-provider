@@ -1,9 +1,10 @@
 import { saveChildTranscript } from "./child-transcript.js"
 import { trace } from "./debug.js"
+import { toCursorProviderError } from "./errors.js"
 import { encodeMessage } from "./protocol/messages.js"
 import { buildExecHeartbeat } from "./protocol/request.js"
 import { buildExecStreamClose } from "./protocol/tools.js"
-import type { CursorSession } from "./session.js"
+import { sessionManager, type CursorSession } from "./session.js"
 import { writeStreamMessage } from "./stream-write.js"
 
 /** What the host adapter may tell a Run about a background child. */
@@ -71,32 +72,56 @@ export async function awaitChildTask(
   let abort!: () => void
   const aborted = new Promise<undefined>(resolve => { abort = () => { ended = true; resolve(undefined) } })
   waits.set(execId, abort)
-  const live = () => !session.closed && !session.hostInterrupted && session.stream === stream
+  const live = () => !session.closed && !session.hostInterrupted && session.stream === stream && !stream.isClosed()
     && waits.get(execId) === abort
   const failed = (error: string) => ({ error: { agent_id: agentId, error } })
   const missing = () => bounded ? { not_found: { agent_id: agentId } } : failed(`No background subagent found for id: ${agentId}`)
   const interrupted = () => failed(bounded ? "aborted" : "Await timed out while task is still running")
+  const unavailable = () => ({
+    error: { agent_id: wait.agentId, error: `Waiting for a background subagent is not available here. ${ARRIVES_BY_ITSELF}` },
+  })
+
+  // A positive deadline covers discovery and each in-flight read too. Zero
+  // asks for one snapshot without polling. A uint32 can exceed a JS timer.
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+  const expired = Symbol()
+  const timeout = new Promise<typeof expired>(resolve => {
+    if (!wait.timeoutMs) return
+    const arm = () => {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) resolve(expired)
+      else deadlineTimer = setTimeout(arm, Math.min(remaining, 2_147_483_647))
+    }
+    arm()
+  })
 
   /** Only Cursor IDE's wait names the transcript. */
   const transcript = async () => {
-    const file = await saveChildTranscript(session, agentId)
+    const file = await saveChildTranscript(session, agentId, () => live() && permitted())
     return file ? { transcript_path: file } : {}
   }
 
   const settle = async (): Promise<Record<string, unknown> | undefined> => {
-    const unavailable = failed(`Waiting for a background subagent is not available here. ${ARRIVES_BY_ITSELF}`)
-    if (!childTasks || !parent || !permitted()) return unavailable
+    if (!childTasks || !parent || !permitted()) return unavailable()
     // Cursor IDE also takes the parent's own id, for its first background child.
     if (bounded && (agentId === parent || agentId === session.conversationId)) {
-      const child = await Promise.race([childTasks.firstRunning(parent), aborted])
+      const child = await Promise.race([childTasks.firstRunning(parent), aborted, timeout])
       if (ended) return interrupted()
+      if (child === expired) return unavailable()
       if (!child) return missing()
       agentId = child
     }
+    let running = false
     while (live()) {
-      if (!permitted()) return unavailable
-      const result = await Promise.race([childTasks.read(parent, agentId), aborted])
-      if (!permitted()) return unavailable
+      if (ended) return interrupted()
+      if (!permitted()) return unavailable()
+      const result = await Promise.race([childTasks.read(parent, agentId), aborted, timeout])
+      if (!permitted()) return unavailable()
+      if (result === expired) {
+        // Never claim an unchecked id belongs to this parent.
+        if (!running) return unavailable()
+        break
+      }
       // A child that settled meanwhile still has its answer.
       if (!result || (ended && result.state === "running")) return interrupted()
       if (result.state === "missing") return missing()
@@ -104,19 +129,24 @@ export async function awaitChildTask(
       if (result.state === "complete") {
         const answer = { agent_id: agentId, final_message: result.text, tool_call_count: result.calls }
         if (!bounded) return { success: answer }
-        const named = { ...answer, ...await transcript() }
-        return permitted() ? { complete: named } : unavailable
+        return { complete: { ...answer, ...await transcript() } }
       }
+      running = true
       const remaining = deadline - Date.now()
-      if (remaining <= 0) return { still_running: { agent_id: agentId, ...await transcript() } }
+      if (remaining <= 0) break
       let timer: ReturnType<typeof setTimeout> | undefined
       await Promise.race([
         new Promise(resolve => { timer = setTimeout(resolve, Math.min(POLL_MS, remaining)) }),
         aborted,
       ])
       clearTimeout(timer)
+      if (Date.now() >= deadline) break
     }
-    return undefined
+    if (!live()) return undefined
+    if (ended) return interrupted()
+    if (!permitted()) return unavailable()
+    const named = await transcript()
+    return ended ? interrupted() : { still_running: { agent_id: agentId, ...named } }
   }
 
   const heartbeat = setInterval(() => {
@@ -131,17 +161,27 @@ export async function awaitChildTask(
       return failed(`The background subagent could not be checked. ${ARRIVES_BY_ITSELF}`)
     })
     if (!result) return
-    const sent = await writeStreamMessage(stream, encodeMessage("AgentClientMessage", {
-      exec_client_message: { id: execId, [bounded ? "subagent_await_result" : "subagent_result"]: result },
-    }), `subagent wait reply id=${execId}`, live)
+    // Permission may change while this reply queues behind another write.
+    let reply = result
+    const sent = await writeStreamMessage(stream, () => {
+      if (!permitted()) reply = unavailable()
+      else if (ended && "still_running" in reply) reply = interrupted()
+      return encodeMessage("AgentClientMessage", {
+        exec_client_message: { id: execId, [bounded ? "subagent_await_result" : "subagent_result"]: reply },
+      })
+    }, `subagent wait reply id=${execId}`, live)
     if (!sent) return
     await writeStreamMessage(stream, buildExecStreamClose(execId), `subagent wait close id=${execId}`, live)
-    trace(`subagent wait: answered id=${execId} result=${Object.keys(result)[0]}`)
+    trace(`subagent wait: answered id=${execId} result=${Object.keys(reply)[0]}`)
   } catch (error) {
-    // The stream is gone. The pump reads the same failure and owns the recovery.
     trace(`subagent wait: reply failed id=${execId}: ${String(error)}`)
+    if (live()) sessionManager.close(session, "reply-write-failed", toCursorProviderError(error, {
+      replaySafe: false, fallback: "Cursor subagent wait reply failed",
+    }))
   } finally {
+    clearTimeout(deadlineTimer)
     clearInterval(heartbeat)
     if (waits.get(execId) === abort) waits.delete(execId)
+    if (!waits.size && !session.closed && session.stream === stream) session.resumeAfterChildWait?.()
   }
 }

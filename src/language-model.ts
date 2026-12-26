@@ -6949,9 +6949,12 @@ async function nextFrameWithSemanticDeadline(
     rejectCancelled = reject
     // Cursor may stay silent while it waits for a background child, as during any
     // exec the client still runs. The transport's own read-idle limit still applies.
-    if (session.childWaits?.size) return
-    timer = setTimeout(() => setImmediate(() => reject(idleTimeout())), remainingMs)
-    timer.unref?.()
+    const arm = (ms: number) => {
+      timer = setTimeout(() => setImmediate(() => reject(idleTimeout())), ms)
+      timer.unref?.()
+    }
+    if (session.childWaits?.size) session.resumeAfterChildWait = () => arm(session.policy.semanticIdleMs)
+    else arm(remainingMs)
   })
   session.semanticDeadlineCancel = () => {
     rejectCancelled?.(
@@ -6965,6 +6968,7 @@ async function nextFrameWithSemanticDeadline(
     return await Promise.race([readSessionFrame(session), deadline])
   } finally {
     if (timer) clearTimeout(timer)
+    session.resumeAfterChildWait = undefined
     session.semanticDeadlineCancel = null
   }
 }

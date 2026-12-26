@@ -3,6 +3,9 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { awaitChildTask, childWaitRequest, type ChildTasks, type ChildTaskState, type ChildWait } from "../src/child-task.js"
+import { refreshMentionedTranscripts, saveChildTranscript } from "../src/child-transcript.js"
+import { openChildTranscript, removeSessionTranscripts } from "../src/runtime-files.js"
+import { writeStreamMessage } from "../src/stream-write.js"
 import { deliverContinuationResults, pump, readHeldRun, resetTurnStateForTests } from "../src/language-model.js"
 import { captureChildLaunch, hostChildTasks } from "../src/opencode2/child-task.js"
 import type { SessionInfo } from "../src/opencode2/types.js"
@@ -299,6 +302,16 @@ describe("waiting for a background child", () => {
     expect(childWaitRequest({ subagent_await_args: {} })).toEqual({ agentId: "", timeoutMs: 0 })
   })
 
+  it("uses the agent.v1 field numbers for SubagentAwait in both directions", async () => {
+    // Independent transcription of agent.proto: ExecServerMessage #37, Args #1/#2.
+    const raw = Uint8Array.of(8, 57, 0xaa, 2, 6, 10, 1, 97, 16, 0xf4, 3)
+    expect(childWaitRequest(decodeMessage("ExecServerMessage", raw))).toEqual({ agentId: "a", timeoutMs: 500 })
+    const { writes, done } = bounded("wire", async () => ({ state: "complete", text: "ok", calls: 3 }), 0, "a")
+    await done
+    // AgentClientMessage #2, ExecClientMessage #37, complete #1, id #1, count #3, text #4.
+    expect([...writes[0]!]).toEqual([18, 16, 8, 57, 0xaa, 2, 11, 10, 9, 10, 1, 97, 24, 3, 34, 2, 111, 107])
+  })
+
   it.each([
     [{ state: "complete", text: "ready", calls: 2 }, { success: { agent_id: CHILD, final_message: "ready", tool_call_count: 2 } }],
     [{ state: "failed", error: "Model not found" }, { error: { agent_id: CHILD, error: "Model not found" } }],
@@ -383,6 +396,47 @@ describe("waiting for a background child", () => {
     }
   })
 
+  it("bounds a stalled poll by the original deadline and ignores its late answer", async () => {
+    jest.useFakeTimers()
+    let finish!: (state: ChildTaskState) => void
+    let reads = 0
+    const run = bounded("slow", async () => ++reads === 1 ? { state: "running" }
+      : new Promise<ChildTaskState>(resolve => { finish = resolve }), 750)
+    try {
+      await waitUntil(() => reads === 1)
+      jest.advanceTimersByTime(500)
+      await waitUntil(() => reads === 2, 1000)
+      jest.advanceTimersByTime(250)
+      await settles(run.done, 1000)
+      expect(replies(run.writes)).toEqual([{ still_running: { agent_id: CHILD } }])
+    } finally {
+      finish?.({ state: "complete", text: "too late", calls: 0 })
+      run.session.childWaits?.get(57)?.()
+      jest.useRealTimers()
+      await run.done
+    }
+    expect(replies(run.writes)).toHaveLength(1)
+  })
+
+  it("checks access when a reply queued behind another write reaches the stream", async () => {
+    const { session, writes } = liveRun("queue")
+    let release!: () => void
+    const write = session.stream.write
+    session.stream.write = () => new Promise<boolean>(resolve => { release = () => resolve(true) })
+    const previous = writeStreamMessage(session.stream, new Uint8Array(), "previous")
+    await waitUntil(() => !!release)
+    session.stream.write = write
+    let allowed = true
+    session.childTasks = tasks(async () => ({ state: "complete", text: "private", calls: 1 }))
+    const done = awaitChildTask(session, 57, { agentId: CHILD }, () => allowed)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    allowed = false
+    release()
+    await Promise.all([previous, done])
+    expect(replies(writes)[0].error?.error).toContain("not available")
+    expect(control(writes, "stream_close")).toBe(1)
+  })
+
   it("answers an aborted SubagentAwait as aborted, unless the child has settled", async () => {
     for (const [state, reply] of [
       [{ state: "running" }, { error: { agent_id: CHILD, error: "aborted" } }],
@@ -414,6 +468,17 @@ describe("waiting for a background child", () => {
     await cli.done
     expect(replies(cli.writes)[0].error.error).toContain("No background subagent found")
     expect(asked).toHaveLength(5)
+  })
+
+  it.each(["parent", CHILD])("never confirms ownership when the initial lookup stalls for %s", async id => {
+    jest.useFakeTimers()
+    try {
+      const { writes, done } = bounded("initial", tasks(() => new Promise(() => {}),
+        { firstRunning: () => new Promise(() => {}) }), 100, id)
+      jest.advanceTimersByTime(100)
+      await settles(done)
+      expect(replies(writes)[0].error).toMatchObject({ agent_id: id, error: expect.stringContaining("Do not launch it again") })
+    } finally { jest.useRealTimers() }
   })
 
   it("ends a stuck search for the first child when Cursor aborts", async () => {
@@ -462,7 +527,7 @@ describe("waiting for a background child", () => {
     }
   })
 
-  it("leaves a lost stream to the Run", async () => {
+  it("closes the Run on a failed reply even if the frame iterator is still open", async () => {
     const { session, done } = wait("lost", async () => {
       await Promise.resolve()
       session.stream.write = () => { throw new Error("write failed") }
@@ -470,6 +535,8 @@ describe("waiting for a background child", () => {
     })
     await done
     expect(session.childWaits?.size).toBe(0)
+    expect(session.closed).toBe(true)
+    expect(session.closeError?.replaySafe).toBe(false)
   })
 })
 
@@ -591,6 +658,24 @@ describe("a background wait on the Run stream", () => {
     await pumped()
     expect(replies(writes)).toHaveLength(1)
   })
+
+  it("resumes the semantic idle deadline on the same frame read after the wait", async () => {
+    const { session, pumped } = run("idle", [])
+    session.policy = { ...session.policy, semanticIdleMs: 20 }
+    const next = session.frames.next.bind(session.frames)
+    let reads = 0
+    session.frames.next = () => ++reads === 1 ? next() : new Promise(() => {})
+    session.childTasks = tasks(async () => {
+      await waitUntil(() => reads === 2)
+      return { state: "complete", text: "done", calls: 0 }
+    })
+    try {
+      await expect(settles(pumped(), 1000)).rejects.toThrow("Cursor Run sent no frames for 20ms")
+      expect(reads).toBe(2)
+    } finally {
+      sessionManager.close(session)
+    }
+  })
 })
 
 describe("a background child's transcript", () => {
@@ -665,6 +750,55 @@ describe("a background child's transcript", () => {
       { transcript: async () => { allowed = false; return "" } })
     await awaitChildTask(session, 57, { agentId: CHILD, timeoutMs: 0 }, () => allowed)
     expect(replies(writes)[0].error.error).toContain("not available")
+  })
+
+  it("withholds the running child's path and contents on withdrawal during refresh", async () => {
+    const { session, writes } = located("withdrawn")
+    let allowed = true
+    session.childTasks = tasks(running, { transcript: async () => { allowed = false; return "private" } })
+    await awaitChildTask(session, 57, { agentId: CHILD, timeoutMs: 0 }, () => allowed)
+    expect(replies(writes)[0].error?.error).toContain("not available")
+    expect(fs.readFileSync(file, "utf8")).toBe("")
+  })
+
+  it("does not roll back a newer transcript when concurrent lookups finish out of order", async () => {
+    const { session } = located("concurrent")
+    let finish!: (text: string) => void
+    let reads = 0
+    session.childTasks = tasks(running, { transcript: async () => ++reads === 1
+      ? new Promise<string>(resolve => { finish = resolve }) : "new" })
+    const first = saveChildTranscript(session, CHILD)
+    await waitUntil(() => !!finish)
+    await saveChildTranscript(session, CHILD)
+    finish("old")
+    await first
+    expect(fs.readFileSync(file, "utf8")).toBe("new")
+  })
+
+  it("never resurrects a deleted child's file when its pending refresh returns", async () => {
+    const { session } = located("deleted")
+    const sibling = openChildTranscript(root, "parent", "ses_sibling")!
+    session.childTasks = tasks(running, { transcript: async () => {
+      removeSessionTranscripts(root, CHILD)
+      return "late"
+    } })
+    expect(await saveChildTranscript(session, CHILD)).toBeUndefined()
+    expect(fs.existsSync(file)).toBe(false)
+    expect(fs.existsSync(sibling)).toBe(true)
+  })
+
+  it("retries an unsuccessful refresh on the next ordinary read", async () => {
+    const { session } = located("retry")
+    let attempts = 0
+    session.childTasks = tasks(running, { transcript: async () => {
+      if (++attempts === 2) throw new Error("unavailable")
+      return `version ${attempts}`
+    } })
+    await saveChildTranscript(session, CHILD)
+    await saveChildTranscript(session, CHILD)
+    expect(fs.readFileSync(file, "utf8")).toBe("version 1")
+    await refreshMentionedTranscripts(session, { read_args: { path: file } })
+    expect(fs.readFileSync(file, "utf8")).toBe("version 3")
   })
 
   it("is left out when there can be no file", async () => {
