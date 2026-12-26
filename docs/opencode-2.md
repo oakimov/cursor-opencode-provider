@@ -61,8 +61,10 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   conversation in place once. OpenCode does not resume the
   waiting Run after a compaction: its next request opens with the summary as a
   `<conversation-checkpoint>` user message. If Cursor updated its checkpoint
-  for the summary, every turn that starts on that checkpoint leaves the message
-  out and continues the task.
+  for the summary, every turn that starts on that checkpoint leaves the summary
+  out and continues the task. The recent messages OpenCode kept beside it, and its
+  lists of subagents and background work (`experimental.compaction_jobs`), are
+  sent as history before the request.
   Otherwise it sends the host's summary. If the drain ends without a checkpoint
   covering the delivered replies, the provider imports the hook's messages.
   It remembers an incomplete checkpoint across restarts, including when the

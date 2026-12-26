@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- After a compaction on a Cursor model, the recent messages OpenCode kept beside the summary reach Cursor again. On OpenCode 2.x its lists of subagents and background work do too. Without them, agents could repeat finished work and launch subagents that were still running ([#356](https://github.com/oakimov/cursor-opencode-provider/pull/356)).
 - A background shell whose supervisor is killed during or right after startup no longer leaves its output process, watchdog, other helpers, or command group running, even before their PID files are written, and does not remove its job directory until every job process has stopped ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - Helper discovery still finds a live process when the cache path contains non-ASCII characters and the host locale is `C` ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - A failed harness dependency install is retried on the next `scripts/isolated-check.sh` run, even when that failure left `node_modules` behind ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).

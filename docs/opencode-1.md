@@ -147,7 +147,8 @@ messages, the provider delivers them, cancels any call without one (saying the
 tool may have run) and waits for Cursor to end the turn. If Cursor has
 checkpointed those replies, the provider summarizes the conversation in place
 once. OpenCode continues with its synthetic "Continue" message on the
-summarized checkpoint. Cursor CLI never compacts a busy conversation from the
+summarized checkpoint; the provider sends the messages OpenCode kept after the
+summary as history before it. Cursor CLI never compacts a busy conversation from the
 client, and OpenCode does not resume the waiting Run after a compaction. If the
 drain ends without a checkpoint covering the delivered replies, the provider
 imports the transcript. When Cursor does not hold the session's history (another

@@ -424,6 +424,14 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   tag in the request consume the reminder and replay the stopped request.
   Compare whole parts, including those from 1.x pending messages
   (`keeps literal tags separate` in `test/native-compaction.test.ts`).
+- **The summary's message holds more than the summary.** The next Run left the
+  whole `<conversation-checkpoint>` message out because Cursor held the summary.
+  The host's kept messages and its lists of running subagents went with it, and
+  Cursor resumed with a few hundred tokens of conversation. Agents repeated
+  reads and launched subagents that were still running. A test expected the
+  omission. Leave out only what Cursor holds, and check the rest of a host message
+  before dropping it. 1.x keeps those messages after its summary, where the live
+  turn does not reach (`historyKeptBesideSummary`, `test/native-compaction.test.ts`).
 - **Summary preparation is not a history rewrite.** OpenCode 2.1.4 prepares
   failed summaries and unused background precomputes through the compaction
   hook; applying a cached summary skips that hook. Observe the durable ended
