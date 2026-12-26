@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { isSpillWrite, isTerminalRecordRead, runtimeExecMessages, runtimeLayout, sweepRuntimeFiles, RUNTIME_FILE_TTL_MS, MAX_RUNTIME_READ_BYTES, MAX_RUNTIME_WRITE_BYTES, MAX_RUNTIME_SPILL_BYTES, MAX_RUNTIME_SPILL_FILES } from "../src/runtime-files.js"
+import { childTranscripts, isSpillWrite, isTerminalRecordRead, maintainRuntimeFiles, openChildTranscript, removeSessionTranscripts, runtimeExecMessages, writeChildTranscript, runtimeLayout, sweepRuntimeFiles, RUNTIME_FILE_TTL_MS, MAX_RUNTIME_READ_BYTES, MAX_RUNTIME_WRITE_BYTES, MAX_RUNTIME_SPILL_BYTES, MAX_RUNTIME_SPILL_FILES } from "../src/runtime-files.js"
 import { decodeMessageSparse } from "../src/protocol/messages.js"
 import { canSymlinkFiles, directoryLinkType, posixModes } from "./platform.js"
 
@@ -16,6 +16,100 @@ beforeEach(() => {
 })
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
 const result = (frames: Uint8Array[] | undefined, field: string) => decodeMessageSparse<any>("AgentClientMessage", frames![0]!).exec_client_message[field]
+
+describe("subagent transcripts", () => {
+  const read = async (requested: string, owner?: string) => {
+    const frames = await runtimeExecMessages({ id: 1, read_args: { path: requested } }, ctx, true, owner)
+    return frames && result(frames, "read_result")
+  }
+
+  it("are read by their own session only, and never written by Cursor", async () => {
+    const file = openChildTranscript(root, "ses_parent", "ses_child")!
+    expect(file).toBe(path.join(root, "agent-transcripts", "ses_parent", "subagents", "ses_child.jsonl"))
+    expect((await read(file, "ses_parent")).success.content ?? "").toBe("")
+    writeChildTranscript(file, "one\n")
+    expect(openChildTranscript(root, "ses_parent", "ses_child")).toBe(file)
+    expect((await read(file, "ses_parent")).success.content).toBe("one\n")
+    if (posixModes) expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+    expect(childTranscripts(root, "ses_parent")).toEqual(["ses_child"])
+    expect(childTranscripts(root, "ses_other")).toEqual([])
+    for (const owner of ["ses_other", undefined]) expect((await read(file, owner)).file_not_found).toBeDefined()
+    expect((await read(path.join(path.dirname(file), "ses_none.jsonl"), "ses_parent")).file_not_found).toBeDefined()
+    const write = await runtimeExecMessages({ id: 2, write_args: { path: file, file_text: "changed" } }, ctx, true, "ses_parent")
+    expect(result(write, "write_result").error.error).toContain("read-only")
+    expect(fs.readFileSync(file, "utf8")).toBe("one\n")
+  })
+
+  it("leaves any other path under the folder to the host", async () => {
+    const file = openChildTranscript(root, "ses_parent", "ses_child")!
+    for (const other of [path.dirname(file), file.replace(".jsonl", ".txt"), path.join(path.dirname(file), "a b.jsonl"),
+      path.join(root, "agent-transcripts", "ses_parent", "ses_parent.jsonl"), path.join(file, "x")]) expect(await read(other, "ses_parent")).toBeUndefined()
+  })
+
+  it("are not opened for an id that could name another place, or through a link", async () => {
+    for (const [parent, child] of [["..", "ses_child"], ["a/b", "ses_child"], ["ses_parent", "../x"], ["ses_parent", ""]] as const) {
+      expect(openChildTranscript(root, parent, child)).toBeUndefined()
+    }
+    expect(openChildTranscript(undefined, "ses_parent", "ses_child")).toBeUndefined()
+    expect(childTranscripts(undefined, "ses_parent")).toEqual([])
+    const elsewhere = path.join(root, "elsewhere")
+    fs.mkdirSync(path.join(elsewhere, "subagents"), { recursive: true })
+    fs.writeFileSync(path.join(elsewhere, "subagents", "ses_child.jsonl"), "private")
+    fs.mkdirSync(path.join(root, "agent-transcripts"), { recursive: true })
+    fs.symlinkSync(elsewhere, path.join(root, "agent-transcripts", "ses_linked"), directoryLinkType)
+    expect(openChildTranscript(root, "ses_linked", "ses_child")).toBeUndefined()
+    removeSessionTranscripts(root, "ses_child")
+    expect(fs.readFileSync(path.join(elsewhere, "subagents", "ses_child.jsonl"), "utf8")).toBe("private")
+    expect((await read(path.join(root, "agent-transcripts", "ses_linked", "subagents", "ses_child.jsonl"), "ses_linked")).error).toBeDefined()
+  })
+
+  it("expire with their empty folders", () => {
+    const old = openChildTranscript(root, "ses_old", "ses_child")!
+    const mixed = openChildTranscript(root, "ses_mixed", "ses_child")!
+    const fresh = openChildTranscript(root, "ses_mixed", "ses_fresh")!
+    const past = new Date(Date.now() - RUNTIME_FILE_TTL_MS - 1_000)
+    const unrelated = path.join(path.dirname(mixed), "note.txt")
+    fs.writeFileSync(unrelated, "not a transcript")
+    const otherLog = path.join(path.dirname(mixed), "notes.jsonl")
+    fs.writeFileSync(otherLog, "unrelated")
+    for (const file of [old, mixed, unrelated, otherLog]) fs.utimesSync(file, past, past)
+    fs.writeFileSync(path.join(root, "agent-transcripts", "note.txt"), "not ours")
+    maintainRuntimeFiles(runtimeLayout(root), Date.now() + 60_001)
+    expect(fs.existsSync(path.dirname(path.dirname(old)))).toBe(false)
+    expect(fs.existsSync(mixed)).toBe(false)
+    expect(fs.existsSync(fresh)).toBe(true)
+    expect(fs.existsSync(unrelated)).toBe(true)
+    removeSessionTranscripts(root, "ses_mixed")
+    expect(fs.existsSync(fresh)).toBe(false)
+    expect(fs.existsSync(otherLog)).toBe(true)
+    expect(fs.existsSync(path.join(root, "agent-transcripts", "note.txt"))).toBe(true)
+  })
+
+  it("retries a busy file on the next sweep without skipping siblings or touching hard links", () => {
+    const first = openChildTranscript(root, "ses_parent", "ses_one")!
+    const second = openChildTranscript(root, "ses_parent", "ses_two")!
+    const linked = openChildTranscript(root, "ses_parent", "ses_linked")!
+    fs.linkSync(linked, path.join(root, "outside"))
+    expect(openChildTranscript(root, "ses_parent", "ses_linked")).toBeUndefined()
+    const unlink = spyOn(fs, "unlinkSync").mockImplementationOnce(() => { throw new Error("busy") })
+    try { removeSessionTranscripts(root, "ses_parent") } finally { unlink.mockRestore() }
+    expect([first, second].filter(file => fs.existsSync(file))).toHaveLength(1)
+    sweepRuntimeFiles(runtimeLayout(root), Date.now() + RUNTIME_FILE_TTL_MS + 1_000)
+    expect([first, second].filter(file => fs.existsSync(file))).toHaveLength(0)
+    expect(fs.existsSync(linked)).toBe(true)
+  })
+
+  it("rechecks the transcript directory after an asynchronous host lookup", () => {
+    const file = openChildTranscript(root, "ses_parent", "ses_child")!
+    const folder = path.dirname(file)
+    const replacement = path.join(root, "replacement")
+    fs.mkdirSync(replacement)
+    fs.renameSync(folder, folder + "-old")
+    fs.symlinkSync(replacement, folder, directoryLinkType)
+    expect(() => writeChildTranscript(file, "new")).toThrow()
+    expect(fs.readdirSync(replacement)).toEqual([])
+  })
+})
 
 describe("provider-owned runtime files", () => {
   it("bounds total spill bytes even when concurrent writes use fresh filenames", async () => {

@@ -19,6 +19,7 @@ import {
 } from "../src/opencode2/catalog.js"
 import { applyCursorIntegration } from "../src/opencode2/integration.js"
 import { assertToolPermission } from "../src/opencode2/permissions.js"
+import { hostChildTasks } from "../src/opencode2/child-task.js"
 import { registerCursorImageSaveTool } from "../src/opencode2/image-save-tool.js"
 import { registerTodoTools } from "../src/opencode2/todo-tools.js"
 import { registerCursorUsage } from "../src/opencode2/usage.js"
@@ -143,6 +144,8 @@ void (async () => {
   const provider: string | undefined = info.model?.providerID
   void provider
   const loc: string = ctx.location.directory
+  const running: string | undefined = await hostChildTasks(ctx.session).firstRunning("s")
+  void running
   await ctx.session.switchAgent({ sessionID: "s", agent: "build" })
   await ctx.session.synthetic({ sessionID: "s", text: "go" })
   await ctx.session.prompt({ sessionID: "s", text: "go" })

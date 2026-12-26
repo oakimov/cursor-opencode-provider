@@ -14,7 +14,8 @@ import {
   CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION,
 } from "./shared.js"
 import { createSdk, cursorApiBaseURL, cursorGetServerConfigTelemetryEnabled, isCursorPackage } from "./plugin-core.js"
-import { opencode2PlanDir, opencodeGlobalCacheDir, setNativePlansDir } from "./context/paths.js"
+import { opencode2PlanDir, opencodeGlobalCacheDir, opencodeProjectDir, setNativePlansDir } from "./context/paths.js"
+import { removeSessionTranscripts } from "./runtime-files.js"
 import {
   discoverModelCache,
   isCacheFresh,
@@ -81,6 +82,7 @@ import {
 } from "./protocol/switch-mode.js"
 import { isHostPlanAgent, type HostPrimaryAgent } from "./protocol/cursor-mode.js"
 import { CursorPlugin } from "./plugin.js"
+import { captureChildLaunch, hostChildTasks } from "./opencode2/child-task.js"
 import { nativeToolRefusal, preserveNativeToolResults, type ToolRefusal } from "./opencode2/tool-results.js"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import type { CreateCursorOptions } from "./index.js"
@@ -425,6 +427,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       cacheDir,
       ...hostOptions,
       nativeMedia: providerID === CURSOR_PROVIDER_ID ? nativeMedia : undefined,
+      childTasks: providerID === CURSOR_PROVIDER_ID ? hostChildTasks(ctx.session) : undefined,
       // Resolve the current login for every Run, including during compaction.
       getAccessToken: (request) => requireCursorAccessToken(ctx.integration, request),
       defaultDialect: OPENCODE_2_TOOL_DIALECT,
@@ -504,6 +507,10 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           const refusal = nativeToolRefusal(event.error)
           if (refusal) rememberRefusal(executionID, refusal)
         } else refusals.delete(executionID)
+        if (event.tool === "subagent" && event.status === "completed"
+          && captureChildLaunch(event.sessionID, executionID, event.result)) {
+          trace(`opencode2 subagent: matched launch receipt callID=${executionID}`)
+        }
         if (!isShellTool(event.tool)) return
         try {
           if (event.status !== "completed") {
@@ -919,8 +926,10 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       if (typeof type !== "string") return
       const sessionID = eventPayload(event)?.sessionID
       if (typeof sessionID !== "string") return
-      if (type === "session.deleted") cursorPrimaries.delete(sessionID)
-      else if (EXECUTION_ENDED.has(type)) usage?.executionEnded(sessionID)
+      if (type === "session.deleted") {
+        cursorPrimaries.delete(sessionID)
+        removeSessionTranscripts(opencodeProjectDir(getSessionDirectory(sessionID) ?? workspaceRoot), sessionID)
+      } else if (EXECUTION_ENDED.has(type)) usage?.executionEnded(sessionID)
     }
 
     // Own the observer before iteration: an iterator can throw synchronously

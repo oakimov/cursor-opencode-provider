@@ -229,6 +229,7 @@ CHECK_READ_PATHS=(
 CHECK_ERROR_PATHS=(
   src/agent-url.ts
   src/auth-renewal.ts
+  src/child-task.ts
   src/compaction-run.ts
   src/errors.ts
   src/language-model.ts

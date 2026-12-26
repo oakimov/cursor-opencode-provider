@@ -39,11 +39,12 @@ export async function waitForStreamWrites(stream: BidiStream): Promise<void> {
  * Keep awaited protocol writes ordered per Run stream. A large reply must
  * drain before another reply or heartbeat is queued; otherwise one writer
  * observes the backlog created by ignored `false` write() results.
- * `shouldWrite` is asked when the message's turn comes; false skips it.
+ * At the front of the queue, check `shouldWrite` and only then build a
+ * deferred reply whose contents depend on current permissions.
  */
 export async function writeStreamMessage(
   stream: BidiStream,
-  message: Uint8Array,
+  message: Uint8Array | (() => Uint8Array),
   operation: string,
   shouldWrite?: () => boolean,
 ): Promise<boolean> {
@@ -51,7 +52,7 @@ export async function writeStreamMessage(
   const current = (previous ? previous.catch(() => undefined) : Promise.resolve())
     .then(async () => {
       if (shouldWrite && !shouldWrite()) return false
-      await writeStreamMessageNow(stream, message, operation)
+      await writeStreamMessageNow(stream, typeof message === "function" ? message() : message, operation)
       return true
     })
   streamWriteChains.set(stream, current)

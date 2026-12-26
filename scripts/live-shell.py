@@ -629,8 +629,13 @@ def parallel(server):
     for probe in reversed(probes):
         probe.release.touch()
         wait_for(probe.finished.exists, 10, "A parallel background shell did not finish")
-    for probe, handle in zip(probes, handles):
-        assert_notice(server, session, probe, handle)
+        if server.major == 1:
+            # Only an idle classic session receives a synthetic part. A completion
+            # during the other follow-up can go straight to its active Cursor Run.
+            assert_notice(server, session, probe)
+    if server.major == 2:
+        for probe, handle in zip(probes, handles):
+            assert_notice(server, session, probe, handle)
     # The second notice must not have repeated the first.
     for probe, handle in zip(probes, handles):
         assert_notice(server, session, probe, handle)

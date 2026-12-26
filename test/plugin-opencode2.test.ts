@@ -49,7 +49,8 @@ import { listenForHostSteers, matchEarlySteers, recordEarlySteer, resetHostSteer
 import { nativeShellView, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { toolResultFailure } from "../src/opencode2/tool-results.js"
 import { discardPendingCursorImage, stageCursorImage } from "../src/image-staging.js"
-import { hostPlansDir, opencode2PlanDir, setHostCacheDirOverride, setNativePlansDir } from "../src/context/paths.js"
+import { hostPlansDir, opencode2PlanDir, opencodeProjectDir, setHostCacheDirOverride, setNativePlansDir } from "../src/context/paths.js"
+import { openChildTranscript } from "../src/runtime-files.js"
 import { hostSkillFiles, resetHostSkillFilesForTests } from "../src/context/skills.js"
 import { readCache, writeCache } from "../src/models.js"
 import { resetClientVersionCache } from "../src/protocol/client-version.js"
@@ -1415,6 +1416,58 @@ describe("opencode2 setup", () => {
       result,
     })
     expect(result.output).toBe("hello\n")
+  })
+
+  test("session.deleted reclaims child and parent transcripts across plugin reloads", () => withTempHostCache(async () => {
+    const { ctx } = fakeContext()
+    const bus = fakeEventBus()
+    ctx.event.subscribe = bus.subscribe
+    const root = opencodeProjectDir(ctx.location.directory)
+    const first = openChildTranscript(root, "ses_parent", "ses_child")!
+    const sibling = openChildTranscript(root, "ses_parent", "ses_other")!
+    const nested = openChildTranscript(root, "ses_child", "ses_nested")!
+    const unrelated = openChildTranscript(root, "ses_elsewhere", "ses_keep")!
+    const cleanup = await setupPlugin(ctx)
+    try {
+      // Session.remove in OpenCode 2.6.7 packages/core/src/session.ts sends only sessionID.
+      await bus.publish({ type: "session.execution.succeeded", data: { sessionID: "ses_child" } })
+      expect(existsSync(first)).toBe(true)
+      await bus.publish({ type: "session.deleted", data: { sessionID: "ses_child" } })
+      await waitUntil(() => !existsSync(first) && !existsSync(nested))
+      expect(existsSync(sibling)).toBe(true)
+      await bus.publish({ type: "session.deleted", data: { sessionID: "ses_parent" } })
+      await waitUntil(() => !existsSync(join(root, "agent-transcripts", "ses_parent")))
+      expect(existsSync(unrelated)).toBe(true)
+    } finally { await cleanup() }
+  }))
+
+  test("subagent execute.after records the child from a completed launch only", async () => {
+    const { ctx, hooks } = fakeContext()
+    await setupPlugin(ctx)
+    const frames = { next: async () => ({ done: true as const, value: undefined }) }
+    const session = sessionFixture({
+      sessionId: "launch", conversationId: "launch-conversation", openCodeSessionId: "parent", frames,
+      stream: { write() {}, end() {}, destroy() {}, isClosed: () => false, frames: () => ({ [Symbol.asyncIterator]: () => frames }) } as any,
+      pending: new Map(), displayToolCalls: new Map(), nextBridgedExecId: 900_000, blobs: new Map(), toolDescriptors: [],
+      requestContext: {}, allowTools: true, pumpActive: false, heartbeat: null,
+      usageEstimate: { inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, reasoningTokens: 0 },
+    })
+    sessionManager.registerPending(7, session, "subagent_result", "subagent", false, {})
+    const launch = { sessionID: "ses_child", status: "running" }
+    const finish = (event: Record<string, unknown>) => hooks.get("tool.execute.after")!({
+      tool: "subagent", sessionID: "parent", agent: "build", messageID: "message", id: "cursor_launch_7", input: {}, ...event,
+    })
+    const child = () => session.pending.get(7)?.resultMetadata?.hostChildID
+    try {
+      await finish({ status: "error", error: new Error("denied"), result: { metadata: launch } })
+      expect(child()).toBeUndefined()
+      await finish({ status: "completed", tool: "read", result: { metadata: launch } })
+      expect(child()).toBeUndefined()
+      await finish({ status: "completed", result: { metadata: launch, output: { ...launch, output: "Started" } } })
+      expect(child()).toBe("ses_child")
+    } finally {
+      sessionManager.dispose()
+    }
   })
 
   test("cleanup disposes every registration", async () => {

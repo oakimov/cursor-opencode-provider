@@ -14,6 +14,7 @@ import {
   type RunInjection,
 } from "../src/replay-safety.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
+import { shellIdFromWaitArgs } from "../src/shell-completion.js"
 
 function varint(value: number): number[] {
   const out: number[] = []
@@ -232,11 +233,65 @@ describe("Cursor-side waits", () => {
     safety.markBarrier("non-control-exec")
     safety.recordExec(50, "wait")
     safety.recordProviderAnswer(50, "terminal-read")
-    // A claimed completion adds nothing, whatever its result.
+    // A claimed completion leaves history usable, whatever its result.
     safety.recordToolLifecycle(analyze(true, taskArgs, bytes(4, bytes(1, [...task, ...number(7, 0)]))))
     expect(state.historyRebaseUnsafe).toBeUndefined()
-    expect(state.waitCalls).toEqual({ wait: { args: expect.any(String) } })
+    expect(state.waitCalls).toEqual({ wait: { args: expect.any(String), ended: true } })
     expect(announcedCallsClaimed(state)).toBe(true)
+  })
+
+  describe("polled in the cut attempt (#355)", () => {
+    const poll = (safety: AttemptReplaySafety, id: number, { callId = "wait" as string | null, shell = 7, ended = false } = {}) => {
+      safety.markBarrier("non-control-exec", id)
+      safety.recordExec(id, callId ?? undefined)
+      safety.recordTerminalRead(id, ended, waitArgs => shellIdFromWaitArgs(waitArgs) === shell)
+    }
+    /** The wait starts in the step before the one `record` describes. */
+    const rebuildable = (record: (safety: AttemptReplaySafety) => void, state: ReplaySafetyState = {}) => {
+      new AttemptReplaySafety("run", state).recordToolLifecycle(analyze(false, taskArgs))
+      const safety = new AttemptReplaySafety("run", state)
+      record(safety)
+      return safety.applyTo(new CursorTransportError("drop", { transient: true, replaySafe: true })).replayBarrierRebuildable === true
+    }
+    const finished = bytes(4, bytes(1, [...task, ...number(7, 0)]))
+    const matched = bytes(4, bytes(2, [...task, ...text(6, "ready")]))
+
+    it("is no barrier while the wait is open or after it times out", () => {
+      const state: ReplaySafetyState = {}
+      expect(rebuildable((safety) => { poll(safety, 50); poll(safety, 51) }, state)).toBe(true)
+      expect(announcedCallsClaimed(state)).toBe(true)
+      expect(historyCoverage(state, new Set())).toEqual({ hostExecs: 0, answers: { "terminal-read": 2 }, complete: true })
+      expect(rebuildable((safety) => { poll(safety, 50); safety.recordToolLifecycle(analyze(true, taskArgs, timedOut)) })).toBe(true)
+    })
+
+    it.each([
+      ["a poll that read the shell's end", (safety) => poll(safety, 50, { ended: true })],
+      ["a poll of another shell", (safety) => poll(safety, 50, { shell: 8 })],
+      ["a read the model made itself", (safety) => poll(safety, 50, { callId: "read" })],
+      ["a read without a call id", (safety) => poll(safety, 50, { callId: null })],
+      ["a finished wait", (safety) => { poll(safety, 50); safety.recordToolLifecycle(analyze(true, taskArgs, finished)) }],
+      ["a regex match", (safety) => { poll(safety, 50); safety.recordToolLifecycle(analyze(true, taskArgs, matched)) }],
+      ["a poll after the wait timed out", (safety) => {
+        poll(safety, 50); safety.recordToolLifecycle(analyze(true, taskArgs, timedOut)); poll(safety, 51)
+      }],
+      ["a poll after the wait finished", (safety) => {
+        poll(safety, 50); safety.recordToolLifecycle(analyze(true, taskArgs, finished)); poll(safety, 51)
+      }],
+      ["other output", (safety) => { poll(safety, 50); safety.markBarrier("visible-text") }],
+      ["the start of the wait", (safety) => {
+        safety.recordToolLifecycle(analyze(false, taskArgs, undefined, [], "second")); poll(safety, 50, { callId: "second" })
+      }],
+    ] as Array<[string, (safety: AttemptReplaySafety) => void]>)("keeps %s a barrier", (_name, record) => {
+      expect(rebuildable(record)).toBe(false)
+    })
+
+    it("carries the end of a polled wait into no later attempt", () => {
+      const state: ReplaySafetyState = {}
+      rebuildable((safety) => { poll(safety, 50); safety.recordToolLifecycle(analyze(true, taskArgs, finished)) }, state)
+      const next = new AttemptReplaySafety("run", state)
+      next.recordToolLifecycle(analyze(true, taskArgs, finished))
+      expect(next.applyTo(new CursorTransportError("drop", { transient: true, replaySafe: true })).replayBarrier).toBeUndefined()
+    })
   })
 
   it("does not account for a completion whose args changed since the start", () => {

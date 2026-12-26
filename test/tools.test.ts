@@ -42,7 +42,7 @@ import {
   OPENCODE_2_TOOL_DIALECT,
   misplacedShellCommand,
 } from "../src/protocol/tools.js"
-import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
+import { decodeMessage, decodeMessageSparse, encodeMessage } from "../src/protocol/messages.js"
 import { advertisedToolNamesFromDescriptors, parseDisplayToolCall } from "../src/protocol/tool-call-bridge.js"
 import { encodeJsonAsValue } from "../src/protocol/struct.js"
 
@@ -1217,9 +1217,11 @@ describe("parseExecServerMessage", () => {
         description: "Inspect the MCP import bridge",
         prompt: "Inspect the MCP import bridge",
         sessionID: "ses_previous",
-        background: true,
       },
+      resultMetadata: { run_in_background: true },
     })
+    // OpenCode 2's `subagent` has no such input: it always runs in the background.
+    expect(parsed!.args.background).toBeUndefined()
     expect(parsed!.args.subagent_type).toBeUndefined()
     expect(parsed!.args.task_id).toBeUndefined()
   })
@@ -1720,19 +1722,20 @@ describe("buildExecClientMessages", () => {
     })
   })
 
-  it("marks asynchronous OpenCode task launch as background USER_REQUEST", () => {
+  it.each([
+    ["AGENT_REQUEST when Cursor asked for it", { run_in_background: true }, 1],
+    ["USER_REQUEST when the user moved a foreground task", undefined, 2],
+  ] as const)("marks a background OpenCode 1.x task as %s, without its launch text as the answer", (_name, resultMetadata, reason) => {
     const frames = buildExecClientMessages({
       execId: 37,
       resultField: "subagent_result",
-      output: '<task id="ses_bg" name="explore" state="running">',
+      // OpenCode 1.19.6 packages/opencode/src/tool/task.ts `renderOutput` + BACKGROUND_STARTED.
+      output: '<task id="ses_bg" state="running">\n<summary>Background task started</summary>\n<task_result>\nThe task is working in the background.\n</task_result>\n</task>',
       toolName: "task",
+      resultMetadata,
     })
-    const success = decodeMessage<any>("AgentClientMessage", frames[0])
-      .exec_client_message.subagent_result.success
-    expect(success).toMatchObject({
-      agent_id: "ses_bg",
-      background_reason: 2,
-    })
+    const { success } = decodeMessageSparse<any>("AgentClientMessage", frames[0]!).exec_client_message.subagent_result
+    expect(success).toEqual({ agent_id: "ses_bg", tool_call_count: 0, background_reason: reason })
   })
 
   it("uses read_result success oneof (agent.v1), not flat content", () => {

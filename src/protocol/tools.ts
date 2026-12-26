@@ -817,8 +817,8 @@ export function remapNativeSubagentForCatalog(
         agent: subagentType,
         description,
         prompt,
+        // OpenCode 2 always runs a subagent in the background and takes no `background` input.
         ...(resumeAgentId ? { sessionID: resumeAgentId } : {}),
-        ...(parsed.args.background === true ? { background: true } : {}),
       }
     : {
         description,
@@ -1596,7 +1596,10 @@ export function parseExecServerMessage(
       args,
       resultField,
       resultMetadata: cursorSubagentType
-        ? { cursor_subagent_type: cursorSubagentType }
+        ? {
+            cursor_subagent_type: cursorSubagentType,
+            ...(raw.run_in_background === true ? { run_in_background: true } : {}),
+          }
         : undefined,
       localError:
         prompt && cursorSubagentType
@@ -2543,17 +2546,6 @@ export function buildUnsupportedExecDeny(input: {
             id: execId,
             local_execution_time_ms: 0,
             redacted_read_result: { error: { path: "", error: reason } },
-          },
-        }),
-      )
-      break
-    case "subagent_await_result":
-      frames.push(
-        encodeMessage("AgentClientMessage", {
-          exec_client_message: {
-            id: execId,
-            local_execution_time_ms: 0,
-            subagent_await_result: { error: { error: reason } },
           },
         }),
       )
@@ -3670,6 +3662,15 @@ export function buildTypedExecResult(
       }
     }
     case "subagent_result": {
+      // A launch has no final message, as in Cursor CLI: the host's launch text is
+      // not the child's answer. The id is from OpenCode 2's structured receipt.
+      if (!error && typeof resultMetadata?.hostChildID === "string") {
+        return { success: {
+          agent_id: resultMetadata.hostChildID, tool_call_count: 0, background_reason: BACKGROUND_AGENT_REQUEST,
+          // Cursor IDE names the transcript here; Cursor CLI leaves it out.
+          ...(typeof resultMetadata.hostTranscriptPath === "string" ? { transcript_path: resultMetadata.hostTranscriptPath } : {}),
+        } }
+      }
       const task = parseOpenCodeTaskOutput(output)
       if (error || task.state === "error") {
         return {
@@ -3679,14 +3680,21 @@ export function buildTypedExecResult(
           },
         }
       }
+      if (task.state === "running") {
+        // OpenCode 1.x also returns a foreground task the user moved to the background.
+        return { success: {
+          agent_id: task.agentId ?? "",
+          tool_call_count: 0,
+          background_reason: resultMetadata?.run_in_background === true
+            ? BACKGROUND_AGENT_REQUEST : BACKGROUND_USER_REQUEST,
+        } }
+      }
       return {
         success: {
           agent_id: task.agentId ?? "",
           ...(task.message !== undefined ? { final_message: task.message } : {}),
           tool_call_count: 0,
-          // OpenCode marks an asynchronous launch as state="running". Cursor's
-          // canonical USER_REQUEST enum value is 2; foreground/default is 0.
-          background_reason: task.state === "running" ? 2 : 0,
+          background_reason: 0,
         },
       }
     }
@@ -3695,6 +3703,21 @@ export function buildTypedExecResult(
       if (error) return { error: { error } }
       return { success: { content: output } }
   }
+}
+
+/** Cursor's `SubagentBackgroundReason`: who put the subagent in the background. Cursor tells the model. */
+const BACKGROUND_AGENT_REQUEST = 1
+const BACKGROUND_USER_REQUEST = 2
+
+/**
+ * What OpenCode told the model when it put a subagent in the background: do not
+ * poll or duplicate its work, and its report arrives by itself. The launch reply
+ * has no field for it, so it rides on that result as hook context.
+ */
+export function backgroundLaunchNote(output: string, resultMetadata?: Record<string, unknown>): string | undefined {
+  if (typeof resultMetadata?.hostChildID === "string") return output
+  const task = parseOpenCodeTaskOutput(output)
+  return task.state === "running" ? task.message : undefined
 }
 
 function parseOpenCodeTaskOutput(output: string): {

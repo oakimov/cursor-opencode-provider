@@ -126,6 +126,7 @@ and review-skill copies agree. Use `sessionFixture` in tests instead of casting 
 | Child processes (`git`, device id, `ps`): hidden, shell-free, own stdio | `src/subprocess.ts` |
 | Pricing, billing, shared plain data | `src/pricing.ts`, `src/pricing-data.ts`, `src/billing.ts`, `src/process-shared.ts` |
 | HTTP/2, proxy, ordered writes | `src/transport/`, `src/stream-write.ts` |
+| Background subagent launch receipt and wait | `src/child-task.ts`, `src/opencode2/child-task.ts` |
 | Planning, image staging/save | `src/host-agent-mode.ts`, `src/host-plan-file.ts`, `src/image-staging.ts`, `src/image-save.ts` |
 | Plan usage limits (2.x): fetch, shared cache, text, RPC, TUI and desktop display | `src/usage-limits.ts`, `src/usage-fetch.ts`, `src/usage-cache.ts`, `src/usage-format.ts`, `src/usage-ui.ts`, `src/usage-feed.ts`, `src/opencode2/usage.ts`, `src/opencode2/usage-rpc.ts`, `src/tui/`, `src/gui/` |
 
@@ -336,7 +337,11 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   frames strictly match a timed-out wait or a full-length sleep (`cursorWait`). A new
   file's empty edit read or a Task attachment read needs its call's host result
   instead (`historyCoverage`). Refusals and other answers still need a result,
-  and any answer in the cut attempt except a spill write stays a barrier.
+  and any answer in the cut attempt stays a barrier, except a spill write and a
+  poll of an open AwaitShell: one that names the wait's call id and its shell and
+  did not show the shell's end (`recordTerminalRead`, recorded before the reply).
+  A polled wait that ends in anything but a timeout is a barrier again. A failed
+  reply carries its attempt's barriers like any other failure (`finalizeFailure`).
   Include all completed tool steps; never resume their earlier checkpoint. Other barriers
   stay final. Cursor's `user_message_appended` echo of the Run's own delivered
   steer or host note (its `message_id` and text, nothing else) stays a stateful
@@ -418,6 +423,22 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - `WriteArgs.file_bytes` and `encoding_hint` are content. Private legacy-edit
   reads need complete correlated content after the exact host-authorized read,
   including workspace files and external/symlink-escaped files. Final mutation remains a host edit/patch.
+- A background subagent's launch reaches Cursor with its id and
+  `background_reason`, never with the host's launch text as `final_message`.
+  That text tells the model not to poll or duplicate the child's work: send it as
+  hook context on the same result (`backgroundLaunchNote`).
+  Cursor CLI's wait is exec #28 with `resume_agent_id`, `readonly` and no prompt
+  (`childWaitRequest`): answer it beside the pump, with 3 s exec heartbeats, when
+  the child settles or Cursor aborts the exec (`awaitChildTask`). Check ownership
+  by the host's `parentID`, not per Run. `SubagentAwait` #37 is Cursor IDE's
+  alone: copy the IDE's results and its exact `timeout_ms`, and always answer it
+  in its own result field. A reply about a child that could not be checked must
+  not invite a second launch.
+- The launch and #37 replies name a child transcript in Cursor's JSONL format
+  under the project folder's `agent-transcripts/` (`src/child-transcript.ts`),
+  never in `CURSOR_AGENT_TRANSCRIPTS_FOLDER`. Rewrite it before any exec that
+  mentions the folder. Only the parent session reads it; such a read stays a
+  replay barrier.
 - AskQuestion is an interaction query, not an exec. Preserve CLI option/freeform,
   rejection and synchronous/async behavior; async completion echoes the original
   argument bytes. Bridge only through an advertised permitted `question`.
