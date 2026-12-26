@@ -220,6 +220,27 @@ def validate_update(value: object) -> list[str]:
     return []
 
 
+def withheld_by_failure(check: dict, checks: list) -> bool:
+    """Whether a live check did not run because the revision failed its isolated check.
+
+    That check hands over the key only when it passes, so a revision with a
+    defect that fails it can never have the live evidence. Its findings can
+    still be published. A failure attributed to the baseline or the environment
+    is not the revision's: those have to be solved and the live check run.
+    """
+    return (
+        check.get("withheldBy") == "isolated-check"
+        and check.get("status") == "unavailable"
+        and "exitCode" not in check
+        and check.get("name") not in {"diff", "adversarial", "isolated-check"}
+        and any(
+            isinstance(other, dict) and other.get("name") == "isolated-check"
+            and other.get("status") == "failed" and "failure" not in other
+            for other in checks
+        )
+    )
+
+
 def validate_result(result: dict, *, require_commands: bool = False, require_inline: bool = False) -> list[str]:
     problems: list[str] = []
     extra = sorted(set(result) - RESULT_KEYS)
@@ -262,7 +283,7 @@ def validate_result(result: dict, *, require_commands: bool = False, require_inl
             if (
                 not isinstance(check, dict)
                 or not {"name", "status", "detail"} <= set(check)
-                or set(check) - {"name", "status", "detail", "exitCode", "failure"}
+                or set(check) - {"name", "status", "detail", "exitCode", "failure", "withheldBy"}
             ):
                 problems.append(f"checks[{index}]")
                 continue
@@ -296,6 +317,8 @@ def validate_result(result: dict, *, require_commands: bool = False, require_inl
                     or name in {"diff", "adversarial"}
                 ):
                     problems.append(f"checks[{index}].failure")
+            if "withheldBy" in check and not withheld_by_failure(check, checks):
+                problems.append(f"checks[{index}].withheldBy")
             if name == "diff":
                 diff_status = check.get("status")
             if name == "adversarial":
@@ -499,7 +522,10 @@ def validate_result(result: dict, *, require_commands: bool = False, require_inl
         problems.append("outcome")
     if outcome == "findings" and (
         not findings
-        or any(check.get("status") == "unavailable" for check in checks if isinstance(check, dict))
+        or any(
+            check.get("status") == "unavailable" and not withheld_by_failure(check, checks)
+            for check in checks if isinstance(check, dict)
+        )
         or diff_status != "passed"
     ):
         problems.append("outcome")
@@ -665,6 +691,8 @@ def public_review(result: dict, *, inline_updates: bool = False) -> tuple[str, l
         if "failure" in check:
             failure = check["failure"]
             lines.append(f"  Failure cause: {failure['cause']}. {failure['evidence'].strip()}")
+        if "withheldBy" in check:
+            lines.append(f"  Not run, because {check['withheldBy']} failed on this revision.")
     if result["limitations"]:
         lines.extend(["", "Limitations:"])
         lines.extend(f"- {item.strip()}" for item in result["limitations"])

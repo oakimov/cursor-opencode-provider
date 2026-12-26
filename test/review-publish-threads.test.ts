@@ -407,6 +407,52 @@ describe.skipIf(posixOnly)("review evidence gate", () => {
     }
   })
 
+  it("publishes a finding that failed the isolated check, although that withheld the live evidence", () => {
+    const { directory, payload, bin, state } = freshReview("review-withheld-")
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
+    const source = path.join(directory, "result.json")
+    const base = structuredResult()
+    const others = base.checks.filter((check) => check.name !== "isolated-check")
+    const failed = { name: "isolated-check", status: "failed", exitCode: 1, detail: "One unit test of the changed code fails." }
+    const live = { name: "live-shell", status: "unavailable", withheldBy: "isolated-check", detail: "The live shell scenario did not run." }
+    const defect = { id: "failing-test", check: "isolated-check", observation: "The test of the changed code fails.",
+      classification: "defect", basis: "The reported race makes it fail.", candidates: [base.findings[0]!.id] }
+    const render = (checks: object[], diagnostics: object[], outcome = "findings") => {
+      fs.rmSync(payload, { force: true })
+      const result = structuredResult({ outcome, checks, ...(outcome === "clean" ? { findings: [] } : {}) })
+      fs.writeFileSync(source, JSON.stringify(result))
+      fs.writeFileSync(path.join(directory, "ledger.json"), JSON.stringify({ ...evidenceLedger(result), diagnostics }))
+      return run(["render", source, payload], env)
+    }
+    try {
+      const accepted = render([...others, failed, live], [defect])
+      expect(accepted.status, accepted.stderr).toBe(0)
+      expect(JSON.parse(fs.readFileSync(payload, "utf8")).body).toContain(
+        "- live-shell: unavailable. The live shell scenario did not run.\n  Not run, because isolated-check failed on this revision.\n")
+
+      const { withheldBy: _withheldBy, ...unexplained } = live
+      const environment = { ...failed, failure: { cause: "environment", evidence: "The machine has no namespaces." } }
+      const unrelated = { ...defect, classification: "environment", candidates: [] }
+      for (const [name, checks, diagnostics, problem, outcome] of [
+        ["no reason", [...others, failed, unexplained], [defect], "outcome"],
+        ["a passed check withholds nothing", [...others, { ...failed, status: "passed", exitCode: 0 }, live], [], "withheldBy"],
+        ["not the revision's failure", [...others, environment, live], [unrelated], "withheldBy"],
+        ["not the revision's failure, by its diagnosis", [...others, failed, live], [unrelated], "diagnostics.withheldBy"],
+        ["one more cause", [...others, failed, live], [defect, { ...unrelated, id: "other" }], "diagnostics.withheldBy"],
+        ["the diff itself", [...others.filter((check) => check.name !== "diff"), failed, { ...live, name: "diff" }], [defect], "withheldBy"],
+        ["a clean review", [...others, failed, live], [unrelated], "outcome", "clean"],
+      ] as const) {
+        const refused = render([...checks], [...diagnostics], outcome)
+        expect(refused.status, `${name}: ${refused.stderr}`).toBe(2)
+        expect(refused.stderr, name).toContain(problem)
+        expect(fs.existsSync(payload), name).toBe(false)
+      }
+      expect(callsOf(state)).toEqual([])
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it("keeps a defect on the reviewed head actionable when another revision fixes it", () => {
     const { directory, payload, approval, bin, state } = freshReview("review-revision-scope-")
     const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }

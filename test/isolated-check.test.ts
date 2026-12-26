@@ -941,7 +941,7 @@ exit 0
 
     function checkLive(
       selected: ReadonlyArray<keyof typeof runners>,
-      { pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "", key = "harmless", modules = true, hosts = undefined as { recorded?: string; installed: Record<string, string> } | undefined } = {},
+      { pinned = false, push = "newer" as "newer" | "replaced", pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "", key = "harmless", modules = true, hosts = undefined as { recorded?: string; installed: Record<string, string> } | undefined } = {},
     ) {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-live-fetch-"))
       const origin = path.join(directory, "origin")
@@ -988,6 +988,7 @@ exit 0
         git("-C", origin, "checkout", "-q", "-b", "change")
         const reviewed = commit("reviewed")
         const pushed = commit("pushed later")
+        const replaced = git("-C", origin, "commit-tree", `${pushed}^{tree}`, "-p", base, "-m", "replaced")
         git("-C", origin, "update-ref", "refs/pull/156/head", reviewed)
         const result = bashHere(`
           set -euo pipefail
@@ -1008,14 +1009,15 @@ exit 0
           ${Object.values(runners).filter(name => !pushDuringControl || name !== "check_run_live_narration").map((name) => `${name}() { live_stub ${name} "$1"; }`).join("\n")}
           ${before}
           ${hosts ? "check_ask_hosts=1" : ""}
-          check_main 156 ${selected.join(" ")}
+          check_main 156 ${pinned ? '--commit "$REVIEWED_SHA"' : ""} ${selected.join(" ")}
         `, {
           ...env,
           CHANGED: changed,
           CHECKOUT: checkout,
           ORIGIN: origin,
           BASE_SHA: base,
-          PUSHED_SHA: pushWhileChecking ? pushed : "",
+          REVIEWED_SHA: reviewed,
+          PUSHED_SHA: !pushWhileChecking ? "" : push === "newer" ? pushed : replaced,
           DURING_CONTROL: pushDuringControl ? pushed : "",
           CURSOR_REVIEW_TRUST: trust ? "1" : "",
           CURSOR_REVIEW_TRUST_SHA: trust ? reviewed : "",
@@ -1052,6 +1054,30 @@ exit 0
       expect(result.stdout).toContain("UNIT_TESTS=passed")
       expect(result.stderr).toContain(`Refusing to forward the key. Fetched ${result.pushed}; trusted ${result.reviewed}`)
       expect(result.stdout).not.toContain("key=")
+    })
+
+    it("checks and tests the commit asked for, also after newer pushes", () => {
+      // Pushed before the check starts, and while it runs.
+      const late = checkLive(["--live-shell"], { pinned: true, before: 'git -C "$ORIGIN" update-ref refs/pull/156/head change' })
+      const during = checkLive(["--live-shell"], { pinned: true, pushWhileChecking: true })
+      for (const result of [late, during]) {
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.stdout).toContain(`Check commit: ${result.reviewed}\n`)
+        expect(result.stdout).not.toContain(result.pushed)
+        expect(result.stdout).toContain("check_run_live_shell tree=reviewed key=present")
+        expect(result.stderr).toContain(`The pull request is now at ${result.pushed}. Checking the requested ${result.reviewed}.`)
+      }
+    })
+
+    it("refuses a commit the pull request no longer has", () => {
+      const result = checkLive(["--live-shell"], { pinned: true, pushWhileChecking: true, push: "replaced" })
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(2)
+      expect(result.stderr).toContain(`Commit ${result.reviewed} is not in pull request 156`)
+      expect(result.stdout).not.toContain("key=")
+      const malformed = bashHere("source scripts/isolated-check.sh; git() { echo called; }; check_main 156 --commit abc123", {})
+      expect(malformed.status).toBe(2)
+      expect(malformed.stderr).toBe("--commit needs a commit of 40 lowercase hex characters.\n")
+      expect(malformed.stdout).toBe("")
     })
 
     it("rechecks the trusted head before the second narration boundary", () => {

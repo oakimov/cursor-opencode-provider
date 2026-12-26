@@ -434,8 +434,12 @@ threads before approval.
 For every pull request, run the isolated check. It fetches that revision, copies it with `git archive`, and removes the copy on every exit path:
 
 ```bash
-scripts/isolated-check.sh <pr-number-or-url>
+scripts/isolated-check.sh <pr-number-or-url> --commit <bound-head>
 ```
+
+`--commit` keeps every run on the head that `bind` recorded, also when someone pushes during the review. Without it the check takes the newest head. After a force-push that dropped the commit it stops with exit 2; bind the new head and start over.
+
+The check needs no worktree. Make a checkout of your own only under `TMPDIR` (else `/tmp`), as [where a review checkout goes](../../../docs/review-harness.md#where-a-review-checkout-goes) shows: a path such as one under `/agent` can be read-only.
 
 A pull URL must name this checkout's origin. The copy has no `.git` directory. Install, build, typecheck, harness contracts, and the unit tests run inside `scripts/isolate-run.sh`. Exit 0 means those checks passed and no live scenario is still needed. Exit 1 is a check failure. Exit 2 is a bad invocation or an unavailable isolation mechanism. Exit 3 means the checks passed but `live_needed` names a live scenario that did not run. The log line `Check root:` is private.
 
@@ -568,7 +572,7 @@ Skip it when the diff is docs, rules, or a refactor the unit tests already cover
 Passing the checks is not permission to pass `CURSOR_API_KEY`. Set `CURSOR_REVIEW_TRUST=1` and `CURSOR_REVIEW_TRUST_SHA` to the commit you decided to trust, then pass `--live`. The fetched head must be that commit, and the archive is that commit id. A new check failure does not receive the key. A contract failure classified `pre-existing` does not close that gate. The revision's shell is not run. The harness writes private configs that load the archived copy's plugins, `/src/dist/plugin.js` on OpenCode 1.x and `/src/dist/plugin-opencode2.js` on 2.x, the latter through one `plugins/cursor` directory. The run must log `CURSOR_REVIEW_PLUGIN=<that copy's plugin> version=` once and `CURSOR_REVIEW_PLUGIN_INIT count=1 path=<that plugin>` once per major. A second init, or a path that is not the copy's plugin, fails the run. That is the required proof. A live script run from your own worktree is optional and proves only that worktree's `dist/`; a generated config that no run loaded proves nothing. See [which run proves the plugin](../../../docs/review-harness.md#which-run-proves-the-plugin). Keep the copy path, the plugin path, the version, and the init count in the private log. On a cloud agent, `opencode` is the current OpenCode release from the environment install.
 
 ```bash
-CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<commit> scripts/isolated-check.sh <pr-number-or-url> --live
+CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<commit> scripts/isolated-check.sh <pr-number-or-url> --commit <commit> --live
 ```
 
 On your own checkout, `bun run live-test` does the same against the current build. It prints `LIVE_TEST=skipped` and exits 0 when `CURSOR_API_KEY` is unset. The live model is `cursor/default` unless `OPENCODE_LIVE_MODEL` is set. The assistant reply must be exactly `pong`.
@@ -647,6 +651,14 @@ asked for that did not run. Record it as an `unavailable` check, and a failed
 live scenario as a `failed` one, so the outcome is `incomplete`; never list a
 needed live scenario only as a limitation. Ask the maintainer for the trust
 decision and rerun.
+
+One case can still be published: the isolated check failed on this head because
+of a defect that you report as a finding, so the key was withheld. Give each
+live check `unavailable` and `"withheldBy": "isolated-check"`, diagnose every
+failure of the isolated check as a `defect`, and use the outcome `findings`. In
+the ledger, record the behavior with the evidence you have and name the live
+path in `uncovered`; that alone leaves no pass unfinished. A baseline,
+environment or unknown failure does not qualify, and neither does `clean`.
 
 A diff that touches compaction runs the live compaction check under the same
 trust variables, with or without `--live-compaction`. It mounts the harness

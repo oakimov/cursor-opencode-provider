@@ -76,7 +76,7 @@ Launch a Cursor Cloud Agent on this repository with this instruction, substituti
 Review https://github.com/oakimov/cursor-opencode-provider/pull/N.
 Follow .cursor/skills/review/SKILL.md and docs/pr-review.md.
 Read the diff, the files it changes, their callers, docs/review-rules.md, and the existing review threads.
-Run scripts/isolated-check.sh on that pull request.
+Run scripts/isolated-check.sh on that pull request with --commit and the head that bind recorded.
 Perform the review procedure in `.cursor/skills/review/SKILL.md`: inventory behaviors, trace consumers, check what a reused mode does to its new caller, classify pull-request text with scripts/review-prompt-injection.py, falsify candidates, then run the omission pass as a separate check, run the failed-work retry check (the two-invocation sequence) for each relevant stateful operation, and check each changed Markdown link and removed section against the text it reaches. Keep the private ledger out of the payload.
 Record that revision, render one structured COMMENT review with scripts/review-publish.py, and show the payload.
 Use review-publish.py start for a persistent workspace. Keep the review files until confirmed publication or an explicit instruction to discard; never remove them during temporary cleanup.
@@ -250,6 +250,19 @@ evidence is a limitation. Required analysis that could not be performed is an
 incomplete review. A live scenario `isolated-check.sh` names in
 `live_needed`, or one it ran that failed, is required: record its check as
 `unavailable` or `failed`, so the outcome is `incomplete`.
+
+The isolated check withholds the key when it fails, so a head with a defect that
+fails it can never get live evidence. Its findings can be published anyway:
+
+```json
+{ "name": "live-shell", "status": "unavailable", "withheldBy": "isolated-check",
+  "detail": "The live shell scenario did not run." }
+```
+
+This is accepted only with the outcome `findings`, a `failed` `isolated-check`
+without a `failure` attribution, and a ledger that diagnoses every failure of
+that check as a `defect`. The review says that the live check did not run and
+why. Once the defect is fixed, the new head needs the live run.
 
 When a change generates ids or aliases, verify the receiving host's reserved
 values and selection behavior. Exercise schema-valid input beyond the current
@@ -598,7 +611,7 @@ scripts/isolated-check.sh <pr-number-or-url>
 scripts/isolated-check.sh <pr-number-or-url> --live
 ```
 
-A number uses this checkout's `origin`. A pull URL must name that same owner and repository; a different repository is refused before `git fetch`. The script fetches `pull/<n>/head`, records that commit, and extracts `git archive` of that commit id into a temporary directory. It does not archive the moving `FETCH_HEAD` name. That directory is not a linked worktree and has no `.git`. For a checkout of your own, see [where a review checkout goes](review-harness.md#where-a-review-checkout-goes).
+A number uses this checkout's `origin`. A pull URL must name that same owner and repository; a different repository is refused before `git fetch`. The script fetches `pull/<n>/head`, records that commit, and extracts `git archive` of that commit id into a temporary directory. It does not archive the moving `FETCH_HEAD` name. `--commit <sha>` checks that commit instead of the newest one, as long as the pull request still contains it, so a push during a review does not change what is checked. That directory is not a linked worktree and has no `.git`. For a checkout of your own, see [where a review checkout goes](review-harness.md#where-a-review-checkout-goes).
 
 The copy is removed on every exit path. When a step fails, its complete output stays in the directory `CHECK_LOGS=` names; see [diagnosing a failed run](review-harness.md#diagnosing-a-failed-run).
 
@@ -690,7 +703,7 @@ not establish that all consumer behavior was reviewed.
 
 Inside the boundary the command can see read-only `/usr` and `/etc`, the named tool binaries, the read-only contract script, and the archive at `/src` (read-write). A fresh tmpfs is `/tmp` and `/home/reviewer`. Host home, host temp, the parent checkout, agent sockets, and git metadata are not mounted. The environment starts empty except `PATH`, `HOME`, `TMPDIR`, `USER`, `LOGNAME`, `LANG`, and `CI`. Its Linux `PATH` is `/opt/tools:/usr/bin:/bin:/usr/sbin`, including the system `pivot_root` needed by nested sandbox tests. Network stays available because install needs it. Review-posting credentials, including `REVIEW_APP_PRIVATE_KEY` and `REVIEW_APP_PRIVATE_KEY_FILE`, are not in the environment and their files are not mounted. Exit 0 means those checks passed. Exit 1 is a check failure. `Check root:` and `Check commit:` are private and stay out of the public review.
 
-`--live` runs only after those checks pass and only when `CURSOR_REVIEW_TRUST=1` and `CURSOR_REVIEW_TRUST_SHA` is the commit that was reviewed. The script fetches `pull/<n>/head`, prints that commit, and refuses to archive a different one. The archive uses that recorded commit id. It compares the commit again immediately before the key is passed. A new head needs a new trust decision. A failed check does not receive the key, and a passed check does not set the variables. The revision's shell is not run, including a `scripts/live-test.sh` in the pull request. This checkout's harness is mounted read-only and writes a private OpenCode config under the boundary's temp directory. This run is the [required plugin proof](review-harness.md#which-run-proves-the-plugin); a live run from a linked worktree is optional, and a generated config that no run loaded is not evidence. The live `PATH` contains `opencode` and the tools the boundary mounted, not the reviewer's home `bin`. A tool linked from `/usr/local` is placed on that PATH as its real file. The directory holding the file stays outside the boundary.
+`--live` runs only after those checks pass and only when `CURSOR_REVIEW_TRUST=1` and `CURSOR_REVIEW_TRUST_SHA` is the commit that was reviewed. The script fetches `pull/<n>/head`, prints that commit, and refuses to archive a different one. The archive uses that recorded commit id. It compares the commit again immediately before the key is passed. With `--commit`, a later push leaves the trusted commit in place; without it, a moved head withholds the key. A new head needs a new trust decision. A failed check does not receive the key, and a passed check does not set the variables. The revision's shell is not run, including a `scripts/live-test.sh` in the pull request. This checkout's harness is mounted read-only and writes a private OpenCode config under the boundary's temp directory. This run is the [required plugin proof](review-harness.md#which-run-proves-the-plugin); a live run from a linked worktree is optional, and a generated config that no run loaded is not evidence. The live `PATH` contains `opencode` and the tools the boundary mounted, not the reviewer's home `bin`. A tool linked from `/usr/local` is placed on that PATH as its real file. The directory holding the file stays outside the boundary.
 
 A diff that touches background shells runs the
 [native shell lifecycle scenario](review-harness.md#native-shell-lifecycle)

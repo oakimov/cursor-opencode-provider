@@ -2,13 +2,18 @@
 # Run a contributor tree's install, build, typecheck, and unit tests where
 # the command cannot see reviewer files. This is not the review.
 #
-#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read] [--live-error] [--live-mcp]
+#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--commit SHA] [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read] [--live-error] [--live-mcp]
 #
 # The pull request is fetched and copied with git archive of that commit id,
 # not the moving FETCH_HEAD name. There is no linked worktree and no parent
 # git directory. scripts/isolate-run.sh runs the
 # commands. A URL whose owner or repository is not this checkout's origin is
 # refused before fetch.
+#
+# --commit checks that commit of the pull request instead of its newest one, so
+# a push during a review does not change what is checked. The commit must still
+# be part of the pull request: after a force-push that dropped it, the check
+# stops with exit 2.
 # Pricing changes run the archived generator in check mode in the same
 # credential-free boundary. The check reads public documentation.
 #
@@ -311,7 +316,7 @@ check_cleanup() {
 }
 
 usage() {
-  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read] [--live-error] [--live-mcp]" >&2
+  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--commit SHA] [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read] [--live-error] [--live-mcp]" >&2
   exit 2
 }
 
@@ -445,11 +450,32 @@ check_live_action() {
   printf 'run'
 }
 
-# Refuse to pass the key unless FETCH_HEAD is still the commit that was
-# archived and the trusted commit. Prints the commit on success.
+# The commit asked for with --commit, or empty for the newest one.
+check_pin=""
+
+# Print the commit to check, from the pull request head just fetched. A pinned
+# commit is named by its content, so later pushes cannot change it. It must be
+# in that head's history: another commit's result is not this pull request's.
+check_selected_commit() {
+  local head
+  head="$(git -C "$ROOT" rev-parse --verify FETCH_HEAD)" || return 1
+  if [[ -z "$check_pin" || "$check_pin" == "$head" ]]; then
+    printf '%s\n' "$head"
+    return 0
+  fi
+  if ! git -C "$ROOT" merge-base --is-ancestor "$check_pin" "$head" 2>/dev/null; then
+    echo "Commit ${check_pin} is not in pull request ${pr}, whose head is ${head}. Refusing to check it." >&2
+    return 1
+  fi
+  echo "The pull request is now at ${head}. Checking the requested ${check_pin}." >&2
+  printf '%s\n' "$check_pin"
+}
+
+# Refuse to pass the key unless the commit to check is still the one that was
+# archived and the trusted one. Prints the commit on success.
 check_refuse_moved_commit() {
   local archived="$1" again
-  again="$(git -C "$ROOT" rev-parse --verify FETCH_HEAD)"
+  again="$(check_selected_commit)" || return 2
   if [[ "$again" != "$archived" ]] || [[ "$again" != "${CURSOR_REVIEW_TRUST_SHA:-}" ]]; then
     echo "Refusing to forward the key. Fetched ${again}; trusted ${CURSOR_REVIEW_TRUST_SHA:-}; archived ${archived}." >&2
     return 2
@@ -1272,8 +1298,18 @@ check_live_pricing() {
 check_main() {
   cd "$ROOT"
   local live=0 live_narration=0 live_compaction=0 live_shell=0 live_switch=0 live_image=0 live_read=0 live_error=0 live_mcp=0 target="" arg
-  for arg in "$@"; do
+  while [[ "$#" -gt 0 ]]; do
+    arg="$1"
+    shift
     case "$arg" in
+      --commit)
+        if [[ ! "${1:-}" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "--commit needs a commit of 40 lowercase hex characters." >&2
+          exit 2
+        fi
+        check_pin="$1"
+        shift
+        ;;
       --live) live=1 ;;
       --live-narration) live_narration=1 ;;
       --live-compaction) live_compaction=1 ;;
@@ -1300,7 +1336,7 @@ check_main() {
   trap check_cleanup EXIT
   git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
   local fetched
-  fetched="$(git -C "$ROOT" rev-parse --verify FETCH_HEAD)"
+  fetched="$(check_selected_commit)" || exit 2
   check_fetched="$fetched"
   echo "Check commit: $fetched"
   if [[ -n "${CURSOR_REVIEW_TRUST_SHA:-}" ]]; then
@@ -1309,7 +1345,7 @@ check_main() {
       exit 2
     fi
     if [[ "${CURSOR_REVIEW_TRUST_SHA}" != "$fetched" ]]; then
-      echo "Fetched ${fetched}, not the trusted ${CURSOR_REVIEW_TRUST_SHA}. Refusing to archive or run it." >&2
+      echo "Fetched ${fetched}, not the trusted ${CURSOR_REVIEW_TRUST_SHA}. Refusing to archive or run it. If the pull request has moved on, --commit ${CURSOR_REVIEW_TRUST_SHA} checks the trusted one." >&2
       exit 2
     fi
   fi

@@ -1247,6 +1247,14 @@ These are failure lessons shared by both hosts, not a replacement for
   its source (`check_open_logs`, `Keeper` in `scripts/lib/keep_output.py`).
   Before a tree is removed, copy out the report written into it, and upload a
   job's diagnostics after its last test step.
+- **Compare times from one clock.** The run report named the wrong test for a
+  leftover file on a cloud machine, where the clock that dates files ran 5-6 ms
+  behind the one that dates events. A tolerance only fits the machine it was
+  measured on. Take both times from the file system (`fileClock` in
+  `test/diagnostics.ts`).
+- **A gate must not block the report of what it caught.** A defect that fails the
+  isolated check also withholds the live run, and the publisher refused a review
+  without live evidence, so such a finding could never be posted (`withheldBy`).
 - **`/usr/bin` is not where every Linux keeps its tools.** NixOS has only `env`
   there and `sh` in `/bin`, so the boundary and every test with a fixed
   `/usr/bin:/bin` failed. Detect it by the missing tools, not by `/nix/store`,

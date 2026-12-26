@@ -240,12 +240,13 @@ bun run live-test
 explicit trust decision for that exact commit:
 
 ```bash
-scripts/isolated-check.sh <pr-number-or-url>          # no key yet
+scripts/isolated-check.sh <pr-number-or-url> --commit <40-char-sha>   # no key yet
 # After you decide to trust the printed/archived commit SHA:
 CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<40-char-sha> \
-  scripts/isolated-check.sh <pr-number-or-url> --live
+  scripts/isolated-check.sh <pr-number-or-url> --commit <40-char-sha> --live
 ```
 
+`--commit` keeps both runs on the reviewed commit when the pull request moves on.
 `--live` re-fetches the PR head, refuses a SHA other than the trusted one, and
 only then forwards `CURSOR_API_KEY` into a fresh boundary that runs **this
 checkout's** `scripts/live-test.sh` (read-only harness mount + private config
