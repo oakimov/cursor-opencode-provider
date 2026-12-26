@@ -40,6 +40,9 @@
 # graph includes installed packages. The archived subject is mounted at
 # /src, so the boundary also mounts this checkout's src and node_modules
 # beside the scripts. It does not execute the subject's TypeScript.
+# When this checkout's node_modules is missing or older than bun.lock,
+# the check runs bun install --frozen-lockfile here once, before any
+# mount of those dependencies and before CURSOR_API_KEY is passed.
 #
 # This checkout's scripts/live-shell.py, scripts/live-switch.py and
 # scripts/live-image.py need no flag. Each runs with that same trust decision
@@ -79,7 +82,7 @@
 # the live credential. Exit 1 when a check the pull request introduces fails
 # or a live run fails, 2 when the invocation or the isolation mechanism is
 # unusable, 3 when the checks pass but live_needed names a live run that did
-# not run (no trust, no key, or no harness dependencies), and 128 plus
+# not run (no trust or no key), and 128 plus
 # the signal number when TERM, INT, HUP, or QUIT cancels a check or the live
 # test. A cancelled run waits for the boundary to stop before it removes the
 # archive. SIGKILL cannot be forwarded: killing this script that way can leave
@@ -687,6 +690,8 @@ check_run_live_question() {
 # Same trust boundary as check_run_live. The script is this checkout's.
 # src and node_modules are mounted beside it so the context helper resolves
 # this checkout's catalog, not the archived subject at /src.
+# check_install_harness_deps runs first when those dependencies are missing
+# or older than this checkout's bun.lock.
 check_run_live_compaction() {
   local worktree="$1"
   local -a mounts=(
@@ -1295,6 +1300,36 @@ check_live_pricing() {
   check_step LIVE_PRICING bun --no-env-file scripts/generate-cursor-pricing.ts --check
 }
 
+# Install this trusted checkout's own dependencies when they are missing or
+# older than bun.lock. The archived pull-request tree is never the install
+# root: its bun install stays inside the sandbox. CURSOR_API_KEY is unset
+# for this command. A failed install returns bun's status.
+check_harness_deps_ready=0
+check_install_harness_deps() {
+  [[ "$check_harness_deps_ready" -eq 1 ]] && return 0
+  local need=0 code=0
+  if [[ ! -d "$ROOT/node_modules" ]]; then
+    need=1
+  elif [[ -f "$ROOT/bun.lock" && "$ROOT/bun.lock" -nt "$ROOT/node_modules" ]]; then
+    need=1
+  fi
+  if [[ "$need" -eq 0 ]]; then
+    check_harness_deps_ready=1
+    return 0
+  fi
+  (cd "$ROOT" && env -u CURSOR_API_KEY bun install --frozen-lockfile) || code=$?
+  if [[ "$code" -ne 0 ]]; then
+    echo "bun install --frozen-lockfile failed in the harness checkout (exit ${code})." >&2
+    return "$code"
+  fi
+  if [[ ! -d "$ROOT/node_modules" ]]; then
+    echo "bun install --frozen-lockfile finished in the harness checkout but node_modules is still missing." >&2
+    return 1
+  fi
+  echo "Harness dependencies installed."
+  check_harness_deps_ready=1
+}
+
 check_main() {
   cd "$ROOT"
   local live=0 live_narration=0 live_compaction=0 live_shell=0 live_switch=0 live_image=0 live_read=0 live_error=0 live_mcp=0 target="" arg
@@ -1332,6 +1367,8 @@ check_main() {
   if [[ "$check_ask_tools" -eq 1 ]]; then
     check_require_tools || exit 2
   fi
+  # Trusted checkout only, before fetch, archive, sandbox mounts, or the key.
+  check_install_harness_deps || exit $?
 
   trap check_cleanup EXIT
   local fetched
@@ -1516,13 +1553,7 @@ check_main() {
         touched=$?
         set -e
       fi
-      if [[ "$touched" -eq 0 && ! -d "$ROOT/node_modules" ]]; then
-        # The run mounts this checkout's src and node_modules, not the
-        # archive's; without them the boundary refuses to start.
-        echo "LIVE_COMPACTION=skipped"
-        echo "This checkout has no node_modules, so the live compaction test did not run and did not receive CURSOR_API_KEY. Run bun install --frozen-lockfile in the harness checkout and rerun."
-        check_note_live_needed LIVE_COMPACTION
-      elif [[ "$touched" -eq 0 ]]; then
+      if [[ "$touched" -eq 0 ]]; then
         echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
         check_refuse_moved_commit "$fetched"
         set +e

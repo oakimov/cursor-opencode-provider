@@ -1246,6 +1246,57 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
     jobs.pop()
   }, 20_000)
 
+  it.skipIf(process.platform !== "linux")("finds helpers whose cache path has non-ASCII characters under LC_ALL=C", async () => {
+    const cache = path.join(root, "cache-é")
+    const watchdogSeconds = 57
+    const beforeWatchdog = new Set(listProcesses().filter(entry => entry.command.includes(`sleep ${watchdogSeconds}`)).map(entry => entry.pid))
+    const terminal = createManagedTerminal({
+      command: "bash -c 'set -m; sleep 30 & echo $! > daemon.pid'; sleep 30",
+      workingDirectory: cache,
+      timeoutMs: 2000,
+      timeoutBehavior: CURSOR_TIMEOUT_BACKGROUND,
+      backgroundSpawn: true,
+      hardTimeoutMs: watchdogSeconds * 1000,
+    }, cache)
+    jobs.push(terminal)
+    expect(terminal.directory).toContain("cache-é")
+    const runner = path.join(terminal.directory, "runner.sh")
+    const helper = 'if [ "$aborted" = 0 ]; then\n  (\n  while'
+    const readyBlock = 'if [ "$group_started" = 1 ]; then\n  printf \'%s\\n\' "$supervisor" >"$job/ready"\nfi'
+    const script = fs.readFileSync(runner, "utf8")
+    expect(script.split(helper)).toHaveLength(2)
+    expect(script.split(readyBlock)).toHaveLength(2)
+    const delayFile = path.join(cache, "lifeline-delay.pid")
+    fs.writeFileSync(
+      runner,
+      script.replace(readyBlock, "").replace(
+        helper,
+        `${readyBlock}\nsleep 5 4>&- 7>&- & printf '%s\\n' "$!" >${JSON.stringify(delayFile)}; wait "$!"\n${helper}`,
+      ),
+    )
+    const launched = await launch(terminal, "/bin/sh", { ...process.env, LC_ALL: "C", LANG: "C" })
+    const supervisor = Number(/__CURSOR_BACKGROUND_SHELL__\d+:(\d+):/.exec(launched.stdout)![1])
+    let daemon = 0
+    let delayPid = 0
+    const leakedWatchdogs = () => listProcesses().filter(entry => entry.command.includes(`sleep ${watchdogSeconds}`) && !beforeWatchdog.has(entry.pid))
+    try {
+      await waitUntil(() => fs.existsSync(path.join(cache, "daemon.pid")) && fs.existsSync(delayFile) && leakedWatchdogs().length > 0)
+      fs.rmSync(path.join(terminal.directory, "watchdog.pid"), { force: true })
+      fs.rmSync(path.join(terminal.directory, "collector.pid"), { force: true })
+      daemon = Number(fs.readFileSync(path.join(cache, "daemon.pid"), "utf8"))
+      delayPid = Number(fs.readFileSync(delayFile, "utf8"))
+      process.kill(supervisor, "SIGKILL")
+      await waitUntil(() => processesFor(terminal).length === 0 && leakedWatchdogs().length === 0, 8_000)
+      expect(alive(daemon)).toBe(true)
+    } finally {
+      if (delayPid && alive(delayPid)) process.kill(delayPid, "SIGKILL")
+      if (daemon && alive(daemon)) process.kill(daemon, "SIGKILL")
+      for (const entry of leakedWatchdogs()) if (alive(entry.pid)) process.kill(entry.pid, "SIGKILL")
+      await stopProcessesUsing(root)
+    }
+    jobs.pop()
+  }, 20_000)
+
   it.skipIf(process.platform !== "linux")("stops abrupt supervisor-death helpers without spawning tr per /proc process", async () => {
     const realTr = Bun.which("tr")
     expect(realTr).toBeTruthy()

@@ -974,7 +974,7 @@ exit 0
 
     function checkLive(
       selected: ReadonlyArray<keyof typeof runners>,
-      { pinned = false, push = "newer" as "newer" | "replaced", pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "", key = "harmless", modules = true, hosts = undefined as { recorded?: string; installed: Record<string, string> } | undefined } = {},
+      { pinned = false, push = "newer" as "newer" | "replaced", pushWhileChecking = false, pushDuringControl = false, changed = "src/host-steer.ts", trust = true, before = "", key = "harmless", modules = true, staleModules = false, harnessInstall = undefined as undefined | "ok" | number, hosts = undefined as { recorded?: string; installed: Record<string, string> } | undefined } = {},
     ) {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-live-fetch-"))
       const origin = path.join(directory, "origin")
@@ -1003,10 +1003,34 @@ exit 0
         git("clone", "-q", origin, checkout)
         // The live compaction run mounts the harness checkout's own dependencies.
         if (modules) fs.mkdirSync(path.join(checkout, "node_modules"))
+        const installLog = path.join(directory, "harness-install.log")
+        const stubInstall = harnessInstall !== undefined || !modules || staleModules
+        if (stubInstall) {
+          fs.writeFileSync(path.join(checkout, "bun.lock"), "{}\n")
+          if (staleModules) {
+            const later = new Date(Date.now() + 5_000)
+            fs.utimesSync(path.join(checkout, "bun.lock"), later, later)
+          }
+        }
         // The record lives in the harness checkout; the hosts answer --version
         // with a stub on PATH and print the variables they were given.
         const bin = path.join(directory, "bin")
         fs.mkdirSync(bin)
+        if (stubInstall) {
+          const fail = typeof harnessInstall === "number" ? harnessInstall : 0
+          fs.writeFileSync(path.join(bin, "bun"), [
+            "#!/bin/sh",
+            'if [ "$1" = "--version" ]; then echo 1.5.0; exit 0; fi',
+            'if [ "$1" = "install" ]; then',
+            `  printf 'cwd=%s args=%s key=%s\\n' "$PWD" "$*" "\${CURSOR_API_KEY:+present}" >> "${installLog}"`,
+            fail ? `  echo bun-install-failed >&2; exit ${fail}` : "  mkdir -p node_modules; exit 0",
+            "fi",
+            'echo "unexpected bun $*" >&2',
+            "exit 1",
+            "",
+          ].join("\n"))
+          fs.chmodSync(path.join(bin, "bun"), 0o755)
+        }
         if (hosts) {
           if (hosts.recorded !== undefined) {
             fs.mkdirSync(path.join(checkout, "scripts"), { recursive: true })
@@ -1056,12 +1080,14 @@ exit 0
           CURSOR_REVIEW_TRUST_SHA: trust ? reviewed : "",
           CURSOR_API_KEY: key,
           PATH: `${bin}${path.delimiter}${SYSTEM_PATH}`,
+          INSTALL_LOG: installLog,
         })
         const hostEnv = Object.fromEntries(Object.keys(hosts?.installed ?? {}).map((binary) => {
           const file = path.join(directory, `${binary}.env`)
           return [binary, fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined]
         }))
-        return { ...result, reviewed, pushed, hostEnv }
+        const install = fs.existsSync(installLog) ? fs.readFileSync(installLog, "utf8") : ""
+        return { ...result, reviewed, pushed, hostEnv, install, checkout }
       } finally {
         fs.rmSync(directory, { recursive: true, force: true })
       }
@@ -1400,12 +1426,33 @@ exit 0
         expect(result.stdout).not.toContain("key=")
       })
 
-      it("is reported as needed, exit 3, when the harness checkout has no node_modules", () => {
-        const result = checkLive([], { modules: false })
-        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3)
-        expect(result.stdout).toContain("LIVE_COMPACTION=skipped\nThis checkout has no node_modules")
-        expect(result.stdout).toContain("live_needed=LIVE_COMPACTION\n")
+      it("installs missing harness dependencies, then runs live compaction", () => {
+        const result = checkLive([], { modules: false, harnessInstall: "ok" })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.stdout).toContain("Harness dependencies installed.\n")
+        expect(result.install).toBe(`cwd=${result.checkout} args=install --frozen-lockfile key=\n`)
+        expect(result.stdout.split("\n").filter((line) => line.includes("key="))).toEqual([ran])
+        expect(result.stdout).not.toContain("LIVE_COMPACTION=skipped")
+        expect(result.stdout).not.toContain("This checkout has no node_modules")
+      })
+
+      it("installs harness dependencies when bun.lock is newer than node_modules", () => {
+        const result = checkLive([], { staleModules: true, harnessInstall: "ok" })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
+        expect(result.stdout).toContain("Harness dependencies installed.\n")
+        expect(result.install).toBe(`cwd=${result.checkout} args=install --frozen-lockfile key=\n`)
+        expect(result.stdout.split("\n").filter((line) => line.includes("key="))).toEqual([ran])
+      })
+
+      it("fails loudly with the install status when harness dependency install fails", () => {
+        const result = checkLive([], { modules: false, harnessInstall: 7 })
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(7)
+        expect(result.stderr).toContain("bun install --frozen-lockfile failed in the harness checkout (exit 7).")
+        expect(result.stdout).not.toContain("Harness dependencies installed.")
+        expect(result.stdout).not.toContain("LIVE_COMPACTION=skipped")
+        expect(result.stdout).not.toContain("live_needed=")
         expect(result.stdout).not.toContain("key=")
+        expect(result.install).toBe(`cwd=${result.checkout} args=install --frozen-lockfile key=\n`)
       })
 
       it("does not run for a diff that does not touch compaction, flag or not", () => {

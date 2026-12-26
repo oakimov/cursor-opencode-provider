@@ -195,9 +195,26 @@ children_of() {
 }
 # One ps scan on every platform. A failed scan returns nonzero so callers
 # cannot treat "ps missing" as "no matching process".
+# LC_ALL=C makes ps replace non-ASCII path bytes with '?', so the scan uses a
+# UTF-8 locale when one is available. The command line is otherwise unchanged.
 find_ours() {
   [ -n "$1" ] || return 0
-  _fo_list=$(ps -A -ww -o pid=,stat=,command= 2>/dev/null) || return 1
+  _fo_list=""
+  _fo_got=0
+  if command -v locale >/dev/null 2>&1; then
+    for _fo_loc in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8; do
+      case "$(LC_ALL="$_fo_loc" LANG="$_fo_loc" locale charmap 2>/dev/null)" in
+        *[Uu][Tt][Ff]*8*)
+          _fo_list=$(LC_ALL="$_fo_loc" LANG="$_fo_loc" ps -A -ww -o pid=,stat=,command= 2>/dev/null) || return 1
+          _fo_got=1
+          break
+          ;;
+      esac
+    done
+  fi
+  if [ "$_fo_got" -eq 0 ]; then
+    _fo_list=$(ps -A -ww -o pid=,stat=,command= 2>/dev/null) || return 1
+  fi
   printf '%s\n' "$_fo_list" | while read -r _fo_pid _fo_stat _fo_cmd; do
     case "$_fo_pid" in ""|*[!0-9]*) continue ;; esac
     [ "$_fo_pid" != "$$" ] && [ "$_fo_pid" -gt 1 ] || continue

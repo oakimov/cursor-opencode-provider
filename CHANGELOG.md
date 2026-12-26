@@ -9,12 +9,14 @@
 
 ### Changed
 
+- `scripts/isolated-check.sh` runs `bun install --frozen-lockfile` in the harness checkout when its `node_modules` is missing or older than `bun.lock`, instead of skipping the live compaction run ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - `bun run test` runs the test files in parallel, slowest first. CI, publishing and the review harness use the same runner ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - The Docker review harness uses Bun 1.5.0. Rebuild its image once with `--build-image` ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 
 ### Fixed
 
 - A background shell whose supervisor is killed during or right after startup no longer leaves its output process, watchdog, other helpers, or command group running, even before their PID files are written, and does not remove its job directory until every job process has stopped ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- Helper discovery still finds a live process when the cache path contains non-ASCII characters and the host locale is `C` ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 
 ## [0.11.0] - 2026-12-25
 
