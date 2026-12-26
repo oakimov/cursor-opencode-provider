@@ -3709,6 +3709,17 @@ export function buildTypedExecResult(
 const BACKGROUND_AGENT_REQUEST = 1
 const BACKGROUND_USER_REQUEST = 2
 
+/**
+ * What OpenCode told the model when it put a subagent in the background: do not
+ * poll or duplicate its work, and its report arrives by itself. The launch reply
+ * has no field for it, so it rides on that result as hook context.
+ */
+export function backgroundLaunchNote(output: string, resultMetadata?: Record<string, unknown>): string | undefined {
+  if (typeof resultMetadata?.hostChildID === "string") return output
+  const task = parseOpenCodeTaskOutput(output)
+  return task.state === "running" ? task.message : undefined
+}
+
 function parseOpenCodeTaskOutput(output: string): {
   agentId?: string
   state?: "running" | "completed" | "error"

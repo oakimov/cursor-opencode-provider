@@ -586,8 +586,10 @@ the parent. Choose an image-capable child model for image inspection.
 OpenCode's `subagent` tool returns at once and the child works in the
 background. The provider takes the child's id from the tool's structured
 result, never from printed text, and reports the launch to Cursor as a running
-background agent. OpenCode delivers a `<background-result>` message when the
-child goes idle.
+background agent. OpenCode's launch text, which tells the model not to poll the
+child or duplicate its work, goes with that result as hook context, as Cursor
+CLI sends a tool hook's additional context. OpenCode delivers a
+`<background-result>` message when the child goes idle.
 
 ### Child IDs and follow-ups
 
@@ -604,7 +606,7 @@ omit `transcript_path` (field 5) and leaves `final_message` unset
 (`subagentExecutor.js`, `handoffToBackground` and `subagent_exec_pb.js`).
 
 For a follow-up, send the ID in `resume_agent_id` with a prompt and subagent
-type. The [provider maps it to `sessionID`](../test/child-task.test.ts#L88-L105).
+type. The [provider maps it to `sessionID`](../test/child-task.test.ts#L142-L159).
 [OpenCode 2.x checks the parent](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/tool/plugin/subagent.ts#L118-L192)
 and accepts a prompt while the child is running. Cursor IDE's ordinary
 resume path rejects a prompt for a running background child unless an

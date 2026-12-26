@@ -63,6 +63,10 @@ const receipt = (sessionID = CHILD, status = "running") => ({
   output: { sessionID, status, output: `The subagent is working in the background (sessionID: ${sessionID}).` },
 })
 
+/** The instructions a result carries as `ExecClientMessage.hook_additional_contexts`. */
+const hookNotes = (frame: Uint8Array) =>
+  decodeMessageSparse<any>("AgentClientMessage", frame).exec_client_message.hook_additional_contexts
+
 const launched = (session: CursorSession, execId: number, extra: Record<string, unknown> = {}) => ({
   toolCallId: `cursor_${session.sessionId}_${execId}`, sessionId: session.sessionId, execId,
   toolName: "subagent", output: receipt().output.output, ...extra,
@@ -83,6 +87,56 @@ describe("background child launch receipts", () => {
 
     expect(decodeMessageSparse<any>("AgentClientMessage", writes[0]!).exec_client_message.subagent_result.success)
       .toEqual({ agent_id: CHILD, tool_call_count: 0, background_reason: 1 })
+  })
+
+  it("passes on what OpenCode 2 told the model about the launch, beside the typed reply", async () => {
+    const { session, writes } = liveRun("instructed")
+    sessionManager.registerPending(12, session, "subagent_result", "subagent", false, {})
+    expect(captureChildLaunch("parent", "cursor_instructed_12", receipt())).toBe(true)
+    // OpenCode 2.6.7 packages/core/src/tool/plugin/subagent.ts `backgroundResult`.
+    const output = [
+      `The subagent is working in the background (sessionID: ${CHILD}). You will receive a <background-result kind="subagent"> message when it goes idle, and again after each later round of work.`,
+      "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
+      "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+      "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.",
+    ].join("\n")
+
+    await deliverContinuationResults(session, [launched(session, 12, { output })])
+
+    expect(replies(writes, 12)).toEqual([{ success: { agent_id: CHILD, tool_call_count: 0, background_reason: 1 } }])
+    expect(hookNotes(writes[0]!)).toEqual([{ hook_event_name: "postToolUse", content: output }])
+  })
+
+  it.each([["the model started", { run_in_background: true }, 1], ["the user moved", {}, 2]] as const)(
+    "passes on what OpenCode 1.x told the model about a background task %s", async (_name, metadata, reason) => {
+      const { session, writes } = liveRun("classic", [], ["task"])
+      sessionManager.registerPending(12, session, "subagent_result", "task", false, metadata)
+      // OpenCode 1.19.6 packages/opencode/src/tool/task.ts `BACKGROUND_STARTED`.
+      const started = [
+        "The task is working in the background. You will be notified automatically when it finishes.",
+        "DO NOT sleep, poll for progress, ask the task for status, or duplicate this task's work — avoid working with the same files or topics it is using.",
+        "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+      ].join("\n")
+      const output = `<task id="${CHILD}" state="running">\n<summary>Background task started</summary>\n<task_result>\n${started}\n</task_result>\n</task>`
+
+      await deliverContinuationResults(session, [launched(session, 12, { toolName: "task", output })])
+
+      expect(replies(writes, 12)).toEqual([{ success: { agent_id: CHILD, tool_call_count: 0, background_reason: reason } }])
+      expect(hookNotes(writes[0]!)).toEqual([{ hook_event_name: "postToolUse", content: started }])
+    })
+
+  it("adds no launch instruction to a finished or failed subagent", async () => {
+    const { session, writes } = liveRun("settled", [], ["task"])
+    sessionManager.registerPending(12, session, "subagent_result", "task", false, {})
+    sessionManager.registerPending(13, session, "subagent_result", "task", false, {})
+    const task = (state: string, tag: string) => `<task id="${CHILD}" state="${state}">\n<${tag}>\nDone.\n</${tag}>\n</task>`
+    await deliverContinuationResults(session, [
+      launched(session, 12, { toolName: "task", output: task("completed", "task_result") }),
+      launched(session, 13, { toolName: "task", output: task("error", "task_error") }),
+    ])
+    expect(replies(writes, 12)[0].success.final_message).toBe("Done.")
+    expect(replies(writes, 13)[0].error.error).toBe("Done.")
+    for (const frame of writes) expect(decodeMessageSparse<any>("AgentClientMessage", frame).exec_client_message?.hook_additional_contexts).toBeUndefined()
   })
 
   it("routes a prompted follow-up by the returned agent id without a transcript or launch prose", async () => {
@@ -148,6 +202,7 @@ describe("background child launch receipts", () => {
     await deliverContinuationResults(session, [launched(session, 13, { error: "Subagent denied" })])
     expect(decodeMessageSparse<any>("AgentClientMessage", writes[0]!).exec_client_message.subagent_result.error.error)
       .toBe("Subagent denied")
+    expect(hookNotes(writes[0]!)).toBeUndefined()
   })
 })
 

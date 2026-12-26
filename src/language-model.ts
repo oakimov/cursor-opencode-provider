@@ -99,6 +99,7 @@ import {
   buildToolCallPart,
   buildExecClientMessages,
   attachHookAdditionalContexts,
+  backgroundLaunchNote,
   extractOpenCodeReadInstruction,
   execResultImages,
   buildReadRejectionMessages,
@@ -5859,8 +5860,12 @@ async function deliverContinuationResultsNow(
       }
     }
     // A provider notice about this one result rides on it as postToolUse hook
-    // context (e.g. images a read could not keep).
-    const hookContexts = hostNoteHookContexts(r.notices ?? [])
+    // context (e.g. images a read could not keep), as does the host's instruction
+    // for a background subagent, which the typed launch reply cannot carry.
+    const launchNote = pending.resultField === "subagent_result" && r.error === undefined
+      ? backgroundLaunchNote(r.output, pending.resultMetadata)
+      : undefined
+    const hookContexts = hostNoteHookContexts([...(r.notices ?? []), ...(launchNote ? [launchNote] : [])])
     const notedFrames = hookContexts.length > 0
       ? attachHookAdditionalContexts(frames, hookContexts)
       : undefined

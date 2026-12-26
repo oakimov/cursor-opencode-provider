@@ -422,6 +422,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   including workspace files and external/symlink-escaped files. Final mutation remains a host edit/patch.
 - A background subagent's launch reaches Cursor with its id and
   `background_reason`, never with the host's launch text as `final_message`.
+  That text tells the model not to poll or duplicate the child's work: send it as
+  hook context on the same result (`backgroundLaunchNote`).
   Cursor CLI's wait is exec #28 with `resume_agent_id`, `readonly` and no prompt
   (`childWaitRequest`): answer it beside the pump, with 3 s exec heartbeats, when
   the child settles or Cursor aborts the exec (`awaitChildTask`). Check ownership
