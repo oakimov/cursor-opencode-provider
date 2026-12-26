@@ -1,12 +1,13 @@
-import { afterEach, describe, expect, it } from "bun:test"
-import { childTaskStatus, type ChildTaskReader } from "../src/child-task.js"
-import { deliverContinuationResults, pump, resetTurnStateForTests } from "../src/language-model.js"
+import { afterEach, describe, expect, it, jest } from "bun:test"
+import { awaitChildTask, childAwaitTarget, type ChildTaskReader, type ChildTaskState } from "../src/child-task.js"
+import { deliverContinuationResults, pump, readHeldRun, resetTurnStateForTests } from "../src/language-model.js"
 import { captureChildLaunch, childTaskReader } from "../src/opencode2/child-task.js"
 import type { SessionInfo } from "../src/opencode2/types.js"
 import { decodeMessage, decodeMessageSparse, encodeMessage } from "../src/protocol/messages.js"
 import { toolsToDescriptors } from "../src/protocol/tools.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
+import { settles, waitUntil } from "./wait-until.js"
 
 const CHILD = "ses_child"
 
@@ -57,33 +58,21 @@ const launched = (session: CursorSession, execId: number, extra: Record<string, 
   toolName: "subagent", output: receipt().output.output, ...extra,
 })
 
-function awaiting(reader?: ChildTaskReader, owned = true): CursorSession {
-  const { session } = liveRun("status")
-  session.readChildTask = reader
-  if (owned) session.childTaskIds = new Set([CHILD])
-  return session
-}
-
 afterEach(() => {
   sessionManager.dispose()
   resetTurnStateForTests()
 })
 
 describe("background child launch receipts", () => {
-  it.each(["subagent_result", "mcp_result"])("trusts a child only once its %s receipt was delivered", async field => {
+  it("reports a launch as a running background agent, without the launch text as its answer", async () => {
     const { session, writes } = liveRun("owner")
-    session.readChildTask = async () => ({ state: "running" })
-    sessionManager.registerPending(12, session, field, "subagent", false, {})
+    sessionManager.registerPending(12, session, "subagent_result", "subagent", false, {})
     expect(captureChildLaunch("parent", "cursor_owner_12", receipt())).toBe(true)
-    expect(session.childTaskIds).toBeUndefined()
 
     await deliverContinuationResults(session, [launched(session, 12)])
 
-    expect([...session.childTaskIds ?? []]).toEqual([CHILD])
-    if (field === "subagent_result") {
-      expect(decodeMessageSparse<any>("AgentClientMessage", writes[0]!).exec_client_message.subagent_result.success)
-        .toMatchObject({ agent_id: CHILD, background_reason: 1 })
-    }
+    expect(decodeMessageSparse<any>("AgentClientMessage", writes[0]!).exec_client_message.subagent_result.success)
+      .toEqual({ agent_id: CHILD, tool_call_count: 0, background_reason: 1 })
   })
 
   it("accepts either structured copy of the receipt alone", () => {
@@ -123,17 +112,13 @@ describe("background child launch receipts", () => {
     expect(captureChildLaunch("parent", call, receipt())).toBe(false)
   })
 
-  it("does not trust printed ids or a launch that failed", async () => {
-    const { session } = liveRun("owner")
-    session.readChildTask = async () => ({ state: "running" })
-    sessionManager.registerPending(12, session, "mcp_result", "subagent", false, {})
-    await deliverContinuationResults(session, [launched(session, 12, { output: '<task id="ses_child" state="running"></task>' })])
-    expect(session.childTaskIds).toBeUndefined()
-
+  it("reports a launch that failed as failed, whatever its receipt says", async () => {
+    const { session, writes } = liveRun("owner")
     sessionManager.registerPending(13, session, "subagent_result", "subagent", false, {})
     expect(captureChildLaunch("parent", "cursor_owner_13", receipt())).toBe(true)
     await deliverContinuationResults(session, [launched(session, 13, { error: "Subagent denied" })])
-    expect(session.childTaskIds).toBeUndefined()
+    expect(decodeMessageSparse<any>("AgentClientMessage", writes[0]!).exec_client_message.subagent_result.error.error)
+      .toBe("Subagent denied")
   })
 })
 
@@ -145,7 +130,7 @@ describe("background child reader", () => {
     { type: "assistant", finish: "tool-calls", content: [
       { type: "text", text: "looking" }, { type: "tool", output: "private tool result" }] },
     { type: "assistant", finish: "stop", content: [
-      { type: "reasoning", text: "private thought" }, { type: "text", text: "rea" }, { type: "text", text: "dy" }] },
+      { type: "reasoning", text: "private thought" }, { type: "text", text: "ready" }, { type: "text", text: "" }, { type: "text", text: "to merge" }] },
   ]
   const info = (extra: Partial<SessionInfo> = {}): SessionInfo => ({
     id: CHILD, parentID: "parent", outcome: "succeeded", time: { busy: 1, idle: 2 }, location: { directory: "." }, ...extra,
@@ -158,8 +143,8 @@ describe("background child reader", () => {
     } as any)("parent", CHILD)
   }
 
-  it("returns only the last round's final text and tool count", async () => {
-    expect(await read([info()])).toEqual({ state: "complete", text: "ready", calls: 1 })
+  it("returns the last message's text as OpenCode reports it, and the round's tool count", async () => {
+    expect(await read([info()])).toEqual({ state: "complete", text: "ready\n\nto merge", calls: 1 })
     const dated = info({ time: { busy: { epochMillis: 1 }, idle: { epochMillis: 2 } } })
     expect(await read([dated])).toMatchObject({ state: "complete" })
   })
@@ -174,140 +159,231 @@ describe("background child reader", () => {
     expect(await read([info({ parentID: "other" })])).toEqual({ state: "missing" })
     expect(await read([info({ id: "ses_other" })])).toEqual({ state: "missing" })
     expect(await read([info(), info({ parentID: "other" })])).toEqual({ state: "missing" })
-    expect(await childTaskReader({ get: async () => info({ parentID: CHILD }) } as any)(CHILD, CHILD)).toEqual({ state: "missing" })
+    const gone = childTaskReader({ get: async () => { throw Object.assign(new Error("gone"), { _tag: "Session.NotFoundError" }) } })
+    expect(await gone("parent", CHILD)).toEqual({ state: "missing" })
   })
 
-  it("fails when there is no confirmed final answer", async () => {
-    expect(await read([info({ outcome: "failed" })])).toEqual({ state: "failed" })
-    expect(await read([info({ outcome: "interrupted" })])).toEqual({ state: "failed" })
-    expect(await read([info(), info({ outcome: "failed" })])).toEqual({ state: "failed" })
-    expect(await read([info()], [])).toEqual({ state: "failed" })
-    expect(await read([info()], [...answer, { type: "assistant", finish: "stop" }])).toEqual({ state: "failed" })
-    expect(await read([info()], answer.slice(0, 4))).toEqual({ state: "failed" })
-    expect(await read([info()], [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "x".repeat(256 * 1024 + 1) }] }]))
-      .toEqual({ state: "failed" })
-    expect(await childTaskReader({ get: async () => info() } as any)("parent", CHILD)).toEqual({ state: "failed" })
+  it("reports why a child failed, and a finished child without text as OpenCode does", async () => {
+    const failed = info({ outcome: "failed" })
+    expect(await read([failed], [...answer, { type: "assistant", content: [], error: { type: "unknown", message: "Model not found" } }]))
+      .toEqual({ state: "failed", error: "Model not found" })
+    expect(await read([failed])).toEqual({ state: "failed", error: "Subagent failed" })
+    expect(await read([info({ outcome: "interrupted" })])).toEqual({ state: "failed", error: "Subagent cancelled" })
+    const silent = { state: "complete", text: "Subagent completed without a text response.", calls: 0 }
+    expect(await read([info()], [])).toEqual(silent as ChildTaskState)
+    // A new round never reports the previous round's answer.
+    expect(await read([info()], [...answer, { type: "user" }, { type: "assistant" }])).toEqual(silent as ChildTaskState)
+    const long = "x".repeat(300 * 1024)
+    expect(await read([info()], [{ type: "assistant", content: [{ type: "text", text: long }] }]))
+      .toEqual({ state: "complete", text: long, calls: 0 })
+  })
+
+  it("throws on a host failure, which says nothing about the child", async () => {
+    await expect(childTaskReader({ get: async () => { throw new Error("busy") } })("parent", CHILD)).rejects.toThrow("busy")
+    await expect(childTaskReader({ get: async () => info() })("parent", CHILD)).rejects.toThrow("session.context")
   })
 })
 
-describe("SubagentAwait status", () => {
-  const ask = (session: CursorSession, timeout_ms = 0, permitted = true, agent_id: unknown = CHILD) =>
-    childTaskStatus(session, { agent_id, timeout_ms }, permitted)
+/** Cursor CLI's `isAwaitBackgroundMode` arguments. */
+const WAIT = { subagent_id: "cursor-child", resume_agent_id: CHILD, prompt: "", readonly: true }
+const replies = (writes: Uint8Array[], id = 57) => writes
+  .map(bytes => decodeMessageSparse<any>("AgentClientMessage", bytes))
+  .flatMap(frame => frame.exec_client_message?.id === id ? [frame.exec_client_message.subagent_result] : [])
+const control = (writes: Uint8Array[], kind: "heartbeat" | "stream_close", id = 57) => writes
+  .filter(bytes => decodeMessage<any>("AgentClientMessage", bytes).exec_client_control_message?.[kind]?.id === id).length
 
-  it("keeps a launch receipt on resend but drops it when the same session starts another Run", async () => {
+describe("waiting for a background child", () => {
+  const wait = (id: string, reader: ChildTaskReader | undefined, permitted = () => true) => {
+    const run = liveRun(id)
+    run.session.readChildTask = reader
+    return { ...run, done: awaitChildTask(run.session, 57, CHILD, permitted) }
+  }
+
+  it("recognizes only Cursor's wait arguments", () => {
+    expect(childAwaitTarget({ subagent_args: WAIT })).toBe(CHILD)
+    expect(childAwaitTarget({ subagent_args: { ...WAIT, prompt: " \n" } })).toBe(CHILD)
+    for (const other of [{ prompt: "Continue" }, { readonly: false }, { run_in_background: true }, { resume_agent_id: "" },
+      { resume_agent_id: undefined }]) expect(childAwaitTarget({ subagent_args: { ...WAIT, ...other } })).toBeUndefined()
+    expect(childAwaitTarget({ read_args: { path: "a" } })).toBeUndefined()
+  })
+
+  it.each([
+    [{ state: "complete", text: "ready", calls: 2 }, { success: { agent_id: CHILD, final_message: "ready", tool_call_count: 2 } }],
+    [{ state: "failed", error: "Model not found" }, { error: { agent_id: CHILD, error: "Model not found" } }],
+    [{ state: "missing" }, { error: { agent_id: CHILD, error: `No background subagent found for id: ${CHILD}` } }],
+  ] as Array<[ChildTaskState, Record<string, unknown>]>)("answers %j as Cursor CLI does", async (state, reply) => {
+    const asked: string[][] = []
+    const { session, writes, done } = wait("settled", async (...ids) => { asked.push(ids); return state })
+    expect(session.childWaits?.has(57)).toBe(true)
+    await done
+    expect(asked).toEqual([["parent", CHILD]])
+    expect(replies(writes)).toEqual([reply])
+    expect(control(writes, "stream_close")).toBe(1)
+    expect(session.childWaits?.size).toBe(0)
+  })
+
+  it("waits until the child settles, then stops asking", async () => {
     let reads = 0
-    const session = awaiting(async () => {
-      reads++
-      return { state: "complete", text: "from the first Run", calls: 1 }
-    })
-    session.runId = "first"
-    sessionManager.replaceStream(session, liveRun("resend").session.stream, "first")
-    expect(await ask(session)).toHaveProperty("complete")
-    const pending = ask(session)
-    sessionManager.replaceStream(session, liveRun("continuation").session.stream, "second")
-    expect(await pending).toEqual({ not_found: { agent_id: CHILD } })
-    expect(await ask(session)).toEqual({ not_found: { agent_id: CHILD } })
-    expect(reads).toBe(2)
+    const { writes, done } = wait("working", async () => ++reads < 3 ? { state: "running" } : { state: "complete", text: "ready", calls: 0 })
+    await done
+    expect(reads).toBe(3)
+    expect(replies(writes)).toHaveLength(1)
   })
 
-  it("drops an in-flight result if subagent access is withdrawn before the host answers", async () => {
-    const session = awaiting(async () => ({ state: "complete", text: "old answer", calls: 1 }))
-    session.permittedToolNames = new Set(["subagent"])
-    const pending = ask(session)
-    session.permittedToolNames = new Set(["read"])
-    expect(await pending).toEqual({ not_found: { agent_id: CHILD } })
-  })
-
-  it("maps each child state to Cursor's result", async () => {
-    expect(await ask(awaiting(async () => ({ state: "complete", text: "ready", calls: 2 }))))
-      .toEqual({ complete: { agent_id: CHILD, final_message: "ready", tool_call_count: 2 } })
-    expect(await ask(awaiting(async () => ({ state: "running" })))).toEqual({ still_running: { agent_id: CHILD } })
-    expect(await ask(awaiting(async () => ({ state: "missing" })))).toEqual({ not_found: { agent_id: CHILD } })
-    expect(await ask(awaiting(async () => ({ state: "failed" })))).toHaveProperty("error")
-  })
-
-  it("never reads a child this Run did not launch, or one it may not use", async () => {
-    let reads = 0
-    const reader: ChildTaskReader = async () => { reads++; return { state: "running" } }
-    expect(await ask(awaiting(reader, false))).toEqual({ not_found: { agent_id: CHILD } })
-    expect(await ask(awaiting(reader), 0, false)).toHaveProperty("error")
-    for (const id of [null, "", "x".repeat(257)]) expect(await ask(awaiting(reader), 0, true, id)).toHaveProperty("error")
-    for (const change of [{ allowTools: false }, { planReviewDeclined: true }, { sessionPermissionsUnavailable: true },
-      { openCodeSessionId: undefined }]) {
-      expect(await ask(Object.assign(awaiting(reader), change))).toHaveProperty("error")
+  it("keeps the exec alive while the child works", async () => {
+    jest.useFakeTimers()
+    try {
+      let settle!: (state: ChildTaskState) => void
+      const { writes, done } = wait("alive", () => new Promise(resolve => { settle = resolve }))
+      jest.advanceTimersByTime(6_000)
+      settle({ state: "complete", text: "ready", calls: 0 })
+      await done
+      expect(control(writes, "heartbeat")).toBe(2)
+      jest.advanceTimersByTime(6_000)
+      expect(control(writes, "heartbeat")).toBe(2)
+    } finally {
+      jest.useRealTimers()
     }
-    expect(await ask(Object.assign(awaiting(reader), { hostInterrupted: "stopped" }))).toEqual({ not_found: { agent_id: CHILD } })
+  })
+
+  it("does not tell the model to relaunch a child it cannot check", async () => {
+    let reads = 0
+    const reader: ChildTaskReader = async () => { reads++; throw new Error("private host error") }
+    for (const { writes, done } of [
+      wait("classic", undefined), wait("withdrawn", reader, () => false), wait("host-error", reader),
+    ]) {
+      await done
+      const [reply] = replies(writes)
+      expect(reply.error.error).toContain("Do not launch it again")
+      expect(reply.error.error).not.toContain("private")
+    }
+    expect(reads).toBe(1)
+  })
+
+  it("withholds an answer when access is withdrawn during the read", async () => {
+    let allowed = true
+    const { writes, done } = wait("revoked", async () => { allowed = false; return { state: "complete", text: "answer", calls: 0 } }, () => allowed)
+    await done
+    expect(replies(writes)[0].error.error).toContain("not available")
+  })
+
+  it.each([
+    ["closed", (session: CursorSession) => { session.closed = true }],
+    ["stopped by the host", (session: CursorSession) => { session.hostInterrupted = "stopped" }],
+    ["moved to another stream", (session: CursorSession) => { session.stream = liveRun("next").session.stream }],
+  ])("sends nothing once the Run was %s", async (_name, change) => {
+    const { session, writes, done } = wait("over", async () => { await Promise.resolve(); change(session); return { state: "running" } })
+    await done
+    expect(writes).toEqual([])
+    expect(session.childWaits?.size).toBe(0)
+  })
+
+  it("ends a stuck lookup when its Run is gone", async () => {
+    jest.useFakeTimers()
+    try {
+      const { session, writes, done } = wait("stuck", () => new Promise(() => {}))
+      session.closed = true
+      jest.advanceTimersByTime(3_000)
+      await settles(done)
+      expect(writes).toEqual([])
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it("leaves a lost stream to the Run", async () => {
+    const { session, done } = wait("lost", async () => {
+      await Promise.resolve()
+      session.stream.write = () => { throw new Error("write failed") }
+      return { state: "complete", text: "ready", calls: 0 }
+    })
+    await done
+    expect(session.childWaits?.size).toBe(0)
+  })
+})
+
+describe("a background wait on the Run stream", () => {
+  const server = (value: Record<string, unknown>) => encodeMessage("AgentServerMessage", value)
+  const waitExec = server({ exec_server_message: { id: 57, subagent_args: WAIT } })
+  const ended = server({ interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } } })
+  /** A Run whose later frames each wait for `gate`. */
+  const run = (id: string, later: Array<[gate: () => boolean, payload: Uint8Array]>, tools?: string[]) => {
+    const { session, writes } = liveRun(id, [waitExec], tools)
+    const first = session.frames.next.bind(session.frames)
+    let index = -1
+    session.frames.next = async () => {
+      if (++index === 0) return first()
+      const entry = later[index - 1]
+      if (!entry) return { done: true, value: undefined }
+      await waitUntil(entry[0])
+      return { done: false, value: { flags: 0, payload: entry[1] } }
+    }
+    const parts: any[] = []
+    const pumped = () => pump(session, { enqueue(part: unknown) { parts.push(part) }, error(error: Error) { throw error } } as any,
+      { textId: "t", reasoningId: "r" })
+    return { session, writes, parts, pumped }
+  }
+
+  it("answers the wait beside the Run's other frames, without a host tool call", async () => {
+    let finish = false
+    const { session, writes, parts, pumped } = run("wire", [
+      [() => true, server({ interaction_update: { text_delta: { text: "still here" } } })],
+      [() => replies(writes).length > 0, ended],
+    ])
+    session.readChildTask = async () => {
+      finish ||= parts.some(part => part.type === "text-delta")
+      return finish ? { state: "complete", text: "ready", calls: 1 } : { state: "running" }
+    }
+    await pumped()
+    expect(replies(writes)).toEqual([{ success: { agent_id: CHILD, final_message: "ready", tool_call_count: 1 } }])
+    expect(parts.some(part => part.type === "tool-call")).toBe(false)
+    expect(parts.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
+  })
+
+  it("reports the child as still running when Cursor ends the wait", async () => {
+    const { session, writes, pumped } = run("timeout", [
+      [() => true, server({ exec_server_control_message: { abort: { id: 57 } } })],
+      [() => replies(writes).length > 0, ended],
+    ])
+    session.readChildTask = async () => ({ state: "running" })
+    await pumped()
+    expect(replies(writes)).toEqual([{ error: { agent_id: CHILD, error: "Await timed out while task is still running" } }])
+  })
+
+  it("ends the wait on Cursor's abort while the Run is held for a host tool", async () => {
+    const { session, writes } = liveRun("held", [server({ exec_server_control_message: { abort: { id: 57 } } })])
+    session.pumpActive = false
+    session.readChildTask = async () => ({ state: "running" })
+    sessionManager.registerPending(12, session, "shell_result", "bash", false, {})
+    const done = awaitChildTask(session, 57, CHILD, () => true)
+    readHeldRun(session)
+    await settles(done)
+    expect(replies(writes)).toEqual([{ error: { agent_id: CHILD, error: "Await timed out while task is still running" } }])
+    expect(session.heldFrames ?? []).toEqual([])
+    expect(session.pending.get(12)?.aborted).toBeFalsy()
+  })
+
+  it.each([
+    ["advertised", ["read"], {}],
+    ["permitted in this turn", ["subagent", "read"], { permittedToolNames: new Set(["read"]) }],
+    ["covered by known session permissions", ["subagent"], { sessionPermissionsUnavailable: true }],
+  ] as Array<[string, string[], Partial<CursorSession>]>)("does not read a child unless subagent is %s", async (_name, tools, state) => {
+    let reads = 0
+    const { session, writes, pumped } = run("unavailable", [[() => replies(writes).length > 0, ended]], tools)
+    Object.assign(session, state)
+    session.readChildTask = async () => { reads++; return { state: "running" } }
+    await pumped()
+    expect(replies(writes)[0].error.error).toContain("not available")
     expect(reads).toBe(0)
   })
 
-  it("explains that OpenCode 1.x has no status to read", async () => {
-    const result = await ask(awaiting(undefined)) as { error: { error: string } }
-    expect(result.error.error).toContain("not available in this session")
-  })
-
-  it("waits briefly for a child that finishes, and drops the answer after an interruption", async () => {
+  it("does not count Cursor's silence during the wait as a stalled Run", async () => {
+    const { session, writes, pumped } = run("silent", [[() => replies(writes).length > 0, ended]])
+    session.policy = { ...session.policy, semanticIdleMs: 50 }
+    session.semanticDeadlineAt = Date.now() + 50
     let reads = 0
-    const finishing = awaiting(async () => ++reads > 1 ? { state: "complete", text: "ready", calls: 0 } : { state: "running" })
-    expect(await ask(finishing, 60_000)).toHaveProperty("complete")
-    const stopped = awaiting(async () => {
-      stopped.hostInterrupted = "stopped"
-      return { state: "complete", text: "ready", calls: 0 }
-    })
-    expect(await ask(stopped)).toEqual({ not_found: { agent_id: CHILD } })
-    const stoppedLater = awaiting(async () => {
-      setTimeout(() => { stoppedLater.hostInterrupted = "stopped" }, 20)
-      return { state: "running" }
-    })
-    expect(await ask(stoppedLater, 60_000)).toEqual({ not_found: { agent_id: CHILD } })
-  })
-
-  it("bounds a long wait and a stuck host, and keeps host errors private", async () => {
-    const started = Date.now()
-    expect(await ask(awaiting(async () => ({ state: "running" })), 600_000)).toEqual({ still_running: { agent_id: CHILD } })
-    expect(await ask(awaiting(() => new Promise(() => {})))).toHaveProperty("error")
-    expect(Date.now() - started).toBeLessThan(8_000)
-    const result = await ask(awaiting(async () => { throw new Error("private host error") }))
-    expect(JSON.stringify(result)).not.toContain("private")
-    expect(result).toHaveProperty("error")
-  })
-})
-
-describe("SubagentAwait on the Run stream", () => {
-  it.each([["subagent", "complete"], ["read", "error"]] as const)("answers and closes the exec with %s advertised", async (tool, kind) => {
-    const { session, writes } = liveRun("wire", [
-      encodeMessage("AgentServerMessage", { exec_server_message: { id: 57, subagent_await_args: { agent_id: CHILD, timeout_ms: 0 } } }),
-      encodeMessage("AgentServerMessage", { interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } } }),
-    ], [tool])
-    session.childTaskIds = new Set([CHILD])
-    session.readChildTask = async () => ({ state: "complete", text: "ready", calls: 1 })
-    const parts: any[] = []
-    await pump(session, { enqueue(part: unknown) { parts.push(part) }, error(error: Error) { throw error } } as any,
-      { textId: "t", reasoningId: "r" })
-    const sent = writes.map(bytes => decodeMessageSparse<any>("AgentClientMessage", bytes))
-    const reply = sent.find(frame => frame.exec_client_message?.id === 57)?.exec_client_message.subagent_await_result
-    expect(Object.keys(reply)).toEqual([kind])
-    if (kind === "complete") expect(reply.complete).toMatchObject({ agent_id: CHILD, final_message: "ready", tool_call_count: 1 })
-    expect(writes.some(bytes => decodeMessage<any>("AgentClientMessage", bytes)
-      .exec_client_control_message?.stream_close?.id === 57)).toBe(true)
-    expect(parts.some(part => part.type === "tool-call")).toBe(false)
-    expect(parts.some(part => part.type === "finish")).toBe(true)
-  })
-
-  it("fails the Run when the answer cannot be written", async () => {
-    const { session } = liveRun("unwritable", [
-      encodeMessage("AgentServerMessage", { exec_server_message: { id: 57, subagent_await_args: { agent_id: CHILD, timeout_ms: 0 } } }),
-      encodeMessage("AgentServerMessage", { interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } } }),
-    ])
-    session.childTaskIds = new Set([CHILD])
-    session.readChildTask = async () => ({ state: "complete", text: "ready", calls: 1 })
-    session.stream.write = () => { throw new Error("write failed") }
-    const parts: any[] = []
-    const errors: unknown[] = []
-    const failure = await pump(session, {
-      enqueue(part: unknown) { parts.push(part) }, error(error: unknown) { errors.push(error) },
-    } as any, { textId: "t", reasoningId: "r" }).then(() => undefined, (error: unknown) => error)
-    const reported = [failure, ...errors, ...parts.filter(part => part.type === "error").map(part => part.error)].map(String).join("\n")
-    expect(reported).toContain("subagent-await reply failed")
-    expect(parts.some(part => part.type === "finish" && part.finishReason?.unified === "stop")).toBe(false)
+    session.readChildTask = async () => ++reads < 2 ? { state: "running" } : { state: "complete", text: "ready", calls: 0 }
+    await pumped()
+    expect(replies(writes)).toHaveLength(1)
   })
 })

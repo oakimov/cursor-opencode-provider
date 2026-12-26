@@ -1,8 +1,11 @@
 import type { ChildTaskReader } from "../child-task.js"
 import { sessionManager } from "../session.js"
-import type { SessionDomain } from "./types.js"
+import type { SessionDomain, SessionInfo } from "./types.js"
 
-const MAX_FINAL_MESSAGE_BYTES = 256 * 1024
+/** OpenCode's own report bodies (v2.6.7 `subagent-completion.ts`, `subagent-report.ts`). */
+const NO_TEXT = "Subagent completed without a text response."
+const CANCELLED = "Subagent cancelled"
+const FAILED = "Subagent failed"
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -42,45 +45,57 @@ const millis = (value: unknown): number | undefined => {
 }
 
 /**
- * Read a child's final answer through the plugin's session API. Ownership and
- * activity are checked before and after reading its messages, so a follow-up
- * that starts meanwhile reports `running` instead of the previous answer.
- * Reasoning, tool output, errors and the transcript stay in the child.
+ * Read a child through the plugin's session API, and report it as OpenCode's
+ * own `<background-result>` does: the last assistant message's text, or why the
+ * child failed. `parentID` is the ownership check OpenCode's `subagent` tool
+ * makes, so it holds across Runs and restarts. Ownership and activity are
+ * checked again after reading the messages, so a follow-up that starts
+ * meanwhile reports `running` instead of the previous answer. Reasoning and
+ * tool output stay in the child.
  */
 export function childTaskReader(host: Pick<SessionDomain, "get" | "context">): ChildTaskReader {
   return async (parent, child) => {
     const request = { sessionID: child }
-    const before = await host.get(request)
-    if (parent === child || before.id !== child || before.parentID !== parent) return { state: "missing" }
+    let before: SessionInfo
+    try {
+      before = await host.get(request)
+    } catch (error) {
+      if (record(error)?._tag === "Session.NotFoundError") return { state: "missing" }
+      throw error
+    }
+    if (before.id !== child || before.parentID !== parent) return { state: "missing" }
     const busy = millis(before.time?.busy)
     const idle = millis(before.time?.idle)
     if (idle === undefined || (busy !== undefined && busy > idle)) return { state: "running" }
-    if (!host.context || before.outcome !== "succeeded") return { state: "failed" }
+    if (before.outcome === "interrupted") return { state: "failed", error: CANCELLED }
+    if (!host.context) throw new Error("the host has no session.context")
+
     let calls = 0
-    let text = ""
+    let last: Record<string, unknown> | undefined
     for (const entry of await host.context(request)) {
       const message = record(entry)
       if (message?.type === "user") {
-        text = ""
+        last = undefined
         calls = 0
       }
       if (message?.type !== "assistant") continue
-      // Never return an earlier answer when the final record has no content.
-      if (!Array.isArray(message.content)) {
-        text = ""
-        continue
-      }
-      const parts = message.content.map(record)
-      calls += parts.filter(part => part?.type === "tool").length
-      text = message.finish === "stop" ? parts.flatMap(part =>
-        part?.type === "text" && typeof part.text === "string" ? [part.text] : []).join("") : ""
+      last = message
+      calls += contentParts(message).filter(part => part.type === "tool").length
     }
     const after = await host.get(request)
     if (after.id !== child || after.parentID !== parent) return { state: "missing" }
     if (millis(after.time?.busy) !== busy || millis(after.time?.idle) !== idle) return { state: "running" }
-    if (after.outcome !== "succeeded" || !text.trim() || Buffer.byteLength(text) > MAX_FINAL_MESSAGE_BYTES) {
-      return { state: "failed" }
+    if (after.outcome !== "succeeded") {
+      const reason = record(last?.error)?.message
+      return { state: "failed", error: typeof reason === "string" && reason ? reason : FAILED }
     }
-    return { state: "complete", text, calls }
+    const text = contentParts(last)
+      .flatMap(part => part.type === "text" && typeof part.text === "string" && part.text ? [part.text] : [])
+      .join("\n\n")
+    return { state: "complete", text: text || NO_TEXT, calls }
   }
+}
+
+function contentParts(message: Record<string, unknown> | undefined): Record<string, unknown>[] {
+  return Array.isArray(message?.content) ? message.content.map(record).filter(part => part !== undefined) : []
 }

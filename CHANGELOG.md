@@ -6,7 +6,7 @@
 
 - The review-upkeep skill audits the tests, the review harness, the evals and the reviewer instructions against the changelog and merged pull requests, and fixes the gaps it finds. It continues where the previous audit ended. `scripts/review-upkeep.py sync` checks that the Greptile, Bugbot, Cursor-rule and review-skill copies agree ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - A failed `bun run test`, `scripts/isolated-check.sh` or `scripts/test-harness.py` keeps bounded, redacted diagnostics in `test-results/` and rotates only completed reports ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
-- OpenCode 2.x: a background subagent now reaches Cursor as a running background agent with its real id, taken from OpenCode's structured launch receipt. The provider also answers `SubagentAwait` for a child the same Run started, with the final message of a verified child only. Cursor's service currently refuses to wait on subagents itself, so results still arrive through OpenCode's background notice ([discussion #317](https://github.com/oakimov/cursor-opencode-provider/discussions/317), [@lazyalex616](https://github.com/lazyalex616)).
+- OpenCode 2.x: a background subagent now reaches Cursor as a running background agent with its real id. When Cursor waits for one, the provider answers like Cursor CLI: with the child's final message or its error once it settles, or as still running when Cursor ends the wait ([discussion #317](https://github.com/oakimov/cursor-opencode-provider/discussions/317), [#354](https://github.com/oakimov/cursor-opencode-provider/pull/354), [@lazyalex616](https://github.com/lazyalex616)).
 
 ### Changed
 
@@ -16,6 +16,8 @@
 
 ### Fixed
 
+- A connection lost while the model waits for a background shell no longer ends the turn when OpenCode's history holds every tool result: the turn is rebuilt from it ([#355](https://github.com/oakimov/cursor-opencode-provider/issues/355), [@nkoynov](https://github.com/nkoynov)).
+- OpenCode 1.x: a subagent running in the background no longer reaches Cursor with its launch text as the final answer, and one the model started that way is no longer reported as moved there by the user.
 - A background shell whose supervisor is killed during or right after startup no longer leaves its output process, watchdog, other helpers, or command group running, even before their PID files are written, and does not remove its job directory until every job process has stopped ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - Helper discovery still finds a live process when the cache path contains non-ASCII characters and the host locale is `C` ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - A failed harness dependency install is retried on the next `scripts/isolated-check.sh` run, even when that failure left `node_modules` behind ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).

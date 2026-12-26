@@ -430,9 +430,10 @@ export type CursorSession = {
   hostToolDialect?: HostToolDialect
   /** Spawnable host agents extracted from this turn's Task/Actor definition. */
   subagentCatalog?: HostSubagentCatalog
-  /** Background children whose launch receipt this Run delivered; only these answer SubagentAwait. */
-  childTaskIds?: Set<string>
+  /** Reads a background child of this session; OpenCode 2 only. */
   readChildTask?: ChildTaskReader
+  /** Cursor's open waits for a background child by exec id; calling one ends its wait as timed out. */
+  childWaits?: Map<number, () => void>
   /** Full RequestContext for exec #10 replies. */
   requestContext: Record<string, unknown>
   /**
@@ -1065,11 +1066,7 @@ export class SessionManager {
     session.billing.estimatedOutputTokens = 0
     session.billing.estimatedReasoningTokens = 0
     delete session.billing.ledgerEpoch
-    // A resend keeps its Run id. A continuation has no receipts of its own yet.
-    if (runId !== undefined && session.runId !== runId) {
-      session.childTaskIds = undefined
-      session.runId = runId
-    }
+    if (runId !== undefined) session.runId = runId
     session.frames = next.frames()[Symbol.asyncIterator]()
     session.pendingFrameRead = undefined
     session.pushbackFrame = undefined

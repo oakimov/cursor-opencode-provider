@@ -449,6 +449,8 @@ describe("checkpoint eligibility across host results", () => {
     "soft-denied-background", "soft-denied-background-after-result", "soft-denied-fetch",
     "await-sleep", "await-timed-out", "await-named-poll", "await-finished", "await-woken", "await-short-sleep",
     "await-mismatched-task", "await-mismatched-duration",
+    "held-wait", "held-wait-cut", "held-wait-timed-out", "held-wait-lost-reply", "held-wait-text-lost-reply",
+    "held-wait-woken", "held-wait-shell-ended", "held-wait-own-read",
     "web-fetch", "summarized", "text-message-id", "text-repeated-message-id",
     "spill-write", "spill-write-failed", "spill-write-after-result", "spill-write-cut", "spill-write-then-poll",
     "spill-read", "spill-mcp-read", "spill-read-after-result",
@@ -502,6 +504,11 @@ describe("checkpoint eligibility across host results", () => {
         const spillWrite = (callId: string, content = "large output\n") =>
           send({ exec_server_message: { id: 80, write_args: { path: spillFile(), file_text: content, tool_call_id: callId } } })
         const spillRead = (id: number) => send({ exec_server_message: { id, read_args: { path: spillFile(), tool_call_id: `read-${id}` } } })
+        // An AwaitShell (`wait`) on background shell 7, open beside the second command (#355).
+        const heldWait = (update: 2 | 3, result: number[] = []) => stream.write(frame(Uint8Array.from(bytes(1, bytes(update, [
+          ...text(1, "wait"), ...bytes(2, bytes(42, [...bytes(1, [...text(1, "7"), ...number(2, 30_000)]), ...result])),
+        ])))))
+        const endHeldWait = (extra: number[] = []) => heldWait(3, bytes(2, bytes(4, bytes(2, [...text(1, "7"), ...number(2, 30_000), ...extra]))))
         if (message.run_request) {
           requests.push(message.run_request as RunRequest)
           if (requests.length > (scenario === "followup-before-result" ? 2 : 1)) {
@@ -540,6 +547,12 @@ describe("checkpoint eligibility across host results", () => {
           send({ exec_server_message: { id: 1, [shellVariant]: { command: "echo first", tool_call_id: "first" } } })
         } else if (message.exec_client_message) {
           const id = (message.exec_client_message as { id: number }).id
+          if (scenario.startsWith("held-wait") && id === 51) {
+            if (scenario === "held-wait-timed-out") endHeldWait()
+            if (scenario === "held-wait-woken") endHeldWait(text(7, "user_message"))
+            stream.end()
+            return
+          }
           if (id >= 80) {
             const { write_result: write } = message.exec_client_message as { write_result?: { success?: unknown } }
             spilled.push(!write ? "read" : write.success ? "success" : "error")
@@ -649,6 +662,7 @@ describe("checkpoint eligibility across host results", () => {
               send({ exec_server_message: { id: 61, read_args: { path: target, tool_call_id: "edit" } } })
               send({ exec_server_message: { id: 2, write_args: { path: target, file_text: "created\n", tool_call_id: "edit" } } })
             } else {
+              if (scenario.startsWith("held-wait")) heldWait(2)
               started("second", "echo second")
               send({ exec_server_message: { id: 2, [shellVariant]: { command: "echo second", tool_call_id: "second" } } })
             }
@@ -657,6 +671,25 @@ describe("checkpoint eligibility across host results", () => {
               stream.write(frame(Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x08, 0x02)))
             }
             completed("second", "echo second")
+            if (scenario.startsWith("held-wait")) {
+              const held = sessionManager.findOpenByOpenCodeSessionId(`ses_result_history_${scenario}`)!
+              const env = held.requestContext.env as { project_folder: string }
+              const record = path.join(env.project_folder, "terminals", "7.txt")
+              fs.mkdirSync(path.dirname(record), { recursive: true })
+              fs.writeFileSync(record, scenario === "held-wait-shell-ended"
+                ? "---\npid: 7\nstatus: succeeded\n---\nJOB-DONE\n---\nexit_code: 0\nelapsed_ms: 10\nended_at: 2026-12-26T00:00:00.000Z\n---\n" : "running\n")
+              if (scenario.endsWith("lost-reply")) {
+                held.stream.write = () => { throw Object.assign(new Error("Stream closed"), { code: "ERR_HTTP2_STREAM_ERROR" }) }
+              }
+              if (scenario === "held-wait-text-lost-reply") send({ interaction_update: { text_delta: { text: "new output" } } })
+              for (const poll of [50, 51]) {
+                send({ exec_server_message: { id: poll, read_args: { path: record,
+                  tool_call_id: scenario === "held-wait-own-read" ? `read-${poll}` : "wait" } } })
+              }
+              // Otherwise the cut follows the second reply, or needs none: the reply itself fails.
+              if (scenario === "held-wait-cut") stream.end()
+              return
+            }
             // A poll after the last result belongs to the cut step itself, so the rebuild would lose it.
             if (scenario === "terminal-poll-after-result") {
               const env = sessionManager.findOpenByOpenCodeSessionId(`ses_result_history_${scenario}`)!.requestContext.env as { project_folder: string }
@@ -745,6 +778,9 @@ describe("checkpoint eligibility across host results", () => {
           || scenario === "missing-read" || scenario === "new-file-edit" || scenario === "soft-denied-background"
           // A wait that timed out, or a sleep that ran its whole length, told the model nothing history lacks.
           || scenario === "await-sleep" || scenario === "await-timed-out" || scenario === "await-named-poll"
+          // Polls of a wait that is still open, or that timed out, told the model nothing, replied to or not.
+          || scenario === "held-wait" || scenario === "held-wait-cut" || scenario === "held-wait-timed-out"
+          || scenario === "held-wait-lost-reply"
           || scenario === "summarized" || scenario === "text-message-id"
           || scenario === "spill-write" || scenario === "spill-write-failed"
           || scenario === "spill-write-after-result" || scenario === "spill-write-cut") {

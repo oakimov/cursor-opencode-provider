@@ -85,7 +85,7 @@ import { isDebugEnabled, trace, traceRequestContextPaths, traceToolList, traceVe
 import { isStoppedShellFailure, toolResultFailure, type ToolRefusal } from "./opencode2/tool-results.js"
 import { isExchangeableApiKey } from "./auth.js"
 import { resolveBearerToken } from "./auth-renewal.js"
-import { childTaskStatus } from "./child-task.js"
+import { awaitChildTask, childAwaitTarget } from "./child-task.js"
 import { buildRunRequest, buildHeartbeat, buildCancelAction, buildExecHeartbeat } from "./protocol/request.js"
 import { onHostInterrupt } from "./host-interrupt.js"
 import { onRunHandoff, requestRunHandoff } from "./run-handoff.js"
@@ -111,7 +111,6 @@ import {
   buildMcpStateResult,
   buildListMcpResourcesFallback,
   buildReadMcpResourceFallback,
-  buildExecStreamClose,
   buildCustomWebToolAliases,
   extractHostSubagentCatalog,
   toolsToDescriptors,
@@ -4610,6 +4609,13 @@ function applyExecControl(session: CursorSession, control: Record<string, unknow
     trace(`exec control: unknown message ${JSON.stringify(Object.keys(control))} (${where}) sessionId=${session.sessionId}`)
     return
   }
+  // Cursor CLI answers an aborted subagent wait: the task is still running.
+  const endWait = session.childWaits?.get(id)
+  if (endWait) {
+    endWait()
+    trace(`exec control: Cursor ended the subagent wait execId=${id} (${where}) sessionId=${session.sessionId}`)
+    return
+  }
   // A held exec never reached the host, so no late result will settle it.
   if (dropHeldExec(session.stepOrder, id)) {
     sessionManager.resolve(session.sessionId, id)
@@ -4700,9 +4706,10 @@ function isHeldRunIdle(session: CursorSession, frames: CursorSession["frames"]):
     && (session.heldFrames?.length ?? 0) < MAX_HELD_FRAMES
 }
 
-/** An abort the reader may apply now: its exec is registered and still waits on the host. */
+/** An abort the reader may apply now: its exec is registered and still waits on the host or a background child. */
 function abortsPendingExec(session: CursorSession, control: Record<string, unknown>): boolean {
   const id = (control.abort as Record<string, unknown> | undefined)?.id
+  if (typeof id === "number" && session.childWaits?.has(id)) return true
   const pending = typeof id === "number" ? session.pending.get(id) : undefined
   return !!pending && isOwedCursorExec(pending) && pending.state === "pending" && !pending.aborted
 }
@@ -5872,11 +5879,6 @@ async function deliverContinuationResultsNow(
       if (outcome.kind === "duplicate") continue
       return undefined
     }
-    if (session.readChildTask && outcome.framesWritten > 0 && !pending.bridged
-      && !r.error && !r.refusal && !r.interrupted) {
-      const child = pending.resultMetadata?.hostChildID
-      if (typeof child === "string") (session.childTaskIds ??= new Set()).add(child)
-    }
     deliveredResults++
     if (planWrite) session.planWrite = planWrite
     if (noteExecResult(session.stepOrder, r.execId, r.refusal || r.interrupted ? "refused" : "done")) {
@@ -6944,6 +6946,9 @@ async function nextFrameWithSemanticDeadline(
   let rejectCancelled: ((error: CursorProviderError) => void) | undefined
   const deadline = new Promise<never>((_, reject) => {
     rejectCancelled = reject
+    // Cursor may stay silent while it waits for a background child, as during any
+    // exec the client still runs. The transport's own read-idle limit still applies.
+    if (session.childWaits?.size) return
     timer = setTimeout(() => setImmediate(() => reject(idleTimeout())), remainingMs)
     timer.unref?.()
   })
@@ -8688,19 +8693,6 @@ export async function pump(
           rethrowTransportWriteFailure(error)
           failRunProtocol("Cursor read_mcp_resource reply failed", RUN_REPLY_FAILED)
         }
-      } else if (esm.subagent_await_args) {
-        const permitted = !isPlanTurnEnding() && advertisedToolNameSet.has("subagent")
-        const result = await childTaskStatus(session, esm.subagent_await_args as Record<string, unknown>, permitted)
-        try {
-          await writeWithBackpressure(session.stream, encodeMessage("AgentClientMessage", {
-            exec_client_message: { id: esmId, subagent_await_result: result },
-          }), `subagent-await reply id=${esmId}`)
-          await writeWithBackpressure(session.stream, buildExecStreamClose(esmId), `subagent-await close id=${esmId}`)
-          trace(`exec subagent_await: replied id=${esmId} result=${Object.keys(result)[0]}`)
-        } catch (error) {
-          rethrowTransportWriteFailure(error)
-          failRunProtocol("Cursor subagent-await reply failed", RUN_REPLY_FAILED)
-        }
       } else if (esm.git_diff_request) {
         try {
           const frames = buildGitDiffUnavailableMessages(esmId, session.planReviewDeclined
@@ -8745,6 +8737,20 @@ export async function pump(
           const parsedRead = parseExecServerMessage(esm, session.hostToolDialect, session.toolDescriptors)
           if (parsedRead && await answerTaskAttachmentRead(parsedRead, displayCallId)) continue
         }
+        // A wait reads nothing from the workspace and runs nothing, so it needs no step order.
+        const awaitedChild = session.allowTools ? childAwaitTarget(esm) : undefined
+        if (awaitedChild !== undefined) {
+          // Read again for the answer: a later host step can withdraw the tool while the Run is held.
+          const permitted = () => session.allowTools && !session.sessionPermissionsUnavailable
+            && advertisedToolNameSet.has("subagent")
+            && (!session.permittedToolNames?.size || session.permittedToolNames.has("subagent"))
+          trace(`exec: waiting for a background subagent id=${esmId} permitted=${permitted()}`)
+          void awaitChildTask(session, esmId, awaitedChild, permitted)
+          if (displayCallId) session.displayToolCalls.delete(displayCallId)
+          disposeExecCall()
+          if (closeIfParallelStepComplete()) return
+          continue
+        }
         let completedTerminal: string | undefined
         const runtimeMessages = await runtimeExecMessages(
           esm, session.requestContext, session.allowTools, session.openCodeSessionId,
@@ -8753,11 +8759,17 @@ export async function pump(
         if (runtimeMessages) {
           // Stored or refused, and also when this reply is lost: the model learns nothing from it.
           if (isSpillWrite(esm, session.requestContext)) replaySafety.recordProviderAnswer(esmId, "spill-write")
+          // Before the reply too: a poll whose reply is lost ran nothing on the host either.
+          const terminalRead = isTerminalRecordRead(esm, session.requestContext)
+          if (terminalRead) {
+            const polled = shellIdFromTerminalPath((esm.read_args as { path: string }).path)
+            replaySafety.recordTerminalRead(esmId, completedTerminal !== undefined,
+              waitArgs => polled !== undefined && shellIdFromWaitArgs(waitArgs) === polled)
+          }
           for (const message of runtimeMessages) {
             await writeWithBackpressure(session.stream, message, `runtime metadata reply id=${esmId}`)
           }
-          if (isTerminalRecordRead(esm, session.requestContext)) {
-            replaySafety.recordProviderAnswer(esmId, "terminal-read")
+          if (terminalRead) {
             const shellId = completedTerminal ? shellIdFromTerminalPath(completedTerminal) : undefined
             if (shellId !== undefined && session.openCodeSessionId) markShellCompletionSeen(session.openCodeSessionId, shellId)
           }
@@ -9741,9 +9753,11 @@ export async function pump(
     }
     } catch (e) {
       if (e instanceof CursorProviderError) {
+        // A failed reply must not hide what this attempt already showed or did.
+        const failure = finalizeFailure(e)
         settleOpenEarlyRows()
-        if (finishInterruptedTools("remote-error", e)) return
-        throw e
+        if (finishInterruptedTools("remote-error", failure)) return
+        throw failure
       }
       if (requiredChannel) {
         failRunProtocol(`Cursor ${requiredChannel} request could not be handled`, RUN_REQUEST_UNSUPPORTED)

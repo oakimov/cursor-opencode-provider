@@ -1,73 +1,102 @@
+import { trace } from "./debug.js"
+import { encodeMessage } from "./protocol/messages.js"
+import { buildExecHeartbeat } from "./protocol/request.js"
+import { buildExecStreamClose } from "./protocol/tools.js"
 import type { CursorSession } from "./session.js"
+import { writeStreamMessage } from "./stream-write.js"
 
 /** What the host adapter may tell a Run about a background child. */
 export type ChildTaskState =
-  | { state: "running" | "missing" | "failed" }
+  | { state: "running" | "missing" }
+  | { state: "failed"; error: string }
   | { state: "complete"; text: string; calls: number }
 
 export type ChildTaskReader = (parent: string, child: string) => Promise<ChildTaskState>
 
-const MAX_WAIT_MS = 1_000
-const LOOKUP_DEADLINE_MS = 1_500
-const POLL_MS = 250
+/** Cursor CLI's per-exec heartbeat period (`agent-exec` handler). */
+const HEARTBEAT_MS = 3_000
+const POLL_MS = 500
 
-const unavailable = {
-  error: { error: "Unable to confirm the background task result. Do not launch it again." },
+const ARRIVES_BY_ITSELF = "Do not launch it again: its result arrives automatically when it finishes."
+
+/**
+ * The background child a subagent exec (#28) waits for, or undefined when the
+ * exec launches or resumes one. Cursor CLI's `isAwaitBackgroundMode`: a resume
+ * id without a prompt, read-only and not itself in the background.
+ */
+export function childAwaitTarget(exec: Record<string, unknown>): string | undefined {
+  const args = exec.subagent_args as Record<string, unknown> | undefined
+  if (!args || args.readonly !== true || args.run_in_background === true) return undefined
+  if (typeof args.prompt === "string" && args.prompt.trim()) return undefined
+  return typeof args.resume_agent_id === "string" && args.resume_agent_id ? args.resume_agent_id : undefined
 }
 
 /**
- * Answer SubagentAwait (exec #37) for a child whose launch receipt this Run
- * delivered. The pump is the stream's only reader, so a long requested timeout
- * gets a prompt `still_running` and Cursor asks again.
+ * Answer a wait as Cursor CLI's `awaitBackgroundRun` does: once the child
+ * settles, or when Cursor aborts the exec, which is how Cursor bounds a wait.
+ * It runs beside the pump, so Cursor's other requests are still answered. A
+ * closed, stopped or replaced Run takes no answer. Resolves when the wait ends.
  */
-export async function childTaskStatus(
+export async function awaitChildTask(
   session: CursorSession,
-  args: Record<string, unknown>,
-  permitted: boolean,
-): Promise<Record<string, unknown>> {
-  const agent_id = args.agent_id
-  const parent = session.openCodeSessionId
+  execId: number,
+  agentId: string,
+  permitted: () => boolean,
+): Promise<void> {
+  const { stream, openCodeSessionId: parent } = session
   const reader = session.readChildTask
-  // OpenCode 1.x returns no structured launch receipt, so its plugins set no reader.
-  if (!reader) {
-    return { error: { error: "Checking a background task is not available in this session. Do not launch it again." } }
-  }
-  if (typeof agent_id !== "string" || !agent_id || agent_id.length > 256 || !parent
-    || !permitted || !session.allowTools || session.planReviewDeclined
-    || session.sessionPermissionsUnavailable) return unavailable
-  const missing = { not_found: { agent_id } }
-  let expired = false
-  const receipts = session.childTaskIds
-  const revoked = () => expired || session.closed || !!session.hostInterrupted || !session.allowTools
-    || session.planReviewDeclined || session.sessionPermissionsUnavailable || session.openCodeSessionId !== parent
-    || session.childTaskIds !== receipts || !receipts?.has(agent_id)
-    || (session.permittedToolNames && !session.permittedToolNames.has("subagent"))
-  if (revoked()) return missing
-  const deadline = Date.now() + Math.min(MAX_WAIT_MS, Math.max(0, Number(args.timeout_ms) || 0))
-  const poll = async () => {
-    for (;;) {
-      const result = await reader(parent, agent_id)
-      if (revoked() || result.state === "missing") return missing
-      if (result.state === "failed") return unavailable
+  const waits = session.childWaits ??= new Map()
+  let ended = false
+  let abort!: () => void
+  const aborted = new Promise<undefined>(resolve => { abort = () => { ended = true; resolve(undefined) } })
+  waits.set(execId, abort)
+  const live = () => !session.closed && !session.hostInterrupted && session.stream === stream
+    && waits.get(execId) === abort
+  const failed = (error: string) => ({ error: { agent_id: agentId, error } })
+
+  const settle = async (): Promise<Record<string, unknown> | undefined> => {
+    while (live()) {
+      const unavailable = failed(`Waiting for a background subagent is not available here. ${ARRIVES_BY_ITSELF}`)
+      if (!reader || !parent || !permitted()) return unavailable
+      const result = await Promise.race([reader(parent, agentId), aborted])
+      if (!permitted()) return unavailable
+      // A child that settled meanwhile still has its answer.
+      if (!result || (ended && result.state === "running")) return failed("Await timed out while task is still running")
+      if (result.state === "missing") return failed(`No background subagent found for id: ${agentId}`)
+      if (result.state === "failed") return failed(result.error)
       if (result.state === "complete") {
-        return { complete: { agent_id, final_message: result.text, tool_call_count: result.calls } }
+        return { success: { agent_id: agentId, final_message: result.text, tool_call_count: result.calls } }
       }
-      const remaining = deadline - Date.now()
-      if (remaining <= 0) return { still_running: { agent_id } }
-      await new Promise(resolve => setTimeout(resolve, Math.min(POLL_MS, remaining)))
-      if (revoked()) return missing
+      let timer: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([new Promise(resolve => { timer = setTimeout(resolve, POLL_MS) }), aborted])
+      clearTimeout(timer)
     }
+    return undefined
   }
-  let timer: ReturnType<typeof setTimeout> | undefined
+
+  const heartbeat = setInterval(() => {
+    if (!live()) return abort()
+    // Like Cursor CLI, a failed heartbeat is left to the Run's own transport handling.
+    void writeStreamMessage(stream, buildExecHeartbeat(execId), `subagent wait heartbeat id=${execId}`, live).catch(() => {})
+  }, HEARTBEAT_MS)
+  heartbeat.unref?.()
   try {
-    return await Promise.race([poll(), new Promise<typeof unavailable>(resolve => {
-      timer = setTimeout(() => resolve(unavailable), LOOKUP_DEADLINE_MS)
-    })])
-  } catch {
-    // The host's own error can carry child details. Keep them out of the Run.
-    return unavailable
+    const result = await settle().catch((error: unknown) => {
+      trace(`subagent wait: host lookup failed id=${execId}: ${String(error)}`)
+      return failed(`The background subagent could not be checked. ${ARRIVES_BY_ITSELF}`)
+    })
+    if (!result) return
+    const sent = await writeStreamMessage(stream, encodeMessage("AgentClientMessage", {
+      exec_client_message: { id: execId, subagent_result: result },
+    }), `subagent wait reply id=${execId}`, live)
+    if (!sent) return
+    await writeStreamMessage(stream, buildExecStreamClose(execId), `subagent wait close id=${execId}`, live)
+    trace(`subagent wait: answered id=${execId} result=${Object.keys(result)[0]}`)
+  } catch (error) {
+    // The stream is gone. The pump reads the same failure and owns the recovery.
+    trace(`subagent wait: reply failed id=${execId}: ${String(error)}`)
   } finally {
-    expired = true
-    clearTimeout(timer)
+    clearInterval(heartbeat)
+    if (waits.get(execId) === abort) waits.delete(execId)
   }
 }

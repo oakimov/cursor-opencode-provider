@@ -163,6 +163,15 @@ These are failure lessons shared by both hosts, not a replacement for
   protobufjs encodes explicitly owned zero values; omission assertions need raw
   field inspection or sparse decoding. Fragmented varints also need a streaming
   prefix parser (`test/request.test.ts`, `test/conversation-maintenance.test.ts`).
+- **Find which Cursor client answers a request before implementing it.** The
+  shared proto lists Cursor IDE's execs too. A first version of background waits
+  answered `SubagentAwait` (#37), which Cursor CLI never registers; the CLI waits
+  through a prompt-less, read-only resume on exec #28. This provider identifies
+  as the CLI, so copy the CLI's executor and its result texts
+  ([#354](https://github.com/oakimov/cursor-opencode-provider/pull/354)). Its
+  wait loop needed an explicit abort check: a lookup that settles at once wins
+  every `Promise.race` against an abort already resolved, and the loop never
+  yields to the event loop (`test/child-task.test.ts`).
 - **Every inbound request needs a typed answer.** Ignoring an interaction
   deadlocked both peers. Known unsupported variants need a correlated refusal;
   unknown fields remain protocol drift (`test/interactions.test.ts`).
@@ -315,6 +324,14 @@ These are failure lessons shared by both hosts, not a replacement for
   must not count as that call's owner: it would pass off a call Cursor ran itself
   as held by history. Check the claim in both places that read it
   (`claimsCall`), and keep reads of the file refused.
+  All this covered polls answered before the last host result only. A wait beside
+  another call goes on polling after that result, inside the attempt that is cut
+  ([#355](https://github.com/oakimov/cursor-opencode-provider/issues/355)). Such a
+  poll tells the model nothing while its wait is open, so exempt it there too, and
+  make the wait's end the barrier instead: the poll had claimed the wait's call, so
+  its completion used to add none. Record an answer before writing it, and apply
+  the attempt's barriers to a failed reply (`held-wait*` in
+  `test/run-error-host.test.ts`).
   A failed replacement open moves a Run's injected notes into the deferred
   store before retrying. The rebuild guard must recognize that retained copy
   too: recomputing recovery from the emptied injection registry otherwise

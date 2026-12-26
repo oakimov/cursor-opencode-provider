@@ -484,7 +484,7 @@ Cursor uses the returned path in a subsequent `execute` call. For a direct tool,
 | `chat.params` flags compaction turns and names the current agent | `session.hook("context")` / `"compaction"` sets `options.opencodeCompaction`, `options.opencodeHostAgent`, and the session marker |
 | `plan_enter` / `plan_exit` | OpenCode 2.x's primary `plan` / `build` agents are selected through `session.switchAgent`. Cursor mode entry is applied after its Run reaches a safe terminal boundary. CreatePlan persists the plan through an advertised host `write` or `patch` into the Plan directory, shows it, and asks through `question` whether to switch to `build` and start implementing; Yes ends the plan Run before selecting `build` and continuing. No or dismissal ends the current turn, keeps `plan`, and requires a new user message before further work. Typed freeform feedback continues the same turn in plan mode with that text as the CreatePlan reply. |
 | Host `todowrite` builtin | OpenCode 2.x dropped host todo tools. Plugin-owned `todowrite`/`todoread` stay **off** unless `CURSOR_OPENCODE2_TODOS=1` (or `true`). When enabled they register as **direct** catalog tools (`codemode: false` + `output` schema, in-memory per session) unless `editor.get`/`list` already owns those names. With the flag unset, no provider todo tools are registered. Cursor TodoWrite/TodoRead mirror into them only when they are advertised. OpenCode 1.x still uses the host builtin and is not gated. |
-| Host `task` tool | Native Cursor Task remaps onto advertised `task`, or onto OpenCode 2.x `subagent` (`agent` / `sessionID` / `background`) when `task` is absent |
+| Host `task` tool | Native Cursor Task remaps onto advertised `task`, or onto OpenCode 2.x `subagent` (`agent` / `sessionID`) when `task` is absent |
 | — | `credential.switched` clears the token cache and reloads models |
 | — | `editor.add({ sourceConnection })` binds inventory to the active Cursor connection |
 | — | `ctx.websearch.transform` publishes Exa results as `{url,title,content,time}` for OpenCode 2.x's native permission-gated `websearch` tool |
@@ -589,17 +589,21 @@ result, never from printed text, and reports the launch to Cursor as a running
 background agent. OpenCode delivers a `<background-result>` message when the
 child goes idle.
 
-The provider also answers Cursor's `SubagentAwait` for a child that the same
-Run started. As of December 2026 Cursor's service refused `AwaitShell` on a
-subagent id itself ("You should NOT wait for subagents to complete") for every
-model tested, so a normal session relies on the `<background-result>` message.
+Cursor can wait for a background subagent with the request Cursor CLI also
+answers: a subagent resume that is read-only and has no prompt. The provider
+replies once the child settles, with its final text and tool call count or the
+reason it failed, the same text OpenCode reports. If Cursor ends the wait
+first, the reply says that the child is still running. The Run keeps answering
+Cursor's other requests meanwhile. As of December 2026 Cursor's service refused
+`AwaitShell` on a subagent id itself ("You should NOT wait for subagents to
+complete") for every model tested, so a normal session relies on the
+`<background-result>` message. Cursor IDE's separate `SubagentAwait` request,
+which Cursor CLI does not implement, is refused.
 
-Each check confirms through OpenCode's session API that the child belongs to
-the parent, before and after reading its messages. A finished child returns
-its final text and tool call count. Its reasoning, tool output and errors stay
-in the child session. A working child reports `still_running` after at most one
-second. A check needs the `subagent` tool to be available in the current turn,
-and a replacement Run cannot look up a child the earlier Run started.
+OpenCode's session API confirms that the child belongs to the waiting session,
+before and after its messages are read. This also holds for a child that an
+earlier turn or Run started. Its reasoning and tool output stay in the child
+session. A wait needs the `subagent` tool to be available in the current turn.
 
 ## File editing
 
@@ -629,8 +633,11 @@ partial inputs renew that deadline, while client heartbeats do not. The 120 s
 transport read-idle watchdog remains a backstop. A drop immediately after
 completed tool results can rebuild from complete host history
 before new output; missing results or unrepresented activity remain final.
-Earlier polls of a background shell's terminal record, which the provider
-answers itself, need no result in history; nor does the provider's bare-status
+Polls of a background shell's terminal record, which the provider
+answers itself, need no result in history, and polls of an AwaitShell that is
+still open or timed out do not block the rebuild. A poll that showed the
+shell's end, a wait that ended any other way, or a record the model read itself
+does, until the next tool result. Nor is a result needed for the provider's bare-status
 refusal of Cursor's request to move a running shell or subagent to the
 background, or an AwaitShell Cursor ran that slept its whole length or timed
 out with the shell still running.
