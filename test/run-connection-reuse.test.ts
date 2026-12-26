@@ -15,6 +15,7 @@ import {
   routeHttp2ConnectionsForTests,
   type BidiStream,
 } from "../src/transport/connect.js"
+import { waitUntil } from "./wait-until.js"
 
 // Adapted from the fork's transport commits c1643f7 and e498c9e (by @nkoynov).
 
@@ -190,11 +191,6 @@ async function startTunnelProxy(cursorPort: number) {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-async function until(condition: () => boolean, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!condition() && Date.now() < deadline) await sleep(5)
-}
-
 function nextFrame(run: BidiStream) {
   return run.frames()[Symbol.asyncIterator]().next()
 }
@@ -361,7 +357,7 @@ describe("Run connection reuse", () => {
     const reused = await getSession(ORIGIN)
     const run = await bidiRunStream("token", { baseURL: ORIGIN })
     run.write(new Uint8Array([8]))
-    await until(() => fake.streams.length === 2)
+    await waitUntil(() => fake.streams.length === 2)
     reused.destroy(new Error("read ECONNRESET"))
     expect((await nextFrame(run)).done).toBe(false)
     expect(fake.streams.map(stream => [stream.answer, stream.connection])).toEqual([
@@ -406,7 +402,7 @@ describe("Run connection reuse", () => {
     const writes = [run.write(large), run.write(new Uint8Array([9])), run.write(new Uint8Array(2_048).fill(4))]
     await Promise.all(writes)
     expect((await nextFrame(run)).done).toBe(false)
-    await until(() => fake.streams.length === 3 && messagesOf(fake.streams[2]).length === 3)
+    await waitUntil(() => fake.streams.length === 3 && messagesOf(fake.streams[2]).length === 3)
 
     expect(fake.streams.map((stream) => [stream.answer, stream.connection])).toEqual([
       ["answer", 0],
@@ -433,7 +429,7 @@ describe("Run connection reuse", () => {
     run = await bidiRunStream("token", { baseURL: ORIGIN })
     run.write(new Uint8Array([8]))
     expect((await nextFrame(run)).done).toBe(false)
-    await until(() => fake.streams.length === 3 && messagesOf(fake.streams[2]).length === 2)
+    await waitUntil(() => fake.streams.length === 3 && messagesOf(fake.streams[2]).length === 2)
 
     expect(accepted).toBe(true)
     expect(fake.streams.map((stream) => [stream.answer, stream.connection])).toEqual([
@@ -455,7 +451,7 @@ describe("Run connection reuse", () => {
     expect(run.write(request)).toBe(false)
     await run.waitForDrain!()
     expect((await nextFrame(run)).done).toBe(false)
-    await until(() => fake.streams.at(-1)?.bytes === 5 + request.length)
+    await waitUntil(() => fake.streams.at(-1)?.bytes === 5 + request.length)
 
     expect(fake.connections).toBe(2)
     expect(fake.streams.at(-1)).toMatchObject({ answer: "answer", connection: 1, bytes: 5 + request.length })
@@ -600,7 +596,7 @@ describe("Run on a connection whose ping fails for another Run", () => {
     sibling.write(new Uint8Array([8]))
     const frames = sibling.frames()[Symbol.asyncIterator]()
     if (answer === "answer-then-hold") expect((await frames.next()).done).toBe(false)
-    else await until(() => fake.streams.length === 2)
+    else await waitUntil(() => fake.streams.length === 2)
     const connection = await getSession(ORIGIN)
     fake.muteClient(0)
     setSystemTime(new Date(Date.now() + HTTP2_SESSION_LIVE_WINDOW_MS + 1_000))

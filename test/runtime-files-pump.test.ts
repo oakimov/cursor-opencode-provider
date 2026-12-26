@@ -20,6 +20,7 @@ import { prepareCursorShellArgs, cursorShellEnvForCall, captureCursorShellResult
 import { nativeShellNumber, resetNativeShellViews } from "../src/shell-native.js"
 import { stopProcessesUsing } from "./process-cleanup.js"
 import { posixOnly } from "./platform.js"
+import { waitUntil } from "./wait-until.js"
 
 let root: string
 let workspace: string
@@ -202,8 +203,7 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
     expect(spawned.shell_id).toBeGreaterThan(0)
     expect(spawned.working_directory).toBe(workspace)
     const terminal = path.join(envContext.terminals_folder!, `${spawned.shell_id}.txt`)
-    const end = Date.now() + 6000
-    while (!fs.readFileSync(terminal, "utf8").includes("exit_code:") && Date.now() < end) await Bun.sleep(25)
+    await waitUntil(() => fs.readFileSync(terminal, "utf8").includes("exit_code:"))
     f.frames.push(frame({ exec_server_message: { id: 2, read_args: { path: terminal, tool_call_id: "await" } } }), ended())
     f.parts.length = 0
     await pump(f.session, f.controller, ids)

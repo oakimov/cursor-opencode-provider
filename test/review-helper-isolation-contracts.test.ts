@@ -3,7 +3,8 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { buildSubject } from "./build-subject.js"
+import { provideBuild } from "./build-subject.js"
+import { noteProcess } from "./diagnostics.js"
 
 const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/review-helper-isolation-contracts.mjs")
@@ -12,7 +13,7 @@ function run(subject: string, env: NodeJS.ProcessEnv) {
   const next = { ...env }
   delete next.CURSOR_API_KEY
   delete next.OPENCODE_AUTH_CONTENT
-  return spawnSync("node", [script, subject], { cwd: root, encoding: "utf8", timeout: 20_000, env: next })
+  return noteProcess(`${path.basename(script)} ${subject}`, spawnSync("node", [script, subject], { cwd: root, encoding: "utf8", timeout: 20_000, env: next }))
 }
 
 test("helper isolation contracts accept this tree and flag each missed bug by what it broke", async () => {
@@ -32,8 +33,7 @@ test("helper isolation contracts accept this tree and flag each missed bug by wh
     fs.cpSync(path.join(root, "src"), path.join(directory, "src"), { recursive: true })
     fs.symlinkSync(path.join(root, "node_modules"), path.join(directory, "node_modules"), process.platform === "win32" ? "junction" : "dir")
     for (const file of ["tsconfig.json", "package.json"]) fs.copyFileSync(path.join(root, file), path.join(directory, file))
-    // Not the root's dist/: CI runs tests before building it, and it can be stale.
-    await buildSubject(directory, env)
+    await provideBuild(root, directory)
 
     const baseline = run(directory, env)
     expect(baseline.status, baseline.stdout + baseline.stderr).toBe(0)
@@ -76,5 +76,5 @@ test("helper isolation contracts accept this tree and flag each missed bug by wh
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
-  // The build limit plus all seven contract runs at theirs.
-}, 240_000)
+  // All seven contract runs at their limit, and the emit before them.
+}, 170_000)

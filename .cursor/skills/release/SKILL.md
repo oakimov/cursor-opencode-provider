@@ -29,7 +29,7 @@ bun install --frozen-lockfile
 bun run generate:pricing && bun run check:pricing
 bun run generate:images
 bun run typecheck
-bun test
+bun run test
 bun run test:node-http2
 bun run build
 bash scripts/live-test.sh

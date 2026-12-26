@@ -27,16 +27,44 @@ function result(scenario, problem) {
   console.log(`SUPERVISOR_CONTRACT=${scenario}:${problem ? "failed " + problem : "passed"}`)
 }
 
+function processCmdline(pid, fallback) {
+  try {
+    const text = readFileSync(`/proc/${pid}/cmdline`).toString("utf8").replace(/\0+/g, " ").trim()
+    return text || fallback
+  } catch (error) {
+    if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error
+    return fallback
+  }
+}
+
 function processInfo(pid) {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
-    const fields = stat.slice(stat.lastIndexOf(") ") + 2).trim().split(" ")
+    const open = stat.indexOf("(")
+    const close = stat.lastIndexOf(") ")
+    const comm = open >= 0 && close > open ? stat.slice(open + 1, close) : ""
+    const fields = stat.slice(close + 2).trim().split(" ")
     const [state, parent, group, session] = fields
     if (state === "Z" || state === "X") return
-    return { pid, parent: Number(parent), group: Number(group), session: Number(session), start: fields[19] }
+    return {
+      pid,
+      state,
+      parent: Number(parent),
+      group: Number(group),
+      session: Number(session),
+      start: fields[19],
+      cmdline: processCmdline(pid, comm ? `[${comm}]` : ""),
+    }
   } catch (error) {
     if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error
   }
+}
+
+function describeProcesses(infos) {
+  if (!infos.length) return "none"
+  return infos.map((info) =>
+    `pid=${info.pid} ppid=${info.parent} pgid=${info.group} state=${info.state} cmdline=${JSON.stringify(info.cmdline)}`,
+  ).join("; ")
 }
 
 function members(session) {
@@ -121,12 +149,13 @@ async function withJob(scenarios, probe) {
     // The launcher and all of its process groups share a private session.
     // This also finds the reparented helpers when the behavior is broken.
     if (session !== processInfo(process.pid)?.session) {
+      let remaining = []
       const stopped = await until(() => {
-        const remaining = members(session)
+        remaining = members(session)
         for (const info of remaining) signal(info, "SIGKILL")
         return remaining.length === 0
       }, 2000, null)
-      if (!stopped) throw new Error("Job processes survived cleanup")
+      if (!stopped) throw new Error(`Job processes survived cleanup (${describeProcesses(remaining)})`)
     }
     rmSync(root, { recursive: true, force: true })
   }
@@ -135,8 +164,13 @@ async function withJob(scenarios, probe) {
 async function run() {
   await withJob(["supervisor-death"], async ({ session, supervisor }) => {
     signal(supervisor, "SIGKILL")
-    const stopped = await until(() => members(session).length === 0, 7000)
-    result("supervisor-death", stopped ? undefined : "job processes survived supervisor death")
+    let remaining = []
+    const stopped = await until(() => {
+      remaining = members(session)
+      return remaining.length === 0
+    }, 7000)
+    result("supervisor-death", stopped ? undefined
+      : `job processes survived supervisor death (${describeProcesses(remaining)})`)
   })
 
   await withJob(["leader-death-record", "leader-death-payload"], async ({ terminal, leader, payload }) => {
@@ -149,7 +183,9 @@ async function run() {
     ])
     result("leader-death-record", code === "137" ? undefined
       : code ? "unexpected exit code after leader death" : "terminal record did not finalize after leader death")
-    result("leader-death-payload", stopped ? undefined : "payload survived leader death")
+    const survivingPayload = stopped ? undefined : (processInfo(payload.pid) ?? payload)
+    result("leader-death-payload", stopped ? undefined
+      : `payload survived leader death (${describeProcesses([survivingPayload])})`)
   })
 }
 

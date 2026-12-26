@@ -1,5 +1,9 @@
 # PR / main CI: typecheck, unit tests, and a post-build architecture scan.
 # Release publish (v* tags) stays in publish.yml.
+#
+# `bun run test` (scripts/run-tests.ts) runs the test files in parallel, slowest
+# first. When it fails, its report is in the job's log and summary, and the
+# test-diagnostics artifact holds the complete output, timings and leftovers.
 
 name: CI
 
@@ -31,7 +35,8 @@ jobs:
   # The whole suite on macOS, where the temp folder sits under a symlinked
   # /var, paths are case-insensitive and isolation uses sandbox-exec instead of
   # Linux namespaces (those assertions skip themselves here). It also runs the
-  # harness-platform check, whatever the suite's result.
+  # harness-platform check and the sandboxed review scripts, whatever the suite's
+  # result.
   macos:
     name: Test on macOS
     runs-on: macos-latest
@@ -49,11 +54,36 @@ jobs:
         run: bun run typecheck
 
       - name: Test
-        run: bun test
+        run: bun run test
 
       - name: Test native harness selection and lifecycle
         if: ${{ !cancelled() }}
         run: python3 -B test/test_harness_test.py
+
+      # As scripts/isolated-check.sh runs them on a reviewer's Mac: in there the
+      # git and python3 of /usr/bin do not work, and /tmp is out of reach.
+      - name: Test the review scripts in the macOS sandbox
+        if: ${{ !cancelled() }}
+        run: |
+          source scripts/isolated-check.sh
+          trap check_cleanup EXIT
+          worktree="$(mktemp -d "${TMPDIR:-/tmp}/cursor-sandbox-tests.XXXXXX")"
+          compare_dir="$(mktemp -d "${TMPDIR:-/tmp}/cursor-sandbox-logs.XXXXXX")"
+          pr=sandbox
+          check_open_logs "$GITHUB_SHA"
+          git archive HEAD | tar -x -C "$worktree"
+          check_step INSTALL bun install --frozen-lockfile --ignore-scripts
+          check_unit_tests isolated-check check-cancellation review-scripts run-tests
+
+      # After every step that runs tests: a failure of any of them is kept.
+      - name: Keep test diagnostics
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-diagnostics-macos-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The full suite on native Windows: file replacement and path rules, hidden
   # child processes under a console-less host, and the device id from the real
@@ -76,7 +106,16 @@ jobs:
         run: bun run build
 
       - name: Test
-        run: bun test
+        run: bun run test
+
+      - name: Keep test diagnostics
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-diagnostics-windows-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 14
 
   # Required check. On a pull request it tests the merge with main (the
   # checkout default), so a PR that no longer works on current main fails here.
@@ -151,12 +190,23 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      # Same commands as `bun run test:coverage`, spelled out because the
-      # coverage job below checks out PR heads that may predate that script.
+      # Before the tests: architecture.test.ts scans dist/ only when it exists, and
+      # the suite then needs no build of its own. macOS tests without dist/.
+      - name: Build
+        run: bun run build
+
+      # Only a push uploads this job's coverage, so a pull request skips measuring it.
       - name: Test
-        run: |
-          bun test --coverage --coverage-reporter=lcov
-          bun scripts/strip-copied-coverage.ts
+        run: bun run ${{ github.event_name == 'push' && 'test:coverage' || 'test' }}
+
+      - name: Keep test diagnostics
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-diagnostics-linux-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 14
 
       # On a push the tested commit is the one Codecov records. Pull requests
       # upload from the coverage job below.
@@ -170,13 +220,6 @@ jobs:
           name: unit
           disable_search: true
           fail_ci_if_error: true
-
-      - name: Build
-        run: bun run build
-
-      # architecture.test.ts skips dist/ when it is absent; re-run after tsc.
-      - name: Architecture checks on dist
-        run: bun test test/architecture.test.ts
 
       - name: Node HTTP/2 cleanup
         run: bun run test:node-http2
@@ -209,11 +252,25 @@ jobs:
 
       - *userns-step
 
-      # Keep in step with the test job's commands.
+      # `bun run test:coverage` of the head itself. Timings the head lacks are
+      # skipped by Bun; a head that predates the runner is still measured.
       - name: Test
         run: |
-          bun test --coverage --coverage-reporter=lcov
-          bun scripts/strip-copied-coverage.ts
+          if [ -f scripts/run-tests.ts ]; then
+            bun run test:coverage
+          else
+            bun test --parallel --timings=test/timings.json --coverage --coverage-reporter=lcov
+            bun scripts/strip-copied-coverage.ts
+          fi
+
+      - name: Keep test diagnostics
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-diagnostics-coverage-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

@@ -10,9 +10,9 @@ const ROOT = path.resolve(import.meta.dir, "..")
 // partial trees that resolve only once an eval assembles them, and the eval
 // baseline copies review guides whose links resolve where an eval mounts them.
 const SKIPPED = new Set([
-  "node_modules", "dist", "coverage", ".git", "scratch", ".review-artifacts", "eval/review/cases", "eval/review/baseline",
+  "node_modules", "dist", "coverage", "test-results", ".git", "scratch", ".review-artifacts", "eval/review/cases", "eval/review/baseline",
   // Local state .gitignore and worktree tools keep in a checkout.
-  ".claude/worktrees", ".opencode-local", ".opencode-local-1", "tasks/plans", "agent-tools", ".firecrawl",
+  ".cursor/worktrees", ".opencode-local", ".opencode-local-1", "tasks/plans", "agent-tools", ".firecrawl",
 ])
 
 describe("documentation links", () => {

@@ -117,7 +117,7 @@ These are failure lessons shared by both hosts, not a replacement for
   The next bot review left those losses as baseline diagnostics and a full-suite
   selection failure undiagnosed after isolated reruns passed. Baseline origin
   does not decide scope; keep failures attached to a causal assessment
-  (`review evidence gate` in `test/review-publish.test.ts`). A deterministic
+  (`review evidence gate` in `test/review-publish-threads.test.ts`). A deterministic
   follow-up exposed timestamp-only model caching across distinct roots and
   atomic replacements. Key metadata by file identity/generation, return the
   request's own snapshot, and verify the consumed Run independently of suite
@@ -922,6 +922,14 @@ These are failure lessons shared by both hosts, not a replacement for
   The three-process regression forces replacement while a stale inspector waits.
   See the [log recycling design](../../docs/cache-log-runbook.md#log-recycling-design)
   for the upstream policy and concurrency tradeoffs.
+- **Redaction fails where the text was divided.** Kept test logs passed their
+  redaction test and still held credentials (#353): a long line was cut inside
+  one, stdout and stderr shared one unfinished line, a pattern looked behind
+  itself for `://` that the previous part already had, a value was written as
+  JSON or XML, and Bun wrote its raw report into the uploaded directory. Redact
+  whole lines per stream, cut only where a match starts, and compare the divided
+  result with redacting the text at once, at every position around the cut
+  (`are stripped wherever a long line is divided` in `test/run-tests.test.ts`).
 - **Equal words do not prove who answered.** Both models ended a turn with
   "done", so the latest answer passed for Cursor's and the old checkpoint
   resumed without the other model's edit. A text match also needs the turn's
@@ -987,8 +995,10 @@ These are failure lessons shared by both hosts, not a replacement for
   `done` marker before reading that bound in the soft-handoff regression
   (`test/terminal-runner.test.ts`, finalized record footer; soft handoff).
 - **Read native execution before emulating it.** Both hosts own shell choice,
-  permission and process-group cancellation. Preserve native background support;
-  the remaining 2.x timeout wrapper is tracked in [todo](../todo.md).
+  permission and process-group cancellation. Preserve native background support.
+  The 2.x timeout wrapper (`nativeDeadlineMs`, `src/shell-timeout.ts`) stays only
+  because a plugin cannot stop a foreground command, or have the host stop it, at
+  its timeout (checked in 2.6.7). Drop it when a release allows either.
 - **Use clocks and retain real outcomes.** Poll counts exceeded promised
   deadlines; stdout markers impersonated timeout/exit records. Pick the owning
   outcome across marker types (`test/shell-timeout.test.ts`).
@@ -1035,6 +1045,9 @@ These are failure lessons shared by both hosts, not a replacement for
   Compare finalization and payload shutdown separately: #192 added a delay to
   record finalization while exposing an existing surviving-payload bug
   (`scripts/review-supervisor-contracts.mjs`).
+  Report the start only once the helper that outlives the supervisor runs. It
+  was forked after `ready`, and a kill in that gap left the collector running on
+  a loaded Mac (#353).
 - **A PID is not ownership.** Keep the group leader alive through drain and
   verify identity before signalling either a child group or its supervisor.
 - **Prove streaming and bounds while running.** BSD head/dd buffered output;
@@ -1147,7 +1160,42 @@ These are failure lessons shared by both hosts, not a replacement for
   in [Pricing](pricing.md).
 - **Make tests capable of failing.** Type guards once sat outside tsc's include;
   root ignored permission fixtures. Use real usages, deterministic faults and
-  independent host/frame evidence (`test/workspace-facts.test.ts`).
+  independent host/frame evidence (`test/workspace-facts.test.ts`). Put each
+  guarded defect back, one at a time: three new guards of #353 passed with theirs.
+- **A test's text does not show what it depends on.** A proof that a scenario
+  catches its error first covered the test's file, then the files it named; a
+  helper behind a computed path escaped both (#353). A proof is for one working
+  tree (`counts only for the working tree it ran on` in
+  `test/review-upkeep.test.ts`). Give the two attempts separate snapshots and
+  temp directories. A file the passing attempt left behind made an unrelated
+  mutation look effective. Compare the test after Git applies the patch, since
+  patch headers can spell one path several ways.
+- **A short deadline races the start of a shell.** With test files in parallel, a
+  300 ms deadline stopped a command before its first `printf`. Give a real
+  deadline `SHELL_DEADLINE_MS` (`test/short-timers.ts`) when the test needs what
+  the command does before it.
+- **Wait for the event, not for the time it should need.** Test files run in
+  parallel, so any pause can stretch. A test released a file after 30 ms, before
+  a slow Windows runner had tried to save it, and ten processes on one core broke
+  eight more tests (#353). Use `waitUntil` (`test/wait-until.ts`); move the clock
+  past a deadline the code reads from it (`setSystemTime`); hold a timer of the
+  code that would do what the test expects of an event, such as the 3 s model
+  retry in `test/plugin-opencode2.test.ts`. To find such tests, starve them:
+  `taskset -c 0 bun run test --parallel=10 <files>`.
+- **A new model writes before its first call.** `languageModel()` starts creating
+  its cache directory without waiting, so a test that removed the directory early
+  got it back and failed the run now and then (#353). `settleRunSavesForTests`
+  waits for it too: call it before removing a `cacheDir`, or use
+  `withTempHostCache`.
+- **A wait that only catches a stuck command needs a wide margin.** Setting up
+  one macOS boundary took 11 to 15 s beside other test files, 8 to 11 s alone,
+  and a test gave it 15 s (#353). Take the limit from loaded runs, several times
+  over: a passing test never waits it out (`START_LIMIT_MS`,
+  `test/check-cancellation.test.ts`).
+- **Be ready to stop work before starting it.** The test runner installed its
+  signal handlers after it started the tests. A busy machine ran them first, and
+  a cancel then left them running without a report. Hold the program in that gap
+  to test it (`held.ts` in `test/run-tests.test.ts`).
 - **A Stop in the request's millisecond is not after it.** Stop handling cancels
   only a call with `requestedAt < at`, both `Date.now()`. Over a local stub a
   summary Run can open within the compaction's millisecond, so a test's Stop
@@ -1176,7 +1224,7 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Isolate fixture state.** Capture teardown paths before awaiting; restore
   host-agent callbacks and cache overrides. One leaked cache root broke later
   plugin tests (`test/host-interrupt.test.ts`).
-- **A private home is not a credential boundary.** `env -i` and a private `HOME` clear variables and leave the reviewer's files, agent sockets, and the parent git directory readable. Untrusted install and test commands run through `scripts/isolate-run.sh`, which fails closed unless Linux user, mount, and pid namespaces or macOS `sandbox-exec` are usable. Namespace setup capabilities can remount a read-only bind of a user-owned file until they are dropped in the process that execs the command. The macOS profile allows the dynamic linker, a read of the root directory inode (`literal "/"`), the timezone data (without it `bun test` traps), and the selected tool file plus the resolved libraries it links; a rule for a symlink does not cover its target. Call tools by name: the tools directory is first on `PATH`, and macOS's own `python3` only launches another interpreter, so link that one. The Linux sandbox has no `/dev/fd`: use no process substitution. A test that replaces `PATH` must keep `python3`. macOS `mktemp` ignores `TMPDIR` without a template. The Linux boundary PATH is `/opt/tools:/usr/bin:/bin:/usr/sbin`, so a tool linked from `/usr/local` is not already visible. Mount that tool's real file at `/opt/tools/<name>` and leave its directory, including a home install beside the file, unmounted (`test/review-scripts.test.ts`). A parent directory of a tool is not safe to allow: it includes sibling credentials. The profile translates `/src`, `/tmp`, `/home/reviewer`, and `--ro-bind` destinations; a blanket `file-read*` is not a profile. Seatbelt matches resolved paths: with macOS's default `TMPDIR` (`/var/folders`, a link into `/private`), a profile naming logical paths denied every write to the source, home and temp directory, and the working directory, while the run still exited 0. Tests that resolved `os.tmpdir()` first went green and hid it; feed the symlinked path and expect the resolved one (`lets the command write its source, home, temp directory and /dev/null`). `/dev/null` needs its own write rule. Empty `"${array[@]}"` under `set -u` aborts bash 3.2 before that probe, so the scripts iterate by length. The sentinel coverage is `test/review-scripts.test.ts`. Passing those checks is not a decision to pass `CURSOR_API_KEY`. Trust is `CURSOR_REVIEW_TRUST_SHA` for one fetched commit. The archive uses that commit id, not the moving `FETCH_HEAD` name, and the script checks the commit again before the key is forwarded.
+- **A private home is not a credential boundary.** `env -i` and a private `HOME` clear variables and leave the reviewer's files, agent sockets, and the parent git directory readable. Untrusted install and test commands run through `scripts/isolate-run.sh`, which fails closed unless Linux user, mount, and pid namespaces or macOS `sandbox-exec` are usable. Namespace setup capabilities can remount a read-only bind of a user-owned file until they are dropped in the process that execs the command. The macOS profile allows the dynamic linker, a read of the root directory inode (`literal "/"`), the timezone data (without it `bun test` traps), and the selected tool file plus the resolved libraries it links; a rule for a symlink does not cover its target. Call tools by name: the tools directory is first on `PATH`, and macOS's own `python3` only launches another interpreter, so link that one. The Linux sandbox has no `/dev/fd`: use no process substitution. A test that replaces `PATH` must keep `python3`. macOS `mktemp` ignores `TMPDIR` without a template. The Linux boundary PATH is `/opt/tools:/usr/bin:/bin:/usr/sbin`, so a tool linked from `/usr/local` is not already visible. Mount that tool's real file at `/opt/tools/<name>` and leave its directory, including a home install beside the file, unmounted (`test/isolated-check.test.ts`). A parent directory of a tool is not safe to allow: it includes sibling credentials. The profile translates `/src`, `/tmp`, `/home/reviewer`, and `--ro-bind` destinations; a blanket `file-read*` is not a profile. Seatbelt matches resolved paths: with macOS's default `TMPDIR` (`/var/folders`, a link into `/private`), a profile naming logical paths denied every write to the source, home and temp directory, and the working directory, while the run still exited 0. Tests that resolved `os.tmpdir()` first went green and hid it; feed the symlinked path and expect the resolved one (`lets the command write its source, home, temp directory and /dev/null`). `/dev/null` needs its own write rule. Empty `"${array[@]}"` under `set -u` aborts bash 3.2 before that probe, so the scripts iterate by length. The sentinel coverage is `test/isolated-check.test.ts`. Passing those checks is not a decision to pass `CURSOR_API_KEY`. Trust is `CURSOR_REVIEW_TRUST_SHA` for one fetched commit. The archive uses that commit id, not the moving `FETCH_HEAD` name, and the script checks the commit again before the key is forwarded.
   Mapping the sandbox command to root and then dropping every capability
   stopped a same-head archive suite at its nested `uid_map` writes: Linux
   requires `CAP_SETFCAP` when a child maps parent UID 0. Map the caller
@@ -1186,11 +1234,41 @@ These are failure lessons shared by both hosts, not a replacement for
   `pivot_root`. The nested-entry regression also creates a raw child
   namespace to prove it cannot remount or modify an ancestor read-only
   bind (`runs nested isolation with no capabilities and keeps ancestor binds read-only`).
-  In the macOS question tests, a restricted PATH selected the Xcode Python
-  launcher. The system Git launcher needed the same blocked library.
-  Resolve both executables before restricting their environment. A local
-  fetch also invokes `git-upload-pack` by name, so preserve that helper too
-  (`questionCli`, `checkLive`, `isolate_darwin_launched_file`).
+  On macOS the `git` and `python3` of `/usr/bin` only launch Xcode's, which the
+  sandbox blocks. Fixing the one test that hit it left the trap open: five more
+  tests failed later, and only on a reviewer's Mac, because CI never ran a test in
+  that sandbox (#353). `systemPath` now links working ones, `git-upload-pack` for
+  a local fetch included, and the macOS CI job runs the review script tests in the
+  sandbox (`isolate_darwin_launched_file`). Its first run found that Homebrew's
+  node could not start there: it finds libnode through `@rpath`, which the
+  profile left out (`isolate_darwin_rpaths`), and its OpenSSL ends the program
+  when it may not read `openssl.cnf`.
+- **A helper on the side must not end the work.** `isolated-check.sh` piped each
+  step through a Python process that saves its output. When that could not start,
+  or the disk was full, the closed pipe killed the whole check. A tool on PATH is
+  not a tool that runs: try it before relying on it, and let a copy fail without
+  its source (`check_open_logs`, `Keeper` in `scripts/lib/keep_output.py`).
+  Before a tree is removed, copy out the report written into it, and upload a
+  job's diagnostics after its last test step. Check archived names as well as
+  contents for credentials. Rotate only marked, completed runs in a shared
+  results directory. A name pattern alone also matched unrelated directories.
+- **Compare times from one clock.** The run report named the wrong test for a
+  leftover file on a cloud machine, where the clock that dates files ran 5-6 ms
+  behind the one that dates events. A tolerance only fits the machine it was
+  measured on. Take both times from the file system (`fileClock` in
+  `test/diagnostics.ts`).
+- **A phrase list cannot recognize prompt injection.** Matching fixed English
+  phrases let other languages and simple rewordings pass, and each exception
+  for prohibitions opened a new gap. Let the reviewer judge meaning, and rely
+  on isolation, key handling, approval and the publisher's check.
+- **A gate must not block the report of what it caught.** A defect that fails the
+  isolated check also withholds the live run, and the publisher refused a review
+  without live evidence, so such a finding could never be posted (`withheldBy`).
+  Limit the exception to the live steps the failing gate actually controls.
+- **`FETCH_HEAD` belongs to every command in a checkout.** Two checks started at
+  once in one checkout read each other's commit from it: four of four checks of
+  one pull request ran another's. Fetch into a ref of your own, or name the
+  commit (`check_fetch_commit`).
 - **`/usr/bin` is not where every Linux keeps its tools.** NixOS has only `env`
   there and `sh` in `/bin`, so the boundary and every test with a fixed
   `/usr/bin:/bin` failed. Detect it by the missing tools, not by `/nix/store`,
@@ -1203,15 +1281,27 @@ These are failure lessons shared by both hosts, not a replacement for
   bash does (a leading `~` in an entry included), and run that absolute path
   (`isolate_find_python`).
 - **OpenCode keeps the last matching permission rule.** A generated `*` allow after the env denies lets `.env` through, and `/tmp/*` allows every other temp directory. `scripts/configure-opencode.sh` puts the broad allow first and the `.env.example` exception last, and allows only the owned canonical roots. `scripts/opencode-permission.mjs` runs the upstream matcher from commit `958f965`.
-- **A deadline helper and its temp files need one owner.** `scripts/live-test.sh` resolves GNU `timeout` or `gtimeout`, or `LIVE_TEST_TIMEOUT`, and the same EXIT trap that owns the transcript files also owns the plugin-list files. Native Bun also extracts libraries and creates scratch directories; place the whole invocation in an owned TMPDIR subdirectory so cleanup removes runtime-created entries without touching an older run. The deadline command is a session leader. Cancellation signals that group and walks `ps -ax -o pid=,ppid=`, then `KILL`s what ignored `TERM`. A failed listing is a cleanup failure. A helper that turns `errexit` back on before returning skips the caller's diagnostics. Ordinary cancellation is covered by `test/review-scripts.test.ts`. SIGKILL of the script itself is not.
-- **A group signal does not test pid-targeted cancellation.** TERM sent only to the pid of `scripts/isolated-check.sh` or `scripts/isolate-run.sh`, as a tool runner's kill does, ran the EXIT trap and removed the archive or stage while the sandboxed command kept running, on `--live` with the key. Neither script signalled its child, and `forwards termination to the command session` signals the whole process group, which reaches the boundary directly. Run the boundary as a background session, forward TERM, INT, HUP and QUIT, kill it after `ISOLATE_TERM_GRACE`, and clean up only after it has stopped (`isolate_supervise`, `check_supervise`). A background job of a non-interactive bash starts with INT and QUIT ignored and cannot trap them, so the outer script forwards TERM and the helper restores both for the command. `SECONDS` has whole-second resolution; count 0.1 s sleeps. Bash runs the EXIT trap for HUP but not for QUIT, which left `scripts/live-test.sh`'s OpenCode running. macOS has no pid namespace, so a process that starts its own session is outside the kill. Signal only the script's pid in the test (`pid-targeted cancellation` in `test/review-scripts.test.ts`). A trap bash takes between two commands does not end the `wait` that follows: TERM trapped before `$!` was stored, or just before `wait` started, left `isolate-run.sh` waiting forever on a command that ignores TERM. The trap now runs the whole stop sequence (`isolate_sup_stop`). Force such a boundary in a test with a `BASH_ENV` hook whose DEBUG trap signals `$$` before the named command.
+- **A deadline helper and its temp files need one owner.** `scripts/live-test.sh` resolves GNU `timeout` or `gtimeout`, or `LIVE_TEST_TIMEOUT`, and the same EXIT trap that owns the transcript files also owns the plugin-list files. Native Bun also extracts libraries and creates scratch directories; place the whole invocation in an owned TMPDIR subdirectory so cleanup removes runtime-created entries without touching an older run. The deadline command is a session leader. Cancellation signals that group and walks `ps -ax -o pid=,ppid=`, then `KILL`s what ignored `TERM`. A failed listing is a cleanup failure. A helper that turns `errexit` back on before returning skips the caller's diagnostics. Ordinary cancellation is covered by `test/check-cancellation.test.ts`. SIGKILL of the script itself is not.
+- **A group signal does not test pid-targeted cancellation.** TERM sent only to the pid of `scripts/isolated-check.sh` or `scripts/isolate-run.sh`, as a tool runner's kill does, ran the EXIT trap and removed the archive or stage while the sandboxed command kept running, on `--live` with the key. Neither script signalled its child, and `forwards termination to the command session` signals the whole process group, which reaches the boundary directly. Run the boundary as a background session, forward TERM, INT, HUP and QUIT, kill it after `ISOLATE_TERM_GRACE`, and clean up only after it has stopped (`isolate_supervise`, `check_supervise`). A background job of a non-interactive bash starts with INT and QUIT ignored and cannot trap them, so the outer script forwards TERM and the helper restores both for the command. `SECONDS` has whole-second resolution; count 0.1 s sleeps. Bash runs the EXIT trap for HUP but not for QUIT, which left `scripts/live-test.sh`'s OpenCode running. macOS has no pid namespace, so a process that starts its own session is outside the kill. Signal only the script's pid in the test (`pid-targeted cancellation` in `test/check-cancellation.test.ts`). A trap bash takes between two commands does not end the `wait` that follows: TERM trapped before `$!` was stored, or just before `wait` started, left `isolate-run.sh` waiting forever on a command that ignores TERM. The trap now runs the whole stop sequence (`isolate_sup_stop`). Force such a boundary in a test with a `BASH_ENV` hook whose DEBUG trap signals `$$` before the named command.
 - **A stubbed `git` answers from any directory.** `check_main` enters the
   extracted archive, which has no `.git`, so its bare `git fetch` before each
   live run exited 128 while every trust-gate test, with `git` stubbed, passed
   ([#249](https://github.com/oakimov/cursor-opencode-provider/issues/249)).
   Name the repository in every call (`git -C "$ROOT"`), and test steps that
   depend on the directory against real repositories
-  (`live re-fetch from the extracted archive` in `test/review-scripts.test.ts`).
+  (`live re-fetch from the extracted archive` in `test/isolated-check.test.ts`).
+- **A leftover directory is not a completed install.** `bun install --frozen-lockfile`
+  can fail after creating `node_modules`. Treating that directory as ready made
+  the next `scripts/isolated-check.sh` run skip the install and continue with
+  incomplete harness dependencies. Record completion only after the install
+  exits 0, keyed to the `bun.lock` hash, and reinstall when that record is
+  missing or stale (`reinstalls after a failed harness install left node_modules`).
+  The same install starts in its own session, before the archive, and a
+  signal sent only to `scripts/isolated-check.sh` stops it and its children
+  without writing the completion marker (`stops a cancelled harness install
+  and writes no completion marker`). Open the check logs before that install,
+  or a failed install exits with its error only on the console
+  (`keeps a failed harness install log under test-results`).
 - **A removed temp dir can come back.** Tests left about 200 TMPDIR entries per
   run ([#102](https://github.com/oakimov/cursor-opencode-provider/issues/102)):
   cutting the whole project-folder path put it outside a long cache root;
@@ -1233,8 +1323,11 @@ These are failure lessons shared by both hosts, not a replacement for
   silently permit removal (`test/process-cleanup.test.ts`). `spawnSync`'s
   timeout has the same gap: it stopped a copied build's bun parent while `tsc`
   went on writing `dist/`. Build copies with `buildSubject`
-  (`test/build-subject.test.ts`), and never test against the root's `dist/`:
-  CI runs tests before building it. Test log content
+  (`test/build-subject.test.ts`), and use the root's `dist/` only through
+  `provideBuild`, which checks that it is current. A killed test process has the
+  gap too: Bun asks its process group to end, so a detached child, or one that
+  ignores TERM, went on writing into the TMPDIR the runner removed. Stop both
+  first (`ownProcesses` in `scripts/run-tests.ts`). Test log content
   separately from its path-bearing diagnostic header (`test/debug.test.ts`).
   A fixture writer that opens its file with create can bring it back between
   a remover's unlink and rmdir: the review fixture's defective runner then
@@ -1268,7 +1361,7 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Match CI environments.** Narrow PATH fixtures omitted mkdir. The model
   switch test hid OpenCode by narrowing PATH and also lost the sandbox's
   Python. The macOS launcher then failed before the script ran. Resolve the
-  interpreter first (`selectedPython` in `test/review-scripts.test.ts`). Queued
+  interpreter first (`selectedPython` in `test/review-scripts-fixture.ts`). Queued
   publication tests once read Linux's `/proc/locks`, which macOS lacks;
   observe the test contender at the real `flock` call after its approval peek,
   while a separate holder owns the lock (`test/review-publish.test.ts`). Files of
@@ -1290,12 +1383,12 @@ These are failure lessons shared by both hosts, not a replacement for
   submounts under system directories. Retain them with recursive binds and
   remount every descendant read-only with its existing VFS flags before
   dropping capabilities (`retains locked nested bind mounts` in
-  `test/review-scripts.test.ts`). Linux shell
+  `test/isolated-check.test.ts`). Linux shell
   tests need an init reaper. The review namespace's PID 1 has to be that
   reaper. When `bun test` was PID 1, a killed grandchild stayed a zombie,
   `kill -0` still succeeded, and the shell-supervision tests failed inside
   `scripts/isolate-run.sh` while the same files passed outside
-  (`test/review-scripts.test.ts`). Ubuntu 24.04 CI denies unprivileged user
+  (`test/isolated-check.test.ts`). Ubuntu 24.04 CI denies unprivileged user
   namespaces until `kernel.apparmor_restrict_unprivileged_userns` is 0, and
   the isolation tests require that namespace rather than skipping. The
   coverage job checks out the pull request head, so that probe lives in the
@@ -1313,7 +1406,7 @@ These are failure lessons shared by both hosts, not a replacement for
   bounded transport timeouts/retries and the same fail-closed index check.
   Share that bootstrap between merge and head coverage jobs, including when
   the checked-out head predates a helper script (`shares independent signed
-  Ubuntu mirrors` in `test/review-scripts.test.ts`).
+  Ubuntu mirrors` in `test/isolated-check.test.ts`).
 - **A green suite is not a branch audit.** A review missed a generator whose
   failed refresh retained the state that made the next invocation skip its
   promised retry, and it also promoted observations and policy preferences
@@ -1360,7 +1453,7 @@ These are failure lessons shared by both hosts, not a replacement for
   no later consumer enforced. Run it inside rendering, retain digest-bound
   evidence with the payload, and revalidate after publication lookups. Regress
   missing and changed evidence, working-copy loss and retained legacy recovery
-  (`review evidence gate` in `test/review-publish.test.ts`). Those regressions
+  (`review evidence gate` in `test/review-publish-threads.test.ts`). Those regressions
   measure the evidence gate, not a fresh reviewer's defect-detection rate.
   A later review correctly traced two host representations but called the
   unchanged, already-working consumer an incomplete fix. Its own evidence
@@ -1403,7 +1496,7 @@ These are failure lessons shared by both hosts, not a replacement for
   the exact review marker without being a submitted review or creating inline
   threads. Require a review-specific URL for the returned id and read back its
   comments; do not fall back to a comment tool when publication is unavailable
-  (`test/review-publish.test.ts`). A proposed resolution in a summary does not
+  (`test/review-publish-threads.test.ts`). A proposed resolution in a summary does not
   close its thread. Re-review the complete discussion against the current
   head, bind each approved resolution to that discussion, and require actual
   resolved readback. Preserve the review receipt across partial thread-action

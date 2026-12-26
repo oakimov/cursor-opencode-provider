@@ -29,8 +29,12 @@ Issues without reproduction steps, model, or debug/host logs will be closed.
 bun install
 bun run build
 bun run typecheck
-bun test
+bun run test
 ```
+
+`bun run test` runs the test files in parallel. When something fails it prints a
+report and keeps the full diagnostics in `test-results/`; see
+[running the tests](docs/review-harness.md#running-the-tests).
 
 Full commands, architecture, and release rules: [AGENTS.md](./AGENTS.md). Install
 and operator docs: [README.md](./README.md) and the [documentation index](docs/README.md).

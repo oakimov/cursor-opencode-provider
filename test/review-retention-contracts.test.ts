@@ -3,13 +3,14 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { noteProcess } from "./diagnostics.js"
 
 const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/review-retention-contracts.mjs")
 setDefaultTimeout(30_000)
 
 function run(subject: string) {
-  return spawnSync(process.execPath, [script, subject], { cwd: root, encoding: "utf8", timeout: 25_000 })
+  return noteProcess(`${path.basename(script)} ${subject}`, spawnSync(process.execPath, [script, subject], { cwd: root, encoding: "utf8", timeout: 25_000 }))
 }
 
 test("retention contracts exercise real load, maintenance, provenance, temps and inherited test entrypoints", () => {

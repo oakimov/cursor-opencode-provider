@@ -512,6 +512,12 @@ def compare_ledger(ledger: object, result: object, *, require_scope: bool = Fals
                 problems.append(f"{key}.incomplete")
         if covered != failed:
             problems.append("diagnostics.checks")
+        # Live evidence may be missing only for a defect the review reports.
+        if any(isinstance(item, dict) and "withheldBy" in item for item in (checks if isinstance(checks, list) else [])):
+            causes = {item.get("classification") for item in diagnostics
+                      if isinstance(item, dict) and item.get("check") == "isolated-check"}
+            if causes != {"defect"}:
+                problems.append("diagnostics.withheldBy")
     for finding in findings:
         if not isinstance(finding, dict):
             continue

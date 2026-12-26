@@ -1,7 +1,8 @@
-import { afterAll, afterEach } from "bun:test"
+import { afterAll, afterEach, beforeEach } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { fileEnded, fileStarted, saveLeftovers, testEnded, testStarted } from "./diagnostics.js"
 import { installNetworkGuard, takeNetworkAttempts } from "./network-guard.js"
 import { SYSTEM_TOOLS } from "./system-path.js"
 import { runRunEnd, runTestEnd } from "./test-end.js"
@@ -78,6 +79,10 @@ delete process.env.CURSOR_PROGRESS_CONTINUATION
 /** Nothing a test does reaches Cursor or any other host (`test/network-guard.ts`). */
 installNetworkGuard()
 
+/** Where the test runner and the review harness keep their logs, when a test runs one of them. */
+const TEST_RESULTS = "test-results"
+process.env.CURSOR_TEST_RESULTS = path.join(runTmp, TEST_RESULTS)
+
 const removeRunTmp = () => fs.rmSync(runRoot, { recursive: true, force: true })
 process.on("exit", removeRunTmp)
 
@@ -98,6 +103,9 @@ function networkFailure(): string | undefined {
     : undefined
 }
 
+fileStarted(runRoot)
+beforeEach(testStarted)
+
 /**
  * These hooks run after the test's own, also when it timed out. A test that
  * tried the network fails even when the code under test swallowed the refusal,
@@ -105,6 +113,7 @@ function networkFailure(): string | undefined {
  * is put back so the tests after it stay isolated.
  */
 afterEach(() => {
+  testEnded(runTmp)
   runTestEnd()
   const failures = [networkFailure()]
   if (process.env.XDG_DATA_HOME !== hostDataHome || process.env.OPENCODE_AUTH_CONTENT !== undefined
@@ -131,12 +140,14 @@ afterAll(async () => {
   const network = networkFailure()
   const left = fs.readdirSync(runTmp).filter((entry) => {
     if (entry === HOST_CACHE_HOME) return hostCacheLeftovers().length > 0
-    if (entry === SYSTEM_TOOLS) return false
+    if (entry === SYSTEM_TOOLS || entry === TEST_RESULTS) return false
     if (entry === HOST_DATA_HOME) return fs.readdirSync(hostDataHome).length > 0
     return true
   })
   const files = leftoverFiles()
+  if (left.length > 0) saveLeftovers(runTmp, left)
   removeRunTmp()
+  fileEnded()
   const failures = network ? [`After the last test ended, code ${network}.`] : []
   if (left.length > 0) {
     failures.push(

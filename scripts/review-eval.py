@@ -171,7 +171,7 @@ def write_support(mount: Path) -> str:
     files = [
         "AGENTS.md", "CONTRIBUTING.md", ".greptile/config.json", ".greptile/files.json",
         "docs/cache-log-runbook.md", "docs/host-compat-acceptance.md",
-        "scripts/review-ledger.py", "scripts/review-prompt-injection.py",
+        "scripts/review-ledger.py",
     ]
     files.extend(path.relative_to(ROOT).as_posix() for path in (ROOT / ".cursor/rules").rglob("*") if path.is_file())
     digest = hashlib.sha256(PROMPT.encode())

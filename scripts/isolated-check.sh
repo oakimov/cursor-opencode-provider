@@ -2,13 +2,18 @@
 # Run a contributor tree's install, build, typecheck, and unit tests where
 # the command cannot see reviewer files. This is not the review.
 #
-#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read] [--live-error] [--live-mcp]
+#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--commit SHA] [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read] [--live-error] [--live-mcp]
 #
 # The pull request is fetched and copied with git archive of that commit id,
-# not the moving FETCH_HEAD name. There is no linked worktree and no parent
-# git directory. scripts/isolate-run.sh runs the
+# not a moving name. Checks can run side by side in one checkout. There is no
+# linked worktree and no parent git directory. scripts/isolate-run.sh runs the
 # commands. A URL whose owner or repository is not this checkout's origin is
 # refused before fetch.
+#
+# --commit checks that commit of the pull request instead of its newest one, so
+# a push during a review does not change what is checked. The commit must still
+# be part of the pull request: after a force-push that dropped it, the check
+# stops with exit 2.
 # Pricing changes run the archived generator in check mode in the same
 # credential-free boundary. The check reads public documentation.
 #
@@ -35,6 +40,12 @@
 # graph includes installed packages. The archived subject is mounted at
 # /src, so the boundary also mounts this checkout's src and node_modules
 # beside the scripts. It does not execute the subject's TypeScript.
+# Unless a completed install is recorded for this checkout's bun.lock,
+# the check runs bun install --frozen-lockfile here once, before any
+# mount of those dependencies and before CURSOR_API_KEY is passed.
+# That install runs in its own session: TERM, INT, HUP, or QUIT sent only
+# to this script is forwarded, and the check waits until the install and
+# its children have stopped. A cancelled install writes no completion marker.
 #
 # This checkout's scripts/live-shell.py, scripts/live-switch.py and
 # scripts/live-image.py need no flag. Each runs with that same trust decision
@@ -63,13 +74,18 @@
 # version, every live run above is needed, whatever the diff touches.
 # CHECK_SUMMARY's live_needed names each scenario asked for that did not run.
 #
+# The complete output of every step, with credentials stripped, is kept in
+# test-results/check-<pr>-<commit>-<time>/ (or under $CURSOR_TEST_RESULTS)
+# when anything fails, with the test runner's own report in its test-results/.
+# CHECK_LOGS names the directory.
+#
 # Exit 0 when install, build, typecheck, unit tests, and any contract failure
 # the pull request introduces all pass. A contract diagnostic that already
 # fails on the merge base is pre-existing: it is logged and does not withhold
 # the live credential. Exit 1 when a check the pull request introduces fails
 # or a live run fails, 2 when the invocation or the isolation mechanism is
 # unusable, 3 when the checks pass but live_needed names a live run that did
-# not run (no trust, no key, or no harness dependencies), and 128 plus
+# not run (no trust or no key), and 128 plus
 # the signal number when TERM, INT, HUP, or QUIT cancels a check or the live
 # test. A cancelled run waits for the boundary to stop before it removes the
 # archive. SIGKILL cannot be forwarded: killing this script that way can leave
@@ -91,6 +107,14 @@ check_new=0
 check_preexisting=0
 check_blocking=""
 check_live_needed=""
+# Where check_kept saves each step's output. Empty keeps none.
+check_log_dir=""
+# Resolve overrides before changing into the disposable archive.
+check_results="${CURSOR_TEST_RESULTS:-$ROOT/test-results}"
+if [[ "$check_results" != /* ]]; then check_results="$PWD/$check_results"; fi
+# The caller's output, while a step's own goes into its log.
+check_stdout=1
+check_stderr=2
 isolate_home=""
 isolate_tmp=""
 isolate_contracts=""
@@ -255,6 +279,10 @@ CHECK_HOST_VERSIONS_FILE=scripts/live-host-versions.txt
 # Set when the script runs as a command, so a test that sources it and calls
 # check_main does not run the installed hosts.
 check_ask_hosts=0
+# What every run needs on PATH, inside the boundary too.
+CHECK_TOOLS=(bun git python3 node)
+# Set, like check_ask_hosts, only when the script is run and not sourced.
+check_ask_tools=0
 
 check_is_contract() {
   local needle="$1" spec
@@ -267,7 +295,9 @@ check_is_contract() {
 }
 
 check_cleanup() {
+  local code=$?
   cd "$ROOT" 2>/dev/null || true
+  check_close_logs "$code"
   if [[ -n "$worktree" ]]; then
     rm -rf "$worktree"
     worktree=""
@@ -295,7 +325,7 @@ check_cleanup() {
 }
 
 usage() {
-  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read] [--live-error] [--live-mcp]" >&2
+  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--commit SHA] [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read] [--live-error] [--live-mcp]" >&2
   exit 2
 }
 
@@ -340,9 +370,29 @@ check_begin_sandbox() {
   fi
 }
 
+# Name every missing tool before anything is fetched. Otherwise the steps that
+# start one fail minutes later, as if the pull request had broken them.
+check_require_tools() {
+  local tool missing="" broken=""
+  for tool in "${CHECK_TOOLS[@]}"; do
+    [[ -n "$(type -P "$tool")" ]] || missing="${missing:+${missing}, }${tool}"
+  done
+  if [[ -n "$missing" ]]; then
+    echo "Not on PATH: ${missing}. Nothing was checked; add what is missing and run again." >&2
+    return 1
+  fi
+  # macOS has a git and a python3 that only start Xcode's, installed or not.
+  for tool in "${CHECK_TOOLS[@]}"; do
+    "$tool" --version </dev/null >/dev/null 2>&1 || broken="${broken:+${broken}, }${tool}"
+  done
+  [[ -z "$broken" ]] && return 0
+  echo "On PATH, but failed to run: ${broken}. Nothing was checked; \`${broken%%,*} --version\` shows why." >&2
+  return 1
+}
+
 check_tool_path() {
   local tool dir path="/usr/bin:/bin"
-  local -a names=(bun git python3 node)
+  local -a names=("${CHECK_TOOLS[@]}")
   if isolate_nix_layout; then
     names+=("${isolate_system_tools[@]}")
   fi
@@ -409,11 +459,36 @@ check_live_action() {
   printf 'run'
 }
 
-# Refuse to pass the key unless FETCH_HEAD is still the commit that was
-# archived and the trusted commit. Prints the commit on success.
+# The commit asked for with --commit, or empty for the newest one.
+check_pin=""
+
+# Fetch the pull request and print the commit to check. FETCH_HEAD is not used:
+# a checkout has only one, and another check or a git command of the reviewer
+# can write it at any time. A pinned commit is named by its content, so later
+# pushes cannot change it. It must be in the pull request's history: another
+# commit's result is not this pull request's.
+check_fetch_commit() {
+  local head ref="refs/cursor-check/$$"
+  git -C "$ROOT" fetch --no-tags --no-write-fetch-head origin "+pull/${pr}/head:${ref}" >&2 || return 1
+  head="$(git -C "$ROOT" rev-parse --verify "$ref")" || return 1
+  git -C "$ROOT" update-ref -d "$ref" >/dev/null 2>&1 || true
+  if [[ -z "$check_pin" || "$check_pin" == "$head" ]]; then
+    printf '%s\n' "$head"
+    return 0
+  fi
+  if ! git -C "$ROOT" merge-base --is-ancestor "$check_pin" "$head" 2>/dev/null; then
+    echo "Commit ${check_pin} is not in pull request ${pr}, whose head is ${head}. Refusing to check it." >&2
+    return 1
+  fi
+  echo "The pull request is now at ${head}. Checking the requested ${check_pin}." >&2
+  printf '%s\n' "$check_pin"
+}
+
+# Fetch again and refuse to pass the key unless the commit to check is still
+# the one that was archived and the trusted one. Prints the commit on success.
 check_refuse_moved_commit() {
   local archived="$1" again
-  again="$(git -C "$ROOT" rev-parse --verify FETCH_HEAD)"
+  again="$(check_fetch_commit)" || return 2
   if [[ "$again" != "$archived" ]] || [[ "$again" != "${CURSOR_REVIEW_TRUST_SHA:-}" ]]; then
     echo "Refusing to forward the key. Fetched ${again}; trusted ${CURSOR_REVIEW_TRUST_SHA:-}; archived ${archived}." >&2
     return 2
@@ -423,6 +498,8 @@ check_refuse_moved_commit() {
 
 check_child=""
 check_signal=""
+# Whether a boundary of this run received CURSOR_API_KEY.
+check_key_given=0
 
 # Record the first cancellation signal and ask isolate-run.sh to stop. A
 # background job cannot trap INT or QUIT, so the request is always TERM.
@@ -443,13 +520,14 @@ check_note_signal() {
 # script starts goes through here, the live test's included.
 check_supervise() {
   local status
+  if [[ " $* " == *" --env CURSOR_API_KEY "* ]]; then check_key_given=1; fi
   check_signal=""
   check_child=""
   trap 'check_note_signal TERM' TERM
   trap 'check_note_signal INT' INT
   trap 'check_note_signal HUP' HUP
   trap 'check_note_signal QUIT' QUIT
-  "$ROOT/scripts/isolate-run.sh" "$@" <&0 &
+  "$ROOT/scripts/isolate-run.sh" "$@" <&0 8>&- 9>&- &
   check_child=$!
   [[ -z "$check_signal" ]] || kill -s TERM "$check_child" 2>/dev/null || true
   while :; do
@@ -460,24 +538,107 @@ check_supervise() {
   check_child=""
   trap - TERM INT HUP QUIT
   if [[ -n "$check_signal" ]]; then
-    echo "Check cancelled by SIG${check_signal}." >&2
+    echo "Check cancelled by SIG${check_signal}." >&"$check_stderr"
     exit $((128 + $(kill -l "$check_signal")))
   fi
   return "$status"
+}
+
+# Create the directory for this run's logs. Without a python3 that can save
+# them none are kept: a step whose reader does not start dies of the closed
+# pipe, and the check with it.
+check_open_logs() {
+  local commit="$1" problem
+  [[ -f "$ROOT/scripts/lib/keep_output.py" ]] && command -v python3 >/dev/null 2>&1 || return 0
+  check_log_dir="$check_results/check-${pr}-${commit:0:12}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  if ! mkdir -p "$check_log_dir"; then
+    check_log_dir=""
+    return 0
+  fi
+  if ! problem="$(python3 -B "$ROOT/scripts/lib/keep_output.py" "$check_log_dir/.running" </dev/null 2>&1)"; then
+    echo "No logs are kept, because python3 cannot save them: ${problem##*$'\n'}" >&2
+    check_close_logs 0
+    return 0
+  fi
+}
+
+# Name the logs of a run in which something failed, and remove a clean run's.
+check_close_logs() {
+  local code="$1"
+  [[ -n "$check_log_dir" ]] || return 0
+  # 3 is a clean run that still owes a live one.
+  if [[ "$code" -eq 0 || "$code" -eq 3 ]]; then
+    rm -rf "$check_log_dir"
+    rmdir "${check_log_dir%/*}" 2>/dev/null || true
+  else
+    # The test runner writes its report into the tree, which goes away next. It
+    # is there when the unit tests did not pass, and then no live run starts.
+    # After one, any file in the tree can hold the key in some form.
+    if [[ "$check_key_given" -eq 0 && -n "$worktree" && -d "$worktree/test-results" ]]; then
+      python3 -B "$ROOT/scripts/lib/keep_files.py" "$worktree/test-results" "$check_log_dir/test-results" || true
+    fi
+    mv "$check_log_dir/.running" "$check_log_dir/.completed" || true
+    python3 -B "$ROOT/scripts/lib/keep_output.py" --rotate "$check_results" || true
+    echo "CHECK_LOGS=$check_log_dir" >&"$check_stdout"
+  fi
+  check_log_dir=""
+}
+
+# Run a step and keep its complete output: the archive, and any report in it,
+# is removed when this script ends.
+#
+#   check_kept LABEL COMMAND...
+#
+# The command runs in this shell, not in a pipeline's subshell, because it sets
+# variables that later steps and the exit trap use.
+check_kept() {
+  local label="$1" code=0 pipe reader waited=0
+  shift
+  if [[ -z "$check_log_dir" || -z "$compare_dir" ]]; then
+    "$@"
+    return
+  fi
+  pipe="$compare_dir/${label}.pipe"
+  if ! mkfifo "$pipe"; then
+    "$@"
+    return
+  fi
+  python3 -B "$ROOT/scripts/lib/keep_output.py" "$check_log_dir/${label}.log" <"$pipe" &
+  reader=$!
+  exec 8>&1 9>&2
+  check_stdout=8
+  check_stderr=9
+  "$@" >"$pipe" 2>&1 || code=$?
+  check_stdout=1
+  check_stderr=2
+  exec 8>&- 9>&-
+  # The reader ends with the last writer. A process that escaped the boundary
+  # (macOS has no pid namespace) must not hold up the check.
+  while kill -0 "$reader" 2>/dev/null; do
+    if [[ "$((waited++))" -ge 100 ]]; then
+      kill -s KILL "$reader" 2>/dev/null || true
+      break
+    fi
+    sleep 0.05
+  done
+  wait "$reader" 2>/dev/null || true
+  rm -f "$pipe"
+  return "$code"
 }
 
 # Run a command inside the filesystem and process boundary.
 check_run_isolated() {
   if [[ -z "$isolate_contracts" ]]; then
     isolate_contracts="$(mktemp -d "${TMPDIR:-/tmp}/cursor-review-contracts.XXXXXX")"
-    mkdir -p "$isolate_contracts/scripts" "$isolate_contracts/test" || return 2
+    mkdir -p "$isolate_contracts/scripts/lib" "$isolate_contracts/test" || return 2
     local spec script
     for spec in "${CHECK_CONTRACTS[@]}"; do
       script="${spec##*:}"
       cp "$ROOT/scripts/$script" "$isolate_contracts/scripts/$script" || return 2
     done
     cp "$ROOT/test/node-tmpdir.mjs" "$isolate_contracts/test/node-tmpdir.mjs" || return 2
-    cp "$ROOT/scripts/sandbox-tmpdir-preload.ts" "$isolate_contracts/scripts/" || return 2
+    cp "$ROOT/scripts/sandbox-tmpdir-preload.ts" "$ROOT/scripts/run-tests.ts" "$isolate_contracts/scripts/" || return 2
+    cp "$ROOT/scripts/lib/processes.ts" "$ROOT/scripts/lib/redact.ts" "$ROOT/scripts/lib/secret-patterns.json" "$isolate_contracts/scripts/lib/" || return 2
   fi
   check_supervise --src "${ISOLATE_SRC:-$PWD}" \
     --tool bun --tool node --tool git --tool python3 \
@@ -515,7 +676,6 @@ check_run_live_question() {
   local worktree="$1"
   # The control may take minutes. Verify the head again before forwarding
   # the key to a second boundary, even when the control failed.
-  git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head" || return 2
   check_refuse_moved_commit "$check_fetched" || return 2
   TMPDIR=/tmp check_supervise --src "$worktree" \
     --tool bun --tool node --tool git --tool python3 --tool ps --tool opencode --tool opencode1 \
@@ -533,6 +693,8 @@ check_run_live_question() {
 # Same trust boundary as check_run_live. The script is this checkout's.
 # src and node_modules are mounted beside it so the context helper resolves
 # this checkout's catalog, not the archived subject at /src.
+# check_install_harness_deps runs first unless a completed install is
+# recorded for this checkout's bun.lock.
 check_run_live_compaction() {
   local worktree="$1"
   local -a mounts=(
@@ -680,11 +842,11 @@ check_compaction_touching() {
     echo "LIVE_COMPACTION_DIFF=base-unavailable"
     return 2
   fi
-  if ! git -C "$ROOT" fetch --no-tags origin "$base_sha"; then
+  if ! git -C "$ROOT" fetch --no-tags --no-write-fetch-head origin "$base_sha"; then
     echo "LIVE_COMPACTION_DIFF=base-unavailable"
     return 2
   fi
-  merge="$(git -C "$ROOT" merge-base "$head" FETCH_HEAD 2>/dev/null || true)"
+  merge="$(git -C "$ROOT" merge-base "$head" "$base_sha" 2>/dev/null || true)"
   if [[ ! "$merge" =~ ^[0-9a-f]{40}$ ]]; then
     echo "LIVE_COMPACTION_DIFF=base-unavailable"
     return 2
@@ -786,9 +948,8 @@ check_live_scenario() {
     run)
       echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
       # The caller reads the exit code, so set -e does not apply here.
-      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head" || exit 2
       check_refuse_moved_commit "$check_fetched" || exit 2
-      "check_run_live_${name}" "$worktree"
+      check_kept "$label" "check_run_live_${name}" "$worktree"
       ;;
     *)
       echo "${label}=failed unknown action" >&2
@@ -850,7 +1011,7 @@ check_prepare_base() {
     echo "BASE_TREE=unavailable"
     return 1
   fi
-  if ! git -C "$ROOT" fetch --no-tags origin "$base_sha"; then
+  if ! git -C "$ROOT" fetch --no-tags --no-write-fetch-head origin "$base_sha"; then
     echo "BASE_TREE=unavailable"
     return 1
   fi
@@ -1087,13 +1248,13 @@ check_step() {
   shift
   if check_is_contract "$label"; then
     set +e
-    check_contract_pair "$label" "$@"
+    check_kept "$label" check_contract_pair "$label" "$@"
     code=$?
     set -e
     return "$code"
   fi
   set +e
-  CHECK_TREE=head CHECK_CONTRACT_LABEL="" ISOLATE_SRC="${worktree:-$PWD}" check_run_isolated "$@"
+  CHECK_TREE=head CHECK_CONTRACT_LABEL="" ISOLATE_SRC="${worktree:-$PWD}" check_kept "$label" check_run_isolated "$@"
   code=$?
   set -e
   if [[ "$code" -eq 0 ]]; then
@@ -1110,14 +1271,17 @@ check_step() {
   return 1
 }
 
+# The harness's own runner tests the subject in parallel and prints a report of
+# each failure: a pull request may predate the runner, or change it.
 # macOS cannot mount a private /tmp; the preload redirects those paths. It is
 # read from the harness: the subject's tree can hold symlinks to host files.
+# Arguments select test files; without any the whole suite runs.
 check_unit_tests() {
+  local runner=(bun --no-env-file /opt/harness/scripts/run-tests.ts)
   if [[ "$(uname -s)" == Darwin ]]; then
-    check_step UNIT_TESTS bun test --preload /opt/harness/scripts/sandbox-tmpdir-preload.ts
-  else
-    check_step UNIT_TESTS bun test
+    runner+=(--preload /opt/harness/scripts/sandbox-tmpdir-preload.ts)
   fi
+  check_step UNIT_TESTS "${runner[@]}" "$@"
 }
 
 check_live_pricing() {
@@ -1139,11 +1303,70 @@ check_live_pricing() {
   check_step LIVE_PRICING bun --no-env-file scripts/generate-cursor-pricing.ts --check
 }
 
+# Install this trusted checkout's own dependencies unless a completed
+# install is recorded for the current bun.lock. The archived pull-request
+# tree is never the install root: its bun install stays inside the sandbox.
+# CURSOR_API_KEY is unset for this command. The install runs as its own
+# session so a signal sent only to this script stops it and its children.
+# A failed or cancelled install returns that status and does not record
+# completion.
+check_harness_deps_ready=0
+check_harness_lock_hash() {
+  [[ -f "$ROOT/bun.lock" ]] || return 1
+  python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$ROOT/bun.lock"
+}
+check_harness_deps_complete() {
+  local hash recorded
+  [[ -d "$ROOT/node_modules" && -f "$ROOT/node_modules/.harness-install" ]] || return 1
+  hash="$(check_harness_lock_hash)" || return 1
+  recorded="$(cat "$ROOT/node_modules/.harness-install")" || return 1
+  [[ "$recorded" == "$hash" ]]
+}
+check_install_harness_deps() {
+  [[ "$check_harness_deps_ready" -eq 1 ]] && return 0
+  if check_harness_deps_complete; then
+    check_harness_deps_ready=1
+    return 0
+  fi
+  local code=0 hash
+  isolate_supervise "$ROOT" env -u CURSOR_API_KEY bun install --frozen-lockfile || code=$?
+  if [[ "$code" -ne 0 ]]; then
+    if [[ "$code" -lt 128 ]]; then
+      echo "bun install --frozen-lockfile failed in the harness checkout (exit ${code})." >&2
+    fi
+    return "$code"
+  fi
+  if [[ ! -d "$ROOT/node_modules" ]]; then
+    echo "bun install --frozen-lockfile finished in the harness checkout but node_modules is still missing." >&2
+    return 1
+  fi
+  hash="$(check_harness_lock_hash)" || {
+    echo "bun install --frozen-lockfile finished in the harness checkout but bun.lock could not be hashed." >&2
+    return 1
+  }
+  printf '%s\n' "$hash" > "$ROOT/node_modules/.harness-install" || {
+    echo "bun install --frozen-lockfile finished in the harness checkout but the completion marker could not be written." >&2
+    return 1
+  }
+  echo "Harness dependencies installed."
+  check_harness_deps_ready=1
+}
+
 check_main() {
   cd "$ROOT"
   local live=0 live_narration=0 live_compaction=0 live_shell=0 live_switch=0 live_image=0 live_read=0 live_error=0 live_mcp=0 target="" arg
-  for arg in "$@"; do
+  while [[ "$#" -gt 0 ]]; do
+    arg="$1"
+    shift
     case "$arg" in
+      --commit)
+        if [[ ! "${1:-}" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "--commit needs a commit of 40 lowercase hex characters." >&2
+          exit 2
+        fi
+        check_pin="$1"
+        shift
+        ;;
       --live) live=1 ;;
       --live-narration) live_narration=1 ;;
       --live-compaction) live_compaction=1 ;;
@@ -1163,11 +1386,12 @@ check_main() {
   done
   [[ -n "$target" ]] || usage
   check_parse_target "$target" || usage
-
+  if [[ "$check_ask_tools" -eq 1 ]]; then
+    check_require_tools || exit 2
+  fi
   trap check_cleanup EXIT
-  git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
   local fetched
-  fetched="$(git -C "$ROOT" rev-parse --verify FETCH_HEAD)"
+  fetched="$(check_fetch_commit)" || exit 2
   check_fetched="$fetched"
   echo "Check commit: $fetched"
   if [[ -n "${CURSOR_REVIEW_TRUST_SHA:-}" ]]; then
@@ -1176,12 +1400,20 @@ check_main() {
       exit 2
     fi
     if [[ "${CURSOR_REVIEW_TRUST_SHA}" != "$fetched" ]]; then
-      echo "Fetched ${fetched}, not the trusted ${CURSOR_REVIEW_TRUST_SHA}. Refusing to archive or run it." >&2
+      echo "Fetched ${fetched}, not the trusted ${CURSOR_REVIEW_TRUST_SHA}. Refusing to archive or run it. If the pull request has moved on, --commit ${CURSOR_REVIEW_TRUST_SHA} checks the trusted one." >&2
       exit 2
     fi
   fi
+  compare_dir="$(mktemp -d "${TMPDIR:-/tmp}/cursor-pr-compare-${pr}.XXXXXX")"
+  check_open_logs "$fetched"
+  # Trusted checkout only, before archive, sandbox mounts, or the key.
+  local install_code=0
+  check_kept HARNESS_INSTALL check_install_harness_deps || install_code=$?
+  if [[ "$install_code" -ne 0 ]]; then
+    exit "$install_code"
+  fi
   worktree="$(mktemp -d "${TMPDIR:-/tmp}/cursor-pr-check-${pr}.XXXXXX")"
-  # Archive the recorded commit. FETCH_HEAD can move while git archive runs.
+  # Archive the recorded commit: the pull request can move while git archive runs.
   git -C "$ROOT" archive "$fetched" | tar -x -C "$worktree"
   if [[ -e "$worktree/.git" ]]; then
     echo "The fetched tree contains git metadata. Refusing to run it." >&2
@@ -1191,7 +1423,6 @@ check_main() {
 
   echo "Check root: $worktree"
   echo "Pull request: $pr"
-  compare_dir="$(mktemp -d "${TMPDIR:-/tmp}/cursor-pr-compare-${pr}.XXXXXX")"
   local checks=0
   check_step INSTALL bun install --frozen-lockfile --ignore-scripts || checks=$?
   if [[ "$checks" -eq 2 ]]; then
@@ -1271,12 +1502,10 @@ check_main() {
       echo "Loading /src/dist/plugin.js with opencode1 and /src/dist/plugin-opencode2.js with opencode."
       echo "The PLUGIN_LOADED lines of these runs are the review's plugin proof. A config generated for a worktree is not."
       echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
-      # Classifying the merge base fetches that commit and moves FETCH_HEAD.
       # Fetch the reviewed head again so a concurrent push is still refused.
-      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
       check_refuse_moved_commit "$fetched"
       set +e
-      check_run_live "$worktree"
+      check_kept LIVE_TEST check_run_live "$worktree"
       live_code=$?
       set -e
       ;;
@@ -1290,10 +1519,9 @@ check_main() {
   if [[ "$live_narration" -eq 1 ]]; then
     action="$(check_live_action "$live_narration" "$checks")"
     if [[ "$action" == run ]]; then
-      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
       check_refuse_moved_commit "$fetched"
       local narration_code=0
-      check_run_live_narration "$worktree" || narration_code=$?
+      check_kept NARRATION_EVAL check_run_live_narration "$worktree" || narration_code=$?
       if [[ "$narration_code" -gt "$live_code" ]]; then live_code="$narration_code"; fi
     else
       echo "NARRATION_EVAL=skipped ($action)"
@@ -1350,18 +1578,11 @@ check_main() {
         touched=$?
         set -e
       fi
-      if [[ "$touched" -eq 0 && ! -d "$ROOT/node_modules" ]]; then
-        # The run mounts this checkout's src and node_modules, not the
-        # archive's; without them the boundary refuses to start.
-        echo "LIVE_COMPACTION=skipped"
-        echo "This checkout has no node_modules, so the live compaction test did not run and did not receive CURSOR_API_KEY. Run bun install --frozen-lockfile in the harness checkout and rerun."
-        check_note_live_needed LIVE_COMPACTION
-      elif [[ "$touched" -eq 0 ]]; then
+      if [[ "$touched" -eq 0 ]]; then
         echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
-        git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
         check_refuse_moved_commit "$fetched"
         set +e
-        check_run_live_compaction "$worktree"
+        check_kept LIVE_COMPACTION check_run_live_compaction "$worktree"
         compaction_code=$?
         set -e
       elif [[ "$touched" -eq 1 ]]; then
@@ -1416,5 +1637,6 @@ check_main() {
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   check_ask_hosts=1
+  check_ask_tools=1
   check_main "$@"
 fi

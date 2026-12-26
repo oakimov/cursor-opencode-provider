@@ -118,11 +118,21 @@ jobs:
           probe || true
           exit 1
 
-      - name: Test
-        run: bun test
-
+      # Before the tests, so they check the dist/ that is published.
       - name: Build
         run: bun run build
+
+      - name: Test
+        run: bun run test
+
+      - name: Keep test diagnostics
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-diagnostics-publish-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Publish
         run: npm publish

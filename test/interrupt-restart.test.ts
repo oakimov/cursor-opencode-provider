@@ -26,6 +26,7 @@ import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
 import { resetConversationPersistenceForTests, setConversationPersistenceHookForTests } from "../src/protocol/conversation-persistence.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
+import { waitUntil } from "./wait-until.js"
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
 type ClientMessage = Record<string, any>
@@ -153,9 +154,6 @@ async function collect(model: ReturnType<ReturnType<typeof createCursor>["langua
 
 const checkpoint = (label: string) => encodeMessage("ConversationStateStructure", { root_prompt_messages_json: [label] })
 const runRequest = (run: FakeRun) => run.received.find((message) => message.run_request)!.run_request
-const until = async (check: () => boolean) => {
-  for (let i = 0; i < 400 && !check(); i++) await Bun.sleep(5)
-}
 
 type Stop = "shutdown" | "cancel without turn_ended" | "held tool, then crash"
 
@@ -206,7 +204,7 @@ async function continueAfterStop(stop: Stop, abortedMessage: boolean) {
       await notifyHostInterrupt(undefined, "shutdown")
     } else if (stop === "cancel without turn_ended") {
       await notifyHostInterrupt(sessionKey, "user", Date.now())
-      await until(() => !sessionManager.findOpenByOpenCodeSessionId(sessionKey))
+      await waitUntil(() => !sessionManager.findOpenByOpenCodeSessionId(sessionKey))
       // The restart below is a graceful one, which lets a cancel finish saving.
       await notifyHostInterrupt(undefined, "shutdown")
     } else {
@@ -317,7 +315,7 @@ describe("a turn stopped mid-step, continued by the next process", () => {
       await reader.read().then(async function drain(result): Promise<void> {
         if (!result.done) return reader.read().then(drain)
       }).catch(() => {})
-      await until(() => !sessionManager.findOpenByOpenCodeSessionId(sessionKey))
+      await waitUntil(() => !sessionManager.findOpenByOpenCodeSessionId(sessionKey))
       await notifyHostInterrupt(undefined, "shutdown")
       restartProcess()
 
@@ -373,7 +371,7 @@ describe("a turn stopped mid-step, continued by the next process", () => {
       // AI SDK streamText sees the aborted signal on its next read, then cancels the provider stream.
       stop.abort()
       await reader.cancel()
-      await until(() => !sessionManager.findOpenByOpenCodeSessionId(sessionKey))
+      await waitUntil(() => !sessionManager.findOpenByOpenCodeSessionId(sessionKey))
       await notifyHostInterrupt(undefined, "shutdown")
       restartProcess()
 
@@ -430,10 +428,10 @@ describe("a turn stopped mid-step, continued by the next process", () => {
         const { value, done } = await reader.read()
         if (done || value?.type === "text-delta") break
       }
-      await until(() => stopped)
+      await waitUntil(() => stopped)
       setConversationPersistenceHookForTests(undefined)
       await notifyHostInterrupt(sessionKey, "user", Date.now())
-      await until(() => !sessionManager.findOpenByOpenCodeSessionId(sessionKey))
+      await waitUntil(() => !sessionManager.findOpenByOpenCodeSessionId(sessionKey))
       await notifyHostInterrupt(undefined, "shutdown")
       restartProcess()
 

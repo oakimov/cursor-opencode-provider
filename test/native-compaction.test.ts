@@ -83,6 +83,7 @@ import { textBlock } from "../scripts/lib/cursor-frames.mjs"
 import { seedText } from "./seed-text.js"
 import { hostReader } from "./host-reader.js"
 import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
+import { settles, waitUntil } from "./wait-until.js"
 
 const ORIGIN = "https://agentn.native-compaction-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -112,7 +113,7 @@ function frame(payload: Uint8Array): Buffer {
   return Buffer.concat([header, Buffer.from(payload)])
 }
 
-function rejectRun(run: Run, code: string, retryAfter?: { nanos: number }): void {
+function rejectRun(run: Run, code: string, retryAfter?: { seconds: number }): void {
   const failure = frame(Buffer.from(JSON.stringify({ error: { code, retryAfter } })))
   failure[0] = 2
   run.raw(failure)
@@ -317,6 +318,26 @@ const heldFirst = (opts: { endsWithoutTurnEnded?: boolean; checkpointBeforeCompl
   answer(run, message)
 }
 
+/** Cursor ends a Run without ending its turn while the host runs a tool, and the provider has seen it. */
+async function loseHeldRun(run: Run): Promise<void> {
+  const held = sessionManager.findOpenByOpenCodeSessionId(SESSION)!
+  run.end()
+  await waitUntil(() => held.closed)
+}
+
+/**
+ * Set up the 2.x plugin without a model list. It asks for one again every 3 s
+ * once it is connected, which a slow machine reaches within a test.
+ */
+async function setupWithoutModels(ctx: PluginContext): Promise<() => Promise<void>> {
+  const fetching = spyOn(globalThis, "fetch").mockImplementation((async () =>
+    new Response("unavailable", { status: 503 })) as unknown as typeof fetch)
+  const cleanup = await plugin.setup(ctx)
+  return async () => {
+    try { await cleanup?.() } finally { fetching.mockRestore() }
+  }
+}
+
 const summaryCopy = () => user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
 
 describe("native compaction", () => {
@@ -407,7 +428,7 @@ describe("native compaction", () => {
       },
       tool: { transform: registration, hook: registration, reload },
     } satisfies PluginContext
-    const cleanup = await plugin.setup(ctx)
+    const cleanup = await setupWithoutModels(ctx)
     try {
       connected = true
       const event: SessionCompaction = {
@@ -500,7 +521,7 @@ describe("native compaction", () => {
       expect(runs).toHaveLength(4)
     } finally {
       markCompactionSession(SESSION, false)
-      await cleanup?.()
+      await cleanup()
     }
   })
 
@@ -648,7 +669,7 @@ describe("native compaction", () => {
     // The plugin resolves the host cache root at setup: point it at this test's
     // dir first, the way `read` does through `createCursor({ cacheDir })`.
     model()
-    const cleanup = await plugin.setup(ctx)
+    const cleanup = await setupWithoutModels(ctx)
     const sessionId = "ses_import_refusal"
     try {
       connected = true
@@ -686,7 +707,7 @@ describe("native compaction", () => {
       expect(runs[0]!.request.action.summarize_action).toBeUndefined()
     } finally {
       markCompactionSession(sessionId, false)
-      await cleanup?.()
+      await cleanup()
     }
   })
 
@@ -1352,23 +1373,18 @@ describe("compaction when the checkpoint is missing host history", () => {
       if (args[1] === "remote-error") firstClosed.resolve()
     })
     script = (run, message) => {
-      if (message.run_request) rejectRun(run, "unavailable", { nanos: 700_000_000 })
+      if (message.run_request) rejectRun(run, "unavailable", { seconds: 60 })
     }
     const result = read(importCall([user("Earlier request")]), SESSION, model({ maxAttempts: 2 }))
       .then(() => undefined, (error: unknown) => error)
-    let timeout: ReturnType<typeof setTimeout> | undefined
     try {
       await firstClosed.promise
       await stopAfterEarlierCalls()
-      const deadline = new Promise<string>((resolve) => {
-        timeout = setTimeout(() => resolve("still waiting for the retry delay"), 350)
-      })
-      expect(await Promise.race([result, deadline])).toBeInstanceOf(CursorLocalCancellationError)
+      // Long before Cursor's retry delay.
+      expect(await settles(result)).toBeInstanceOf(CursorLocalCancellationError)
       expect(runs).toHaveLength(1)
     } finally {
-      clearTimeout(timeout)
       closeSpy.mockRestore()
-      await result
     }
   })
 
@@ -1962,9 +1978,7 @@ You are permitted to make file changes, run shell commands, and utilize your ars
       const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
 
       if (loss === "lost") {
-        // Cursor ends the Run without ending its turn while the host tool runs.
-        droppedRun!.end()
-        await new Promise((resolve) => setTimeout(resolve, 25))
+        await loseHeldRun(droppedRun!)
       } else {
         await restart()
       }
@@ -2025,8 +2039,7 @@ You are permitted to make file changes, run shell commands, and utilize your ars
       const call = step1.find((part) => part.type === "tool-call")
       const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
       if (loss === "lost") {
-        droppedRun!.end()
-        await new Promise((resolve) => setTimeout(resolve, 25))
+        await loseHeldRun(droppedRun!)
       } else {
         await restart()
       }
@@ -2080,8 +2093,7 @@ You are permitted to make file changes, run shell commands, and utilize your ars
       const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
 
       if (loss === "lost") {
-        droppedRun!.end()
-        await new Promise((resolve) => setTimeout(resolve, 25))
+        await loseHeldRun(droppedRun!)
       } else {
         await restart()
       }
@@ -2121,8 +2133,7 @@ You are permitted to make file changes, run shell commands, and utilize your ars
       const step1 = await read({ prompt: [copy], tools })
       const call = step1.find((part) => part.type === "tool-call")
       const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
-      droppedRun!.end()
-      await new Promise((resolve) => setTimeout(resolve, 25))
+      await loseHeldRun(droppedRun!)
 
       const toolPrompt: LanguageModelV3Prompt = [
         copy,

@@ -1070,6 +1070,9 @@ function scheduleMaintenance(cacheDir: string, now: number, force = false): void
   })
 }
 
+/** Cache directories still being created, which a language model starts without waiting. */
+const rootsPreparing = new Set<Promise<void>>()
+
 /** Readiness includes directory permissions only; maintenance never gates hydration. */
 export async function initializeConversationPersistence(
   cacheDir: string,
@@ -1080,9 +1083,10 @@ export async function initializeConversationPersistence(
   if (!pending) {
     pending = ensureCacheDirectory(conversationCacheDirectoryPath(key))
     initializedRoots.set(key, pending)
-    pending.catch(() => {
+    const preparing = pending.catch(() => {
       if (initializedRoots.get(key) === pending) initializedRoots.delete(key)
-    })
+    }).finally(() => rootsPreparing.delete(preparing))
+    rootsPreparing.add(preparing)
   }
   await pending
   if (initializedRoots.get(key) === pending) scheduleMaintenance(key, now)
@@ -1288,6 +1292,11 @@ export function resetConversationPersistenceForTests(): void {
 /** Deterministic maintenance barriers/race injection; not a request-path API. */
 export function setConversationPersistenceHookForTests(hook?: typeof testHook): void {
   testHook = hook
+}
+
+/** Test helper: a cache directory removed while it is still being created comes back. */
+export async function settleConversationRootsForTests(): Promise<void> {
+  while (rootsPreparing.size > 0) await Promise.all(rootsPreparing)
 }
 
 export async function waitForConversationMaintenanceForTests(cacheDir: string, now = Date.now()): Promise<void> {

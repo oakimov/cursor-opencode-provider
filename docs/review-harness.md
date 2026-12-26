@@ -6,9 +6,12 @@ understand what GitHub receives.
 Agents follow the detailed procedure in [pr-review.md](pr-review.md). Review
 criteria are in [review-rules.md](review-rules.md).
 
-Nothing in this repository starts a review automatically. You launch one Cursor
-Cloud Agent (or run the publisher locally), read the preview, then approve a
-send. Approval to post is not approval to merge.
+Nothing in this repository starts a review automatically. The default way is one
+Cursor Cloud Agent for each pull request, on its Linux machine: you launch it,
+read the preview, then approve a send. Running the same scripts on your own Linux
+or macOS machine is the alternative. Each check has its own copy of the commit,
+temporary folders and logs, and each review its own artifact directory, so runs
+do not disturb each other, also in one checkout. Approval to post is not approval to merge.
 
 ## Harness architecture
 
@@ -64,22 +67,28 @@ That path is not the untrusted-PR boundary.
 | `scripts/review-plan-contracts.mjs` | a later CreatePlan write keeps its own failure after a parallel refusal, and a remote close during receipt cleanup still settles the queued terminal frames |
 | `scripts/review-mcp-name-contracts.mjs` | advertised MCP identities, combined names, hyphenated servers, dash collisions, display versus exec reconstruction, and web-alias suffix matches against archived source |
 | `scripts/review-helper-isolation-contracts.mjs` | helper retries, reduced catalogs, lookup races, late helper results, retry budgets and summary seeds against the archived build |
+| `scripts/run-tests.ts` | runs the test files in parallel and reports failures, for CI, both harnesses and local runs |
+| `scripts/review-upkeep.py` | state, proofs and instruction sync for the [review-upkeep skill](../.cursor/skills/review-upkeep/SKILL.md) |
 | `scripts/complete-resolutions.py` | finish approved thread resolves after a confirmed review |
 | `scripts/cloud-agent-install.sh` | Cloud Agent bootstrap |
 | `eval/review/` | offline detection fixtures and scorer |
 
 ### What the automated tests cover
 
-`bun test` exercises harness correctness with fakes — no live GitHub, no Cloud
+The unit suite exercises harness correctness with fakes — no live GitHub, no Cloud
 Agent, no model call, and (unless a test opts in under the network guard) no
 Cursor. Passing tests do **not** mean the review skill finds real defects.
 
 | Suite | File | Focus |
 |-------|------|-------|
-| Publication | `test/review-publish.test.ts` | App/PAT auth, preview approval, native inline re-review anchors and recovery, privacy refusals, artifact retention, thread resolve, evidence/ledger gate |
-| Isolation / live scripts | `test/review-scripts.test.ts` | Cloud install string, isolated-check targets, sandbox PATH/secrets, live-test skip/deadline/cleanup, pid-targeted cancel |
+| Publication | `test/review-publish.test.ts`, `test/review-publish-updates.test.ts`, `test/review-publish-threads.test.ts` | App/PAT auth, preview approval, privacy refusals, artifact retention; summary updates in place; native inline re-review anchors and recovery, thread resolve, evidence/ledger gate |
+| Isolated check | `test/isolated-check.test.ts` | targets, missing tools, sandbox PATH and secrets, step and live-run selection, kept logs |
+| Cancellation | `test/check-cancellation.test.ts` | live-test deadlines and cleanup, a signal to only the script's pid, effective OpenCode permissions |
+| Live scripts | `test/review-scripts.test.ts` | cloud install, live-test and its graders, review rule scopes, OpenCode configuration |
 | Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts`, `test/review-compaction-contracts.test.ts`, `test/review-plan-contracts.test.ts`, `test/review-mcp-name-contracts.test.ts`, `test/review-helper-isolation-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, compaction retry, later CreatePlan outcomes, MCP name routing, helper isolation, independent phase results and broken controls |
 | Eval fixtures / scorer | `test/review-eval.test.ts` | Case orchestration fixtures, mount excludes answer keys, ledger compare, score detection vs false positives |
+| Test runner | `test/run-tests.test.ts` | parallel arguments, the failure report and what survives a crash, a timeout or a cancelled run, redaction |
+| Upkeep | `test/review-upkeep.test.ts` | audit state, proofs that a scenario catches its error, and drift between Greptile, Bugbot, Cursor rules and the review skill |
 | Documentation links | `test/doc-links.test.ts` | Every in-repository Markdown link opens an existing file and GitHub heading anchor; whether the section supports the link is the review's documentation check |
 
 The test preload clears inherited `CURSOR_PROVIDER_CACHE_TTL_MS` so expiry
@@ -129,6 +138,73 @@ complete publication: every approved inline anchor needs readback, and partial
 or uncertain writes remain pending. See
 [re-review publication](pr-review.md#re-review-and-thread-resolution).
 
+### Running the tests
+
+`bun run test` runs the test files side by side, three workers for two CPU cores
+because many files mostly wait. A test that sets no limit of its own gets 20 s.
+Each file gets a fresh process state and its own TMPDIR, so files cannot depend on
+each other. `test/timings.json` holds recorded file times, and the slowest files
+start first; a file without a time starts before them. Refresh the times with
+`bun run test:timings` when files are added, split or become much slower. Any
+other argument goes to `bun test`, such as `./test/session.test.ts`,
+`-t "name"` or `--parallel=2` on a busy machine.
+
+CI, publishing, `scripts/test-harness.py` and `scripts/isolated-check.sh` all
+use this runner. The isolated check runs the harness checkout's own copy
+against the pull request, so it also works for a head that predates the runner.
+The macOS CI job also runs the tests of the review scripts inside the sandbox that
+the isolated check uses, where the system's `git` and `python3` do not work. Take
+a PATH for such a test from `SYSTEM_PATH`, which has working ones.
+
+#### Diagnosing a failed run
+
+A failure prints a report between `TEST_REPORT_BEGIN` and `TEST_REPORT_END`.
+For each failed test it has the error, that test's output, how the child
+processes it started ended, the command that runs it again, the tests that ran
+before and beside it, the machine's load, and the file's time against its
+recorded one. A test of 4.5 s or longer adds the processes, handles and files it
+still had. Files left in TMPDIR are listed with the test that last changed them.
+When a test process was killed, the runner stops what it left running before it
+lists and removes its TMPDIR; if something cannot be stopped, the files stay. On
+macOS a detached process is found only when its command names that directory.
+
+| Where it ran | What is kept |
+|---|---|
+| Your checkout | `test-results/run-<time>/`: `report.txt`, `output.log`, `junit.xml`, `run.json` (commit, versions, load, file times) and `files/` (what each test file did, and copies of its leftovers); the last ten runs |
+| CI and publish | the same directory as the `test-diagnostics-<job>-<attempt>` artifact for 14 days, and the report in the job summary |
+| `scripts/test-harness.py` | `HARNESS_LOGS=` names it: every check's output, and on the native backend the run directory |
+| `scripts/isolated-check.sh` | `CHECK_LOGS=` names it: the output of every step, the contract probes and live runs included, and the unit test reports under `test-results/` when the key was withheld |
+
+The logs are written while the tests run, so they also explain a worker that
+crashed, a cancelled job and a run stopped at its limit of 20 minutes
+(`CURSOR_TEST_LIMIT_MINUTES`); the report then has the failures up to that point
+and the tests that were still running. A relative `CURSOR_TEST_RESULTS` starts
+in the caller's directory. `CURSOR_TEST_KEEP=1` keeps a passing Bun run.
+Each runner rotates its own ten most recent completed reports. Directories
+without its `.completed` marker stay in place, including interrupted runs.
+
+The runner limits saved output to 64 Mi characters and drops an unfinished
+line at the limit. The Python harness logs keep roughly 8 Mi characters at
+each end. The isolated check copies up to 5,000 regular files and 64 MiB
+from the unit reports, skipping links and sensitive paths. Saved text uses
+`scripts/lib/secret-patterns.json` and credential variable values for redaction.
+The terminal still receives the original test output.
+When the output cannot be saved, because the disk is full or python3 does not
+run, the check says so and goes on without the copy.
+A test adds its own evidence with `note` or `noteProcess` from
+`test/diagnostics.ts`.
+
+### Keeping the tests and instructions current
+
+The [review-upkeep skill](../.cursor/skills/review-upkeep/SKILL.md) audits the
+tests, probes, evals and reviewer instructions against the changelog and merged
+pull requests, and changes them where an error got past. It is not tied to a
+pull request. `scripts/review-upkeep.py` lists the work since the last audit,
+compares separate disposable copies with and without the error
+(a proof counts only for the working tree it ran on), and keeps the previous and the open audit in the skill's `state.json`. Its
+`sync` command, which the unit suite also runs, compares `.greptile/`,
+`.cursor/rules/`, `.cursor/BUGBOT.md` and the review skill.
+
 ### Live OpenCode tests
 
 Unit tests never load a real OpenCode process against Cursor. The live path
@@ -175,12 +251,13 @@ bun run live-test
 explicit trust decision for that exact commit:
 
 ```bash
-scripts/isolated-check.sh <pr-number-or-url>          # no key yet
+scripts/isolated-check.sh <pr-number-or-url> --commit <40-char-sha>   # no key yet
 # After you decide to trust the printed/archived commit SHA:
 CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<40-char-sha> \
-  scripts/isolated-check.sh <pr-number-or-url> --live
+  scripts/isolated-check.sh <pr-number-or-url> --commit <40-char-sha> --live
 ```
 
+`--commit` keeps both runs on the reviewed commit when the pull request moves on.
 `--live` re-fetches the PR head, refuses a SHA other than the trusted one, and
 only then forwards `CURSOR_API_KEY` into a fresh boundary that runs **this
 checkout's** `scripts/live-test.sh` (read-only harness mount + private config
@@ -206,14 +283,16 @@ proves nothing: a config that no OpenCode process loaded is not evidence, and a
 #### Where a review checkout goes
 
 `isolated-check.sh` needs no worktree. It archives the commit into a new
-directory under `TMPDIR` (else `/tmp`) and removes it on exit. For a checkout to
+directory under `TMPDIR` (else `/tmp`) and removes it on exit. It needs `bun`,
+`git`, `python3` and `node` on `PATH`; without one it names what is missing and
+exits 2 before it fetches anything. For a checkout to
 read or build, use a new directory in the same place, not a fixed path such as
 one under `/agent`, which can belong to root on a cloud agent:
 
 ```bash
 review_tree="$(mktemp -d "${TMPDIR:-/tmp}/pr-review.XXXXXX")/tree"
-git fetch origin pull/<n>/head
-git worktree add --detach "$review_tree" FETCH_HEAD
+git fetch origin <head-sha>
+git worktree add --detach "$review_tree" <head-sha>
 # when the review ends, also after a failure:
 git worktree remove --force "$review_tree" && rmdir "$(dirname "$review_tree")"
 git worktree list   # the review tree must be gone
@@ -293,9 +372,10 @@ check with the same trust variables, with or without `--live-compaction`; the
 flag never runs it for a diff that does not. The harness checks the PR diff
 before forwarding the key. The
 boundary mounts this checkout's `src` and `node_modules` beside `scripts`
-so the context helper loads this checkout's catalog. Run
-`bun install --frozen-lockfile` in the harness checkout first: without its
-`node_modules` the run is skipped, gets no key, and is named in `live_needed`. On macOS, the harness
+so the context helper loads this checkout's catalog. `scripts/isolated-check.sh`
+installs the harness checkout's dependencies itself, and counts them ready only
+after a completed install that matches `bun.lock`. A failed install fails the
+run. On macOS, the harness
 stages these three directories under a private parent so Bun can resolve
 dependencies without access to the rest of the checkout. The
 local equivalent, `scripts/live-compaction.sh`, plants facts, forces two
@@ -752,7 +832,7 @@ first approved `post` does.
 Review https://github.com/oakimov/cursor-opencode-provider/pull/N.
 Follow .cursor/skills/review/SKILL.md and docs/pr-review.md.
 Read the diff, the files it changes, their callers, docs/review-rules.md, and the existing review threads.
-Run scripts/isolated-check.sh on that pull request.
+Run scripts/isolated-check.sh on that pull request with --commit and the head that bind recorded.
 Perform the review procedure in `.cursor/skills/review/SKILL.md`: inventory behaviors, trace consumers, falsify candidates, then run the omission pass as a separate check, and run the failed-work retry check (the two-invocation sequence) for each relevant stateful operation. Keep the private ledger out of the payload.
 Record that revision, render one structured COMMENT review with scripts/review-publish.py, and show the payload.
 Use review-publish.py start for a persistent workspace. Keep the review files until confirmed publication or an explicit instruction to discard; never remove them during temporary cleanup.

@@ -23,6 +23,7 @@ import {
 } from "../src/transport/connect.js"
 import { sessionFixture } from "./session-fixture.js"
 import { hostReader } from "./host-reader.js"
+import { settles, waitUntil } from "./wait-until.js"
 
 // Adapted from the throttling-relay tests in #77 (by @nkoynov).
 
@@ -112,10 +113,6 @@ async function startSlowCursor(bytesPerSecond: number, options: { endWithoutRead
 
 function failureOf(promise: Promise<unknown>): Promise<unknown> {
   return promise.then(() => undefined, (error: unknown) => error)
-}
-
-async function waitUntil(condition: () => boolean, ms = 5_000): Promise<void> {
-  for (const end = Date.now() + ms; !condition() && Date.now() < end;) await new Promise((r) => setTimeout(r, 10))
 }
 
 let fake: Awaited<ReturnType<typeof startSlowCursor>> | undefined
@@ -276,7 +273,7 @@ describe("provider upload cancellation", () => {
       expect(fake.received[0]).toBeGreaterThan(50_000)
       fake.stall()
       abort.abort()
-      expect(await Promise.race([outcome, Bun.sleep(1_000).then(() => "still uploading")])).toBeInstanceOf(CursorLocalCancellationError)
+      expect(await settles(outcome)).toBeInstanceOf(CursorLocalCancellationError)
       expect(fake.received).toHaveLength(1)
     } finally {
       sessionManager.dispose()
@@ -330,7 +327,7 @@ describe("provider upload cancellation", () => {
       expect(fake.received[1]).toBeGreaterThan(50_000)
       fake.stall()
       nextStep.abort()
-      expect(await Promise.race([outcome, Bun.sleep(1_000).then(() => "still uploading")])).toBeInstanceOf(CursorLocalCancellationError)
+      expect(await settles(outcome)).toBeInstanceOf(CursorLocalCancellationError)
     } finally {
       sessionManager.dispose()
       setHostCacheDirOverride(previousCache)
@@ -362,7 +359,7 @@ describe("provider upload cancellation", () => {
       fake.stall()
       if (stop === "abort") controller.abort()
       else await notifyHostInterrupt(sessionKey, "user", Date.now())
-      expect(await Promise.race([outcome, Bun.sleep(1_000).then(() => "still uploading")])).toBeInstanceOf(CursorLocalCancellationError)
+      expect(await settles(outcome)).toBeInstanceOf(CursorLocalCancellationError)
       sessionManager.dispose()
       await failureOf(result.stream.cancel())
     } finally {
@@ -420,7 +417,7 @@ describe("provider upload cancellation", () => {
       const outcome = failureOf(opening)
       await waitUntil(() => imageRequested)
       controller.abort()
-      const error = await Promise.race([outcome, Bun.sleep(1_000).then(() => "still decoding")])
+      const error = await settles(outcome)
       expect(error).toBeInstanceOf(CursorLocalCancellationError)
       expect(session.closed).toBe(true)
       expect(fake.received.reduce((total, bytes) => total + bytes, 0)).toBe(0)
@@ -470,7 +467,7 @@ describe("provider upload cancellation", () => {
         fake.stall()
         controller.abort()
       }
-      const error = await Promise.race([outcome, Bun.sleep(1_000).then(() => "still uploading")])
+      const error = await settles(outcome)
       expect(error).toBeInstanceOf(CursorLocalCancellationError)
       expect(session.closed).toBe(true)
       if (when === "before-call") {
@@ -514,7 +511,7 @@ describe("provider upload cancellation", () => {
         expect(await Promise.race([outcome, Bun.sleep(50).then(() => "still uploading")])).toBe("still uploading")
         controller.abort()
       }
-      const error = await Promise.race([outcome, Bun.sleep(1_000).then(() => "still uploading")])
+      const error = await settles(outcome)
       expect(error).toBeInstanceOf(CursorLocalCancellationError)
     } finally {
       closeCachedHttp2SessionsForTests()

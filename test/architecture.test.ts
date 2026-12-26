@@ -40,13 +40,29 @@ function violations(files: readonly string[], pattern: RegExp): string[] {
   return found
 }
 
+type StaticImport = { specifier: string; typeOnly: boolean }
+
+/** Several tests scan the same built files; each text is parsed once. */
+const parsedImports = new Map<string, StaticImport[]>()
+
+function importsOf(text: string): StaticImport[] {
+  let imports = parsedImports.get(text)
+  if (!imports) {
+    const parsed = ts.createSourceFile("surface.ts", text, ts.ScriptTarget.Latest)
+    imports = parsed.statements.flatMap(statement =>
+      ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)
+        ? [{ specifier: statement.moduleSpecifier.text, typeOnly: statement.importClause?.isTypeOnly === true }]
+        : [])
+    parsedImports.set(text, imports)
+  }
+  return imports
+}
+
 function staticImports(text: string, modulePattern: RegExp, runtimeOnly = false): string[] {
-  const parsed = ts.createSourceFile("surface.ts", text, ts.ScriptTarget.Latest, true)
-  return parsed.statements.flatMap(statement => {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) return []
-    if (runtimeOnly && statement.importClause?.isTypeOnly) return []
+  return importsOf(text).flatMap(({ specifier, typeOnly }) => {
+    if (runtimeOnly && typeOnly) return []
     modulePattern.lastIndex = 0
-    return modulePattern.test(statement.moduleSpecifier.text) ? [statement.moduleSpecifier.text] : []
+    return modulePattern.test(specifier) ? [specifier] : []
   })
 }
 

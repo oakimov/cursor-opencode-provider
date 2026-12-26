@@ -121,7 +121,7 @@ class Execution(unittest.TestCase):
         worker = command[-1]
         self.assertIn("cp -R /input/. /src/", worker)
         self.assertEqual(command[command.index("--user") + 1], "10001:10001")
-        self.assertIn("bun test", worker)
+        self.assertIn("bun run test\n", worker)
         self.assertIn("test:node-http2", worker)
         self.assertLess(worker.index("unshare --user"), worker.index("bun install"))
 
@@ -217,10 +217,58 @@ class Execution(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == "posix", "Native checks use POSIX process groups; Windows owns containers.")
+class KeptLogs(unittest.TestCase):
+    def checks(self, results, *commands):
+        """Run these commands as the native checks; their report goes to `results`."""
+        checks = [[sys.executable, "-c", command] for command in commands]
+        environment = {"CURSOR_TEST_RESULTS": str(results), "SOME_API_KEY": "the-value-of-a-key"}
+        report = {"ready": True, "backend": "native"}
+        output = io.StringIO()
+        with patch.object(harness, "CHECKS", checks), patch.object(harness, "detect", return_value=report), \
+                patch.object(harness, "snapshot"), patch.dict(os.environ, environment), \
+                redirect_stdout(output), redirect_stderr(output):
+            return harness.checks_main([]), output.getvalue()
+
+    def test_a_failure_keeps_every_checks_output_without_credentials(self):
+        with tempfile.TemporaryDirectory(prefix="harness-logs-") as temporary:
+            results = Path(temporary) / "results"
+            earlier = [f"harness-202001{day}T000000Z-1" for day in range(10, 21)]
+            unrelated = "harness-20190101T000000Z-notes"
+            active = "harness-20190101T000000Z-2"
+            for name in ["harness-notes", unrelated, active, *earlier]:
+                (results / name).mkdir(parents=True)
+            for order, name in enumerate(earlier):
+                (results / name / ".completed").touch()
+                os.utime(results / name, (order, order))
+            say = "import os, pathlib; print('key', os.environ['SOME_API_KEY']); "
+            status, output = self.checks(results, say, say + "pathlib.Path(os.environ['CURSOR_TEST_RESULTS'], 'run-report').touch(); raise SystemExit(3)", say)
+            self.assertEqual(status, 3)
+            logs = Path(output.split("HARNESS_LOGS=")[1].strip())
+            self.assertEqual(logs.parent, results.resolve())
+            # The test runner's own report is beside them, and nothing ran after the failure.
+            self.assertEqual(sorted(path.name[:2] for path in logs.iterdir()), [".c", "1-", "2-", "ru"])
+            for log in logs.glob("*.log"):
+                self.assertEqual(log.read_text(), "key [redacted]\n")
+            # The newest ten stay, with whatever else is in the operator's directory.
+            self.assertEqual({path.name for path in results.iterdir()}, {"harness-notes", unrelated, active, *earlier[2:], logs.name})
+
+    def test_a_pass_leaves_only_what_was_there(self):
+        with tempfile.TemporaryDirectory(prefix="harness-logs-") as temporary:
+            results = Path(temporary) / "results"
+            self.assertEqual(self.checks(results, "print('fine')")[0], 0)
+            self.assertFalse(results.exists())
+            (results / "harness-notes").mkdir(parents=True)
+            self.assertEqual(self.checks(results, "print('fine')")[0], 0)
+            self.assertEqual([path.name for path in results.iterdir()], ["harness-notes"])
+
+
+@unittest.skipUnless(os.name == "posix", "Native checks use POSIX process groups; Windows owns containers.")
 class Lifecycles(unittest.TestCase):
-    def wait_for(self, predicate):
-        deadline = time.monotonic() + 10
+    def wait_for(self, predicate, harness=None):
+        deadline = time.monotonic() + 30
         while not predicate():
+            if harness is not None and harness.poll() is not None and not predicate():
+                self.fail(f"The harness exited {harness.returncode} without the lifecycle acknowledgement: {harness.stderr.read()}")
             if time.monotonic() >= deadline:
                 self.fail("No lifecycle acknowledgement")
             time.sleep(0.01)
@@ -239,11 +287,11 @@ class Lifecycles(unittest.TestCase):
             env = dict(os.environ, TMPDIR=str(state / "snapshots"))
             child = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
             try:
-                self.wait_for(lambda: (state / "leader.ready").exists())
+                self.wait_for(lambda: (state / "leader.ready").exists(), child)
                 if cancellation:
                     child.send_signal(cancellation)
                 if again:
-                    self.wait_for(lambda: (state / "term-seen").exists())
+                    self.wait_for(lambda: (state / "term-seen").exists(), child)
                     child.send_signal(again)
                 _, stderr = child.communicate(timeout=10)
                 self.assertEqual(child.returncode, 128 + cancellation if cancellation else (7 if mode == "failure" else 0), stderr)
@@ -290,7 +338,7 @@ class Lifecycles(unittest.TestCase):
                 ]
                 child = subprocess.Popen(command, cwd=state, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                 try:
-                    self.wait_for(lambda: (state / "leader.ready").exists())
+                    self.wait_for(lambda: (state / "leader.ready").exists(), child)
                     if stop:
                         child.send_signal(stop)
                     _, stderr = child.communicate(timeout=10)

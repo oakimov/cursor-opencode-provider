@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -493,53 +493,46 @@ describe("parallel tool-call pump", () => {
     expect(decodeMessage<any>("AgentClientMessage", writes[0]!).kv_client_message.id).toBe(50)
   })
 
-  it("uses raw CLI field 15 deltas as progress for the idle guard", async () => {
-    // AgentServerMessage #1 / InteractionUpdate #15 / empty delta update.
-    const delta: Frame = { flags: 0, payload: Uint8Array.of(0x0a, 0x02, 0x7a, 0x00) }
-    const { session } = fixture([listed(2), shell(1), delta, shell(2)])
+  /**
+   * Whether a step 1.4 s from its idle guard counted `probe`, its third frame, as
+   * progress. The clock stands still, so a machine that stalls is not an idle step.
+   */
+  async function countsAsProgress(probe: Frame): Promise<{ progress: boolean; writes: Uint8Array[] }> {
+    const { session, reads, writes } = fixture([listed(2), shell(1), probe, shell(2)])
     const next = session.frames.next.bind(session.frames)
-    let reads = 0
-    let recent = false
+    const now = Date.now()
+    const stale = now - 1_400
+    let progress: boolean | undefined
     session.frames.next = () => {
-      reads++
-      if (reads === 3) session.parallelStep!.lastProgressAt = Date.now() - 1_400
-      if (reads === 4) recent = Date.now() - session.parallelStep!.lastProgressAt < 100
+      if (reads() === 2) session.parallelStep!.lastProgressAt = stale
+      if (reads() === 3) progress = session.parallelStep!.lastProgressAt !== stale
       return next()
     }
-    await pump(session, collect().controller, ids)
-    expect(recent).toBe(true)
+    setSystemTime(now)
+    try {
+      await pump(session, collect().controller, ids)
+    } finally {
+      setSystemTime()
+    }
+    if (progress === undefined) throw new Error("the step ended before the frame after the probe")
+    return { progress, writes }
+  }
+
+  it("uses raw CLI field 15 deltas as progress for the idle guard", async () => {
+    // AgentServerMessage #1 / InteractionUpdate #15 / empty delta update.
+    const { progress } = await countsAsProgress({ flags: 0, payload: Uint8Array.of(0x0a, 0x02, 0x7a, 0x00) })
+    expect(progress).toBe(true)
   })
 
   it("does not extend a held step for request-context control probes", async () => {
-    const probe = frame({ exec_server_message: { id: 40, request_context_args: {} } })
-    const { session, writes } = fixture([listed(2), shell(1), probe, shell(2)])
-    const next = session.frames.next.bind(session.frames)
-    let reads = 0
-    let stale = false
-    session.frames.next = () => {
-      reads++
-      if (reads === 3) session.parallelStep!.lastProgressAt = Date.now() - 1_400
-      if (reads === 4) stale = Date.now() - session.parallelStep!.lastProgressAt >= 1_400
-      return next()
-    }
-    await pump(session, collect().controller, ids)
-    expect(stale).toBe(true)
+    const { progress, writes } = await countsAsProgress(frame({ exec_server_message: { id: 40, request_context_args: {} } }))
+    expect(progress).toBe(false)
     expect(decodeMessage<any>("AgentClientMessage", writes[0]!).exec_client_message.id).toBe(40)
   })
 
   it.each([30, 31])("does not extend a held step for force-background request #%d", async field => {
-    const { session, writes } = fixture([listed(2), shell(1), forceBackground(field, 40, "call-1"), shell(2)])
-    const next = session.frames.next.bind(session.frames)
-    let reads = 0
-    let stale = false
-    session.frames.next = () => {
-      reads++
-      if (reads === 3) session.parallelStep!.lastProgressAt = Date.now() - 1_400
-      if (reads === 4) stale = Date.now() - session.parallelStep!.lastProgressAt >= 1_400
-      return next()
-    }
-    await pump(session, collect().controller, ids)
-    expect(stale).toBe(true)
+    const { progress, writes } = await countsAsProgress(forceBackground(field, 40, "call-1"))
+    expect(progress).toBe(false)
     expect(decodeMessage<any>("AgentClientMessage", writes[0]!).exec_client_message.id).toBe(40)
   })
 

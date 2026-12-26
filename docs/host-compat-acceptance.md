@@ -5,7 +5,7 @@ Run this checklist for changes to CreatePlan, SwitchMode, file-tool substitution
 ## Build/install preflight
 
 - [ ] For a release/version/tag only: follow the [pricing and changelog gate](../AGENTS.md#hard-stop--release--version-bump--tag-gate-non-optional); do not tag first and rely on publish CI
-- [ ] Provider: `bun test && bun run typecheck && bun run build`
+- [ ] Provider: `bun run test && bun run typecheck && bun run build`
 - [ ] Provider: `bun test test/architecture.test.ts` again **after** build (covers `dist/`)
 - [ ] For structural/OCP boundary changes, also build/test OCP and run its architecture checks after build
 - [ ] `git diff --check` in each affected repository

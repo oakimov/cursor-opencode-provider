@@ -16,6 +16,7 @@ import { USAGE_CACHE_DIR } from "../src/shared.js"
 import { USAGE_SNAPSHOT_VERSION, type CursorUsageSnapshot } from "../src/usage-limits.js"
 import { useTempHostCache } from "./host-cache.js"
 import { posixModes } from "./platform.js"
+import { waitUntil } from "./wait-until.js"
 
 useTempHostCache()
 
@@ -270,10 +271,7 @@ describe("readUsage", () => {
           await utimes(lock, old, old)
           expect(renewals).toHaveLength(1)
           renewals[0]!()
-          const deadline = Date.now() + 2_000
-          while ((await stat(lock)).mtimeMs <= old.getTime() && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, 10))
-          }
+          await waitUntil(async () => (await stat(lock)).mtimeMs > old.getTime())
           renewed = (await stat(lock)).mtimeMs
           return snapshot(Date.now(), 21)
         },
@@ -412,8 +410,7 @@ describe("watchUsage", () => {
     const stop = watchUsage(tokenA, (state) => seen.push(state), { cacheRoot })
     const file = recordFile(cacheRoot, tokenA)
     await writeFile(file, JSON.stringify({ version: 1, updatedAt: T0, snapshot: snapshot(T0, 33) }))
-    const deadline = Date.now() + 8_000
-    while (seen.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20))
+    await waitUntil(() => seen.length > 0)
     expect(seen.at(-1)?.snapshot?.lanes[0]?.usedPercent).toBe(33)
     const count = seen.length
     // The same record again is not news.

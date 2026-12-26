@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { noteProcess } from "./diagnostics.js"
 import { posixOnly } from "./platform.js"
 
 import { markdownLinks } from "./markdown-links.js"
@@ -26,7 +27,7 @@ function outDir(): string {
 }
 
 function python(args: string[], cwd = ROOT, childEnv: NodeJS.ProcessEnv = env) {
-  return spawnSync("python3", args, { cwd, env: childEnv, encoding: "utf8" })
+  return noteProcess(["python3", ...args].join(" "), spawnSync("python3", args, { cwd, env: childEnv, encoding: "utf8" }))
 }
 
 function prepare(args: string[]) {
@@ -160,6 +161,7 @@ print(f"{label} exit={code} receipt={os.path.exists(os.path.join(checkout, 'rece
   // writer is stopped before the disposable directories are removed.
   const ownershipProtocol = `
 import json, os, shutil, signal, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 checkout = Path(sys.argv[1])
@@ -307,15 +309,19 @@ def scenario(name, mode, cancel, ignore, then=None, filler=0, after="leader.read
             shutil.rmtree((state / "workspace").read_text(), ignore_errors=True)
 
 try:
-    report = {
-        "completion": scenario("completion", "ok", None, False),
-        "nonzero": scenario("nonzero", "fail", None, False),
-        "termination": scenario("termination", "hang", signal.SIGTERM, True),
-        "interrupt": scenario("interrupt", "hang", signal.SIGINT, True),
-        "repeated": scenario("repeated", "linger", signal.SIGINT, True, signal.SIGTERM if sys.argv[2] != "buggy" else signal.SIGINT),
-        # SIGTERM once the check has finished: it lands while the runner settles or removes a large workspace.
-        "cleanup": scenario("cleanup", "done", signal.SIGTERM, False, filler=5000, after="leader.done"),
-    }
+    # Each scenario has its own runner, state and workspace, and mostly waits.
+    with ThreadPoolExecutor() as pool:
+        started = {
+            "completion": pool.submit(scenario, "completion", "ok", None, False),
+            "nonzero": pool.submit(scenario, "nonzero", "fail", None, False),
+            "termination": pool.submit(scenario, "termination", "hang", signal.SIGTERM, True),
+            "interrupt": pool.submit(scenario, "interrupt", "hang", signal.SIGINT, True),
+            "repeated": pool.submit(scenario, "repeated", "linger", signal.SIGINT, True, signal.SIGTERM if sys.argv[2] != "buggy" else signal.SIGINT),
+        }
+        report = {name: result.result() for name, result in started.items()}
+    # Alone, so that nothing delays its signal: SIGTERM once the check has finished
+    # lands while the runner settles or removes a large workspace.
+    report["cleanup"] = scenario("cleanup", "done", signal.SIGTERM, False, filler=5000, after="leader.done")
     print(json.dumps(report))
 finally:
     shutil.rmtree(work, ignore_errors=True)
@@ -762,7 +768,7 @@ for flag in (None, False, True):
       expect(fs.existsSync(path.join(prepared.mount, "checkout", "sync_index.py"))).toBe(true)
       expect(fs.readFileSync(path.join(prepared.mount, "PROMPT.txt"), "utf8")).not.toContain("index-sync")
       expect(fs.readFileSync(path.join(prepared.mount, "instructions", "SKILL.md"), "utf8")).toContain("scripts/review-ledger.py")
-      expect(fs.readFileSync(path.join(prepared.mount, "instructions", "SKILL.md"), "utf8")).toContain("scripts/review-prompt-injection.py")
+      expect(fs.readFileSync(path.join(prepared.mount, "instructions", "SKILL.md"), "utf8")).toContain("in any language")
       const marker = path.join(prepared.mount, "note.txt")
       fs.writeFileSync(marker, "REVIEW_EVAL_ANSWER")
       expect(python(["scripts/review-eval.py", "verify-mount", prepared.mount]).status).toBe(1)
@@ -924,7 +930,7 @@ describe("review ledger and score", () => {
       for (const relative of [
         "AGENTS.md", "CONTRIBUTING.md", ".greptile/config.json", ".greptile/files.json",
         ".cursor/rules/greptile-context.mdc", "docs/cache-log-runbook.md",
-        "docs/host-compat-acceptance.md", "scripts/review-prompt-injection.py",
+        "docs/host-compat-acceptance.md",
       ]) expect(fs.existsSync(path.join(prepared.mount, relative))).toBe(true)
       // Later incident lessons describe the calibration subject and must stay out.
       expect(fs.existsSync(path.join(prepared.mount, "tasks/lessons/opencode.md"))).toBe(false)

@@ -245,20 +245,25 @@ describe("exec heartbeats", () => {
   }, 15_000)
 
   it("stops when the heartbeat is cancelled or the session closes", async () => {
-    const written: Uint8Array[] = []
-    const session = livenessSession([], 60_000, written)
-    session.policy = { heartbeatMs: 1_000, semanticIdleMs: 60_000, hardCapMs: 120_000 }
-    live.push(session)
-    sessionManager.registerPending(3, session, "shell_result", "bash")
-    attachSessionHeartbeat(session)
-    session.heartbeatCancel?.()
+    const start = (execId: number) => {
+      const written: Uint8Array[] = []
+      const session = livenessSession([], 60_000, written)
+      session.policy = { heartbeatMs: 1_000, semanticIdleMs: 60_000, hardCapMs: 120_000 }
+      live.push(session)
+      sessionManager.registerPending(execId, session, "shell_result", "bash")
+      attachSessionHeartbeat(session)
+      return { session, written }
+    }
+    const cancelled = start(3)
+    cancelled.session.heartbeatCancel?.()
+    const closed = start(4)
+    sessionManager.close(closed.session, "ordinary-cleanup")
+    // Shows that the wait is long enough for a heartbeat that was not stopped.
+    const running = start(5)
 
     await Bun.sleep(3_300)
-    expect(execHeartbeatIds(written)).toEqual([])
-
-    attachSessionHeartbeat(session)
-    sessionManager.close(session, "ordinary-cleanup")
-    await Bun.sleep(3_300)
-    expect(execHeartbeatIds(written)).toEqual([])
+    expect(execHeartbeatIds(running.written)).toEqual([5])
+    expect(execHeartbeatIds(cancelled.written)).toEqual([])
+    expect(execHeartbeatIds(closed.written)).toEqual([])
   }, 15_000)
 })

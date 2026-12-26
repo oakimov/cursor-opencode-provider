@@ -234,7 +234,7 @@ Docs index: [docs/README.md](docs/README.md). Review harness: [docs/review-harne
 bun install
 bun run build
 bun run typecheck
-bun test
+bun run test                # in parallel; a failure leaves its report in test-results/
 bun run test:node-http2
 bun run live-test           # needs CURSOR_API_KEY
 bun run generate:pricing && bun run check:pricing

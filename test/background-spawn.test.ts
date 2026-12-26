@@ -5,6 +5,7 @@ import path from "node:path"
 import { buildBackgroundShellCommand } from "../src/shell-timeout.js"
 import { reapBackgroundSpawn } from "./background-spawn.js"
 import { posixOnly } from "./platform.js"
+import { waitUntil } from "./wait-until.js"
 
 it.skipIf(posixOnly)("reaps a background shell's descendants before removing its log", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-bg-reap-"))
@@ -17,8 +18,7 @@ it.skipIf(posixOnly)("reaps a background shell's descendants before removing its
       stdout: "pipe", stderr: "pipe",
     })
     stdout = result.stdout.toString()
-    const end = Date.now() + 3000
-    while (!fs.existsSync(pidFile) && Date.now() < end) await Bun.sleep(10)
+    await waitUntil(() => fs.existsSync(pidFile))
     child = Number(fs.readFileSync(pidFile, "utf8"))
     await reapBackgroundSpawn(stdout)
     expect(() => process.kill(child!, 0)).toThrow()

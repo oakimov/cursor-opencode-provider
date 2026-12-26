@@ -69,6 +69,8 @@ import type {
 } from "../src/opencode2/types.js"
 import type { ModelInfo } from "../src/models.js"
 import { withTempHostCache } from "./host-cache.js"
+import { heldTimers } from "./short-timers.js"
+import { settles, waitUntil } from "./wait-until.js"
 
 const DAY_S = 86_400
 
@@ -982,15 +984,14 @@ describe("opencode2 setup", () => {
     const promise = new Promise<void>((resolve) => { release = resolve })
     return { promise, release }
   }
-  const until = async (ready: () => boolean | Promise<boolean>) => {
-    for (let i = 0; i < 200; i++) {
-      if (await ready()) return
-      await Bun.sleep(5)
-    }
-    expect(await ready()).toBe(true)
-  }
 
+  // The plugin asks for missing models every 3 s too. Hold that retry, or it
+  // loads what a test expects from an event once the machine is slow enough.
+  let retryTimer: { mockRestore(): void }
   beforeEach(() => {
+    const real = globalThis.setInterval
+    retryTimer = spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms?: number) =>
+      real(run, ms === 3_000 ? 2 ** 30 : ms)) as typeof setInterval)
     resetHostAgentModeSwitchForTests()
     resetActiveCursorModesForTests()
     setNativePlansDir(undefined)
@@ -999,6 +1000,7 @@ describe("opencode2 setup", () => {
   afterEach(async () => {
     const pending = setupCleanups.splice(0)
     for (const cleanup of pending.reverse()) await cleanup()
+    retryTimer.mockRestore()
     setNativePlansDir(undefined)
     resetCursorShellCalls()
   })
@@ -1510,11 +1512,10 @@ describe("opencode2 setup", () => {
       }
 
       const cleanup = await setupPlugin(ctx)
-      await new Promise((r) => setTimeout(r, 20))
+      await waitUntil(() => attempts > 0)
 
       expect(inventory.providers.size).toBe(0)
       expect(inventory.models.size).toBe(0)
-      expect(attempts).toBeGreaterThan(0)
       await cleanup()
     } finally {
       setHostCacheDirOverride(undefined)
@@ -1646,34 +1647,29 @@ describe("opencode2 setup", () => {
     expect(event.language).toBeUndefined()
   })
 
-  test("retries credential resolution after a first-run miss", async () => {
-    // Regression: on a fresh install setup() runs before /connect, so the first
-    // token resolution necessarily fails. Memoizing that failure pinned the
-    // plugin to "no credentials" for the whole process and models never loaded,
-    // even after a successful login — a restart was required.
-    const { ctx } = fakeContext()
+  // Regression: on a fresh install setup() runs before /connect, so the first
+  // token resolution necessarily fails. Memoizing that failure pinned the
+  // plugin to "no credentials" for the whole process and models never loaded,
+  // even after a successful login — a restart was required.
+  test("retries credential resolution after a first-run miss", () => withTempHostCache(async () => {
+    const bus = fakeEventBus()
+    const { ctx, inventory } = fakeContext()
+    ctx.event.subscribe = bus.subscribe
     let connected = false
-    let activeCalls = 0
-    ctx.integration.connection.active = async () => {
-      activeCalls++
-      return connected ? { type: "credential", id: "c1", label: "Cursor" } : undefined
-    }
+    ctx.integration.connection.active = async () => connected ? { type: "credential", id: "c1", label: "Cursor" } : undefined
     ctx.integration.connection.resolve = async () => ({ type: "key", key: "example-already-token" })
-
-    await setupPlugin(ctx)
-    await new Promise((r) => setTimeout(r, 10))
-    const beforeLogin = activeCalls
-    expect(beforeLogin).toBeGreaterThan(0)
-
-    // Simulate the user completing /connect, then any host activity.
-    connected = true
-    await new Promise((r) => setTimeout(r, 10))
-
-    // The failed lookup must not have been cached: a later attempt re-resolves.
-    const connection = await ctx.integration.connection.active("cursor")
-    expect(connection).toBeDefined()
-    expect(activeCalls).toBeGreaterThan(beforeLogin)
-  })
+    const models = { models: [{ name: "after-login", client_display_name: "after-login", supports_agent: true, variants: [] }] }
+    await withFetch((url) => Response.json(url.endsWith("/AvailableModels") ? models : {}), async () => {
+      const cleanup = await setupPlugin(ctx)
+      try {
+        expect(inventory.models.size).toBe(0)
+        // The user completes /connect; the host reports no credential event, only its next activity.
+        connected = true
+        await bus.publish({ type: "session.created", data: { sessionID: "ses_after_login" } })
+        await waitUntil(() => inventory.models.has("cursor/after-login"))
+      } finally { await cleanup() }
+    })
+  }))
 
   describe("cold model readiness (#91)", () => {
     let cacheDir: string
@@ -1717,10 +1713,10 @@ describe("opencode2 setup", () => {
       let activated = false
       const setup = setupPlugin(ctx).then(() => { activated = true })
       try {
-        await until(() => requested)
+        await waitUntil(() => requested)
         expect(activated).toBe(false)
         discovery.release()
-        await until(() => publishing)
+        await waitUntil(() => publishing)
         expect(activated).toBe(false)
         publication.release()
         await setup
@@ -1772,7 +1768,7 @@ describe("opencode2 setup", () => {
         }) as typeof fetch
         try {
           await setupPlugin(ctx)
-          if (source === "cached") await until(() => discoveries === 1 && inventory.models.has("cursor/ready-model"))
+          if (source === "cached") await waitUntil(() => discoveries === 1 && inventory.models.has("cursor/ready-model"))
           const id = "ready-model"
           expect(inventory.models.has(`cursor/${id}`)).toBe(true)
           expect(publications.length).toBe(source === "cached" ? 2 : 1)
@@ -1790,6 +1786,63 @@ describe("opencode2 setup", () => {
       })
     }
 
+    for (const end of ["a catalog loads", "five minutes pass"] as const) {
+      test(`failed discovery is retried every 3 s until ${end}`, async () => {
+        retryTimer.mockRestore()
+        const [realSet, realClear] = [globalThis.setInterval, globalThis.clearInterval]
+        const retries: { tick: () => void; timer: unknown }[] = []
+        const cleared: unknown[] = []
+        const set = spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms?: number) => {
+          const timer = realSet(run, ms)
+          if (ms === 3_000) retries.push({ tick: run, timer })
+          return timer
+        }) as typeof setInterval)
+        const clear = spyOn(globalThis, "clearInterval").mockImplementation(((timer) => {
+          cleared.push(timer)
+          realClear(timer as Timer)
+        }) as typeof clearInterval)
+        const warning = spyOn(console, "warn").mockImplementation(() => {})
+        const startedAt = Date.now()
+        let requests = 0
+        let failing = true
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+          if (!String(input).endsWith("/AvailableModels")) return Response.json({})
+          requests++
+          return failing ? Response.json({ error: "unavailable" }, { status: 503 }) : modelResponse()
+        }) as typeof fetch
+        try {
+          const { ctx, inventory } = connectedContext()
+          await setupPlugin(ctx)
+          expect(retries).toHaveLength(1)
+          const { tick, timer } = retries[0]!
+          const atStartup = requests
+          tick()
+          await waitUntil(() => requests > atStartup)
+          // Let the failed attempt settle: a retry joins one that still runs.
+          await Bun.sleep(20)
+          expect(cleared).not.toContain(timer)
+
+          if (end === "a catalog loads") {
+            failing = false
+            tick()
+            await waitUntil(() => inventory.models.has("cursor/ready-model"))
+          } else {
+            setSystemTime(new Date(startedAt + 300_000 + 60_000))
+          }
+          const before = requests
+          tick()
+          expect(cleared).toContain(timer)
+          await Bun.sleep(20)
+          expect(requests).toBe(before)
+        } finally {
+          setSystemTime()
+          set.mockRestore()
+          clear.mockRestore()
+          warning.mockRestore()
+        }
+      })
+    }
+
     test("missing credentials keep /connect active and a later event discovers models", async () => {
       globalThis.fetch = (async (input: RequestInfo | URL) => String(input).endsWith("/AvailableModels")
         ? modelResponse() : Response.json({})) as typeof fetch
@@ -1802,7 +1855,7 @@ describe("opencode2 setup", () => {
       expect(disposed).toEqual([])
       ctx.integration.connection = connectedContext().ctx.integration.connection
       await bus.publish({ type: "credential.updated", data: { integrationID: "cursor" } })
-      await until(() => inventory.models.has("cursor/ready-model"))
+      await waitUntil(() => inventory.models.has("cursor/ready-model"))
     })
 
     for (const failure of ["rejected credential", "discovery authentication", "discovery unavailable", "network", "empty catalog", "publication"] as const) {
@@ -1846,7 +1899,7 @@ describe("opencode2 setup", () => {
           }
           failing = false
           await bus.publish({ type: "session.updated", data: { sessionID: "retry" } })
-          await until(() => inventory.models.has("cursor/ready-model"))
+          await waitUntil(() => inventory.models.has("cursor/ready-model"))
         } finally { warning.mockRestore() }
       })
     }
@@ -1865,7 +1918,7 @@ describe("opencode2 setup", () => {
       }) as typeof fetch
       const setup = setupPlugin(ctx)
       try {
-        await until(() => requests === 1)
+        await waitUntil(() => requests === 1)
         ctx.integration.connection.resolve = async () => ({ type: "key", key: "new.account.jwt" })
         await bus.publish({ type: "credential.switched", data: { integrationID: "cursor" } })
         first.release()
@@ -1901,7 +1954,7 @@ describe("opencode2 setup", () => {
       }) as typeof fetch
       const setup = setupPlugin(ctx)
       try {
-        await until(() => publishing)
+        await waitUntil(() => publishing)
         ctx.integration.connection.resolve = async () => ({ type: "key", key: "new.account.jwt" })
         await bus.publish({ type: "credential.switched", data: { integrationID: "cursor" } })
         publication.release()
@@ -1951,7 +2004,7 @@ describe("opencode2 setup", () => {
       const count = reloads.length
       discovery.release()
       await finished.promise
-      await until(async () => (await readCache(cacheDir))?.models[0]?.id === "ready-model")
+      await waitUntil(async () => (await readCache(cacheDir))?.models[0]?.id === "ready-model")
       expect(reloads.length).toBe(count)
       expect(inventory.models.has("cursor/ready-model")).toBe(false)
     })
@@ -2010,7 +2063,7 @@ describe("opencode2 setup", () => {
           try {
             // Fresh seeds publish, then the activation recheck publishes again.
             // An expired seed whose first fetch fails keeps the seed reload only.
-            await until(() => activationSettled && host.inventory.models.has(cachedKey)
+            await waitUntil(() => activationSettled && host.inventory.models.has(cachedKey)
               && (expiredAtStartup || host.reloads.length === 2))
             if (expiredAtStartup) await Bun.sleep(20)
             await body({ ...host, cacheDir, bus, expiresAt })
@@ -2040,10 +2093,10 @@ describe("opencode2 setup", () => {
             bus.publish({ type: "message.updated", data: activity.data }),
             bus.publish({ type: "session.updated", data: activity.data }),
           ])
-          await until(() => requests === 1)
+          await waitUntil(() => requests === 1)
           expect(reloads).toHaveLength(2)
           discovery.release()
-          await until(() => inventory.models.has("cursor/new-model"))
+          await waitUntil(() => inventory.models.has("cursor/new-model"))
           expect(inventory.models.has("cursor/other-account")).toBe(false)
           expect(inventory.models.get("cursor/new-model")?.variants.map(({ id }) => id)).toEqual(["Max"])
           const selection = { sessionID: activity.data.sessionID, agent: "build", kind: "primary",
@@ -2069,7 +2122,7 @@ describe("opencode2 setup", () => {
         expect(previous?.models.map(({ id }) => id)).toEqual([baseModel.id])
         setSystemTime(new Date(expiresAt))
         await bus.publish(activity)
-        await until(() => requests === 1)
+        await waitUntil(() => requests === 1)
         setSystemTime(new Date(expiresAt + 59_999))
         await bus.publish(activity)
         expect(requests).toBe(1)
@@ -2078,7 +2131,7 @@ describe("opencode2 setup", () => {
 
         setSystemTime(new Date(expiresAt + 60_000))
         await bus.publish(activity)
-        await until(() => requests === 2)
+        await waitUntil(() => requests === 2)
         setSystemTime(new Date(expiresAt + 179_999))
         await bus.publish(activity)
         expect(requests).toBe(2)
@@ -2088,7 +2141,7 @@ describe("opencode2 setup", () => {
 
         setSystemTime(new Date(expiresAt + 180_000))
         await bus.publish(activity)
-        await until(() => inventory.models.has("cursor/new-model"))
+        await waitUntil(() => inventory.models.has("cursor/new-model"))
         expect(requests).toBe(3)
         expect(reloads).toHaveLength(3)
         expect((await readCache(cacheDir))?.models.map(({ id }) => id)).toEqual(["new-model"])
@@ -2112,7 +2165,7 @@ describe("opencode2 setup", () => {
           const cleanup = await setupPlugin(ctx)
           try {
             expect(inventory.models.has(cachedKey)).toBe(true)
-            await until(() => inventory.models.has("cursor/new-model"))
+            await waitUntil(() => inventory.models.has("cursor/new-model"))
             expect(requests).toBe(1)
             expect(reloads.length).toBe(2)
             expect(inventory.models.has(cachedKey)).toBe(false)
@@ -2143,14 +2196,14 @@ describe("opencode2 setup", () => {
           }, async () => {
             const cleanup = await setupPlugin(ctx)
             try {
-              await until(() => requests === 1)
+              await waitUntil(() => requests === 1)
               await Bun.sleep(20)
               expect(inventory.models.has(cachedKey)).toBe(true)
               await bus.publish(activity)
               expect(requests).toBe(1)
               setSystemTime(new Date(start + 60_000))
               await bus.publish(activity)
-              await until(() => inventory.models.has("cursor/new-model"))
+              await waitUntil(() => inventory.models.has("cursor/new-model"))
               expect(requests).toBe(2)
             } finally { await cleanup() }
           })
@@ -2179,7 +2232,7 @@ describe("opencode2 setup", () => {
           const cleanup = await setupPlugin(ctx)
           try {
             await streamEnded.promise
-            await until(() => reloads.length === 2)
+            await waitUntil(() => reloads.length === 2)
             const turn = hooks.get("session.context")!
             const event = { sessionID: "catalog-session", agent: "build", model: { providerID: "openai" } }
             await turn(event)
@@ -2187,7 +2240,7 @@ describe("opencode2 setup", () => {
             expect(inventory.models.has(cachedKey)).toBe(true)
             setSystemTime(new Date(expiresAt))
             await turn(event)
-            await until(() => inventory.models.has("cursor/new-model"))
+            await waitUntil(() => inventory.models.has("cursor/new-model"))
             expect(requests).toBe(2)
           } finally {
             await cleanup()
@@ -2205,7 +2258,7 @@ describe("opencode2 setup", () => {
         ctx.integration.connection.active = async () => { lookups++; return undefined }
         setSystemTime(new Date(expiresAt))
         await bus.publish(activity)
-        await until(() => lookups === 1)
+        await waitUntil(() => lookups === 1)
         await bus.publish(activity)
         expect(lookups).toBe(1)
         expect(requests).toBe(0)
@@ -2213,7 +2266,7 @@ describe("opencode2 setup", () => {
 
         ctx.integration.connection.active = connection
         await bus.publish({ type: "credential.switched", data: { integrationID: "cursor" } })
-        await until(() => inventory.models.has("cursor/new-model"))
+        await waitUntil(() => inventory.models.has("cursor/new-model"))
         expect(requests).toBe(1)
       })
     })
@@ -2227,9 +2280,21 @@ describe("opencode2 setup", () => {
           expect(reloads).toHaveLength(1)
           setSystemTime(new Date(expiresAt + 60_000))
           await bus.publish(activity)
-          await until(() => inventory.models.has("cursor/new-model"))
+          await waitUntil(() => inventory.models.has("cursor/new-model"))
           expect(requests).toBe(2)
         }, true)
+    })
+
+    test("held deadlines wait for elapse and respect cancellation by an earlier callback", async () => {
+      using deadlines = heldTimers((ms) => ms === 3)
+      const fired: string[] = []
+      setTimeout(() => { fired.push("first"); clearTimeout(second) }, 3)
+      const second = setTimeout(() => fired.push("second"), 3)
+      await Bun.sleep(15)
+      expect(fired).toEqual([])
+      deadlines.elapse()
+      deadlines.elapse()
+      expect(fired).toEqual(["first"])
     })
 
     test("a readiness timeout backs off and a late credential cannot publish", async () => {
@@ -2244,10 +2309,14 @@ describe("opencode2 setup", () => {
         }
         try {
           setSystemTime(new Date(expiresAt))
+          // Stall before fetch so only the 10s readiness deadline can fire. The
+          // startup test above waits that deadline out in real time.
+          using deadlines = heldTimers((ms) => ms === 10_000)
           await bus.publish(activity)
-          await until(() => resolutions === 1)
-          // Stall before fetch so only the 10s readiness deadline can fire.
-          await Bun.sleep(10_100)
+          await waitUntil(() => resolutions === 1)
+          expect(deadlines.delays).toEqual([10_000])
+          deadlines.elapse()
+          await Bun.sleep(10)
           await bus.publish(activity)
           await bus.publish(activity)
           expect(resolutions).toBe(1)
@@ -2259,11 +2328,11 @@ describe("opencode2 setup", () => {
 
           setSystemTime(new Date(expiresAt + 60_000))
           await bus.publish(activity)
-          await until(() => inventory.models.has("cursor/new-model"))
+          await waitUntil(() => inventory.models.has("cursor/new-model"))
           expect(requests).toBe(1)
         } finally { credential.release() }
       })
-    }, 20_000)
+    })
   })
 
   test("credential updates replace a fresh cache with the selected account's inventory", async () => {
@@ -2312,10 +2381,7 @@ describe("opencode2 setup", () => {
 
       const cleanup = await setupPlugin(ctx)
       try {
-        for (let i = 0; i < 100 && !inventory.models.has("cursor/new-account"); i++) {
-          await new Promise((resolve) => setTimeout(resolve, 5))
-        }
-        expect(inventory.models.has("cursor/new-account")).toBe(true)
+        await waitUntil(() => inventory.models.has("cursor/new-account"))
         expect(inventory.models.has("cursor/old-account")).toBe(false)
       } finally {
         await cleanup()
@@ -2342,13 +2408,11 @@ describe("opencode2 setup", () => {
     ])
     const cleanup = await setupPlugin(ctx)
     try {
-      for (let i = 0; i < 100 && sessionActivity.lastActivityAt("parent") === undefined; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 5))
-      }
+      await waitUntil(() => sessionActivity.lastActivityAt("parent") !== undefined)
       await new Promise((resolve) => setTimeout(resolve, 20))
       setSystemTime(new Date(start + 3_600_000))
       // The form is still open; the permission was answered.
-      expect(sessionActivity.lastActivityAt("parent")).toBe(start + 3_600_000)
+      await waitUntil(() => sessionActivity.lastActivityAt("parent") === start + 3_600_000)
     } finally {
       setSystemTime()
       await cleanup()
@@ -2366,7 +2430,7 @@ describe("opencode2 setup", () => {
     const { ctx } = fakeContext([{ type: "shell.exited", data: { id: hostShellId, status: "exited", exit: 4 } }])
     const cleanup = await setupPlugin(ctx)
     try {
-      await until(() => nativeShellView(view.recordPath)?.final?.exit === 4)
+      await waitUntil(() => nativeShellView(view.recordPath)?.final?.exit === 4)
       const record = readFileSync(view.recordPath, "utf8")
       expect(record).toContain("actual output")
       expect(record).toContain("status: failed")
@@ -2391,7 +2455,7 @@ describe("opencode2 setup", () => {
     ])
     const cleanup = await setupPlugin(ctx)
     try {
-      for (let i = 0; i < 100 && heard.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 5))
+      await waitUntil(() => heard.length >= 2)
       expect(heard).toEqual([
         ["ses_restart", "shutdown", 1_790_000_000_000],
         ["ses_stop", "user", 1_790_000_000_001],
@@ -3153,11 +3217,7 @@ describe("opencode2 setup", () => {
     await hooks.get("shell.create.before")!(rewritten)
     expect(rewritten.shell).toBe("/bin/bash")
 
-    const identical = await Promise.race([
-      Promise.resolve(hooks.get("tool.execute.before")!(event("cursor_shell_identical", "echo original"))).then(() => "armed"),
-      Bun.sleep(1_000).then(() => "blocked"),
-    ])
-    expect(identical).toBe("armed")
+    await settles(Promise.resolve(hooks.get("tool.execute.before")!(event("cursor_shell_identical", "echo original"))))
   })
 
   test("shell execute.after sanitizes structured output and content blocks", async () => {
@@ -3383,7 +3443,7 @@ describe("opencode2 setup", () => {
       expectReservation(terminal, true)
       if (kind === "disconnected") {
         await setupPlugin(fakeContext([asked]).ctx)
-        await until(() => !existsSync(terminal.file))
+        await waitUntil(() => !existsSync(terminal.file))
       } else {
         // Ending the stream would release every pending ask and mask a missing event handler.
         const bus = fakeEventBus()
@@ -3872,7 +3932,7 @@ describe("opencode2 inbox steers", () => {
       await writeCache(cacheDir, { models: [baseModel], fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
       const cleanup = await plugin.setup(fakeContext(events).ctx)
       try {
-        for (let i = 0; i < 100 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 5))
+        await waitUntil(check)
       } finally {
         if (typeof cleanup === "function") await cleanup()
       }

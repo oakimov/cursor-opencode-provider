@@ -1,6 +1,6 @@
 # Shell, error, cancellation, and runtime-file self-verification
 
-Run native OpenCode 1 and native OpenCode 2 separately. A pass on one does not establish the other. Additional OCP consumers are separate compatibility runs. This reusable procedure originated with PR #51; it tests the loaded revision, not an assumed historical build. The native-shell redesign remains a separate task in [tasks/todo.md](../tasks/todo.md). File-tool and early-steer checks are in [host acceptance](host-compat-acceptance.md).
+Run native OpenCode 1 and native OpenCode 2 separately. A pass on one does not establish the other. Additional OCP consumers are separate compatibility runs. This reusable procedure originated with PR #51; it tests the loaded revision, not an assumed historical build. File-tool and early-steer checks are in [host acceptance](host-compat-acceptance.md).
 
 ## Operator setup — do not paste this section as an agent task
 

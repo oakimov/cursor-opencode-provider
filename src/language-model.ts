@@ -350,7 +350,7 @@ import {
   runHasHistoryImage,
   runHistoryImages,
 } from "./protocol/sent-history-images.js"
-import { getPersistedConversation, initializeConversationPersistence } from "./protocol/conversation-persistence.js"
+import { getPersistedConversation, initializeConversationPersistence, settleConversationRootsForTests } from "./protocol/conversation-persistence.js"
 import {
   resolveContinuationPolicy,
   readSessionFrame,
@@ -4961,14 +4961,16 @@ const hostInterrupts = new Map<string, { at: number; reason: string }>()
 const cancelsInFlight = new Map<CursorSession, Promise<void>>()
 
 /**
- * Test helper: wait for host-interrupt cancels and in-progress Run saves, which
- * write after the call that started them returned. Close the Runs first, so a
+ * Test helper: wait for host-interrupt cancels, in-progress Run saves and the
+ * cache directory of a new model, which write after the call that started them
+ * returned. Call it before removing that directory. Close the Runs first, so a
  * held Run's save timer finds them closed instead of starting another save.
  */
 export async function settleRunSavesForTests(): Promise<void> {
   while (cancelsInFlight.size > 0 || runSavesInFlight.size > 0) {
     await Promise.all([...cancelsInFlight.values(), ...runSavesInFlight])
   }
+  await settleConversationRootsForTests()
 }
 
 function cancelForHostInterrupt(session: CursorSession, reason: string): void {

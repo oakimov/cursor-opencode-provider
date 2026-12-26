@@ -14,6 +14,14 @@ agent protocol. TypeScript ESM; Bun installs/tests; `tsc` builds `dist/`.
   form instead of accepting both.
 - Re-run the full test suite only when material code changes were made since its
   last full run. Otherwise run only the test files the change affects.
+- Run the suite with `bun run test`, never a bare `bun test`: files run in
+  parallel, slowest first, and a failure leaves a report in `test-results/`.
+  Read that report before running anything again. CI, publish and the harnesses
+  use the same runner. Wait for what a test expects with `waitUntil` or
+  `settles` (`test/wait-until.ts`), never for the time it should need, and
+  overlap or fake the waits the code sets (`test/short-timers.ts`) instead of
+  adding fixed ones. Wrap a helper that starts processes in
+  `noteProcess` (`test/diagnostics.ts`).
 - Before changing behavior, read the [lessons index](tasks/lessons.md), the general
   lessons, and the relevant host lessons. Merge incident lessons by cause; keep
   current requirements here and dated validation in private run reports.
@@ -32,7 +40,7 @@ agent protocol. TypeScript ESM; Bun installs/tests; `tsc` builds `dist/`.
   processes that could recreate it (`settleRunSavesForTests`,
   `reapBackgroundSpawn`, `stopProcessesUsing`), and restore the process-wide
   host cache root that `createCursor({ cacheDir })` sets. `test/preload.ts`
-  gives every `bun test` run a private TMPDIR and fails the run when anything
+  gives every test file a private TMPDIR and fails the run when anything
   is left in it, including the native host cache (`XDG_CACHE_HOME`) it points
   there; give a test that builds context, opens a Run, sets up a plugin or
   resolves the client version its own cache root (`withTempHostCache` or
@@ -88,7 +96,9 @@ this package never imports, detects, or depends on them.
 bun install
 bun run typecheck          # source and test projects
 bun run build              # tsc → dist/
-bun test
+bun run test               # whole suite in parallel; arguments go to `bun test`
+bun test ./test/x.test.ts  # one file, no report
+bun run test:timings       # suite + refresh of test/timings.json
 bun run test:coverage      # CI's lcov run, with copied-module records stripped
 bun run test:node-http2     # build + Node transport regressions
 bun run check:pricing      # fixture coverage, not live regeneration
@@ -97,7 +107,10 @@ bun run generate:images    # live-test image input of untested Cursor models
 ```
 
 The executable publish surface is `dist/`; rebuild before testing a local
-`file://` install. Use `sessionFixture` in tests instead of casting to
+`file://` install. The [review-upkeep skill](.cursor/skills/review-upkeep/SKILL.md)
+audits and improves the tests, harness, evals and reviewer instructions, and
+`scripts/review-upkeep.py sync` checks that the Greptile, Bugbot, Cursor-rule
+and review-skill copies agree. Use `sessionFixture` in tests instead of casting to
 `CursorSession`. Protocol tests need independent bytes or vendor definitions.
 
 ## Architecture and entrypoints

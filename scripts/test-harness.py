@@ -2,6 +2,8 @@
 """Run the complete local checks on Linux, macOS, or a Windows Linux-container engine.
 
 This is a trusted-local-checkout runner. Contributor PRs still use isolated-check.sh.
+When a check fails, its complete output is kept in test-results/, or in
+$CURSOR_TEST_RESULTS, with credentials stripped. HARNESS_LOGS names the place.
 No Cursor credential or agent is required, and this runner never performs a live Run.
 """
 from __future__ import annotations
@@ -19,20 +21,25 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/lib"))
+import keep_output  # noqa: E402
+
 IMAGE = "cursor-provider-tests:local"
 IMAGE_LABEL = "org.cursor-provider.test-harness.sha256"
 CLEANUP_GRACE_SECONDS = 5.0
+KEEP_RUNS = 10
 _received_signal: int | None = None
 CHECKS = [
     ["bun", "install", "--frozen-lockfile", "--ignore-scripts"],
     ["bun", "run", "typecheck"],
     ["bun", "run", "build"],
-    ["bun", "test"],
+    ["bun", "run", "test"],
     ["bun", "test", "test/architecture.test.ts"],
     ["bun", "run", "test:node-http2"],
     ["bun", "run", "check:pricing"],
@@ -221,11 +228,36 @@ def settle(child: subprocess.Popen) -> None:
         raise CleanupFailed("Could not confirm process-group cleanup") from error
 
 
-def run(argv: list[str], cwd: Path, *, env: dict | None = None, data: bytes | None = None) -> int:
+def keep(source, log: Path) -> threading.Thread:
+    """Show a check's output and save it, until its last writer is gone."""
+    keeper = keep_output.Keeper(log)
+
+    def pump() -> None:
+        with source:
+            keep_output.copy(source, getattr(sys.stdout, "buffer", None), keeper)
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    return thread
+
+
+def run(argv: list[str], cwd: Path, *, env: dict | None = None, data: bytes | None = None, log: Path | None = None) -> int:
     """Await owned work before cleanup on success, failure, or cancellation."""
     checkpoint()
-    child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE if data is not None else None,
-                             start_new_session=os.name != "nt")
+    reader = writer = None
+    if log is not None:
+        sys.stdout.flush()
+        reader, writer = os.pipe()
+    try:
+        child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE if data is not None else None,
+                                 stdout=writer, stderr=writer, start_new_session=os.name != "nt")
+    except BaseException:
+        if reader is not None:
+            os.close(reader)
+        raise
+    finally:
+        if writer is not None:
+            os.close(writer)
+    output = keep(os.fdopen(reader, "rb"), log) if log is not None else None
     try:
         while True:
             checkpoint()
@@ -235,7 +267,11 @@ def run(argv: list[str], cwd: Path, *, env: dict | None = None, data: bytes | No
             except subprocess.TimeoutExpired:
                 data = None  # communicate retains the partially written input
     finally:
-        settle(child)
+        try:
+            settle(child)
+        finally:
+            if output is not None:
+                output.join(10)
 
 
 def build_image(image: str) -> int:
@@ -301,14 +337,18 @@ def checks_main(argv: list[str] | None = None) -> int:
                 print("Test image is missing or differs from the Dockerfile; run again with --build-image.", file=sys.stderr)
                 return 2
         source = Path(tempfile.mkdtemp(prefix="cursor-harness-")).resolve()
-        releasable = True
+        results = Path(os.environ.get("CURSOR_TEST_RESULTS") or ROOT / "test-results").resolve()
+        logs = results / f"harness-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
+        releasable, passed = True, False
         try:
             snapshot(ROOT, source)
             if report["backend"] == "docker":
                 source.chmod(0o755)
                 name = "cursor-provider-check-" + uuid.uuid4().hex
                 try:
-                    return run(docker_command(source, args.image, name), ROOT)
+                    status = run(docker_command(source, args.image, name), ROOT, log=logs / "docker.log")
+                    passed = status == 0
+                    return status
                 finally:
                     # --rm covers ordinary exit; cancellation must remove a
                     # surviving container before removing its bind source.
@@ -321,12 +361,17 @@ def checks_main(argv: list[str] | None = None) -> int:
             # keep their filesystem boundary in isolated-check.sh.
             env = {key: value for key, value in os.environ.items()
                    if key not in ("CURSOR_API_KEY", "GH_TOKEN", "GITHUB_TOKEN") and not key.startswith("REVIEW_APP_")}
-            for check in CHECKS:
+            # The runner's own report must outlive the snapshot too.
+            env["CURSOR_TEST_RESULTS"] = str(logs)
+            for number, check in enumerate(CHECKS, 1):
                 checkpoint()
                 print("CHECK=" + " ".join(check), flush=True)
-                status = run(check, source, env=env)
+                # A file name holds 255 bytes, and an argument can be a long path.
+                name = "-".join(Path(part).name for part in check if not part.startswith("--")).replace(":", "-")[:80]
+                status = run(check, source, env=env, log=logs / f"{number}-{name}.log")
                 if status:
                     return status
+            passed = True
         except CleanupFailed:
             releasable = False
             print(f"HARNESS_SNAPSHOT_RETAINED={source}", file=sys.stderr)
@@ -334,6 +379,20 @@ def checks_main(argv: list[str] | None = None) -> int:
         finally:
             if releasable:
                 shutil.rmtree(source)
+            if logs.exists():
+                if passed and releasable:
+                    shutil.rmtree(logs)
+                    try:
+                        results.rmdir()
+                    except OSError:
+                        pass  # It holds earlier runs.
+                else:
+                    print(f"HARNESS_LOGS={logs}", flush=True)
+                    try:
+                        (logs / ".completed").touch(exist_ok=False)
+                        keep_output.rotate(results, r"harness-[0-9]{8}T[0-9]{6}Z-[0-9]+", KEEP_RUNS)
+                    except OSError as error:
+                        print(f"Could not rotate logs: {error}", file=sys.stderr)
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"HARNESS=unavailable {type(error).__name__}: {error}", file=sys.stderr)

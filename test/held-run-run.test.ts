@@ -17,6 +17,7 @@ import { resetConversationPersistenceForTests } from "../src/protocol/conversati
 import { resetToolRequestsListedSeenForTests } from "../src/parallel-step.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
 import { hostReader } from "./host-reader.js"
+import { waitUntil } from "./wait-until.js"
 
 const ORIGIN = "https://agentn.held-run-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -105,6 +106,11 @@ afterEach(() => {
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const kinds = () => received.map((message) => Object.keys(message)[0])
+/** Cursor sends a KV write and gets its answer, so the held Run has handled every frame before it. */
+async function kvRoundTrip(id: number): Promise<void> {
+  send({ kv_server_message: { id, set_blob_args: { blob_id: new Uint8Array(32).fill(id), blob_data: Uint8Array.from([9]) } } })
+  await waitUntil(() => received.some((message) => message.kv_client_message?.id === id))
+}
 const execHeartbeats = () => received.filter((message) => message.exec_client_control_message?.heartbeat).length
 
 async function streamParts(root: string, prompt: LanguageModelV3Prompt): Promise<Array<Record<string, any>>> {
@@ -139,15 +145,12 @@ describe("a Run held on a host tool", () => {
       send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
       send({ conversation_checkpoint_update: Uint8Array.from([0x0a, 0x00]) })
       send({ interaction_update: { heartbeat: {} } })
-      send({ kv_server_message: { id: 5, set_blob_args: { blob_id: new Uint8Array(32).fill(5), blob_data: Uint8Array.from([9]) } } })
-      await wait(100)
-      expect(received.find((message) => message.kv_client_message)?.kv_client_message.id).toBe(5)
+      await kvRoundTrip(5)
 
       // The exec is heartbeated while it is owed, and no longer once Cursor aborts it.
-      await wait(3_300)
-      expect(execHeartbeats()).toBeGreaterThan(0)
+      await waitUntil(() => execHeartbeats() > 0)
       send({ exec_server_control_message: { abort: { id: 0 } } })
-      await wait(100)
+      await kvRoundTrip(6)
       const afterAbort = execHeartbeats()
       send({ interaction_update: { text_delta: { text: "Stopped waiting on the shell." } } })
       send({ interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } } })
@@ -179,7 +182,7 @@ describe("a Run held on a host tool", () => {
       send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
       send({ exec_server_message: { id: 1, shell_args: { command: "sleep 8", tool_call_id: "call-shell-1" } } })
       send({ exec_server_control_message: { abort: { id: 1 } } })
-      await wait(100)
+      await kvRoundTrip(5)
 
       // Exec 0 returns; the pump emits exec 1 from the queue and ends the step there.
       const history: LanguageModelV3Prompt = [

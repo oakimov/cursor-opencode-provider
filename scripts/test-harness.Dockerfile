@@ -1,4 +1,4 @@
-FROM oven/bun:1.4.4
+FROM oven/bun:1.5.0
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash ca-certificates coreutils git nodejs openssl procps python3 util-linux zsh \

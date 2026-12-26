@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Added
+
+- The review-upkeep skill audits the tests, the review harness, the evals and the reviewer instructions against the changelog and merged pull requests, and fixes the gaps it finds. It continues where the previous audit ended. `scripts/review-upkeep.py sync` checks that the Greptile, Bugbot, Cursor-rule and review-skill copies agree ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- A failed `bun run test`, `scripts/isolated-check.sh` or `scripts/test-harness.py` keeps bounded, redacted diagnostics in `test-results/` and rotates only completed reports ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+
+### Changed
+
+- `scripts/isolated-check.sh` runs `bun install --frozen-lockfile` in the harness checkout unless a completed install is recorded for the current `bun.lock`, instead of skipping the live compaction run ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- `bun run test` runs the test files in parallel, slowest first. CI, publishing and the review harness use the same runner ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- The Docker review harness uses Bun 1.5.0. Rebuild its image once with `--build-image` ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+
+### Fixed
+
+- A background shell whose supervisor is killed during or right after startup no longer leaves its output process, watchdog, other helpers, or command group running, even before their PID files are written, and does not remove its job directory until every job process has stopped ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- Helper discovery still finds a live process when the cache path contains non-ASCII characters and the host locale is `C` ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- A failed harness dependency install is retried on the next `scripts/isolated-check.sh` run, even when that failure left `node_modules` behind ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- Cancelling `scripts/isolated-check.sh` during the harness dependency install stops that install and its children, and writes no completion marker ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- A failed harness dependency install keeps its output in the directory `CHECK_LOGS=` names ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+
 ## [0.11.0] - 2026-12-25
 
 ### Breaking Changes

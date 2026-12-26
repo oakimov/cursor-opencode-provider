@@ -29,6 +29,7 @@ import { encodeMessage } from "../src/protocol/messages.js"
 import { CONVERSATION_CACHE_SCHEMA_VERSION, CONVERSATION_CACHE_TTL_MS } from "../src/shared.js"
 import { canSymlinkFiles, onPlatform, posixOnly } from "./platform.js"
 import { refuseReplacingOpenFiles } from "./windows-files.js"
+import { waitUntil } from "./wait-until.js"
 
 const roots: string[] = []
 const sessionKey = "ses_maintenance"
@@ -276,11 +277,14 @@ describe("bounded conversation maintenance", () => {
       try {
         await onPlatform("win32", async () => {
           const reader = await files.open(filePath)
-          const released = Bun.sleep(30).then(() => reader.close())
-          await persistConversation(cacheDir, {
+          let settled = false
+          const saved = persistConversation(cacheDir, {
             sessionKey, conversationId: "saved", blobs: [], requestContext: { rules_info_complete: true },
-          }, now)
-          await released
+          }, now).finally(() => { settled = true })
+          // The reader stays until the save has met it, however late that is.
+          await waitUntil(() => system.refused.length > 0 || settled)
+          await reader.close()
+          await saved
         })
         expect(system.refused.length).toBeGreaterThan(0)
       } finally { system.restore() }
@@ -664,6 +668,31 @@ describe("bounded conversation maintenance", () => {
     await waitForConversationMaintenanceForTests(cacheDir, now)
     await expect(stat(filePath)).rejects.toMatchObject({ code: "ENOENT" })
     expect((await loadPersistedConversation(cacheDir, sessionKey, now)).status).toBe("expired")
+  })
+
+  it("keeps an expired snapshot it cannot open and still collects the others", async () => {
+    const cacheDir = await root()
+    const directory = conversationCacheDirectoryPath(cacheDir)
+    const expired = gzipSync(protobufSnapshot(now - CONVERSATION_CACHE_TTL_MS - 1))
+    const [locked, gone, plain] = ["locked", "gone", "plain"].map((name) => path.join(directory, `${name}.pb.gz`)) as [string, string, string]
+    for (const filePath of [locked, gone, plain]) await writeFile(filePath, expired)
+    const realOpen = files.open
+    const refused: string[] = []
+    const opened = spyOn(files, "open").mockImplementation((async (target: string, ...rest: []) => {
+      const code = refused.includes(target) ? undefined : target === locked ? "EACCES" : target === gone ? "ENOENT" : undefined
+      if (!code) return realOpen(target, ...rest)
+      refused.push(target)
+      throw Object.assign(new Error(code), { code })
+    }) as typeof files.open)
+    try {
+      await waitForConversationMaintenanceForTests(cacheDir, now)
+    } finally {
+      opened.mockRestore()
+    }
+    expect(refused.sort()).toEqual([gone, locked])
+    expect((await stat(locked)).isFile()).toBe(true)
+    expect((await stat(gone)).isFile()).toBe(true)
+    await expect(stat(plain)).rejects.toMatchObject({ code: "ENOENT" })
   })
 
   it("isolates one failing entry from the rest of the pass", async () => {
