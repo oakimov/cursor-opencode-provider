@@ -51,8 +51,8 @@ async function launch(terminal: ManagedTerminal, shell = "/bin/sh", env = proces
  * Run the launcher as the leader of its own process group, as both OpenCode majors run a shell
  * command, so a test can signal that group the way the host does.
  */
-function launchAsGroupLeader(terminal: ManagedTerminal, shell = "/bin/sh") {
-  const child = spawn(shell, ["-c", terminal.command], { detached: true, stdio: ["ignore", "pipe", "pipe"] })
+function launchAsGroupLeader(terminal: ManagedTerminal, shell = "/bin/sh", env = process.env) {
+  const child = spawn(shell, ["-c", terminal.command], { detached: true, stdio: ["ignore", "pipe", "pipe"], env })
   let stdout = ""
   child.stdout!.on("data", (chunk: Buffer) => { stdout += chunk.toString() })
   child.stderr!.resume()
@@ -1262,15 +1262,59 @@ process.stdin.on("data", chunk => fs.writeSync(fd, chunk))
       process.kill(supervisor, "SIGKILL")
       await waitUntil(() => processesFor(terminal).length === 0, 8_000)
       const calls = fs.existsSync(trLog) ? fs.readFileSync(trLog, "utf8").trim().split("\n").filter(Boolean).length : 0
-      // Without single-process /proc scanning, 6 find_ours passes in group.sh spawn
-      // one tr per /proc entry (>= 120 calls with 20 fillers); with grep -laFf -,
-      // only the handful of direct is_ours PID checks invoke tr.
+      // find_ours uses one ps scan, so the 6 group.sh passes do not spawn tr
+      // per /proc entry (>= 120 calls with 20 fillers). Only the direct
+      // is_ours PID checks invoke tr.
       expect(calls).toBeLessThan(40)
     } finally {
       for (const filler of fillers) {
         try { filler.kill("SIGKILL") } catch {}
         await filler.exited.catch(() => {})
       }
+      await stopProcessesUsing(root)
+    }
+    jobs.pop()
+  }, 20_000)
+
+  it("keeps a failed start claimed when the process scan fails", async () => {
+    const realPs = Bun.which("ps")
+    expect(realPs).toBeTruthy()
+    const bin = path.join(root, "ps-shim")
+    fs.mkdirSync(bin)
+    fs.writeFileSync(
+      path.join(bin, "ps"),
+      `#!/bin/sh\ncase " $* " in\n  *" -A -ww -o pid=,stat=,command= "*) exit 1 ;;\nesac\nexec ${JSON.stringify(realPs!)} "$@"\n`,
+      { mode: 0o700 },
+    )
+    const terminal = job("sleep 30", { backgroundSpawn: true, hardTimeoutMs: 58_000 })
+    const runner = path.join(terminal.directory, "runner.sh")
+    const anchor = "watchdog=$!"
+    const script = fs.readFileSync(runner, "utf8")
+    expect(script.split(anchor)).toHaveLength(2)
+    const delayFile = path.join(root, "scan-fail-delay.pid")
+    fs.writeFileSync(
+      runner,
+      script.replace(anchor, `${anchor}\n  sleep 5 4>&- 7>&- & printf '%s\\n' "$!" >${JSON.stringify(delayFile)}; wait "$!"`),
+    )
+    const launcher = launchAsGroupLeader(terminal, "/bin/sh", { ...process.env, PATH: `${bin}:${process.env.PATH}` })
+    let delayPid = 0
+    try {
+      await waitUntil(() => fs.existsSync(delayFile) && fs.existsSync(terminal.file))
+      const supervisor = Number(/\npid: (\d+)\n/.exec(fs.readFileSync(terminal.file, "utf8"))?.[1])
+      expect(supervisor).toBeGreaterThan(1)
+      delayPid = Number(fs.readFileSync(delayFile, "utf8"))
+      process.kill(supervisor, "SIGKILL")
+      await waitUntil(() => !alive(supervisor))
+      const result = await launcher.exited
+      expect(result.code).toBe(1)
+      expect(fs.existsSync(path.join(terminal.directory, "claimed"))).toBe(true)
+      expect(fs.existsSync(terminal.directory)).toBe(true)
+      releaseUnstartedTerminal(terminal.directory)
+      expect(fs.existsSync(terminal.directory)).toBe(true)
+    } finally {
+      if (delayPid && alive(delayPid)) process.kill(delayPid, "SIGKILL")
+      signalGroup(launcher.pid, "SIGKILL")
+      await launcher.exited.catch(() => {})
       await stopProcessesUsing(root)
     }
     jobs.pop()

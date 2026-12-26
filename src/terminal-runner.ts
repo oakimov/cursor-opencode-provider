@@ -193,57 +193,12 @@ children_of() {
     [ "$_ch_pp" = "$1" ] && printf '%s\n' "$_ch_pid"
   done
 }
+# One ps scan on every platform. A failed scan returns nonzero so callers
+# cannot treat "ps missing" as "no matching process".
 find_ours() {
   [ -n "$1" ] || return 0
-  if [ -d /proc/self ]; then
-    case "$1" in
-      *'
-'*) ;;
-      *)
-        _fo_rc=0
-        _fo_out=$(printf '%s\n' "$1" | LC_ALL=C grep -laFf - /proc/[0-9]*/cmdline 2>/dev/null) || _fo_rc=$?
-        if [ "$_fo_rc" -le 1 ] || { [ "$_fo_rc" -eq 2 ] && { printf 'x\n' | LC_ALL=C grep -laFf - /dev/null >/dev/null 2>&1 || [ "$?" -eq 1 ]; }; }; then
-          [ -n "$_fo_out" ] || return 0
-          printf '%s\n' "$_fo_out" | while IFS= read -r _fo_p; do
-            _fo_pid=${"$"}{_fo_p#/proc/}; _fo_pid=${"$"}{_fo_pid%/cmdline}
-            case "$_fo_pid" in ""|*[!0-9]*) continue ;; esac
-            [ "$_fo_pid" != "$$" ] && [ "$_fo_pid" -gt 1 ] || continue
-            printf '%s\n' "$_fo_pid"
-          done
-          return 0
-        fi
-        ;;
-    esac
-    if ps -p "$$" -o pid=,stat=,command= >/dev/null 2>&1; then
-      ps -A -ww -o pid=,stat=,command= 2>/dev/null | while read -r _fo_pid _fo_stat _fo_cmd; do
-        case "$_fo_pid" in ""|*[!0-9]*) continue ;; esac
-        [ "$_fo_pid" != "$$" ] && [ "$_fo_pid" -gt 1 ] || continue
-        case "$_fo_stat" in Z*|X*) continue ;; esac
-        case "$_fo_cmd" in *"$1"*) printf '%s\n' "$_fo_pid" ;; esac
-      done
-      return 0
-    fi
-    _fo_own=0
-    [ -O /proc/self ] 2>/dev/null && _fo_own=1
-    for _fo_p in /proc/[0-9]*; do
-      _fo_pid=${"$"}{_fo_p#/proc/}
-      [ "$_fo_pid" != "$$" ] && [ "$_fo_pid" -gt 1 ] 2>/dev/null || continue
-      [ "$_fo_own" = 0 ] || [ -O "$_fo_p" ] || continue
-      [ -r "$_fo_p/cmdline" ] || continue
-      if [ -r "$_fo_p/stat" ]; then
-        IFS= read -r _fo_st <"$_fo_p/stat" 2>/dev/null || continue
-        _fo_a=${"$"}{_fo_st##*') '}
-        case "$_fo_a" in Z*|X*) continue ;; esac
-        _fo_pp=${"$"}{_fo_a#* }; _fo_pp=${"$"}{_fo_pp%% *}
-        [ "$_fo_pp" != 2 ] || continue
-      fi
-      case "$(tr '\000' ' ' <"$_fo_p/cmdline" 2>/dev/null)" in
-        *"$1"*) printf '%s\n' "$_fo_pid" ;;
-      esac
-    done
-    return 0
-  fi
-  ps -A -ww -o pid=,stat=,command= 2>/dev/null | while read -r _fo_pid _fo_stat _fo_cmd; do
+  _fo_list=$(ps -A -ww -o pid=,stat=,command= 2>/dev/null) || return 1
+  printf '%s\n' "$_fo_list" | while read -r _fo_pid _fo_stat _fo_cmd; do
     case "$_fo_pid" in ""|*[!0-9]*) continue ;; esac
     [ "$_fo_pid" != "$$" ] && [ "$_fo_pid" -gt 1 ] || continue
     case "$_fo_stat" in Z*|X*) continue ;; esac
@@ -339,7 +294,9 @@ export function createManagedTerminal(policy: CursorShellPolicy, root: string): 
       '    stop_abrupt_helpers() {',
       '      _ah_sig=$1',
       '      for _ah_pat in "$job/runner.sh" "$job/collector.cjs"; do',
-      '        find_ours "$_ah_pat" | while read -r _ah_pid; do',
+      '        _ah_found=$(find_ours "$_ah_pat") || _ah_found=$(find_ours "$_ah_pat") || continue',
+      '        printf \'%s\\n\' "$_ah_found" | while read -r _ah_pid; do',
+      '          [ -n "$_ah_pid" ] || continue',
       '          [ "$_ah_pid" != "$supervisor" ] || continue',
       '          if [ "$_ah_sig" = KILL ]; then',
       '            kill_with_children "$_ah_pid" "$_ah_pat" "$_group_pg"',
@@ -525,15 +482,19 @@ export function createManagedTerminal(policy: CursorShellPolicy, root: string): 
       '  }',
       '  cursor_signal_found() {',
       '    _sf_pat=$1; _sf_mode=${2:-}',
-      '    find_ours "$_sf_pat" | while read -r _sf_pid; do',
+      '    _sf_found=$(find_ours "$_sf_pat") || return 1',
+      '    printf \'%s\\n\' "$_sf_found" | while read -r _sf_pid; do',
+      '      [ -n "$_sf_pid" ] || continue',
       '      cursor_signal_one "$_sf_pid" "$_sf_pat" "$_sf_mode"',
       '    done',
       '  }',
       '  cursor_stop_found() {',
       '    _st_pat=$1; _st_lim=$2; _st_mode=${3:-}',
-      '    find_ours "$_st_pat" | {',
+      '    _st_found=$(find_ours "$_st_pat") || return 1',
+      '    printf \'%s\\n\' "$_st_found" | {',
       '      _st_ok=0',
       '      while read -r _st_pid; do',
+      '        [ -n "$_st_pid" ] || continue',
       '        cursor_stop_one "$_st_pid" "$_st_pat" "$_st_lim" "$_st_mode" || _st_ok=1',
       '      done',
       '      exit "$_st_ok"',
@@ -563,7 +524,10 @@ export function createManagedTerminal(policy: CursorShellPolicy, root: string): 
       '    cursor_stop_found "$cursor_job/runner.sh" 20 || cursor_pass_clean=0',
       '    cursor_stop_found "$cursor_job/collector.cjs" 20 || cursor_pass_clean=0',
       '    cursor_stop_found "$cursor_job/group.sh" 40 group || cursor_pass_clean=0',
-      '    if [ "$cursor_pass_clean" = 1 ] && [ -z "$(find_ours "$cursor_job/runner.sh")" ] && [ -z "$(find_ours "$cursor_job/collector.cjs")" ] && [ -z "$(find_ours "$cursor_job/group.sh")" ]; then',
+      '    _fo_runner=$(find_ours "$cursor_job/runner.sh") || cursor_pass_clean=0',
+      '    _fo_collector=$(find_ours "$cursor_job/collector.cjs") || cursor_pass_clean=0',
+      '    _fo_group=$(find_ours "$cursor_job/group.sh") || cursor_pass_clean=0',
+      '    if [ "$cursor_pass_clean" = 1 ] && [ -z "$_fo_runner" ] && [ -z "$_fo_collector" ] && [ -z "$_fo_group" ]; then',
       '      break',
       '    fi',
       '    cursor_pass=$((cursor_pass + 1))',
