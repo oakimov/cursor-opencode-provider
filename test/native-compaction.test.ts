@@ -888,21 +888,50 @@ describe("native compaction", () => {
     }
     const call = (await read({ prompt: [user("Run make")], tools })).find((part) => part.type === "tool-call")
     const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    // The empty result says nothing about the command that ran.
     const kept: LanguageModelV3Prompt = [
       user("Run make"),
       { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
-      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "KEPT-RESULT" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "" } }] },
     ]
     expect(textOf(await read({ prompt: kept, tools }))).toBe("Cursor answer")
     kept.push(assistant("Cursor answer"))
     await compaction([user("<conversation>\n[User]: Earlier\n</conversation>\n\nSummarize.")],
       { [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "cursor" })
+    const command = (id: string, command: string) => ({ type: "tool-call" as const, toolCallId: id, toolName: "bash", input: { command } })
+    const output = (id: string, type: "text" | "error-text", value: string) =>
+      ({ type: "tool-result" as const, toolCallId: id, toolName: "bash", output: { type, value } })
+    kept.unshift(
+      { role: "tool", content: [output("earlier", "text", "EARLIER-CALL")] },
+      { role: "system", content: "HOST-SYSTEM" },
+      { role: "assistant", content: [{ type: "reasoning", text: "PRIVATE-THOUGHT" }, { type: "text", text: "Checking both." },
+        command("lint", "make lint"), command("docs", "make docs"), command("stopped", "make stopped")] },
+      { role: "tool", content: [output("docs", "error-text", "No rule"), output("lint", "text", "LINT")] },
+    )
     const summaryRun = runs.length
     await read({ prompt: [user("What did we do so far?"), assistant("CURSOR SUMMARY"), ...kept, user("Continue if you have next steps")],
       tools, providerOptions: await classicTurn("cursor") })
     expect(runs[summaryRun]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
     const text = sent(summaryRun)
-    for (const part of ["[User]: Run make", "KEPT-RESULT", "[Assistant]: Cursor answer"]) expect(text.split(part)).toHaveLength(2)
+    expect(text).toContain([
+      "<recent-context>",
+      "[Tool result]: EARLIER-CALL",
+      "",
+      "[Assistant]: Checking both.",
+      '[Assistant tool call]: bash({"command":"make lint"})',
+      "[Tool result]: LINT",
+      '[Assistant tool call]: bash({"command":"make docs"})',
+      "[Tool error]: No rule",
+      '[Assistant tool call]: bash({"command":"make stopped"})',
+      "",
+      "[User]: Run make",
+      "",
+      '[Assistant tool call]: bash({"command":"make"})',
+      "[Tool result]: ",
+      "",
+      "[Assistant]: Cursor answer",
+      "</recent-context>",
+    ].join("\n"))
     expect(text).not.toContain("CURSOR SUMMARY")
     expect(text.indexOf("Continue if you have next steps")).toBeGreaterThan(text.indexOf("</recent-context>"))
   })
