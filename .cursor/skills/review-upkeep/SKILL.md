@@ -40,6 +40,29 @@ request that delivered it is listed only if it changed something else.
 The first audit begins at the release before the latest; `--since REF` starts
 elsewhere. Work on a branch from an up-to-date `main`.
 
+## Subagents
+
+Work through the items yourself, in order. Use subagents only when many
+independent items are pending, and then:
+
+- Run at most four at once. A subagent starts no subagents of its own; say so in
+  its prompt.
+- Give each one a closed list of item ids that no other one has, what to return,
+  and when to stop. Have it return findings, not logs or whole files.
+- Subagents read and report. Only you edit the working tree and run `record`,
+  `prove`, `reprove` and `finish`: an edit by another one makes proofs stale.
+- Before starting one, check which are running and which items they hold. Never
+  start a second one for the same items. Send a follow-up to the first, or wait
+  for its result.
+- After your context was compacted, run `status` and list the running subagents
+  before anything else. Trust the summary and recorded outcomes; do not repeat
+  finished work to confirm them.
+- If a subagent's context was compacted twice, or it returns without finishing
+  its list, do not restart it with the same list. Take what it found and split
+  the rest into smaller lists.
+- If two batches in a row finish no item, or a usage limit is near, stop
+  starting subagents. Report the audit as unfinished, with its pending items.
+
 ## For each item
 
 1. **Find what went wrong.** Read the change, its changelog entry and its

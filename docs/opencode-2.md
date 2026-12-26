@@ -61,8 +61,10 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   conversation in place once. OpenCode does not resume the
   waiting Run after a compaction: its next request opens with the summary as a
   `<conversation-checkpoint>` user message. If Cursor updated its checkpoint
-  for the summary, every turn that starts on that checkpoint leaves the message
-  out and continues the task.
+  for the summary, every turn that starts on that checkpoint leaves the summary
+  out and continues the task. The recent messages OpenCode kept beside it, and its
+  lists of subagents and background work (`experimental.compaction_jobs`), are
+  sent as history before the request.
   Otherwise it sends the host's summary. If the drain ends without a checkpoint
   covering the delivered replies, the provider imports the hook's messages.
   It remembers an incomplete checkpoint across restarts, including when the
@@ -663,6 +665,91 @@ a session, the plugin removes its transcript and the transcripts of its own
 children, then removes empty session folders. If the plugin missed the event,
 project cache maintenance reclaims files last updated at least seven days ago
 in batches as the project is used. This retention policy belongs to the provider.
+
+## Limiting subagents
+
+Subagents can start their own subagents, and each one spends tokens on its own.
+OpenCode limits how deep they nest, but has no setting for how many run at once.
+Set these in `~/.config/opencode/opencode.json`, or in a project's
+`.opencode/opencode.json`:
+
+```json
+{
+  "experimental": {
+    "subagent_depth": 1,
+    "compaction_jobs": true
+  }
+}
+```
+
+- `subagent_depth` is [2 by default](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/session/subagent-depth.ts#L13):
+  a subagent can start subagents, and those cannot. With `1`, only the main
+  agent can. With `0`, none can.
+- `compaction_jobs` lists the session's subagents, with their session IDs, and
+  its running background jobs in every compaction summary. Without it, an agent
+  can forget a running subagent after a compaction and start the same work again.
+
+To limit how many run at once, save this plugin as
+`~/.config/opencode/plugins/subagent-limit.ts`. OpenCode loads it from there
+without a config entry:
+
+```ts
+const LIMIT = 6 // running subagents per parent session
+const STALE_MS = 10 * 60_000
+
+export default {
+  id: "subagent-limit",
+  async setup(ctx: any) {
+    // Launches admitted but not yet listed as running: call id → parent and time.
+    const starting = new Map<string, { parent: string; at: number }>()
+    let turn: Promise<unknown> = Promise.resolve()
+    const ms = (value: any) => (typeof value === "number" ? value : value?.epochMillis)
+
+    const running = async (parentID: string) => {
+      let count = 0
+      let page = await ctx.session.list({ parentID, order: "asc" })
+      for (;;) {
+        for (const { time } of page.data) {
+          const busy = ms(time?.busy)
+          const idle = ms(time?.idle)
+          if (idle === undefined || (busy !== undefined && busy > idle)) count++
+        }
+        if (!page.cursor.next) return count
+        page = await ctx.session.list({ cursor: page.cursor.next })
+      }
+    }
+
+    await ctx.tool.hook("execute.before", (event: any) => {
+      // A follow-up to an existing subagent carries its sessionID.
+      if (event.tool !== "subagent" || event.input?.sessionID) return
+      // One at a time: a model can launch several in the same step.
+      const admit = turn.then(async () => {
+        for (const [id, { at }] of starting) if (Date.now() - at > STALE_MS) starting.delete(id)
+        const pending = [...starting.values()].filter((launch) => launch.parent === event.sessionID).length
+        if (pending + (await running(event.sessionID)) >= LIMIT) {
+          throw new Error(
+            `Subagent limit reached (${LIMIT} running). Do not retry now: wait for a <background-result>, ` +
+              "or send a follow-up to a running subagent with its sessionID.",
+          )
+        }
+        starting.set(event.id, { parent: event.sessionID, at: Date.now() })
+      })
+      turn = admit.catch(() => {})
+      return admit
+    })
+    await ctx.tool.hook("execute.after", (event: any) => {
+      starting.delete(event.id)
+    })
+  },
+}
+```
+
+A launch over the limit fails with that message, and the model continues
+without it. Follow-ups to an existing subagent always pass. The limit is per
+parent session, so keep `subagent_depth` at `1` for it to cover the whole tree.
+It does not cover agents that a Code Mode script starts with `agent()`, which
+are not calls of the `subagent` tool. Checked on OpenCode 2.6.7: with a limit
+of 2, four launches in one step started two subagents and refused two.
 
 ## File editing
 

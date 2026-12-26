@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- After a compaction on a Cursor model, the recent messages OpenCode kept beside the summary reach Cursor again. On OpenCode 2.x its lists of subagents and background work do too. Without them, agents could repeat finished work and launch subagents that were still running ([#356](https://github.com/oakimov/cursor-opencode-provider/pull/356)).
 - A connection lost while the model waits for a background shell no longer ends the turn when OpenCode's history holds every tool result: the turn is rebuilt from it ([#355](https://github.com/oakimov/cursor-opencode-provider/issues/355), [@nkoynov](https://github.com/nkoynov)).
 - OpenCode 1.x: a subagent running in the background no longer reaches Cursor with its launch text as the final answer, and one the model started that way is no longer reported as moved there by the user. OpenCode's instruction not to poll the task or duplicate its work still reaches the model ([#354](https://github.com/oakimov/cursor-opencode-provider/pull/354)).
 - A background shell whose supervisor is killed during or right after startup no longer leaves its output process, watchdog, other helpers, or command group running, even before their PID files are written, and does not remove its job directory until every job process has stopped ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).

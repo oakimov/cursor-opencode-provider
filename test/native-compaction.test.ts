@@ -820,10 +820,120 @@ describe("native compaction", () => {
     expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(92)))
     expect(next.action.user_message_action.user_message.text).toContain(COMPACTION_CONTINUE_TEXT)
     expect(next.action.user_message_action.user_message.text).not.toContain("CURSOR SUMMARY")
+    expect(next.action.user_message_action.user_message.text).toContain("<recent-context>\n[User]: Run make\n</recent-context>")
 
     // Only that first Run: a later request carries the summary as history again.
     await read({ prompt: [carrier, assistant("Cursor answer"), user("Next")], tools })
     expect(runs[3]!.request.action.user_message_action.user_message.text).toContain("Next")
+  })
+
+  // OpenCode 2.6.7 `session/runner/to-llm-message.ts`: the kept messages and the
+  // lists are in the summary's message only, and the lists are newer than the summary.
+  const NOTES = "<subagents> lists this session's direct subagent sessions, with their status when this checkpoint was written. "
+    + "Where the summary and this list disagree, the list is newer."
+  const KEPT = "<recent-context>\n[Assistant tool call]: subagent({\"description\":\"Map 0.11.0\"})\n[Tool result]: working in the background\n</recent-context>"
+  const LISTS = "<subagents>\n- ses_child (running): Map 0.11.0\n</subagents>"
+  const fullCopy = (...rest: string[]) => user([
+    "<conversation-checkpoint>",
+    `The following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions. ${NOTES}`,
+    "", "<summary>\nCURSOR SUMMARY\n</summary>", ...rest.flatMap((block) => ["", block]), "</conversation-checkpoint>",
+  ].join("\n"))
+  const sent = (index: number) => runs[index]!.request.action.user_message_action.user_message.text as string
+
+  it.each([
+    ["mid-task", [] as LanguageModelV3Prompt, COMPACTION_CONTINUE_TEXT],
+    ["before a new message", [user("Next")], "Next"],
+  ])("sends what OpenCode 2 kept beside a summary Cursor holds, %s", async (_when, extra, request) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({ prompt: [fullCopy(KEPT, LISTS), ...extra], tools })
+    expect(runs[2]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
+    expect(sent(2)).toContain(`${KEPT}\n\n${LISTS}`)
+    expect(sent(2)).toContain(NOTES)
+    expect(sent(2)).not.toContain("CURSOR SUMMARY")
+    // History first: the request stays the last thing the model reads.
+    expect(sent(2).indexOf(request)).toBeGreaterThan(sent(2).indexOf("</conversation-checkpoint>"))
+
+    await read({ prompt: [fullCopy(KEPT, LISTS), ...extra, assistant("Cursor answer"), user("Later")], tools })
+    expect(sent(3)).toContain("Later")
+    expect(sent(3)).not.toContain(LISTS)
+  })
+
+  it("sends the kept history again when the first Run on the summary fails, and never as the user's request", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) === 2) {
+        if (message.run_request) rejectRun(run, "invalid_argument")
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({ prompt: [fullCopy(KEPT, LISTS), user("Next")], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+    await read({ prompt: [fullCopy(KEPT, LISTS), user("Next")], tools })
+    expect(sent(3).split(LISTS)).toHaveLength(2)
+    expect(sent(3).split("Next")).toHaveLength(2)
+  })
+
+  it("sends the messages OpenCode 1.x kept after a summary Cursor holds", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 0) return answer(run, message)
+      if (message.run_request) return heldFirst()(run, message)
+      if (!message.exec_client_message) return
+      run.send({ interaction_update: { tool_call_completed: {
+        call_id: "call-make", tool_call: { shell_tool_call: { args: { command: "make" } } },
+      } } })
+      answer(run, { run_request: runs[0]!.request })
+    }
+    const call = (await read({ prompt: [user("Run make")], tools })).find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    // The empty result says nothing about the command that ran.
+    const kept: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "" } }] },
+    ]
+    expect(textOf(await read({ prompt: kept, tools }))).toBe("Cursor answer")
+    kept.push(assistant("Cursor answer"))
+    await compaction([user("<conversation>\n[User]: Earlier\n</conversation>\n\nSummarize.")],
+      { [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "cursor" })
+    const command = (id: string, command: string) => ({ type: "tool-call" as const, toolCallId: id, toolName: "bash", input: { command } })
+    const output = (id: string, type: "text" | "error-text", value: string) =>
+      ({ type: "tool-result" as const, toolCallId: id, toolName: "bash", output: { type, value } })
+    kept.unshift(
+      { role: "tool", content: [output("earlier", "text", "EARLIER-CALL")] },
+      { role: "system", content: "HOST-SYSTEM" },
+      { role: "assistant", content: [{ type: "reasoning", text: "PRIVATE-THOUGHT" }, { type: "text", text: "Checking both." },
+        command("lint", "make lint"), command("docs", "make docs"), command("stopped", "make stopped")] },
+      { role: "tool", content: [output("docs", "error-text", "No rule"), output("lint", "text", "LINT")] },
+    )
+    const summaryRun = runs.length
+    await read({ prompt: [user("What did we do so far?"), assistant("CURSOR SUMMARY"), ...kept, user("Continue if you have next steps")],
+      tools, providerOptions: await classicTurn("cursor") })
+    expect(runs[summaryRun]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
+    const text = sent(summaryRun)
+    expect(text).toContain([
+      "<recent-context>",
+      "[Tool result]: EARLIER-CALL",
+      "",
+      "[Assistant]: Checking both.",
+      '[Assistant tool call]: bash({"command":"make lint"})',
+      "[Tool result]: LINT",
+      '[Assistant tool call]: bash({"command":"make docs"})',
+      "[Tool error]: No rule",
+      '[Assistant tool call]: bash({"command":"make stopped"})',
+      "",
+      "[User]: Run make",
+      "",
+      '[Assistant tool call]: bash({"command":"make"})',
+      "[Tool result]: ",
+      "",
+      "[Assistant]: Cursor answer",
+      "</recent-context>",
+    ].join("\n"))
+    expect(text).not.toContain("CURSOR SUMMARY")
+    expect(text.indexOf("Continue if you have next steps")).toBeGreaterThan(text.indexOf("</recent-context>"))
   })
 
   it("keeps a new message after OpenCode 2's summary copy on an idle compaction", async () => {
@@ -1767,6 +1877,39 @@ You are permitted to make file changes, run shell commands, and utilize your ars
       "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n"
       + `<summary>\nCURSOR SUMMARY\n</summary>\n\n<recent-context>\n[User]: ${recent}\n</recent-context>\n</conversation-checkpoint>`,
     )
+    it("is sent once, apart from the history OpenCode 2 kept before it", async () => {
+      script = (run, message) => answer(run, message)
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("First"), user("Second")], HOOK)
+      await read({ prompt: [summaryCopyWithRecentContext("Hello\n\n[Assistant]: Cursor answer\n\n[User]: First\n\n[User]: Second")], tools })
+      expect(sentText(2)).toContain("<recent-context>\n[User]: Hello\n\n[Assistant]: Cursor answer\n</recent-context>")
+      expect(times(sentText(2), "First")).toBe(1)
+      expect(times(sentText(2), "Second")).toBe(1)
+      expect(sentText(2)).toContain("</conversation-checkpoint>\n\nFirst\n\nSecond")
+    })
+
+    it.each([
+      ["nothing else", "", undefined],
+      ["the host's lists", "\n\n<subagents>\n- ses_child (running): Map\n</subagents>", "<subagents>\n- ses_child (running): Map\n</subagents>"],
+    ])("leaves no empty record when OpenCode 2 kept only it and %s", async (_what, lists, kept) => {
+      script = (run, message) => answer(run, message)
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("What is the code?")], HOOK)
+      await read({ prompt: [user("<conversation-checkpoint>\nHistory.\n\n<summary>\nCURSOR SUMMARY\n</summary>\n\n"
+        + `<recent-context>\n[User]: What is the code?\n</recent-context>${lists}\n</conversation-checkpoint>`)], tools })
+      expect(times(sentText(2), "What is the code?")).toBe(1)
+      expect(sentText(2)).not.toContain("<recent-context>")
+      if (kept) expect(sentText(2)).toContain(kept)
+      else expect(sentText(2)).toStartWith("What is the code?")
+    })
+
+    it("keeps an earlier message that only ends like the waiting one", async () => {
+      script = (run, message) => answer(run, message)
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("Go")], HOOK)
+      await read({ prompt: [summaryCopyWithRecentContext("Ready, Go\n\n[Assistant]: Cursor answer")], tools })
+      expect(sentText(2)).toContain("[User]: Ready, Go\n\n[Assistant]: Cursor answer")
+    })
     const actionText = (index: number) => seedText(runs[index]!.request.action.user_message_action)
     const blobMissThenFail = (run: Run, message: Record<string, any>) => {
       if (message.run_request) {

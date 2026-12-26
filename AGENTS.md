@@ -398,10 +398,13 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   once the import is adopted. Compaction fails if that import would discard a
   promoted steer. When adopting an import, retain answered receipts only for
   host copies already observed at their boundary and included in the imported
-  seed. After compaction, omit only the first matching host
-  `<conversation-checkpoint>` wrapper, and only when Cursor updated its
-  checkpoint for the summary; otherwise send the host summary. Deliver all
-  pending user messages in order.
+  seed. After compaction, omit only the summary itself from the first matching
+  host `<conversation-checkpoint>` message, and only when Cursor updated its
+  checkpoint for the summary; otherwise send the host summary. Send what the host
+  kept beside it (2.x `<recent-context>`, `<subagents>`, `<background-work>`; 1.x's
+  kept messages) as history before the request, never as part of the remembered
+  request (`historyKeptBesideSummary`). `session.generate` leaves it out. Deliver
+  all pending user messages in order.
 
 ## Tools, planning and images
 
