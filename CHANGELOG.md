@@ -14,7 +14,7 @@
 
 ### Fixed
 
-- A background shell whose supervisor is killed during or right after startup no longer leaves its output process, watchdog or command group running, and does not remove its job directory until they have stopped ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- A background shell whose supervisor is killed during or right after startup no longer leaves its output process, watchdog, other helpers, or command group running, even before their PID files are written, and does not remove its job directory until every job process has stopped ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 
 ## [0.11.0] - 2026-12-25
 

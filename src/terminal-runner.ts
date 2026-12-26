@@ -154,6 +154,91 @@ const IS_OURS = String.raw`is_ours() {
   kill -0 "$1" 2>/dev/null
 }`
 
+/**
+ * Job-identity discovery and teardown helpers shared by the launcher,
+ * supervisor, and group watcher so a missing PID file never hides a live
+ * process or orphans a helper's deadline sleep.
+ */
+const PROCESS_HELPERS = String.raw`pgid_of() {
+  [ -n "$1" ] || return 1
+  if [ -r "/proc/$1/stat" ]; then
+    IFS= read -r _pg_st <"/proc/$1/stat" 2>/dev/null || return 1
+    _pg_a=${"$"}{_pg_st##*') '}
+    _pg_a=${"$"}{_pg_a#* }
+    _pg_a=${"$"}{_pg_a#* }
+    _pg_v=${"$"}{_pg_a%% *}
+    case "$_pg_v" in ""|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$_pg_v"
+    return 0
+  fi
+  [ -d /proc/self ] && return 1
+  _pg_v=$(ps -p "$1" -o pgid= 2>/dev/null | { read -r _pg_r _ && printf '%s\n' "$_pg_r"; }) || return 1
+  case "$_pg_v" in ""|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$_pg_v"
+}
+children_of() {
+  [ -n "$1" ] || return 0
+  if [ -d /proc/self ]; then
+    for _ch_p in /proc/[0-9]*; do
+      [ -r "$_ch_p/stat" ] || continue
+      IFS= read -r _ch_st <"$_ch_p/stat" 2>/dev/null || continue
+      _ch_a=${"$"}{_ch_st##*') '}
+      _ch_a=${"$"}{_ch_a#* }
+      [ "${"$"}{_ch_a%% *}" = "$1" ] || continue
+      printf '%s\n' "${"$"}{_ch_p#/proc/}"
+    done
+    return 0
+  fi
+  ps -A -o pid=,ppid= 2>/dev/null | while read -r _ch_pid _ch_pp; do
+    [ "$_ch_pp" = "$1" ] && printf '%s\n' "$_ch_pid"
+  done
+}
+find_ours() {
+  if [ -d /proc/self ]; then
+    for _fo_p in /proc/[0-9]*; do
+      _fo_pid=${"$"}{_fo_p#/proc/}
+      [ "$_fo_pid" != "$$" ] && [ "$_fo_pid" -gt 1 ] 2>/dev/null || continue
+      [ -r "$_fo_p/cmdline" ] || continue
+      case "$(tr '\000' ' ' <"$_fo_p/cmdline" 2>/dev/null)" in
+        *"$1"*) printf '%s\n' "$_fo_pid" ;;
+      esac
+    done
+    return 0
+  fi
+  ps -A -ww -o pid=,stat=,command= 2>/dev/null | while read -r _fo_pid _fo_stat _fo_cmd; do
+    case "$_fo_pid" in ""|*[!0-9]*) continue ;; esac
+    [ "$_fo_pid" != "$$" ] && [ "$_fo_pid" -gt 1 ] || continue
+    case "$_fo_stat" in Z*|X*) continue ;; esac
+    case "$_fo_cmd" in *"$1"*) printf '%s\n' "$_fo_pid" ;; esac
+  done
+}
+kill_with_children() {
+  _kw_pid=$1; _kw_pat=$2; _kw_self=${"$"}{3:-}
+  is_ours "$_kw_pid" "$_kw_pat" || return 0
+  _kw_pg=$(pgid_of "$_kw_pid" 2>/dev/null) || _kw_pg=""
+  kill -STOP "$_kw_pid" 2>/dev/null || true
+  if ! is_ours "$_kw_pid" "$_kw_pat"; then
+    kill -CONT "$_kw_pid" 2>/dev/null || true
+    return 0
+  fi
+  children_of "$_kw_pid" | while read -r _kw_ch; do
+    case "$_kw_ch" in ""|*[!0-9]*) continue ;; esac
+    [ "$_kw_ch" -gt 1 ] && kill -KILL "$_kw_ch" 2>/dev/null || true
+  done
+  if [ -n "$_kw_pg" ] && [ "$_kw_pg" = "$_kw_pid" ] && [ "$_kw_pg" != "$_kw_self" ]; then
+    kill -KILL "-$_kw_pg" 2>/dev/null || true
+  fi
+  kill -KILL "$_kw_pid" 2>/dev/null || true
+}
+write_pid() {
+  _wp_tmp="$1.$3.tmp"
+  if command -v mv >/dev/null 2>&1; then
+    printf '%s\n' "$2" >"$_wp_tmp" 2>/dev/null && mv -f "$_wp_tmp" "$1" 2>/dev/null && return 0
+    rm -f "$_wp_tmp" 2>/dev/null || true
+  fi
+  [ -s "$1" ] || printf '%s\n' "$2" >"$1" 2>/dev/null || true
+}`
+
 /** A detached supervisor owns its command group and durable terminal record. */
 export function createManagedTerminal(policy: CursorShellPolicy, root: string): ManagedTerminal {
   if (process.platform === "win32") throw new Error("Managed background terminals require a POSIX shell")
@@ -187,17 +272,19 @@ export function createManagedTerminal(policy: CursorShellPolicy, root: string): 
     // Polling a plain cat's file size permits arbitrarily large overshoots.
     fs.writeFileSync(path.join(directory, "collector.cjs"), COLLECTOR, { mode: 0o600 })
     fs.writeFileSync(path.join(directory, "group.sh"), [
-      "#!/bin/sh", `job=${quote(directory)}`, IS_OURS,
+      "#!/bin/sh", `job=${quote(directory)}`, IS_OURS, PROCESS_HELPERS,
       // The supervisor naps between checks; USR1 wakes it when state changes.
       // The payload shell and its options follow (`payloadShellLines`).
       'supervisor="$1"', 'payload_shell="$2"', "shift 2",
       // Keep the leader alive until completion or cancellation so a reused
       // PID/PGID can never receive the supervisor's cancellation signal.
       "trap ':' TERM INT HUP",
+      // Publish the group PID before checking supervisor liveness so no payload
+      // can start without a recorded PID and a dead supervisor stops startup.
+      'write_pid "$job/group.pid" "$$" c',
       // FD 3 was opened at launch while its writer still existed. Do not start
       // a payload if the supervisor already died. Later deaths reach the watcher.
       'is_ours "$supervisor" "$job/runner.sh" || exit 1',
-      '[ -s "$job/group.pid" ] || printf "%s\\n" "$$" >"$job/group.pid"',
       '"$payload_shell" "$@" -c "$(cat "$job/command.sh")" 3<&- &', "payload=$!",
       "(",
       "  trap '' TERM INT HUP",
@@ -207,20 +294,39 @@ export function createManagedTerminal(policy: CursorShellPolicy, root: string): 
       // numeric operand works in dash and macOS sh without `--`.
       '  kill -TERM "-$$" 2>/dev/null',
       // If the supervisor died abruptly before finishing (including before
-      // updater started), stop helpers that do not hold the lifeline before
-      // KILLing this group (which also kills this watcher).
+      // updater started or before PID files were written), stop every live
+      // helper for this job before KILLing this group (which also kills this watcher).
       '  if [ ! -f "$job/finishing" ] && ! is_ours "$supervisor" "$job/runner.sh"; then',
-      '    wpid=$(cat "$job/watchdog.pid" 2>/dev/null) || wpid=""',
-      '    case "$wpid" in ""|*[!0-9]*) wpid="" ;; *) [ "$wpid" -gt 1 ] || wpid="" ;; esac',
-      '    if [ -n "$wpid" ] && is_ours "$wpid" "$job/runner.sh"; then kill -TERM "$wpid" 2>/dev/null; fi',
-      '    cpid=$(cat "$job/collector.pid" 2>/dev/null) || cpid=""',
-      '    case "$cpid" in ""|*[!0-9]*) cpid="" ;; *) [ "$cpid" -gt 1 ] || cpid="" ;; esac',
-      '    if [ -n "$cpid" ] && is_ours "$cpid" "$job/collector.cjs"; then kill -TERM "$cpid" 2>/dev/null; fi',
+      '    _group_pg=$(pgid_of "$$" 2>/dev/null) || _group_pg=""',
+      '    stop_abrupt_helpers() {',
+      '      _ah_sig=$1',
+      '      for _ah_pat in "$job/runner.sh" "$job/collector.cjs"; do',
+      '        find_ours "$_ah_pat" | while read -r _ah_pid; do',
+      '          [ "$_ah_pid" != "$supervisor" ] || continue',
+      '          if [ "$_ah_sig" = KILL ]; then',
+      '            kill_with_children "$_ah_pid" "$_ah_pat" "$_group_pg"',
+      '          else',
+      '            kill -TERM "$_ah_pid" 2>/dev/null || true',
+      '          fi',
+      '        done',
+      '      done',
+      '      for _ah_pair in "watchdog.pid:$job/runner.sh" "collector.pid:$job/collector.cjs"; do',
+      '        _ah_pf=${_ah_pair%%:*}; _ah_pat=${_ah_pair#*:}',
+      '        _ah_pid=$(cat "$job/$_ah_pf" 2>/dev/null) || _ah_pid=""',
+      '        case "$_ah_pid" in ""|*[!0-9]*) continue ;; esac',
+      '        [ "$_ah_pid" -gt 1 ] && is_ours "$_ah_pid" "$_ah_pat" || continue',
+      '        if [ "$_ah_sig" = KILL ]; then',
+      '          kill_with_children "$_ah_pid" "$_ah_pat" "$_group_pg"',
+      '        else',
+      '          kill -TERM "$_ah_pid" 2>/dev/null || true',
+      '        fi',
+      '      done',
+      '    }',
+      '    stop_abrupt_helpers TERM',
       "    sleep 1",
-      '    if [ -n "$wpid" ] && is_ours "$wpid" "$job/runner.sh"; then kill -TERM "$wpid" 2>/dev/null; fi',
+      '    stop_abrupt_helpers TERM',
       "    sleep 1",
-      '    if [ -n "$wpid" ] && is_ours "$wpid" "$job/runner.sh"; then kill -KILL "$wpid" 2>/dev/null; fi',
-      '    if [ -n "$cpid" ] && is_ours "$cpid" "$job/collector.cjs"; then kill -KILL "$cpid" 2>/dev/null; fi',
+      '    stop_abrupt_helpers KILL',
       "    sleep 1",
       "  else",
       "    sleep 3",
@@ -262,7 +368,7 @@ export function createManagedTerminal(policy: CursorShellPolicy, root: string): 
       `runtime=${quote(process.execPath)}`,
       ...payloadShellLines("payload_shell", policy.shellPath ?? process.env.SHELL ?? "/bin/sh"),
     ].join("\n")
-    fs.writeFileSync(path.join(directory, "runner.sh"), setup + "\n" + IS_OURS + "\n" + SUPERVISOR, { mode: 0o700 })
+    fs.writeFileSync(path.join(directory, "runner.sh"), setup + "\n" + IS_OURS + "\n" + PROCESS_HELPERS + "\n" + SUPERVISOR, { mode: 0o700 })
     const delimiter = commandDelimiter(policy.command)
     const body = policy.command.endsWith("\n") ? policy.command : policy.command + "\n"
     const command = [
@@ -276,6 +382,7 @@ export function createManagedTerminal(policy: CursorShellPolicy, root: string): 
       body + delimiter,
       `cursor_terminal=${quote(file)}`,
       IS_OURS,
+      PROCESS_HELPERS,
       START_IN_OWN_GROUP,
       // The supervisor runs outside this launcher's process group, so the
       // host's signal to that group no longer reaches it. Cancellation takes
@@ -321,63 +428,109 @@ export function createManagedTerminal(policy: CursorShellPolicy, root: string): 
       'cursor_cancel_deadline',
       'if [ ! -f "$cursor_job/ready" ]; then',
       '  exec 5>&-',
-      '  cursor_signal_pid() {',
-      '    cursor_pid=$(cat "$1" 2>/dev/null) || cursor_pid=""',
-      '    case "$cursor_pid" in ""|*[!0-9]*) return 0 ;; esac',
-      '    [ "$cursor_pid" -gt 1 ] || return 0',
-      '    is_ours "$cursor_pid" "$2" || return 0',
-      '    if [ "${3:-}" = group ]; then kill -TERM "-$cursor_pid" 2>/dev/null || true; else kill -TERM "$cursor_pid" 2>/dev/null || true; fi',
+      '  cursor_self_pg=$(pgid_of "$$" 2>/dev/null) || cursor_self_pg=""',
+      '  cursor_signal_one() {',
+      '    _cs_pid=$1; _cs_pat=$2; _cs_mode=${3:-}',
+      '    case "$_cs_pid" in ""|*[!0-9]*) return 0 ;; esac',
+      '    [ "$_cs_pid" -gt 1 ] && is_ours "$_cs_pid" "$_cs_pat" || return 0',
+      '    if [ "$_cs_mode" = group ]; then',
+      '      _cs_pg=$(pgid_of "$_cs_pid" 2>/dev/null) || _cs_pg=""',
+      '      if [ -n "$_cs_pg" ] && [ "$_cs_pg" -gt 1 ] && [ "$_cs_pg" != "$cursor_self_pg" ]; then',
+      '        kill -TERM "-$_cs_pg" 2>/dev/null || true',
+      '      else',
+      '        kill -TERM "$_cs_pid" 2>/dev/null || true',
+      '      fi',
+      '    else',
+      '      kill -TERM "$_cs_pid" 2>/dev/null || true',
+      '    fi',
       '  }',
-      '  cursor_stop_pid() {',
-      '    cursor_pid=$(cat "$1" 2>/dev/null) || cursor_pid=""',
-      '    case "$cursor_pid" in ""|*[!0-9]*) return 0 ;; esac',
-      '    [ "$cursor_pid" -gt 1 ] || return 0',
-      '    is_ours "$cursor_pid" "$2" || return 0',
-      '    if [ "${4:-}" = group ]; then cursor_target="-$cursor_pid"; else cursor_target="$cursor_pid"; fi',
-      '    kill -TERM "$cursor_target" 2>/dev/null || true',
-      '    cursor_grace=0',
-      '    while [ "$cursor_grace" -lt "$3" ] && is_ours "$cursor_pid" "$2"; do',
-      '      if [ "$cursor_grace" = 5 ]; then kill -TERM "$cursor_target" 2>/dev/null || true; fi',
+      '  cursor_signal_pid() {',
+      '    _cs_pid=$(cat "$1" 2>/dev/null) || _cs_pid=""',
+      '    cursor_signal_one "$_cs_pid" "$2" "${3:-}"',
+      '  }',
+      '  cursor_stop_one() {',
+      '    _co_pid=$1; _co_pat=$2; _co_lim=$3; _co_mode=${4:-}',
+      '    case "$_co_pid" in ""|*[!0-9]*) return 0 ;; esac',
+      '    [ "$_co_pid" -gt 1 ] && is_ours "$_co_pid" "$_co_pat" || return 0',
+      '    _co_pg=""',
+      '    if [ "$_co_mode" = group ]; then',
+      '      _co_pg=$(pgid_of "$_co_pid" 2>/dev/null) || _co_pg=""',
+      '      [ -n "$_co_pg" ] && [ "$_co_pg" -gt 1 ] && [ "$_co_pg" != "$cursor_self_pg" ] || _co_pg=""',
+      '    fi',
+      '    if [ -n "$_co_pg" ]; then kill -TERM "-$_co_pg" 2>/dev/null || true; else kill -TERM "$_co_pid" 2>/dev/null || true; fi',
+      '    _co_g=0',
+      '    while [ "$_co_g" -lt "$_co_lim" ] && is_ours "$_co_pid" "$_co_pat"; do',
+      '      if [ "$_co_g" = 5 ]; then',
+      '        if [ -n "$_co_pg" ]; then kill -TERM "-$_co_pg" 2>/dev/null || true; else kill -TERM "$_co_pid" 2>/dev/null || true; fi',
+      '      fi',
       '      sleep 0.1',
-      '      cursor_grace=$((cursor_grace + 1))',
+      '      _co_g=$((_co_g + 1))',
       '    done',
-      '    if is_ours "$cursor_pid" "$2"; then',
-      '      kill -KILL "$cursor_target" 2>/dev/null || true',
-      '      cursor_grace=0',
-      '      while [ "$cursor_grace" -lt 10 ] && is_ours "$cursor_pid" "$2"; do',
+      '    if is_ours "$_co_pid" "$_co_pat"; then',
+      '      if [ -n "$_co_pg" ]; then',
+      '        kill -KILL "-$_co_pg" 2>/dev/null || true',
+      '        kill -KILL "$_co_pid" 2>/dev/null || true',
+      '      else',
+      '        kill_with_children "$_co_pid" "$_co_pat" "$cursor_self_pg"',
+      '      fi',
+      '      _co_g=0',
+      '      while [ "$_co_g" -lt 10 ] && is_ours "$_co_pid" "$_co_pat"; do',
       '        sleep 0.1',
-      '        cursor_grace=$((cursor_grace + 1))',
+      '        _co_g=$((_co_g + 1))',
       '      done',
       '    fi',
-      '    ! is_ours "$cursor_pid" "$2"',
+      '    ! is_ours "$_co_pid" "$_co_pat"',
+      '  }',
+      '  cursor_stop_pid() {',
+      '    _co_pid=$(cat "$1" 2>/dev/null) || _co_pid=""',
+      '    cursor_stop_one "$_co_pid" "$2" "$3" "${4:-}"',
+      '  }',
+      '  cursor_signal_found() {',
+      '    _sf_pat=$1; _sf_mode=${2:-}',
+      '    find_ours "$_sf_pat" | while read -r _sf_pid; do',
+      '      cursor_signal_one "$_sf_pid" "$_sf_pat" "$_sf_mode"',
+      '    done',
+      '  }',
+      '  cursor_stop_found() {',
+      '    _st_pat=$1; _st_lim=$2; _st_mode=${3:-}',
+      '    find_ours "$_st_pat" | {',
+      '      _st_ok=0',
+      '      while read -r _st_pid; do',
+      '        cursor_stop_one "$_st_pid" "$_st_pat" "$_st_lim" "$_st_mode" || _st_ok=1',
+      '      done',
+      '      exit "$_st_ok"',
+      '    }',
       '  }',
       '  cursor_clean=1',
       '  if is_ours "$cursor_supervisor" "$cursor_job/runner.sh"; then',
-      '    kill -TERM "$cursor_supervisor" 2>/dev/null || true',
-      '    cursor_grace=0',
-      '    while [ "$cursor_grace" -lt 60 ] && is_ours "$cursor_supervisor" "$cursor_job/runner.sh"; do',
-      '      sleep 0.1',
-      '      cursor_grace=$((cursor_grace + 1))',
-      '    done',
-      '    if is_ours "$cursor_supervisor" "$cursor_job/runner.sh"; then',
-      '      kill -KILL "$cursor_supervisor" 2>/dev/null || true',
-      '      cursor_grace=0',
-      '      while [ "$cursor_grace" -lt 10 ] && is_ours "$cursor_supervisor" "$cursor_job/runner.sh"; do',
-      '        sleep 0.1',
-      '        cursor_grace=$((cursor_grace + 1))',
-      '      done',
-      '    fi',
+      '    cursor_stop_one "$cursor_supervisor" "$cursor_job/runner.sh" 60 || cursor_clean=0',
       '  fi',
       '  ! is_ours "$cursor_supervisor" "$cursor_job/runner.sh" || cursor_clean=0',
-      '  cursor_signal_pid "$cursor_job/watchdog.pid" "$cursor_job/runner.sh"',
-      '  cursor_signal_pid "$cursor_job/updater.pid" "$cursor_job/runner.sh"',
-      '  cursor_signal_pid "$cursor_job/collector.pid" "$cursor_job/collector.cjs"',
-      '  cursor_signal_pid "$cursor_job/group.pid" "$cursor_job/group.sh" group',
-      '  cursor_stop_pid "$cursor_job/handoff.pid" "$cursor_job/runner.sh" 10 || cursor_clean=0',
-      '  cursor_stop_pid "$cursor_job/updater.pid" "$cursor_job/runner.sh" 10 || cursor_clean=0',
-      '  cursor_stop_pid "$cursor_job/watchdog.pid" "$cursor_job/runner.sh" 20 || cursor_clean=0',
-      '  cursor_stop_pid "$cursor_job/collector.pid" "$cursor_job/collector.cjs" 20 || cursor_clean=0',
-      '  cursor_stop_pid "$cursor_job/group.pid" "$cursor_job/group.sh" 40 group || cursor_clean=0',
+      '  cursor_pass=0',
+      '  while [ "$cursor_pass" -lt 3 ]; do',
+      '    cursor_signal_pid "$cursor_job/watchdog.pid" "$cursor_job/runner.sh"',
+      '    cursor_signal_pid "$cursor_job/updater.pid" "$cursor_job/runner.sh"',
+      '    cursor_signal_pid "$cursor_job/handoff.pid" "$cursor_job/runner.sh"',
+      '    cursor_signal_pid "$cursor_job/collector.pid" "$cursor_job/collector.cjs"',
+      '    cursor_signal_pid "$cursor_job/group.pid" "$cursor_job/group.sh" group',
+      '    cursor_signal_found "$cursor_job/runner.sh"',
+      '    cursor_signal_found "$cursor_job/collector.cjs"',
+      '    cursor_signal_found "$cursor_job/group.sh" group',
+      '    cursor_pass_clean=1',
+      '    cursor_stop_pid "$cursor_job/handoff.pid" "$cursor_job/runner.sh" 10 || cursor_pass_clean=0',
+      '    cursor_stop_pid "$cursor_job/updater.pid" "$cursor_job/runner.sh" 10 || cursor_pass_clean=0',
+      '    cursor_stop_pid "$cursor_job/watchdog.pid" "$cursor_job/runner.sh" 20 || cursor_pass_clean=0',
+      '    cursor_stop_pid "$cursor_job/collector.pid" "$cursor_job/collector.cjs" 20 || cursor_pass_clean=0',
+      '    cursor_stop_pid "$cursor_job/group.pid" "$cursor_job/group.sh" 40 group || cursor_pass_clean=0',
+      '    cursor_stop_found "$cursor_job/runner.sh" 20 || cursor_pass_clean=0',
+      '    cursor_stop_found "$cursor_job/collector.cjs" 20 || cursor_pass_clean=0',
+      '    cursor_stop_found "$cursor_job/group.sh" 40 group || cursor_pass_clean=0',
+      '    if [ "$cursor_pass_clean" = 1 ] && [ -z "$(find_ours "$cursor_job/runner.sh")" ] && [ -z "$(find_ours "$cursor_job/collector.cjs")" ] && [ -z "$(find_ours "$cursor_job/group.sh")" ]; then',
+      '      break',
+      '    fi',
+      '    cursor_pass=$((cursor_pass + 1))',
+      '  done',
+      '  if [ "$cursor_pass" -ge 3 ]; then cursor_clean=0; fi',
       '  cat "$cursor_job/error" 2>/dev/null || printf "Background terminal failed to initialize\\n"',
       // Hand the claim back only after every job process has stopped so
       // releasing the call never removes the job directory under a live process.
@@ -426,7 +579,12 @@ export function releaseUnstartedTerminal(directory: string | undefined): void {
 const COLLECTOR = String.raw`
 const fs = require("node:fs")
 const [job, terminal, maxOutput, supervisor] = process.argv.slice(2)
-try { fs.writeFileSync(job + "/collector.pid", process.pid + "\n", { flag: "wx" }) } catch {}
+try { fs.writeFileSync(job + "/collector.pid", process.pid + "\n", { flag: "wx", mode: 0o600 }) } catch {}
+if (Number.isInteger(Number(supervisor)) && Number(supervisor) > 1) {
+  try { process.kill(Number(supervisor), 0) } catch (err) {
+    if (err && err.code === "ESRCH") process.exit(0)
+  }
+}
 const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW
 let output
 let stored = 0
@@ -558,7 +716,7 @@ finish_record() {
 }
 cleanup_job() {
   stop_handoff_watcher
-  rm -f "$job/pipe" "$job/lifeline" "$job/idle" "$job/handoff" "$job/command.sh" "$job/group.sh" "$job/collector.cjs" "$job/runner.sh" "$job/command-exit" "$job/group-ready" "$job/finishing" "$job/collected" "$job/handoff.pid" "$job/collector.pid" "$job/group.pid" "$job/watchdog.pid" "$job/updater.pid"
+  rm -f "$job/pipe" "$job/lifeline" "$job/idle" "$job/handoff" "$job/command.sh" "$job/group.sh" "$job/collector.cjs" "$job/runner.sh" "$job/command-exit" "$job/group-ready" "$job/finishing" "$job/collected" "$job/handoff.pid" "$job/handoff.pid.p.tmp" "$job/collector.pid" "$job/collector.pid.p.tmp" "$job/group.pid" "$job/group.pid.p.tmp" "$job/group.pid.c.tmp" "$job/watchdog.pid" "$job/watchdog.pid.p.tmp" "$job/watchdog.pid.c.tmp" "$job/updater.pid" "$job/updater.pid.p.tmp"
 }
 # A child may have exited and been reaped before we try to stop it. Read the
 # named PPid field because /proc/PID/stat names can contain spaces and parentheses.
@@ -633,7 +791,7 @@ running() { [ "$aborted" = 0 ] && [ ! -f "$job/command-exit" ] && [ ! -f "$job/e
   [ -f "$job/done" ] || ! is_ours "$supervisor" "$job/runner.sh" || kill -TERM "$supervisor"
 ) <&6 >/dev/null 2>&1 &
 handoff_watcher=$!
-printf '%s\n' "$handoff_watcher" >"$job/handoff.pid"
+write_pid "$job/handoff.pid" "$handoff_watcher" p
 exec 6<&-
 safe_dirs || fail 'Runtime terminal directory is unavailable'
 cd -- "$workdir" || fail 'Background command working directory is unavailable'
@@ -669,14 +827,14 @@ exec 8<>"$job/pipe" || fail 'Could not initialize terminal output'
 # A compiled Bun host re-enters the runtime instead of its bundled CLI.
 BUN_BE_BUN=1 "$runtime" "$job/collector.cjs" "$job" "$terminal" "$max_output" "$supervisor" <"$job/pipe" 2>/dev/null 4>&- 7>&- 8>&- &
 collector=$!
-[ -s "$job/collector.pid" ] || printf '%s\n' "$collector" >"$job/collector.pid"
+write_pid "$job/collector.pid" "$collector" p
 if [ "$group_mode" = setsid ]; then
   setsid sh "$job/group.sh" "$supervisor" "$payload_shell" "$@" 3<"$job/lifeline" >"$job/pipe" 2>&1 </dev/null 4>&- 7>&- 8>&- &
 else
   sh "$job/group.sh" "$supervisor" "$payload_shell" "$@" 3<"$job/lifeline" >"$job/pipe" 2>&1 </dev/null 4>&- 7>&- 8>&- &
 fi
 command_pid=$!
-printf '%s\n' "$command_pid" >"$job/group.pid"
+write_pid "$job/group.pid" "$command_pid" p
 exec 8>&-
 start_poll=0
 while starting && [ "$start_poll" -lt 100 ]; do
@@ -701,13 +859,18 @@ if [ "$aborted" = 0 ] && [ "$hard_seconds" != 0 ]; then
     cursor_stopping=0
     cursor_stop_sleep() { trap "" TERM INT HUP; kill -KILL "$cursor_nap" 2>/dev/null; wait "$cursor_nap" 2>/dev/null; }
     trap 'cursor_stopping=1; if [ -n "$cursor_nap" ]; then cursor_stop_sleep; exit 0; fi' TERM INT HUP
-    [ ! -f "$job/finishing" ] || exit 0
+    if command -v write_pid >/dev/null 2>&1; then
+      if [ -n "${"$"}{BASHPID:-}" ]; then cursor_wpid=$BASHPID; else cursor_wpid=$(sh -c 'printf "%s\n" "$PPID"'); fi
+      write_pid "$job/watchdog.pid" "$cursor_wpid" c
+    fi
+    [ "${"$"}{aborted:-0}" = 0 ] && [ ! -f "$job/finishing" ] || exit 0
+    ! command -v is_ours >/dev/null 2>&1 || is_ours "$supervisor" "$job/runner.sh" || exit 0
     sleep "$hard_seconds" & cursor_nap=$!
     if [ "$cursor_stopping" = 1 ]; then cursor_stop_sleep; exit 0; fi
     wait "$cursor_nap" && { : >"$job/timedout"; ! is_ours "$supervisor" "$job/runner.sh" || kill -TERM "$supervisor" 2>/dev/null; }
   ) 4>&- 7>&- &
   watchdog=$!
-  printf '%s\n' "$watchdog" >"$job/watchdog.pid"
+  write_pid "$job/watchdog.pid" "$watchdog" p
 fi
 if [ "$aborted" = 0 ]; then
   (
@@ -731,15 +894,17 @@ if [ "$aborted" = 0 ]; then
   # waiting for collector EOF before TERM only delayed cleanup past a 12 s
   # test budget under load. Stop the collector immediately, then KILL if needed.
   [ -z "$watchdog" ] || ! is_ours "$watchdog" "$job/runner.sh" || kill -TERM "$watchdog" 2>/dev/null
-  if is_ours "$collector" "$job/collector.cjs"; then
-    kill -TERM "$collector" 2>/dev/null
-    grace=0
-    while [ "$grace" -lt 20 ] && kill -0 "$collector" 2>/dev/null; do sleep 0.1; grace=$((grace + 1)); done
-    kill -KILL "$collector" 2>/dev/null || true
-  fi
+  ! is_ours "$collector" "$job/collector.cjs" || kill -TERM "$collector" 2>/dev/null
+  grace=0
+  while [ "$grace" -lt 20 ] && { { [ -n "$watchdog" ] && is_ours "$watchdog" "$job/runner.sh"; } || is_ours "$collector" "$job/collector.cjs"; }; do
+    if [ "$grace" = 5 ] && [ -n "$watchdog" ] && is_ours "$watchdog" "$job/runner.sh"; then kill -TERM "$watchdog" 2>/dev/null || true; fi
+    sleep 0.1; grace=$((grace + 1))
+  done
+  [ -z "$watchdog" ] || kill_with_children "$watchdog" "$job/runner.sh"
+  ! is_ours "$collector" "$job/collector.cjs" || kill -KILL "$collector" 2>/dev/null || true
   ) 6<"$idle_pipe" 4>&- 7>&- &
   updater=$!
-  printf '%s\n' "$updater" >"$job/updater.pid"
+  write_pid "$job/updater.pid" "$updater" p
 fi
 # Only now: once the start is reported, a helper stops what an abrupt death of
 # this process leaves running.
