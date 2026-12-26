@@ -11,7 +11,7 @@ import { captureChildLaunch, hostChildTasks } from "../src/opencode2/child-task.
 import type { SessionInfo } from "../src/opencode2/types.js"
 import { decodeMessage, decodeMessageSparse, encodeMessage } from "../src/protocol/messages.js"
 import { encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
-import { toolsToDescriptors } from "../src/protocol/tools.js"
+import { parseExecServerMessage, remapNativeSubagentForCatalog, toolsToDescriptors } from "../src/protocol/tools.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
 import { settles, waitUntil } from "./wait-until.js"
@@ -83,6 +83,25 @@ describe("background child launch receipts", () => {
 
     expect(decodeMessageSparse<any>("AgentClientMessage", writes[0]!).exec_client_message.subagent_result.success)
       .toEqual({ agent_id: CHILD, tool_call_count: 0, background_reason: 1 })
+  })
+
+  it("routes a prompted follow-up by the returned agent id without a transcript or launch prose", async () => {
+    const { session, writes } = liveRun("followup")
+    sessionManager.registerPending(12, session, "subagent_result", "subagent", false, {})
+    expect(captureChildLaunch("parent", "cursor_followup_12", { metadata: receipt().metadata })).toBe(true)
+    await deliverContinuationResults(session, [launched(session, 12, { output: "Started." })])
+    // agent.proto: ExecClientMessage #28, SubagentResult.success #1,
+    // SubagentSuccess.agent_id #1 and background_reason #4. No field #5.
+    const field = (bytes: Uint8Array, n: number) => readAllFields(bytes).find(item => item.fn === n)!.bytes!
+    const success = field(field(field(writes[0]!, 2), 28), 1)
+    expect(readAllFields(success).some(item => item.fn === 5)).toBe(false)
+    const id = new TextDecoder().decode(field(success, 1))
+    expect(id).toBe(CHILD)
+    const exec = { id: 13, subagent_args: { resume_agent_id: id, subagent_type: "general", prompt: "Check one more file" } }
+    expect(childWaitRequest(exec)).toBeUndefined()
+    const parsed = parseExecServerMessage(exec)!
+    remapNativeSubagentForCatalog(parsed, ["subagent"], { executor: "subagent", agents: [{ name: "general" }], complete: true })
+    expect(parsed).toMatchObject({ toolName: "subagent", args: { sessionID: CHILD, prompt: "Check one more file" } })
   })
 
   it("accepts either structured copy of the receipt alone", () => {
@@ -340,7 +359,10 @@ describe("waiting for a background child", () => {
     try {
       let settle!: (state: ChildTaskState) => void
       const { writes, done } = wait("alive", () => new Promise(resolve => { settle = resolve }))
-      jest.advanceTimersByTime(6_000)
+      // The first write drains before the next tick.
+      jest.advanceTimersByTime(3_000)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      jest.advanceTimersByTime(3_000)
       settle({ state: "complete", text: "ready", calls: 0 })
       await done
       expect(control(writes, "heartbeat")).toBe(2)
@@ -349,6 +371,26 @@ describe("waiting for a background child", () => {
     } finally {
       jest.useRealTimers()
     }
+  })
+
+  it("queues only one heartbeat while an earlier write is blocked", async () => {
+    jest.useFakeTimers()
+    try {
+      let finish!: (state: ChildTaskState) => void
+      const { session, writes, done } = wait("blocked", () => new Promise(resolve => { finish = resolve }))
+      let drain!: () => void
+      const write = session.stream.write
+      session.stream.write = () => new Promise<boolean>(resolve => { drain = () => resolve(true) })
+      const previous = writeStreamMessage(session.stream, new Uint8Array(), "previous")
+      await Promise.resolve()
+      session.stream.write = write
+      jest.advanceTimersByTime(30_000)
+      drain()
+      finish({ state: "complete", text: "ready", calls: 0 })
+      await Promise.all([previous, done])
+      expect(control(writes, "heartbeat")).toBe(1)
+      expect(control(writes, "stream_close")).toBe(1)
+    } finally { jest.useRealTimers() }
   })
 
   it("does not tell the model to relaunch a child it cannot check", async () => {
@@ -562,6 +604,38 @@ describe("a background wait on the Run stream", () => {
       { textId: "t", reasoningId: "r" })
     return { session, writes, parts, pumped }
   }
+
+  it("bounds both wait forms together, coalesces repeated ids and reuses a released slot", async () => {
+    const request = (id: number) => server({ exec_server_message: { id, ...(id % 2
+      ? { subagent_args: WAIT }
+      : { subagent_await_args: { agent_id: CHILD, timeout_ms: 60_000 } }) } })
+    let reads = 0
+    const { session, writes, pumped } = run("capacity", [
+      [() => true, waitExec],
+      ...Array.from({ length: 17 }, (_, i): [() => boolean, Uint8Array] => [() => true, request(58 + i)]),
+      [() => {
+        expect(session.childWaits?.size).toBe(16)
+        expect(reads).toBe(16)
+        return control(writes, "stream_close", 74) === 1
+      }, server({ exec_server_control_message: { abort: { id: 57 } } })],
+      [() => session.childWaits?.size === 15, request(75)],
+      [() => control(writes, "stream_close", 75) === 1, ended],
+    ])
+    session.childTasks = tasks(() => ++reads === 17
+      ? Promise.resolve({ state: "complete", text: "ready", calls: 0 }) : new Promise(() => {}))
+    try {
+      await pumped()
+      for (const [id, field] of [[73, "subagent_result"], [74, "subagent_await_result"]] as const) {
+        const reply = writes.map(bytes => decodeMessageSparse<any>("AgentClientMessage", bytes).exec_client_message)
+          .find(message => message?.id === id)
+        expect(reply[field].error).toMatchObject({ agent_id: CHILD, error: expect.stringContaining("Do not launch it again") })
+        expect(control(writes, "stream_close", id)).toBe(1)
+      }
+      expect(replies(writes, 75)[0].success.final_message).toBe("ready")
+      expect(control(writes, "stream_close", 57)).toBe(1)
+    } finally { sessionManager.close(session) }
+    expect(session.childWaits?.size).toBe(0)
+  })
 
   it("answers the wait beside the Run's other frames, without a host tool call", async () => {
     let finish = false

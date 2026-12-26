@@ -399,7 +399,7 @@ and [discussion #132](https://github.com/oakimov/cursor-opencode-provider/discus
 | OpenCode 1.x restart | A detached shell finishes while the server is down. Its original session receives one synthetic notice containing real shell output and finishes a follow-up turn after restart. |
 | OpenCode 2.x visibility and Stop | The owning session lists the Cursor-spawned shell as a native job. Cancelling it through the native job API prevents the payload from writing its completion marker. |
 | OpenCode 2.x restart | A managed daemon handoff restores the same job and shell handles. The original session receives one completion and finishes a follow-up turn. |
-| Parallel jobs, both majors | One turn starts two background shells that finish in reverse order. Each produces exactly one notice, matched on 2.x to its own shell handle. |
+| Parallel jobs, both majors | One turn starts two background shells that finish in reverse order. Each produces exactly one notice, matched on 2.x to its own shell handle. On 1.x the probe waits for each follow-up to finish before releasing the next job, so both completions use the idle session's synthetic notice path. |
 | Completion during compaction, both majors | A shell finishes after Cursor's summary request starts and before it ends. Compaction completes, and the session then receives one notice after the summary and finishes a follow-up turn. |
 | OpenCode 2.x hard deadline | The deadline wrapper from the checkout's build runs through the native shell API, without a model. It exits 124 without signalling its payload. The payload ignores the group SIGTERM the host sends and is gone after the host's SIGKILL. |
 

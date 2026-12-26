@@ -586,8 +586,10 @@ the parent. Choose an image-capable child model for image inspection.
 OpenCode's `subagent` tool returns at once and the child works in the
 background. The provider takes the child's id from the tool's structured
 result, never from printed text, and reports the launch to Cursor as a running
-background agent. OpenCode delivers a `<background-result>` message when the
-child goes idle.
+background agent. The launch result carries the OpenCode session id in
+`success.agent_id` even when there is no transcript. A follow-up prompt with
+that id in `resume_agent_id` goes to the same child's `sessionID`. OpenCode
+delivers a `<background-result>` message when the child goes idle.
 
 Cursor can wait for a background subagent with the request Cursor CLI also
 answers: a subagent resume that is read-only and has no prompt. The provider
@@ -634,6 +636,8 @@ in batches as the project is used.
 OpenCode's session API confirms that the child belongs to the waiting session,
 before and after its messages are read. This also holds for a child that an
 earlier turn or Run started. A wait needs the `subagent` tool to be available in the current turn.
+Each Run accepts up to 16 simultaneous waits across both request types.
+Additional waits receive an error. The children keep running.
 
 ## File editing
 

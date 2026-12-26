@@ -85,7 +85,7 @@ import { isDebugEnabled, trace, traceRequestContextPaths, traceToolList, traceVe
 import { isStoppedShellFailure, toolResultFailure, type ToolRefusal } from "./opencode2/tool-results.js"
 import { isExchangeableApiKey } from "./auth.js"
 import { resolveBearerToken } from "./auth-renewal.js"
-import { awaitChildTask, childWaitRequest } from "./child-task.js"
+import { awaitChildTask, childWaitRefusal, childWaitRequest } from "./child-task.js"
 import { refreshMentionedTranscripts } from "./child-transcript.js"
 import { buildRunRequest, buildHeartbeat, buildCancelAction, buildExecHeartbeat } from "./protocol/request.js"
 import { onHostInterrupt } from "./host-interrupt.js"
@@ -8750,8 +8750,12 @@ export async function pump(
           const permitted = () => session.allowTools && !isPlanTurnEnding() && !session.sessionPermissionsUnavailable
             && advertisedToolNameSet.has("subagent")
             && (!session.permittedToolNames?.size || session.permittedToolNames.has("subagent"))
-          trace(`exec: waiting for a background subagent id=${esmId} permitted=${permitted()}`)
-          void awaitChildTask(session, esmId, childWait, permitted)
+          const refusal = childWaitRefusal(session, esmId, childWait)
+          if (refusal) await writeExecFrames(refusal, `refuse subagent wait id=${esmId}`)
+          else {
+            trace(`exec: waiting for a background subagent id=${esmId} permitted=${permitted()}`)
+            void awaitChildTask(session, esmId, childWait, permitted)
+          }
           if (displayCallId) session.displayToolCalls.delete(displayCallId)
           disposeExecCall()
           if (closeIfParallelStepComplete()) return

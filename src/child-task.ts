@@ -30,6 +30,24 @@ const ARRIVES_BY_ITSELF = "Do not launch it again: its result arrives automatica
 /** `timeoutMs` is set for `SubagentAwait` only. Cursor bounds the other form by aborting the exec. */
 export type ChildWait = { agentId: string; timeoutMs?: number }
 
+// Each wait owns a heartbeat and up to two host polls per second. Both
+// request forms share one budget per Run, independent of the child count.
+const MAX_CHILD_WAITS = 16
+
+/** Undefined admits a new wait. A repeated open exec already owns its reply.
+ * The pump must drain excess replies inline to bound the write queue too. */
+export function childWaitRefusal(session: CursorSession, id: number, wait: ChildWait): Uint8Array[] | undefined {
+  const waits = session.childWaits
+  if (waits?.has(id)) return []
+  if (!waits || waits.size < MAX_CHILD_WAITS) return undefined
+  const field = wait.timeoutMs === undefined ? "subagent_result" : "subagent_await_result"
+  const error = { agent_id: wait.agentId, error: `Too many concurrent subagent waits. ${ARRIVES_BY_ITSELF}` }
+  return [
+    encodeMessage("AgentClientMessage", { exec_client_message: { id, [field]: { error } } }),
+    buildExecStreamClose(id),
+  ]
+}
+
 /**
  * Cursor's two requests to wait for a background child, or undefined for any other exec:
  * - `subagent_await_args` #37, which Cursor IDE answers (`awaitBackgroundSubagentBounded`);
@@ -149,10 +167,14 @@ export async function awaitChildTask(
     return ended ? interrupted() : { still_running: { agent_id: agentId, ...named } }
   }
 
+  let heartbeatPending = false
   const heartbeat = setInterval(() => {
     if (!live()) return abort()
+    if (heartbeatPending) return
+    heartbeatPending = true
     // Like Cursor, a failed heartbeat is left to the Run's own transport handling.
-    void writeStreamMessage(stream, buildExecHeartbeat(execId), `subagent wait heartbeat id=${execId}`, live).catch(() => {})
+    void writeStreamMessage(stream, buildExecHeartbeat(execId), `subagent wait heartbeat id=${execId}`, live)
+      .catch(() => {}).finally(() => { heartbeatPending = false })
   }, HEARTBEAT_MS)
   heartbeat.unref?.()
   try {

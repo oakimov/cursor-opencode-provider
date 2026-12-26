@@ -36,6 +36,10 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Observe races while active.** Completed-file checks missed transient growth;
   a shell trace disproved a lost-TERM diagnosis. Stress the producer and inspect
   its actual wait/state transitions (`test/terminal-runner.test.ts`).
+  The classic parallel shell probe expected two synthetic parts even when
+  the second completion could reach an active Run directly. Finish each
+  follow-up before releasing the next job when testing idle delivery
+  (`test/review-scripts.test.ts`).
 - **Keep the live failure before deleting its session.** `scripts/live-shell.py`
   printed only a generic compaction or probe failure and then removed the
   temporary session, so the host error and transcript were gone. Print the
@@ -174,7 +178,9 @@ These are failure lessons shared by both hosts, not a replacement for
   every `Promise.race` against an abort already resolved, and the loop never
   yields to the event loop (`test/child-task.test.ts`). Include in-flight host
   lookups in the deadline and restart the pending frame's idle timer after the
-  last wait drains. Access and file ownership can change while a lookup or a
+  last wait drains. The held-frame limit does not cover waits running beside
+  the pump. Bound their admission and drain refusals before reading more.
+  Access and file ownership can change while a lookup or a
   queued reply waits. Recheck before writing so a stale refresh cannot undo
   a session deletion or overwrite a newer transcript.
   Take the host's error shape from what its plugin API throws, not from its core:
