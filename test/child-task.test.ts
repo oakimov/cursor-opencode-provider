@@ -182,6 +182,7 @@ describe("background child reader", () => {
     expect(await read([info({ outcome: "interrupted" })])).toEqual({ state: "failed" })
     expect(await read([info(), info({ outcome: "failed" })])).toEqual({ state: "failed" })
     expect(await read([info()], [])).toEqual({ state: "failed" })
+    expect(await read([info()], [...answer, { type: "assistant", finish: "stop" }])).toEqual({ state: "failed" })
     expect(await read([info()], answer.slice(0, 4))).toEqual({ state: "failed" })
     expect(await read([info()], [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "x".repeat(256 * 1024 + 1) }] }]))
       .toEqual({ state: "failed" })

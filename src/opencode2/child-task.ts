@@ -64,7 +64,12 @@ export function childTaskReader(host: Pick<SessionDomain, "get" | "context">): C
         text = ""
         calls = 0
       }
-      if (message?.type !== "assistant" || !Array.isArray(message.content)) continue
+      if (message?.type !== "assistant") continue
+      // Never return an earlier answer when the final record has no content.
+      if (!Array.isArray(message.content)) {
+        text = ""
+        continue
+      }
       const parts = message.content.map(record)
       calls += parts.filter(part => part?.type === "tool").length
       text = message.finish === "stop" ? parts.flatMap(part =>
