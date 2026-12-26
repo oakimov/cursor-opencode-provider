@@ -99,6 +99,7 @@ interface Entry {
   type: string
   size: number
   modified: string
+  modifiedMs: number
 }
 
 /** Every entry under `root`, up to a limit, without following links. */
@@ -109,7 +110,7 @@ function entries(root: string, names?: string[]): Entry[] {
     try {
       const stat = lstatSync(path.join(root, relative))
       const type = stat.isDirectory() ? "directory" : stat.isSymbolicLink() ? "link" : stat.isFile() ? "file" : "other"
-      found.push({ path: relative, type, size: stat.size, modified: stat.mtime.toISOString() })
+      found.push({ path: relative, type, size: stat.size, modified: stat.mtime.toISOString(), modifiedMs: stat.mtimeMs })
       if (type === "directory") for (const name of readdirSync(path.join(root, relative)).sort()) visit(path.join(relative, name))
     } catch {
       // Gone or unreadable: the rest still helps.
@@ -144,11 +145,24 @@ export function saveLeftovers(root: string, names: string[]): void {
   write("left", { entries: left, saved, savedIn: `${stem}-left`, processes: processes() })
 }
 
+/**
+ * When this log was last written, by the clock that dates files. That clock can
+ * be milliseconds behind or ahead of the one that dates events, so only this
+ * tells which test was running when a file changed.
+ */
+function fileClock(): number | undefined {
+  try {
+    return lstatSync(path.join(directory!, `${stem}.jsonl`)).mtimeMs
+  } catch {
+    return undefined
+  }
+}
+
 export function testStarted(): void {
   if (!directory) return
   const state = (expect as unknown as { getState?: () => { currentTestName?: string } }).getState?.()
   current = { name: state?.currentTestName ?? "(unnamed)", startedAt: performance.now(), printed: 0 }
-  write("start", { test: current.name })
+  write("start", { test: current.name, fileClock: fileClock() })
 }
 
 export function testEnded(tmp: string): void {

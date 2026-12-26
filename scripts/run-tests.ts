@@ -42,8 +42,6 @@ const LIMIT_MINUTES = Number(process.env.CURSOR_TEST_LIMIT_MINUTES) || 20
 const OUTPUT_GRACE_MS = 5_000
 /** How long to try to stop what the run started. */
 const STOP_LIMIT_MS = 15_000
-/** File times come from a coarser clock: up to one 4 ms kernel tick behind, and saved without its fraction. */
-const FILE_CLOCK_LAG_MS = 5
 const OUTPUT_LIMIT = 64 * 1024 * 1024
 const PRINT_LIMIT = 48 * 1024
 
@@ -320,19 +318,19 @@ function describeFailure(run: Run, failure: Failure, index: number): string {
     }
     if (event.event === "left" && wholeFile) {
       const { entries, saved, savedIn, processes } = event as unknown as {
-        entries: { path: string; type: string; size: number; modified: string }[]
+        entries: { path: string; type: string; size: number; modified: string; modifiedMs: number }[]
         saved: string[]
         savedIn: string
         processes: string[]
       }
       parts.push("", "   Left in TMPDIR:", indent(entries.map((entry) => `${entry.modified} ${entry.type} ${entry.size} ${entry.path}`).join("\n")),
         `   ${saved.length} of them saved in files/${savedIn}/.`, "   Still running:", indent(processes.join("\n") || "(nothing)"))
-      // The test that was running when an entry was last changed probably wrote it.
       for (const entry of entries.slice(0, 5)) {
-        const at = Date.parse(entry.modified)
-        const starts = log!.events.filter((candidate) => candidate.event === "start" && candidate.at <= at + FILE_CLOCK_LAG_MS)
-        const running = starts.filter((candidate, index) => candidate.at > at || (starts[index + 1]?.at ?? Infinity) > at)
-        if (running.length) parts.push(`   ${entry.path} last changed during: ${running.map((candidate) => candidate.test).join(" or ")}`)
+        const running = testsAt(log!, entry.modifiedMs)
+        if (running.length) {
+          parts.push(`   ${entry.path} last changed during: ${running.length > 5
+            ? `one of ${running.length} tests from ${running[0]} to ${running.at(-1)}` : running.join(" or ")}`)
+        }
       }
     }
   }
@@ -372,6 +370,18 @@ export function report(run: Run): string {
       ...slower.map(([file, ms]) => `  ${file}: ${seconds(ms)}, recorded ${seconds(run.recorded[file]!)}`))
   }
   return `${parts.join("\n")}\n`
+}
+
+/**
+ * The tests that can have changed a file at this time, one of which probably
+ * wrote it. Both times are from the clock that dates files. It advances in
+ * steps, so tests that follow each other within one step cannot be told apart.
+ */
+function testsAt(log: FileLog, modifiedMs: number): string[] {
+  const starts = log.events.flatMap(({ event, test, fileClock }) =>
+    event === "start" && typeof fileClock === "number" ? [{ test: String(test), fileClock }] : [])
+  return starts.filter(({ fileClock }, index) =>
+    fileClock <= modifiedMs && (starts[index + 1]?.fileClock ?? Infinity) >= modifiedMs).map(({ test }) => test)
 }
 
 /** The TMPDIR root of a test file's process. test/preload.ts makes it; any other path is ignored. */

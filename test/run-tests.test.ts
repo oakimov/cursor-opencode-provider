@@ -106,16 +106,18 @@ describe("a failed run", () => {
   test("explains each failure after its processes and TMPDIR are gone, without credentials", async () => {
     const projects: string[] = []
     try {
-      const modes = await Promise.allSettled([explains({ GITHUB_ACTIONS: "" }), explains({ GITHUB_ACTIONS: "true", AGENT: "0" })])
+      const modes = await Promise.allSettled([explains({ GITHUB_ACTIONS: "" }), explains({ GITHUB_ACTIONS: "true", AGENT: "0" }, ["--preload", "./test/clock.ts"])])
       for (const mode of modes) if (mode.status === "rejected") throw mode.reason
       expect(runLeftovers()).toEqual([])
     } finally {
       projects.forEach(clear)
     }
 
-    async function explains(mode: NodeJS.ProcessEnv) {
+    async function explains(mode: NodeJS.ProcessEnv, options: string[] = []) {
       const { directory, results, env } = project({
         "failing.test.ts": failing,
+        // On some machines the clock that dates files is well behind this one.
+        "clock.ts": "const now = performance.now.bind(performance)\nperformance.now = () => now() + 40\n",
         "crash.test.ts": `import { test } from "bun:test"
 import { spawn } from "node:child_process"
 import fs from "node:fs"
@@ -133,7 +135,7 @@ test("kills its own process", async () => {
       })
       projects.push(directory)
       const summary = path.join(directory, "summary.md")
-      const runner = spawn(process.execPath, [path.join(root, "scripts/run-tests.ts"), "--parallel=3", "--timeout=5000"], {
+      const runner = spawn(process.execPath, [path.join(root, "scripts/run-tests.ts"), "--parallel=3", "--timeout=5000", ...options], {
         cwd: directory, env: { ...env, ...mode, GITHUB_STEP_SUMMARY: summary }, stdio: ["ignore", "pipe", "pipe"],
       })
       const [stdout, stderr, status] = await Promise.all([
