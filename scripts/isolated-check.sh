@@ -43,6 +43,9 @@
 # Unless a completed install is recorded for this checkout's bun.lock,
 # the check runs bun install --frozen-lockfile here once, before any
 # mount of those dependencies and before CURSOR_API_KEY is passed.
+# That install runs in its own session: TERM, INT, HUP, or QUIT sent only
+# to this script is forwarded, and the check waits until the install and
+# its children have stopped. A cancelled install writes no completion marker.
 #
 # This checkout's scripts/live-shell.py, scripts/live-switch.py and
 # scripts/live-image.py need no flag. Each runs with that same trust decision
@@ -1303,8 +1306,10 @@ check_live_pricing() {
 # Install this trusted checkout's own dependencies unless a completed
 # install is recorded for the current bun.lock. The archived pull-request
 # tree is never the install root: its bun install stays inside the sandbox.
-# CURSOR_API_KEY is unset for this command. A failed install returns bun's
-# status and does not record completion.
+# CURSOR_API_KEY is unset for this command. The install runs as its own
+# session so a signal sent only to this script stops it and its children.
+# A failed or cancelled install returns that status and does not record
+# completion.
 check_harness_deps_ready=0
 check_harness_lock_hash() {
   [[ -f "$ROOT/bun.lock" ]] || return 1
@@ -1324,9 +1329,11 @@ check_install_harness_deps() {
     return 0
   fi
   local code=0 hash
-  (cd "$ROOT" && env -u CURSOR_API_KEY bun install --frozen-lockfile) || code=$?
+  isolate_supervise "$ROOT" env -u CURSOR_API_KEY bun install --frozen-lockfile || code=$?
   if [[ "$code" -ne 0 ]]; then
-    echo "bun install --frozen-lockfile failed in the harness checkout (exit ${code})." >&2
+    if [[ "$code" -lt 128 ]]; then
+      echo "bun install --frozen-lockfile failed in the harness checkout (exit ${code})." >&2
+    fi
     return "$code"
   fi
   if [[ ! -d "$ROOT/node_modules" ]]; then
@@ -1382,9 +1389,6 @@ check_main() {
   if [[ "$check_ask_tools" -eq 1 ]]; then
     check_require_tools || exit 2
   fi
-  # Trusted checkout only, before fetch, archive, sandbox mounts, or the key.
-  check_install_harness_deps || exit $?
-
   trap check_cleanup EXIT
   local fetched
   fetched="$(check_fetch_commit)" || exit 2
@@ -1400,6 +1404,14 @@ check_main() {
       exit 2
     fi
   fi
+  compare_dir="$(mktemp -d "${TMPDIR:-/tmp}/cursor-pr-compare-${pr}.XXXXXX")"
+  check_open_logs "$fetched"
+  # Trusted checkout only, before archive, sandbox mounts, or the key.
+  local install_code=0
+  check_kept HARNESS_INSTALL check_install_harness_deps || install_code=$?
+  if [[ "$install_code" -ne 0 ]]; then
+    exit "$install_code"
+  fi
   worktree="$(mktemp -d "${TMPDIR:-/tmp}/cursor-pr-check-${pr}.XXXXXX")"
   # Archive the recorded commit: the pull request can move while git archive runs.
   git -C "$ROOT" archive "$fetched" | tar -x -C "$worktree"
@@ -1411,8 +1423,6 @@ check_main() {
 
   echo "Check root: $worktree"
   echo "Pull request: $pr"
-  compare_dir="$(mktemp -d "${TMPDIR:-/tmp}/cursor-pr-compare-${pr}.XXXXXX")"
-  check_open_logs "$fetched"
   local checks=0
   check_step INSTALL bun install --frozen-lockfile --ignore-scripts || checks=$?
   if [[ "$checks" -eq 2 ]]; then

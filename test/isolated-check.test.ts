@@ -1490,6 +1490,189 @@ exit 0
         expect(result.stdout.split("\n").filter((line) => line.includes("key="))).toEqual([ran])
       })
 
+      it("keeps a failed harness install log under test-results", () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-harness-install-log-"))
+        const origin = path.join(directory, "origin")
+        const checkout = path.join(directory, "checkout")
+        const results = path.join(directory, "results")
+        const bin = path.join(directory, "bin")
+        const env = without(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"], {
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_AUTHOR_NAME: "test", GIT_AUTHOR_EMAIL: "test@example.invalid",
+          GIT_COMMITTER_NAME: "test", GIT_COMMITTER_EMAIL: "test@example.invalid",
+        })
+        const git = (...args: string[]) => {
+          const result = run("git", args, { cwd: directory, env })
+          if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`)
+          return result.stdout.trim()
+        }
+        try {
+          git("init", "-q", "-b", "main", origin)
+          fs.mkdirSync(path.join(origin, "src"), { recursive: true })
+          fs.writeFileSync(path.join(origin, "src", "host-steer.ts"), "base\n")
+          git("-C", origin, "add", "-A")
+          git("-C", origin, "commit", "-q", "-m", "base")
+          const base = git("-C", origin, "rev-parse", "HEAD")
+          git("clone", "-q", origin, checkout)
+          fs.writeFileSync(path.join(checkout, "bun.lock"), "{}\n")
+          fs.mkdirSync(path.join(checkout, "scripts", "lib"), { recursive: true })
+          fs.copyFileSync(path.join(root, "scripts/lib/keep_output.py"), path.join(checkout, "scripts/lib/keep_output.py"))
+          fs.copyFileSync(path.join(root, "scripts/lib/secret-patterns.json"), path.join(checkout, "scripts/lib/secret-patterns.json"))
+          fs.mkdirSync(bin)
+          fs.writeFileSync(path.join(bin, "bun"), [
+            "#!/bin/sh",
+            'if [ "$1" = "--version" ]; then echo 1.5.0; exit 0; fi',
+            'if [ "$1" = "install" ]; then echo bun-install-failed >&2; exit 7; fi',
+            'echo "unexpected bun $*" >&2',
+            "exit 1",
+            "",
+          ].join("\n"))
+          fs.chmodSync(path.join(bin, "bun"), 0o755)
+          fs.writeFileSync(path.join(origin, "src", "host-steer.ts"), "reviewed\n")
+          git("-C", origin, "add", "-A")
+          git("-C", origin, "commit", "-q", "-m", "reviewed")
+          const reviewed = git("-C", origin, "rev-parse", "HEAD")
+          git("-C", origin, "update-ref", "refs/pull/156/head", reviewed)
+          const result = bashHere(`
+            set -euo pipefail
+            source scripts/isolated-check.sh
+            ROOT="$CHECKOUT"
+            check_base_commit="$BASE_SHA"
+            check_pr_base_sha() { printf '%s\\n' "$BASE_SHA"; }
+            check_main 156
+          `, {
+            ...env,
+            CHECKOUT: checkout,
+            BASE_SHA: base,
+            CURSOR_REVIEW_TRUST: "1",
+            CURSOR_REVIEW_TRUST_SHA: reviewed,
+            CURSOR_API_KEY: "harmless",
+            CURSOR_TEST_RESULTS: results,
+            PATH: `${bin}${path.delimiter}${SYSTEM_PATH}`,
+          })
+          expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(7)
+          const logs = result.stdout.match(/^CHECK_LOGS=(.+)$/m)?.[1]
+          expect(logs, result.stdout).toBeTruthy()
+          expect(path.dirname(logs!)).toBe(results)
+          const saved = fs.readdirSync(logs!).map((name) => fs.readFileSync(path.join(logs!, name), "utf8")).join("\n")
+          expect(saved).toContain("bun-install-failed")
+          expect(saved).toContain("bun install --frozen-lockfile failed in the harness checkout (exit 7).")
+          expect(fs.existsSync(path.join(checkout, "node_modules", ".harness-install"))).toBe(false)
+        } finally {
+          fs.rmSync(directory, { recursive: true, force: true })
+        }
+      })
+
+      it("stops a cancelled harness install and writes no completion marker", async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-harness-install-cancel-"))
+        const origin = path.join(directory, "origin")
+        const checkout = path.join(directory, "checkout")
+        const bin = path.join(directory, "bin")
+        const ready = path.join(directory, "ready")
+        const childPid = path.join(directory, "child.pid")
+        const writes = path.join(directory, "writes")
+        const marker = `harness-install-cancel-${process.pid}`
+        const env = without(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"], {
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_AUTHOR_NAME: "test", GIT_AUTHOR_EMAIL: "test@example.invalid",
+          GIT_COMMITTER_NAME: "test", GIT_COMMITTER_EMAIL: "test@example.invalid",
+        })
+        const git = (...args: string[]) => {
+          const result = run("git", args, { cwd: directory, env })
+          if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`)
+          return result.stdout.trim()
+        }
+        const alive = () => {
+          const listing = spawnSync("ps", ["-A", "-o", "pid=,args="], { encoding: "utf8" })
+          if (listing.status !== 0) throw new Error(`ps failed: ${listing.stderr}`)
+          return listing.stdout.split("\n").some((line) => line.includes(marker))
+        }
+        try {
+          git("init", "-q", "-b", "main", origin)
+          fs.mkdirSync(path.join(origin, "src"), { recursive: true })
+          fs.writeFileSync(path.join(origin, "src", "host-steer.ts"), "base\n")
+          git("-C", origin, "add", "-A")
+          git("-C", origin, "commit", "-q", "-m", "base")
+          const base = git("-C", origin, "rev-parse", "HEAD")
+          git("clone", "-q", origin, checkout)
+          fs.writeFileSync(path.join(checkout, "bun.lock"), "{}\n")
+          fs.mkdirSync(bin)
+          fs.writeFileSync(path.join(bin, "bun"), [
+            "#!/bin/sh",
+            'if [ "$1" = "--version" ]; then echo 1.5.0; exit 0; fi',
+            'if [ "$1" = "install" ]; then',
+            "  mkdir -p node_modules",
+            `  /bin/sh -c 'trap "" TERM INT; echo $$ > "$CHILD_PID"; echo ready > "$READY"; while :; do echo tick >> "$WRITES"; sleep 0.1; done' ${marker} &`,
+            "  wait",
+            "fi",
+            'echo "unexpected bun $*" >&2',
+            "exit 1",
+            "",
+          ].join("\n"))
+          fs.chmodSync(path.join(bin, "bun"), 0o755)
+          fs.writeFileSync(path.join(origin, "src", "host-steer.ts"), "reviewed\n")
+          git("-C", origin, "add", "-A")
+          git("-C", origin, "commit", "-q", "-m", "reviewed")
+          const reviewed = git("-C", origin, "rev-parse", "HEAD")
+          git("-C", origin, "update-ref", "refs/pull/156/head", reviewed)
+          const child = spawn("bash", ["-c", `
+            set -euo pipefail
+            source scripts/isolated-check.sh
+            ROOT="$CHECKOUT"
+            check_base_commit="$BASE_SHA"
+            check_pr_base_sha() { printf '%s\\n' "$BASE_SHA"; }
+            check_main 156
+          `], {
+            cwd: root,
+            env: {
+              ...env,
+              CHECKOUT: checkout,
+              BASE_SHA: base,
+              CURSOR_REVIEW_TRUST: "1",
+              CURSOR_REVIEW_TRUST_SHA: reviewed,
+              CURSOR_API_KEY: "harmless",
+              CURSOR_TEST_RESULTS: path.join(directory, "results"),
+              ISOLATE_TERM_GRACE: "1",
+              READY: ready,
+              CHILD_PID: childPid,
+              WRITES: writes,
+              PATH: `${bin}${path.delimiter}${SYSTEM_PATH}`,
+            },
+          })
+          let stdout = ""
+          let stderr = ""
+          child.stdout.on("data", (chunk) => (stdout += chunk))
+          child.stderr.on("data", (chunk) => (stderr += chunk))
+          const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)))
+          const started = Date.now()
+          while (!fs.existsSync(ready)) {
+            if (child.exitCode !== null || child.signalCode !== null) {
+              throw new Error(`install did not start\n${stdout}\n${stderr}`)
+            }
+            if (Date.now() - started > 20_000) throw new Error(`install did not start\n${stdout}\n${stderr}`)
+            await new Promise((resolve) => setTimeout(resolve, 50))
+          }
+          child.kill("SIGTERM")
+          const code = await Promise.race([
+            exited,
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`no exit after SIGTERM\n${stdout}\n${stderr}`)), 20_000)),
+          ])
+          expect(code, `${stdout}\n${stderr}`).toBe(143)
+          expect(alive(), `${stdout}\n${stderr}`).toBe(false)
+          expect(fs.existsSync(path.join(checkout, "node_modules", ".harness-install"))).toBe(false)
+        } finally {
+          const listing = spawnSync("ps", ["-A", "-o", "pid=,args="], { encoding: "utf8" })
+          for (const line of listing.stdout.split("\n")) {
+            if (!line.includes(marker)) continue
+            const pid = Number.parseInt(line, 10)
+            if (pid > 1) try { process.kill(pid, "SIGKILL") } catch { /* already gone */ }
+          }
+          fs.rmSync(directory, { recursive: true, force: true })
+        }
+      })
+
       it("does not run for a diff that does not touch compaction, flag or not", () => {
         for (const selected of [[], ["--live-compaction"]] as Array<Array<keyof typeof runners>>) {
           const result = checkLive(selected, { changed: "README.md" })

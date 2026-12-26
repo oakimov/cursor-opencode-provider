@@ -18,6 +18,8 @@
 - A background shell whose supervisor is killed during or right after startup no longer leaves its output process, watchdog, other helpers, or command group running, even before their PID files are written, and does not remove its job directory until every job process has stopped ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - Helper discovery still finds a live process when the cache path contains non-ASCII characters and the host locale is `C` ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - A failed harness dependency install is retried on the next `scripts/isolated-check.sh` run, even when that failure left `node_modules` behind ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- Cancelling `scripts/isolated-check.sh` during the harness dependency install stops that install and its children, and writes no completion marker ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
+- A failed harness dependency install keeps its output in the directory `CHECK_LOGS=` names ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 
 ## [0.11.0] - 2026-12-25
 

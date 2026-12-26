@@ -1296,6 +1296,12 @@ These are failure lessons shared by both hosts, not a replacement for
   incomplete harness dependencies. Record completion only after the install
   exits 0, keyed to the `bun.lock` hash, and reinstall when that record is
   missing or stale (`reinstalls after a failed harness install left node_modules`).
+  The same install starts in its own session, before the archive, and a
+  signal sent only to `scripts/isolated-check.sh` stops it and its children
+  without writing the completion marker (`stops a cancelled harness install
+  and writes no completion marker`). Open the check logs before that install,
+  or a failed install exits with its error only on the console
+  (`keeps a failed harness install log under test-results`).
 - **A removed temp dir can come back.** Tests left about 200 TMPDIR entries per
   run ([#102](https://github.com/oakimov/cursor-opencode-provider/issues/102)):
   cutting the whole project-folder path put it outside a long cache root;
