@@ -115,6 +115,10 @@ describe("background child launch receipts", () => {
       ["parent", call, receipt().output.output],
       ["parent", call, undefined],
     ] as const) expect(captureChildLaunch(parent, id, value)).toBe(false)
+    expect(captureChildLaunch("parent", call, receipt())).toBe(true)
+    expect(captureChildLaunch("parent", call, receipt())).toBe(true)
+    expect(captureChildLaunch("parent", call, receipt("ses_other"))).toBe(false)
+    expect(session.pending.get(12)?.resultMetadata?.hostChildID).toBe(CHILD)
     session.hostInterrupted = "stopped"
     expect(captureChildLaunch("parent", call, receipt())).toBe(false)
   })
@@ -188,6 +192,30 @@ describe("background child reader", () => {
 describe("SubagentAwait status", () => {
   const ask = (session: CursorSession, timeout_ms = 0, permitted = true, agent_id: unknown = CHILD) =>
     childTaskStatus(session, { agent_id, timeout_ms }, permitted)
+
+  it("keeps a launch receipt on resend but drops it when the same session starts another Run", async () => {
+    let reads = 0
+    const session = awaiting(async () => {
+      reads++
+      return { state: "complete", text: "from the first Run", calls: 1 }
+    })
+    session.runId = "first"
+    sessionManager.replaceStream(session, liveRun("resend").session.stream, "first")
+    expect(await ask(session)).toHaveProperty("complete")
+    const pending = ask(session)
+    sessionManager.replaceStream(session, liveRun("continuation").session.stream, "second")
+    expect(await pending).toEqual({ not_found: { agent_id: CHILD } })
+    expect(await ask(session)).toEqual({ not_found: { agent_id: CHILD } })
+    expect(reads).toBe(2)
+  })
+
+  it("drops an in-flight result if subagent access is withdrawn before the host answers", async () => {
+    const session = awaiting(async () => ({ state: "complete", text: "old answer", calls: 1 }))
+    session.permittedToolNames = new Set(["subagent"])
+    const pending = ask(session)
+    session.permittedToolNames = new Set(["read"])
+    expect(await pending).toEqual({ not_found: { agent_id: CHILD } })
+  })
 
   it("maps each child state to Cursor's result", async () => {
     expect(await ask(awaiting(async () => ({ state: "complete", text: "ready", calls: 2 }))))

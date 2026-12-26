@@ -28,6 +28,8 @@ export function captureChildLaunch(parent: string, callID: string, value: unknow
     if (pending.state !== "pending" || pending.bridged || pending.toolName !== "subagent"
       || (pending.resultField !== "subagent_result" && pending.resultField !== "mcp_result")
       || `cursor_${session.sessionId}_${exec}` !== callID) continue
+    // Repeated notifications cannot redirect an already matched launch.
+    if (pending.resultMetadata?.hostChildID !== undefined) return pending.resultMetadata.hostChildID === id
     pending.resultMetadata = { ...pending.resultMetadata, hostChildID: id }
     return true
   }

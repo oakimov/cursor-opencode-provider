@@ -37,7 +37,11 @@ export async function childTaskStatus(
     || session.sessionPermissionsUnavailable) return unavailable
   const missing = { not_found: { agent_id } }
   let expired = false
-  const revoked = () => expired || session.closed || !!session.hostInterrupted || !session.childTaskIds?.has(agent_id)
+  const receipts = session.childTaskIds
+  const revoked = () => expired || session.closed || !!session.hostInterrupted || !session.allowTools
+    || session.planReviewDeclined || session.sessionPermissionsUnavailable || session.openCodeSessionId !== parent
+    || session.childTaskIds !== receipts || !receipts?.has(agent_id)
+    || (session.permittedToolNames && !session.permittedToolNames.has("subagent"))
   if (revoked()) return missing
   const deadline = Date.now() + Math.min(MAX_WAIT_MS, Math.max(0, Number(args.timeout_ms) || 0))
   const poll = async () => {
