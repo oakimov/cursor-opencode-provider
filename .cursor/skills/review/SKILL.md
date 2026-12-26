@@ -662,8 +662,9 @@ environment or unknown failure does not qualify, and neither does `clean`.
 
 A diff that touches compaction runs the live compaction check under the same
 trust variables, with or without `--live-compaction`. It mounts the harness
-checkout's own `src` and `node_modules`, so run `bun install --frozen-lockfile`
-there first; without it the run is named in `live_needed`. The trigger
+checkout's own `src` and `node_modules`. `scripts/isolated-check.sh` installs
+the harness checkout's dependencies itself, and counts them ready only after a
+completed install that matches `bun.lock`. A failed install fails the run. The trigger
 (`CHECK_COMPACTION_PATHS`) is `src/compaction-run.ts`,
 `src/opencode2/compaction-hook.ts`, `src/language-model.ts`, `src/plugin.ts`,
 `src/plugin-opencode2.ts`, `src/host-steer.ts`, `src/host-history-rewrite.ts`,

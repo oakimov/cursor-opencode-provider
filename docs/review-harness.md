@@ -372,9 +372,10 @@ check with the same trust variables, with or without `--live-compaction`; the
 flag never runs it for a diff that does not. The harness checks the PR diff
 before forwarding the key. The
 boundary mounts this checkout's `src` and `node_modules` beside `scripts`
-so the context helper loads this checkout's catalog. Run
-`bun install --frozen-lockfile` in the harness checkout first: without its
-`node_modules` the run is skipped, gets no key, and is named in `live_needed`. On macOS, the harness
+so the context helper loads this checkout's catalog. `scripts/isolated-check.sh`
+installs the harness checkout's dependencies itself, and counts them ready only
+after a completed install that matches `bun.lock`. A failed install fails the
+run. On macOS, the harness
 stages these three directories under a private parent so Bun can resolve
 dependencies without access to the rest of the checkout. The
 local equivalent, `scripts/live-compaction.sh`, plants facts, forces two
