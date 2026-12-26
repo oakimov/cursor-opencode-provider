@@ -263,4 +263,22 @@ describe("SubagentAwait on the Run stream", () => {
     expect(parts.some(part => part.type === "tool-call")).toBe(false)
     expect(parts.some(part => part.type === "finish")).toBe(true)
   })
+
+  it("fails the Run when the answer cannot be written", async () => {
+    const { session } = liveRun("unwritable", [
+      encodeMessage("AgentServerMessage", { exec_server_message: { id: 57, subagent_await_args: { agent_id: CHILD, timeout_ms: 0 } } }),
+      encodeMessage("AgentServerMessage", { interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } } }),
+    ])
+    session.childTaskIds = new Set([CHILD])
+    session.readChildTask = async () => ({ state: "complete", text: "ready", calls: 1 })
+    session.stream.write = () => { throw new Error("write failed") }
+    const parts: any[] = []
+    const errors: unknown[] = []
+    const failure = await pump(session, {
+      enqueue(part: unknown) { parts.push(part) }, error(error: unknown) { errors.push(error) },
+    } as any, { textId: "t", reasoningId: "r" }).then(() => undefined, (error: unknown) => error)
+    const reported = [failure, ...errors, ...parts.filter(part => part.type === "error").map(part => part.error)].map(String).join("\n")
+    expect(reported).toContain("subagent-await reply failed")
+    expect(parts.some(part => part.type === "finish" && part.finishReason?.unified === "stop")).toBe(false)
+  })
 })
