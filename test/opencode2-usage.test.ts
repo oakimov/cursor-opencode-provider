@@ -449,21 +449,18 @@ describe("cursor.usage RPC", () => {
     now += 31_000
     hold = true
     service.executionEnded("s")
-    await settle()
-    expect(tokens).toHaveLength(6)
+    await waitUntil(() => tokens.length === 6)
     // The login switches meanwhile; the second account's usage is shown.
     const switched = h.emitted.length
     h.token = second
     service.credentialChanged()
-    await settle()
     const shown = () => h.emitted.slice(switched).map(used)
-    expect(shown().at(-1)).toBe(90)
+    await waitUntil(() => shown().at(-1) === 90)
 
     // The slow read ends: it is read again for the second account, never shown as the first's.
     const before = shown().length
     release()
-    await settle()
-    expect(shown().length).toBeGreaterThan(before)
+    await waitUntil(() => shown().length > before)
     expect(new Set(shown())).toEqual(new Set([90]))
     await service.dispose()
   })
