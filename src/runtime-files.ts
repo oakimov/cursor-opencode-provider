@@ -69,6 +69,54 @@ export function runtimeRootFromContext(context: Record<string, unknown> | undefi
     ? env.project_folder : undefined
 }
 
+/**
+ * Cursor's place for a background child's transcript (`agent-transcript` package, kind `subagent`):
+ * `agent-transcripts/<parent>/subagents/<child>.jsonl` under the project folder.
+ */
+const TRANSCRIPTS = "agent-transcripts"
+const TRANSCRIPT_ID = /^[\w-]{1,200}$/
+
+function transcriptFolder(root: string, parent: string, create = false): string {
+  if (!TRANSCRIPT_ID.test(parent)) throw new Error("Unsupported transcript owner id")
+  if (create) runtimeLayout(root, true)
+  let folder = path.resolve(root)
+  for (const name of [TRANSCRIPTS, parent, "subagents"]) directory(folder = path.join(folder, name), create)
+  return folder
+}
+
+/** The transcript's path, with an empty file when there is none yet, as Cursor IDE reports it. */
+export function openChildTranscript(root: string | undefined, parent: string, child: string): string | undefined {
+  if (!root || !TRANSCRIPT_ID.test(child)) return undefined
+  try {
+    const target = path.join(transcriptFolder(root, parent, true), `${child}.jsonl`)
+    try { fs.writeFileSync(target, "", { flag: "wx", mode: 0o600 }) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+    }
+    return target
+  } catch (error) {
+    trace(`subagent transcript: unavailable: ${errorText(error)}`)
+    return undefined
+  }
+}
+
+/** Replace the whole file at once: a reader never sees half of it. */
+export function writeChildTranscript(target: string, content: string): void {
+  const temporary = path.join(path.dirname(target), `.${randomUUID()}`)
+  try {
+    fs.writeFileSync(temporary, content, { flag: "wx", mode: 0o600 })
+    replaceFileSync(temporary, target)
+  } finally { fs.rmSync(temporary, { force: true }) }
+}
+
+/** Children of this parent that have a transcript. */
+export function childTranscripts(root: string | undefined, parent: string): string[] {
+  if (!root) return []
+  try {
+    return fs.readdirSync(transcriptFolder(root, parent))
+      .flatMap(name => name.endsWith(".jsonl") ? [name.slice(0, -".jsonl".length)] : [])
+  } catch { return [] /* no child of this session has one */ }
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
@@ -89,9 +137,14 @@ function sameDirectory(candidate: string, expected: string): boolean {
  * including the runtime folders themselves, other names inside them, and
  * paths that resolve elsewhere, belongs to the host's own tools.
  */
-function metadataTarget(root: string, requested: string): { target: string; kind: "spill" | "terminal" } | undefined {
+function metadataTarget(root: string, requested: string): { target: string; kind: "spill" | "terminal" | "transcript"; owner?: string } | undefined {
   if (!path.isAbsolute(requested)) return undefined
   const target = path.resolve(requested)
+  const [folder, owner, subagents, file, ...rest] = path.relative(path.resolve(root), target).split(path.sep)
+  if (folder === TRANSCRIPTS && subagents === "subagents" && file?.endsWith(".jsonl") && !rest.length
+    && TRANSCRIPT_ID.test(owner!) && TRANSCRIPT_ID.test(file.slice(0, -".jsonl".length))) {
+    return { target, kind: "transcript", owner }
+  }
   const parent = path.dirname(target)
   const name = path.basename(target)
   for (const [folder, kind] of [["agent-tools", "spill"], ["terminals", "terminal"]] as const) {
@@ -430,7 +483,7 @@ export async function runtimeExecMessages(
     const layout = runtimeLayout(root, variant === "write_args")
     maintainRuntimeFiles(layout)
     if (variant === "write_args") {
-      if (target.kind !== "spill") throw new Error("Terminal records are writable only by their owning runner")
+      if (target.kind !== "spill") throw new Error("Terminal records and subagent transcripts are read-only")
       const data = args.file_bytes
       let content = typeof args.file_text === "string" ? args.file_text : undefined
       if (data instanceof Uint8Array && data.length) {
@@ -441,6 +494,10 @@ export async function runtimeExecMessages(
       if (content === undefined || content.includes("\0")) throw new Error("Catalog spill must contain UTF-8 text")
       result = await writeSpill(layout, target.target, content)
     } else {
+      if (target.kind === "transcript") {
+        if (target.owner !== sessionKey) throw Object.assign(new Error("Transcript not found"), { code: "ENOENT" })
+        transcriptFolder(root, target.owner!)
+      }
       if (target.kind === "terminal") {
         // Native OpenCode 2.x views mirror the host output file into this record.
         const native = refreshNativeTerminalIfMapped(target.target, sessionKey)
@@ -461,6 +518,31 @@ export async function runtimeExecMessages(
     encodeMessage("AgentClientMessage", { exec_client_message: { id: message.id, [resultField]: result } }),
     encodeMessage("AgentClientMessage", { exec_client_control_message: { stream_close: { id: message.id } } }),
   ]
+}
+
+/** Delete aged transcripts and the folders they leave empty. Returns the budget that is left. */
+function sweepTranscripts(root: string, now: number, budget: number): number {
+  const top = path.join(root, TRANSCRIPTS)
+  let owners: string[]
+  try { directory(top); owners = fs.readdirSync(top) } catch { return budget /* no transcript was written yet */ }
+  for (const owner of owners) {
+    try {
+      const folder = transcriptFolder(root, owner)
+      const names = fs.readdirSync(folder)
+      for (const name of names) {
+        const file = path.join(folder, name)
+        const stat = fs.lstatSync(file)
+        if (budget <= 0 || !stat.isFile() || now - stat.mtimeMs < RUNTIME_FILE_TTL_MS) continue
+        fs.unlinkSync(file)
+        budget--
+      }
+      if (!names.length) continue
+      // Refused, as it should be, while a transcript is left.
+      fs.rmdirSync(folder)
+      fs.rmdirSync(path.dirname(folder))
+    } catch { /* another process may have changed the folder, or it is in use or not ours */ }
+  }
+  return budget
 }
 
 /**
@@ -487,6 +569,7 @@ export function sweepRuntimeFiles(layout: RuntimeLayout, now = Date.now()): void
       } catch { /* another runner or cleanup may have replaced the entry */ }
     }
   }
+  budget = sweepTranscripts(layout.root, now, budget)
   const jobs = path.join(layout.terminals, ".jobs")
   try { directory(jobs) } catch { return /* no supervised job has been launched yet */ }
   for (const entry of fs.readdirSync(jobs, { withFileTypes: true })) {

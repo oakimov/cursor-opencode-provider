@@ -81,7 +81,7 @@ import {
 } from "./protocol/switch-mode.js"
 import { isHostPlanAgent, type HostPrimaryAgent } from "./protocol/cursor-mode.js"
 import { CursorPlugin } from "./plugin.js"
-import { captureChildLaunch, childTaskReader } from "./opencode2/child-task.js"
+import { captureChildLaunch, hostChildTasks } from "./opencode2/child-task.js"
 import { nativeToolRefusal, preserveNativeToolResults, type ToolRefusal } from "./opencode2/tool-results.js"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import type { CreateCursorOptions } from "./index.js"
@@ -426,7 +426,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       cacheDir,
       ...hostOptions,
       nativeMedia: providerID === CURSOR_PROVIDER_ID ? nativeMedia : undefined,
-      readChildTask: providerID === CURSOR_PROVIDER_ID ? childTaskReader(ctx.session) : undefined,
+      childTasks: providerID === CURSOR_PROVIDER_ID ? hostChildTasks(ctx.session) : undefined,
       // Resolve the current login for every Run, including during compaction.
       getAccessToken: (request) => requireCursorAccessToken(ctx.integration, request),
       defaultDialect: OPENCODE_2_TOOL_DIALECT,

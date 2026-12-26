@@ -167,8 +167,9 @@ These are failure lessons shared by both hosts, not a replacement for
   shared proto lists Cursor IDE's execs too. A first version of background waits
   answered `SubagentAwait` (#37), which Cursor CLI never registers; the CLI waits
   through a prompt-less, read-only resume on exec #28. This provider identifies
-  as the CLI, so copy the CLI's executor and its result texts
-  ([#354](https://github.com/oakimov/cursor-opencode-provider/pull/354)). Its
+  as the CLI, so the CLI's request comes first; answer each request with the
+  results and texts of the client that owns it, including optional fields such
+  as the IDE's `transcript_path` ([#354](https://github.com/oakimov/cursor-opencode-provider/pull/354)). Its
   wait loop needed an explicit abort check: a lookup that settles at once wins
   every `Promise.race` against an abort already resolved, and the loop never
   yields to the event loop (`test/child-task.test.ts`).

@@ -423,11 +423,17 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - A background subagent's launch reaches Cursor with its id and
   `background_reason`, never with the host's launch text as `final_message`.
   Cursor CLI's wait is exec #28 with `resume_agent_id`, `readonly` and no prompt
-  (`childAwaitTarget`): answer it beside the pump, with 3 s exec heartbeats, when
+  (`childWaitRequest`): answer it beside the pump, with 3 s exec heartbeats, when
   the child settles or Cursor aborts the exec (`awaitChildTask`). Check ownership
   by the host's `parentID`, not per Run. `SubagentAwait` #37 is Cursor IDE's
-  alone; refuse it. A reply about a child that could not be checked must not
-  invite a second launch.
+  alone: copy the IDE's results and its exact `timeout_ms`, and always answer it
+  in its own result field. A reply about a child that could not be checked must
+  not invite a second launch.
+- The launch and #37 replies name a child transcript in Cursor's JSONL format
+  under the project folder's `agent-transcripts/` (`src/child-transcript.ts`),
+  never in `CURSOR_AGENT_TRANSCRIPTS_FOLDER`. Rewrite it before any exec that
+  mentions the folder. Only the parent session reads it; such a read stays a
+  replay barrier.
 - AskQuestion is an interaction query, not an exec. Preserve CLI option/freeform,
   rejection and synchronous/async behavior; async completion echoes the original
   argument bytes. Bridge only through an advertised permitted `question`.

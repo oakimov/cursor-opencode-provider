@@ -597,13 +597,32 @@ first, the reply says that the child is still running. The Run keeps answering
 Cursor's other requests meanwhile. As of December 2026 Cursor's service refused
 `AwaitShell` on a subagent id itself ("You should NOT wait for subagents to
 complete") for every model tested, so a normal session relies on the
-`<background-result>` message. Cursor IDE's separate `SubagentAwait` request,
-which Cursor CLI does not implement, is refused.
+`<background-result>` message.
+
+`SubagentAwait`, which only Cursor IDE answers, is answered as Cursor IDE does.
+The provider replies when the child settles or when the time Cursor asked for
+has passed, whichever comes first, and a time of zero only checks. An unknown
+id is reported as not found, a wait Cursor aborts as aborted, and the parent's
+own id stands for its first child that is still working. Two things differ:
+Cursor IDE forgets a finished child once it has reported it, while OpenCode
+keeps the session, so a later wait still returns the answer. Cursor IDE's
+switch for this request is off by default, and Cursor's service has not been
+seen sending it to this provider.
+
+Like Cursor IDE, the launch and `SubagentAwait`'s replies name a transcript of
+the child, `agent-transcripts/<parent>/subagents/<child>.jsonl` in the project
+cache folder. It is written from the child's OpenCode session in Cursor's
+format: one JSON line per message with its text, thinking, tool names and tool
+inputs, without tool output, and a last line saying how the turn ended. When
+OpenCode compacted the child, its summary stands for the earlier messages. The
+file is rewritten before each reply that names it and before each Cursor
+request that mentions the folder, so a command that keeps following the file
+does not see later messages. Reading it needs no permission prompt and works
+only from the parent session. Unused transcripts are deleted after seven days.
 
 OpenCode's session API confirms that the child belongs to the waiting session,
 before and after its messages are read. This also holds for a child that an
-earlier turn or Run started. Its reasoning and tool output stay in the child
-session. A wait needs the `subagent` tool to be available in the current turn.
+earlier turn or Run started. A wait needs the `subagent` tool to be available in the current turn.
 
 ## File editing
 

@@ -24,7 +24,7 @@ import type {
 } from "./protocol/tools.js"
 import type { CursorConversationTokenDetails } from "./protocol/token-details.js"
 import type { RunHistoryImages } from "./protocol/sent-history-images.js"
-import type { ChildTaskReader } from "./child-task.js"
+import type { ChildTasks } from "./child-task.js"
 import type { ParallelStepState } from "./parallel-step.js"
 import type { StepOrderState } from "./step-order.js"
 import type { OpenCodeModelCost } from "./pricing.js"
@@ -430,9 +430,9 @@ export type CursorSession = {
   hostToolDialect?: HostToolDialect
   /** Spawnable host agents extracted from this turn's Task/Actor definition. */
   subagentCatalog?: HostSubagentCatalog
-  /** Reads a background child of this session; OpenCode 2 only. */
-  readChildTask?: ChildTaskReader
-  /** Cursor's open waits for a background child by exec id; calling one ends its wait as timed out. */
+  /** Reads this session's background children; OpenCode 2 only. */
+  childTasks?: ChildTasks
+  /** Cursor's open waits for a background child by exec id; calling one ends its wait as Cursor's abort does. */
   childWaits?: Map<number, () => void>
   /** Full RequestContext for exec #10 replies. */
   requestContext: Record<string, unknown>

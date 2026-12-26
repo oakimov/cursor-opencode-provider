@@ -29,7 +29,7 @@ Parity target is interactive `cursor-agent` (`Run` client: TUI and `--print`). `
 | Host patch substitution | Native write/edit execs; no patch-format edit exec | Synthesizes `apply_patch` (1.x) / `patch` (2.x) from native text writes/edits when the current turn withholds edit/write; direct dynamic calls also work ([details](../README.md#apply_patch--patch-on-gpt-models)) | 🔶 (host adaptation) |
 | shell (streaming, stdin, background, force-background, allowlist precheck) | Native pty | `shell_args` + `shell_stream` + `background_shell_spawn` (managed terminal records; unmanaged POSIX fallback without storage); stdin / force-background / allowlist precheck unsupported | 🔶 |
 | mcp, list_mcp_resources, read_mcp_resource, mcp_state | Native | MCP exec + provider-control variants | ✅ |
-| subagent, subagent_await | Full SubagentType oneof (computer_use, browser_use, explore, custom, bash, shell, vm_setup_helper, debug, cursor_guide, watch_video, media_review) + permission modes | subagent bridged to advertised OpenCode `task` or 2.x `subagent`; subtype set limited to what OpenCode advertises; the CLI's read-only, prompt-less resume waits for a background child on 2.x; `subagent_await` (#37, Cursor IDE only) unsupported | 🔶 |
+| subagent, subagent_await | Full SubagentType oneof (computer_use, browser_use, explore, custom, bash, shell, vm_setup_helper, debug, cursor_guide, watch_video, media_review) + permission modes | subagent bridged to advertised OpenCode `task` or 2.x `subagent`; subtype set limited to what OpenCode advertises; the CLI's read-only, prompt-less resume waits for a background child on 2.x; `subagent_await` (#37, Cursor IDE only) and the child transcript are answered on 2.x as Cursor IDE does | 🔶 |
 | request_context | Native | provider-control | ✅ |
 | diagnostics | Native `read_lints` via codebase-ref / LSP (`DiagnosticsArgs.path`; empty list if `--disable-codebase-ref`) | Soft-deny error. OpenCode already appends LSP errors on write/edit/apply_patch (those remaps already carry them). Dedicated pull `#9` is **not planned**: the public host surface is `GET /lsp` status and the `lsp` **navigation** tool, not a diagnostics fetch. Do not remap `#9` onto `lsp`, spawn language servers, or change OpenCode. | ⚪ |
 | canvas_diagnostics | Worker exec-daemon only (`getCanvasDiagnostics`); interactive `createLocalResourceProvider` never registers it | — | ⚪ |
@@ -119,7 +119,7 @@ The support table is bounded by the implemented request/result inventory in
 It does not imply every Cursor CLI feature or every interactive path was tested.
 
 Remaining unsupported surfaces include shell stdin/force-background/allowlist
-prechecks, subagent await/force-background, hooks, conversation search,
+prechecks, subagent force-background, hooks, conversation search,
 agent-store conflict/adoption and most ConversationActions. Host notes and
 OpenCode 2.x early steers already use user-context injection. Native image saving
 is available through the handle-only tool on both OpenCode majors; permission

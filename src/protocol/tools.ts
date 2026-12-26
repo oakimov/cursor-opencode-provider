@@ -2550,17 +2550,6 @@ export function buildUnsupportedExecDeny(input: {
         }),
       )
       break
-    case "subagent_await_result":
-      frames.push(
-        encodeMessage("AgentClientMessage", {
-          exec_client_message: {
-            id: execId,
-            local_execution_time_ms: 0,
-            subagent_await_result: { error: { error: reason } },
-          },
-        }),
-      )
-      break
     case "shell_allowlist_precheck_result":
     case "mcp_allowlist_precheck_result":
     case "web_fetch_allowlist_precheck_result":
@@ -3678,6 +3667,8 @@ export function buildTypedExecResult(
       if (!error && typeof resultMetadata?.hostChildID === "string") {
         return { success: {
           agent_id: resultMetadata.hostChildID, tool_call_count: 0, background_reason: BACKGROUND_AGENT_REQUEST,
+          // Cursor IDE names the transcript here; Cursor CLI leaves it out.
+          ...(typeof resultMetadata.hostTranscriptPath === "string" ? { transcript_path: resultMetadata.hostTranscriptPath } : {}),
         } }
       }
       const task = parseOpenCodeTaskOutput(output)

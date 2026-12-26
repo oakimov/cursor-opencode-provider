@@ -385,10 +385,15 @@ export type SessionInfo = {
 export type SessionDomain = {
   readonly hook: ModelHooks<SessionHooks>
   readonly get: (input: { sessionID: string }) => Promise<SessionInfo>
+  /** One page; `cursor.next` carries the filters and order to the next one. */
+  readonly list?: (input: { parentID?: string; order?: "asc" | "desc"; cursor?: string }) => Promise<{
+    readonly data: readonly SessionInfo[]
+    readonly cursor: { readonly next?: string | null }
+  }>
   /**
    * The session's current context messages (stored `SessionMessage.Info`).
    * Read only for their `id`, `type`, `model.providerID`, `tokens` and `error`,
-   * and for a background child's final text and tool call count.
+   * and for a background child's final text, tool call count and transcript.
    */
   readonly context?: (input: { sessionID: string }) => Promise<readonly unknown[]>
   readonly switchAgent?: (input: { sessionID: string; agent: string }) => Promise<void>

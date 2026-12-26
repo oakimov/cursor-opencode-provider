@@ -85,7 +85,8 @@ import { isDebugEnabled, trace, traceRequestContextPaths, traceToolList, traceVe
 import { isStoppedShellFailure, toolResultFailure, type ToolRefusal } from "./opencode2/tool-results.js"
 import { isExchangeableApiKey } from "./auth.js"
 import { resolveBearerToken } from "./auth-renewal.js"
-import { awaitChildTask, childAwaitTarget } from "./child-task.js"
+import { awaitChildTask, childWaitRequest } from "./child-task.js"
+import { refreshMentionedTranscripts } from "./child-transcript.js"
 import { buildRunRequest, buildHeartbeat, buildCancelAction, buildExecHeartbeat } from "./protocol/request.js"
 import { onHostInterrupt } from "./host-interrupt.js"
 import { onRunHandoff, requestRunHandoff } from "./run-handoff.js"
@@ -4219,7 +4220,7 @@ async function startSession(
     toolAliases: webToolAliases.aliases,
     hostToolDialect,
     subagentCatalog,
-    readChildTask: ephemeralRun || isCompaction ? undefined : options.readChildTask,
+    childTasks: ephemeralRun || isCompaction ? undefined : options.childTasks,
     requestContext,
     allowTools,
     permittedToolNames: allowTools ? currentToolNames : new Set(),
@@ -4609,7 +4610,7 @@ function applyExecControl(session: CursorSession, control: Record<string, unknow
     trace(`exec control: unknown message ${JSON.stringify(Object.keys(control))} (${where}) sessionId=${session.sessionId}`)
     return
   }
-  // Cursor CLI answers an aborted subagent wait: the task is still running.
+  // Cursor clients answer an aborted subagent wait too.
   const endWait = session.childWaits?.get(id)
   if (endWait) {
     endWait()
@@ -8738,19 +8739,21 @@ export async function pump(
           if (parsedRead && await answerTaskAttachmentRead(parsedRead, displayCallId)) continue
         }
         // A wait reads nothing from the workspace and runs nothing, so it needs no step order.
-        const awaitedChild = session.allowTools ? childAwaitTarget(esm) : undefined
-        if (awaitedChild !== undefined) {
+        const childWait = childWaitRequest(esm)
+        // Without tools, the resume form is refused below like any other subagent call.
+        if (childWait && (session.allowTools || childWait.timeoutMs !== undefined)) {
           // Read again for the answer: a later host step can withdraw the tool while the Run is held.
-          const permitted = () => session.allowTools && !session.sessionPermissionsUnavailable
+          const permitted = () => session.allowTools && !isPlanTurnEnding() && !session.sessionPermissionsUnavailable
             && advertisedToolNameSet.has("subagent")
             && (!session.permittedToolNames?.size || session.permittedToolNames.has("subagent"))
           trace(`exec: waiting for a background subagent id=${esmId} permitted=${permitted()}`)
-          void awaitChildTask(session, esmId, awaitedChild, permitted)
+          void awaitChildTask(session, esmId, childWait, permitted)
           if (displayCallId) session.displayToolCalls.delete(displayCallId)
           disposeExecCall()
           if (closeIfParallelStepComplete()) return
           continue
         }
+        await refreshMentionedTranscripts(session, esm)
         let completedTerminal: string | undefined
         const runtimeMessages = await runtimeExecMessages(
           esm, session.requestContext, session.allowTools, session.openCodeSessionId,
@@ -8820,6 +8823,8 @@ export async function pump(
         }
         const parsed = parseExecServerMessage(esm, session.hostToolDialect, session.toolDescriptors)
         if (parsed) {
+          // MCP arguments are readable only now.
+          if (parsed.resultField === "mcp_result") await refreshMentionedTranscripts(session, parsed.args)
           // The model can reach the same internal file through an advertised
           // canonical read over MCP. It still must not ask the host to approve
           // access to provider-owned cache metadata.
