@@ -6,7 +6,7 @@ import path from "node:path"
 import { text } from "node:stream/consumers"
 import { listProcesses, stopProcesses, withDescendants } from "../scripts/lib/processes.js"
 import { lineRedactor, redactor } from "../scripts/lib/redact.js"
-import { cleanLines, clearAbandoned, outputOf, printedResults, readFileLogs, readJunit, readOutput, report, testArguments } from "../scripts/run-tests.js"
+import { cleanLines, clearAbandoned, OUTPUT_LIMIT, outputOf, printedResults, readFileLogs, readJunit, readOutput, report, testArguments } from "../scripts/run-tests.js"
 import { projectPath } from "./diagnostics.js"
 import { directoryLinkType, posixOnly } from "./platform.js"
 
@@ -156,6 +156,13 @@ test("kills its own process", async () => {
 })
 `,
         "broken.test.ts": `import { missing } from "./not-there.js"\nmissing()\n`,
+        // Hang times out at 5 s; this file is still running then, so the report
+        // has to name what ran beside the hang.
+        "beside.test.ts": `import { test } from "bun:test"
+test("stays running", async () => {
+  await Bun.sleep(15_000)
+}, 60_000)
+`,
       })
       projects.push(directory)
       const summary = path.join(directory, "summary.md")
@@ -187,9 +194,13 @@ test("kills its own process", async () => {
       expect(child).toMatch(/Note, process: child:\n\s+status=3 signal=none[\s\S]*child said \[redacted\]/)
       expect(child).toContain("Tests just before it in the file: group (one) passes first")
 
-      const hang = report.slice(report.indexOf("group (one) hangs"))
+      const hangStart = report.indexOf("group (one) hangs")
+      const hangNext = report.slice(hangStart).search(/\n\d+\. /)
+      const hang = report.slice(hangStart, hangNext === -1 ? undefined : hangStart + hangNext)
       expect(hang).toContain("TimeoutError after 5.")
       expect(hang).toContain("In TMPDIR: stray.txt")
+      expect(hang).toMatch(/Machine meanwhile: CPU \d+% at most, \d+ MB free at least\./)
+      expect(hang).toMatch(/Running beside it: .*test\/beside\.test\.ts \(stays running\)/)
 
       expect(report).toMatch(/Left in TMPDIR:\n.* file \d+ stray\.txt/)
       expect(report).toMatch(/stray\.txt last changed during: (?:group \(one\) sees a child fail or )?group \(one\) hangs\n/)
@@ -206,7 +217,15 @@ test("kills its own process", async () => {
       // The report reaches whoever has only the log or the job summary.
       expect(output).toContain(`TEST_REPORT_BEGIN\n${report.slice(0, 200)}`)
       expect(output).toContain("TEST_REPORT_END")
+      // Parallel bun test writes the case output to stderr, after the runner may
+      // already have started the report on the other stream.
+      expect(output).toContain(secrets.env)
+      expect(output).toContain(secrets.token)
+      expect(output).toContain(secrets.key)
       expect(fs.readFileSync(summary, "utf8")).toContain("group (one) sees a child fail")
+      for (const secret of Object.values(secrets)) {
+        expect(fs.readFileSync(summary, "utf8")).not.toContain(secret)
+      }
       expect(names).toEqual(expect.arrayContaining(["report.txt", "output.log", "junit.xml", "run.json"]))
       const about = JSON.parse(read("run.json")) as { settingsPresent: string[]; versions: { bun: string }; fileTimes: Record<string, unknown> }
       expect(all).not.toContain("value&of")
@@ -377,6 +396,18 @@ test("every automated run uses the runner and keeps its diagnostics", () => {
       "bun test --parallel --timings=test/timings.json --coverage --coverage-reporter=lcov",
     ] : [])
   }
+  const ci = read(".github/workflows/ci.yml")
+  const job = (name: string) => {
+    const body = ci.split(/^  (?=[\w-]+:\n)/m).find((entry) => entry.startsWith(`${name}:\n`))
+    expect(body, name).toBeDefined()
+    return body!
+  }
+  // Dropping either job would leave Linux as the only full-suite platform.
+  expect(job("windows")).toContain("runs-on: windows-latest")
+  expect(job("windows")).toContain("bun run test")
+  expect(job("macos")).toContain("runs-on: macos-latest")
+  expect(job("macos")).toContain("Test the review scripts in the macOS sandbox")
+  expect(job("macos")).toContain("check_unit_tests isolated-check check-cancellation review-scripts run-tests")
   expect(read(".gitignore").split("\n")).toContain("test-results/")
 })
 
@@ -532,6 +563,10 @@ describe("credentials in kept output", () => {
     "[redacted]",
     "the line after it",
   ].join("\n")
+
+  test("keeps the saved-output limit at 64 Mi characters", () => {
+    expect(OUTPUT_LIMIT).toBe(64 * 1024 * 1024)
+  })
 
   test("a long unfinished line cannot fill the saved output or expose part of a credential", () => {
     let saved = ""

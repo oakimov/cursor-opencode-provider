@@ -12,6 +12,17 @@ import {
 import { modelsToConfig } from "../src/model-config.js"
 import { getCursorModelCost, wireModelIdForPricing } from "../src/pricing.js"
 import { modelsToCatalogModelMap, shortVariantAliases } from "../src/opencode2/catalog.js"
+import {
+  anyDualWindowImageReaderId,
+  anyImageFastPair,
+  anySecondDualWindowImageReaderId,
+  committedContext,
+  committedCosts,
+  contextSuffix,
+  fastPairWith500k,
+  longCatalogEntry,
+  openCode2Cost,
+} from "./committed-metadata.js"
 
 function variant(context: string, effort: string, fast = false): ModelVariant {
   return {
@@ -108,14 +119,22 @@ describe("adversarial model selection", () => {
     }
   })
 
-  it.each(["claude-opus-5-6", "claude-sonnet-5-6"])("offers image input for both %s context windows", name => {
+  it.each([anyDualWindowImageReaderId(), anySecondDualWindowImageReaderId()])("offers image input for both %s context windows", name => {
+    const context = committedContext(name)
+    const baseWindow = contextSuffix(context.maxContext!)
+    const maxWindow = contextSuffix(context.maxContextForMaxMode!)
     const models = mapAvailableModelsResponse({ models: [{
-      name, supportsImages: false, maxContext: 300000, maxContextForMaxMode: 1000000,
-      variants: [{ ...variant("300k", "high"), isMaxMode: false, isDefaultNonMax: true }, variant("1m", "xhigh")],
+      name, supportsImages: false, maxContext: context.maxContext, maxContextForMaxMode: context.maxContextForMaxMode,
+      variants: [
+        { ...variant(baseWindow, "high"), isMaxMode: false, isDefaultNonMax: true },
+        variant(maxWindow, "xhigh"),
+      ],
     }] })
     const classic = modelsToConfig(models)
     const modern = modelsToCatalogModelMap(models)
-    for (const id of [name, name + "-1m"]) {
+    const long = longCatalogEntry(name)
+    expect(Object.keys(classic).sort()).toEqual([name, long].sort())
+    for (const id of [name, long]) {
       expect(classic[id].attachment).toBe(true)
       expect(classic[id].modalities.input).toContain("image")
       expect(modern[id]?.capabilities.input).toContain("image")
@@ -124,15 +143,16 @@ describe("adversarial model selection", () => {
   })
 
   it("advertises recorded image input for every context/Fast entry on both hosts despite a false live flag", () => {
+    const pair = anyImageFastPair()
     const [model] = mapAvailableModelsResponse({ models: [{
-      name: "grok-4.7", supportsImages: false,
+      name: pair.base, supportsImages: false,
       variants: ["256k", "500k"].flatMap((context) =>
         [false, true].map((fast) => variant(context, "high", fast)),
       ),
     }] })
     const classic = modelsToConfig([model!])
     const modern = modelsToCatalogModelMap([model!])
-    const ids = ["grok-4.7", "grok-4.7-fast", "grok-4.7-500k", "grok-4.7-500k-fast"]
+    const ids = [pair.base, pair.fast, `${pair.base}-500k`, `${pair.base}-500k-fast`]
     expect(ids.map(id => ({
       id,
       attachment: classic[id].attachment,
@@ -144,7 +164,7 @@ describe("adversarial model selection", () => {
       attachment: true,
       classicInput: ["text", "image"],
       modernInput: ["text", "image"],
-      modelID: "grok-4.7",
+      modelID: pair.base,
     })))
   })
 
@@ -164,46 +184,66 @@ describe("adversarial model selection", () => {
     expect(model?.maxContext).toBe(256_000)
   })
 
-  it("materializes the 500k max tier with matching limits, defaults and pricing", () => {
+  it("materializes the max-mode tier with matching limits, defaults and pricing", () => {
+    const pair = fastPairWith500k()
+    const { context } = pair
+    const [baseWindow, maxWindow] = ["256k", "500k"]
+    const pick = (window: string, effort: string, fast = false): ModelVariant => ({
+      ...variant(window, effort, fast),
+      isDefaultNonMax: window === baseWindow && effort === "high" && fast,
+      isDefaultMax: window !== baseWindow && effort === "high" && fast,
+      isMaxMode: window !== baseWindow,
+    })
     const model: ModelInfo = {
-      id: "grok-4.7", maxContext: 256_000, maxContextForMaxMode: 500_000,
-      variants: ["256k", "500k"].flatMap((context) =>
-        ["low", "high"].flatMap((effort) => [false, true].map((fast) => variant(context, effort, fast))),
+      id: pair.base, maxContext: context.maxContext, maxContextForMaxMode: context.maxContextForMaxMode,
+      variants: [baseWindow, maxWindow].flatMap((window) =>
+        ["low", "high"].flatMap((effort) => [false, true].map((fast) => pick(window, effort, fast))),
       ),
     }
     const config = modelsToConfig([model])
-    expect(config["grok-4.7"].limit.context).toBe(256_000)
-    expect(config["grok-4.7-500k"].limit.context).toBe(500_000)
-    expect(config["grok-4.7-500k-fast"].limit.context).toBe(500_000)
-    expect(config["grok-4.7-500k"].options[CURSOR_VARIANT_PARAMETERS_KEY])
-      .toEqual(variant("500k", "high").parameterValues)
-    expect(Object.values(config["grok-4.7"].variants)).toHaveLength(4)
-    expect(Object.values(config["grok-4.7-500k"].variants)).toHaveLength(2)
-    expect(config["grok-4.7-500k"].cost).toEqual(getCursorModelCost("grok-4.7"))
+    expect(config[pair.base].limit.context).toBe(context.maxContext)
+    expect(config[pair.long].limit.context).toBe(context.maxContextForMaxMode)
+    expect(config[pair.longFast].limit.context).toBe(context.maxContextForMaxMode)
+    expect(config[pair.long].options[CURSOR_VARIANT_PARAMETERS_KEY])
+      .toEqual(pick(maxWindow, "high").parameterValues)
+    // Non-1M extra windows stay on the base picker; 1M variants leave it.
+    expect(Object.values(config[pair.base].variants)).toHaveLength(4)
+    expect(Object.values(config[pair.long].variants)).toHaveLength(2)
+    expect(config[pair.long].cost).toEqual(committedCosts[pair.base])
     const catalog2 = modelsToCatalogModelMap([model])
-    expect(catalog2["grok-4.7-500k"]).toMatchObject({
-      modelID: "grok-4.7", limit: { context: 500_000 },
-      settings: { [CURSOR_VARIANT_PARAMETERS_KEY]: variant("500k", "high").parameterValues },
+    expect(catalog2[pair.long]).toMatchObject({
+      modelID: pair.base, limit: { context: context.maxContextForMaxMode },
+      settings: { [CURSOR_VARIANT_PARAMETERS_KEY]: pick(maxWindow, "high").parameterValues },
     })
-    expect(catalog2["grok-4.7-500k-fast"]?.cost).toHaveLength(2)
-    expect(wireModelIdForPricing("grok-4.7-500k-fast")).toEqual({
-      baseId: "grok-4.7-fast", longContextEntry: true,
+    expect(catalog2[pair.long]?.cost).toEqual(openCode2Cost(pair.base))
+    expect(catalog2[pair.longFast]?.cost).toEqual(openCode2Cost(pair.fast))
+    expect(wireModelIdForPricing(pair.longFast)).toEqual({
+      baseId: pair.fast, longContextEntry: true,
     })
-    expect(getCursorModelCost("grok-4.7-500k-2-fast")).toEqual(getCursorModelCost("grok-4.7-fast"))
-    const colliding = modelsToConfig([model, { id: "grok-4.7-500k", variants: [] },
-      { id: "grok-4.7-500k-fast", variants: [] }])
-    expect(colliding["grok-4.7-500k-2"].limit.context).toBe(500_000)
-    expect(colliding["grok-4.7-500k-2-fast"].limit.context).toBe(500_000)
+    expect(getCursorModelCost(`${pair.long}-2-fast`)).toEqual(committedCosts[pair.fast])
+    const colliding = modelsToConfig([model, { id: pair.long, variants: [] },
+      { id: pair.longFast, variants: [] }])
+    expect(colliding[`${pair.long}-2`].limit.context).toBe(context.maxContextForMaxMode)
+    expect(colliding[`${pair.long}-2-fast`].limit.context).toBe(context.maxContextForMaxMode)
   })
 
-  it("retains saved 500k variant ids on base and Fast entries in both host catalogs", () => {
-    const slow = { ...variant("500k", "high"), displayName: "Grok 4.7 High 500k" }
-    const fast = { ...variant("500k", "high", true), displayName: "Grok 4.7 High Fast 500k Fast" }
+  it("retains saved max-tier variant ids on base and Fast entries in both host catalogs", () => {
+    const pair = fastPairWith500k()
+    const { context } = pair
+    const [baseWindow, maxWindow] = ["256k", "500k"]
+    const pick = (window: string, fast = false): ModelVariant => ({
+      ...variant(window, "high", fast),
+      isDefaultNonMax: window === baseWindow && !fast,
+      isDefaultMax: window !== baseWindow && !fast,
+      isMaxMode: window !== baseWindow,
+    })
+    const slow = { ...pick(maxWindow), displayName: `${pair.base} High ${maxWindow}` }
+    const fast = { ...pick(maxWindow, true), displayName: `${pair.base} High Fast ${maxWindow} Fast` }
     const model: ModelInfo = {
-      id: "grok-4.7", displayName: "Grok 4.7", maxContext: 256_000, maxContextForMaxMode: 500_000,
+      id: pair.base, displayName: pair.base, maxContext: context.maxContext, maxContextForMaxMode: context.maxContextForMaxMode,
       variants: [
-        { ...variant("256k", "high"), displayName: "Grok 4.7 High" },
-        { ...variant("256k", "high", true), displayName: "Grok 4.7 High Fast" },
+        { ...pick(baseWindow), displayName: `${pair.base} High` },
+        { ...pick(baseWindow, true), displayName: `${pair.base} High Fast` },
         slow,
         fast,
       ],
@@ -211,9 +251,10 @@ describe("adversarial model selection", () => {
     const classic = modelsToConfig([model])
     const modern = modelsToCatalogModelMap([model])
     // Variant keys are the delta after the model name; Fast entries also drop Fast.
+    const savedKey = `High ${maxWindow}`
     const savedEntries = [
-      ["grok-4.7", slow, "High 500k"],
-      ["grok-4.7-fast", fast, "High 500k"],
+      [pair.base, slow, savedKey],
+      [pair.fast, fast, savedKey],
     ] as const
     expect(savedEntries.map(([id, saved, key]) => {
       const originalParams = saved.parameterValues
@@ -233,33 +274,42 @@ describe("adversarial model selection", () => {
       modern: { [CURSOR_VARIANT_PARAMETERS_KEY]: saved.parameterValues },
       resolved: saved.parameterValues,
       maxMode: true,
-      context: 256_000,
+      context: context.maxContext,
       originalParams: saved.parameterValues,
     })))
-    expect(classic["grok-4.7-500k"].limit.context).toBe(500_000)
-    expect(classic["grok-4.7-500k-fast"].limit.context).toBe(500_000)
+    expect(classic[pair.long].limit.context).toBe(context.maxContextForMaxMode)
+    expect(classic[pair.longFast].limit.context).toBe(context.maxContextForMaxMode)
     // Dedicated tier entries drop their own tier (and Fast) tokens too.
-    expect(Object.keys(classic["grok-4.7-500k"].variants)).toEqual(["High"])
-    expect(Object.keys(classic["grok-4.7-500k-fast"].variants)).toEqual(["High"])
-    expect(classic["grok-4.7-fast"].options[CURSOR_VARIANT_PARAMETERS_KEY])
-      .toEqual(variant("256k", "high", true).parameterValues)
+    expect(Object.keys(classic[pair.long].variants)).toEqual(["High"])
+    expect(Object.keys(classic[pair.longFast].variants)).toEqual(["High"])
+    expect(classic[pair.fast].options[CURSOR_VARIANT_PARAMETERS_KEY])
+      .toEqual(pick(baseWindow, true).parameterValues)
   })
 
   it("keeps the old Fast entry when its only variants moved to a max tier", () => {
+    const pair = fastPairWith500k()
+    const { context } = pair
+    const [baseWindow, maxWindow] = ["256k", "500k"]
+    const pick = (window: string, fast = false): ModelVariant => ({
+      ...variant(window, "high", fast),
+      isDefaultNonMax: window === baseWindow && !fast,
+      isDefaultMax: window !== baseWindow && fast,
+      isMaxMode: window !== baseWindow,
+    })
     const fast = {
-      ...variant("500k", "high", true),
-      displayName: "Grok 4.7 High Fast",
+      ...pick(maxWindow, true),
+      displayName: `${pair.base} High Fast`,
     }
     const model: ModelInfo = {
-      id: "grok-4.7", displayName: "Grok 4.7", maxContext: 256_000,
-      variants: [{ ...variant("256k", "high"), displayName: "Grok 4.7 High" }, fast],
+      id: pair.base, displayName: pair.base, maxContext: context.maxContext,
+      variants: [{ ...pick(baseWindow), displayName: `${pair.base} High` }, fast],
     }
     const config = modelsToConfig([model])
-    expect(config["grok-4.7-fast"].variants.High?.[CURSOR_VARIANT_PARAMETERS_KEY])
+    expect(config[pair.fast].variants.High?.[CURSOR_VARIANT_PARAMETERS_KEY])
       .toEqual(fast.parameterValues)
-    expect(config["grok-4.7-fast"].options[CURSOR_VARIANT_PARAMETERS_KEY]).toEqual(fast.parameterValues)
-    expect(config["grok-4.7-500k-fast"].limit.context).toBe(500_000)
-    expect(modelsToCatalogModelMap([model])["grok-4.7-fast"]?.variants[0]?.id).toBe("High")
+    expect(config[pair.fast].options[CURSOR_VARIANT_PARAMETERS_KEY]).toEqual(fast.parameterValues)
+    expect(modelsToCatalogModelMap([model])[pair.fast]?.variants[0]?.id).toBe("High")
+    expect(config[pair.longFast].limit.context).toBe(context.maxContextForMaxMode)
   })
 
   it("preserves pre-split collision labels without adding 1M variants to the base picker", () => {

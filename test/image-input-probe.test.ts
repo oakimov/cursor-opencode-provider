@@ -105,4 +105,16 @@ describe("live image-input probe", () => {
       false, false, false, false,
     ])
   })
+
+  it("keeps every recorded image-input result and treats unrecorded ids as text-only", () => {
+    const record = CURSOR_IMAGE_INPUT as Record<string, boolean>
+    expect(Object.keys(record).length).toBeGreaterThan(0)
+    for (const [id, reads] of Object.entries(record)) {
+      expect(cursorModelReadsImages(id), id).toBe(reads)
+    }
+    for (const id of ["unrecorded-retired-id", "another-unrecorded-id"]) {
+      expect(id in record).toBe(false)
+      expect(cursorModelReadsImages(id)).toBe(false)
+    }
+  })
 })

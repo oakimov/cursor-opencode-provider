@@ -121,7 +121,8 @@ test.skipIf(posixOnly)("live compaction follows the live trust rule and a compac
   const mismatchSha = "c".repeat(40)
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-trust-"))
   try {
-    for (const changed of ["src/host-steer.ts", "src/host-history-rewrite.ts", "src/lost-request.ts", "src/protocol/turn-provenance.ts"]) {
+    for (const changed of ["src/host-steer.ts", "src/host-history-rewrite.ts", "src/lost-request.ts", "src/protocol/turn-provenance.ts",
+      "src/compaction-marker.ts", "src/protocol/conversation-state.ts"]) {
       const history = invoke(changed, true)
       expect(history.status, `${changed}\n${history.stdout}\n${history.stderr}`).toBe(0)
       expect(history.stdout, changed).toContain(`LIVE_COMPACTION_DIFF=${changed}`)
@@ -158,7 +159,7 @@ test.skipIf(posixOnly)("live compaction follows the live trust rule and a compac
   expect(unavailable.status, unavailable.stdout + unavailable.stderr).toBe(1)
   expect(unavailable.stdout).toContain("LIVE_COMPACTION_DIFF=unavailable")
   expect(unavailable.stdout).not.toContain("COMPACTION_INVOKED")
-})
+}, 30_000)
 
 test("compaction contracts fail when the prepend cap or the summarize action changes", () => {
   const directory = copySubject()
@@ -188,6 +189,59 @@ test("compaction contracts fail when the prepend cap or the summarize action cha
     expect(wrongTag.status, wrongTag.stderr).toBe(1)
     expect(wrongTag.stderr).toContain("COMPACTION_CONTRACT=summarize-action:failed")
     expect(wrongTag.stdout).toContain("COMPACTION_CONTRACT=prepend-cap:passed")
+    fs.writeFileSync(messages, descriptor)
+
+    const language = path.join(directory, "src/language-model.ts")
+    const languageSource = fs.readFileSync(language, "utf8")
+    const keepTemplate = languageSource.replace(
+      "return [...(prior ? [user(`[Summary of the conversation before these turns]\\n${prior}`)] : []), ...entries.map(user)]",
+      "return [user(text)]",
+    )
+    expect(keepTemplate).not.toBe(languageSource)
+    fs.writeFileSync(language, keepTemplate)
+    const template = run(directory)
+    expect(template.status, template.stderr).toBe(1)
+    expect(template.stderr).toContain("COMPACTION_CONTRACT=template-stripped:failed")
+    fs.writeFileSync(language, languageSource)
+
+    const persistence = path.join(directory, "src/protocol/conversation-persistence.ts")
+    const persistenceSource = fs.readFileSync(persistence, "utf8")
+    const dropField = persistenceSource.replace(
+      "if (value.provisionalBaseline) writer.uint32(fieldTag(23, 0)).bool(true)",
+      "if (false && value.provisionalBaseline) writer.uint32(fieldTag(23, 0)).bool(true)",
+    )
+    expect(dropField).not.toBe(persistenceSource)
+    fs.writeFileSync(persistence, dropField)
+    const provisional = run(directory)
+    expect(provisional.status, provisional.stderr).toBe(1)
+    expect(provisional.stderr).toContain("COMPACTION_CONTRACT=provisional-field:failed")
+    fs.writeFileSync(persistence, persistenceSource)
+
+    const plugin = path.join(directory, "src/plugin.ts")
+    const pluginSource = fs.readFileSync(plugin, "utf8")
+    const skipClassic = pluginSource.replace(
+      'if (hookInput.agent === "compaction") {',
+      'if (hookInput.agent === "compaction-disabled") {',
+    )
+    expect(skipClassic).not.toBe(pluginSource)
+    fs.writeFileSync(plugin, skipClassic)
+    const classic = run(directory)
+    expect(classic.status, classic.stderr).toBe(1)
+    expect(classic.stderr).toContain("COMPACTION_CONTRACT=classic-entrypoint:failed")
+    fs.writeFileSync(plugin, pluginSource)
+
+    const opencode2 = path.join(directory, "src/plugin-opencode2.ts")
+    const opencode2Source = fs.readFileSync(opencode2, "utf8")
+    const skipHook = opencode2Source.replace(
+      'ctx.session.hook("compaction", async (event) => {',
+      'ctx.session.hook("compaction-disabled", async (event) => {',
+    )
+    expect(skipHook).not.toBe(opencode2Source)
+    fs.writeFileSync(opencode2, skipHook)
+    const modern = run(directory)
+    expect(modern.status, modern.stderr).toBe(1)
+    expect(modern.stderr).toContain("COMPACTION_CONTRACT=opencode2-entrypoint:failed")
+    fs.writeFileSync(opencode2, opencode2Source)
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
@@ -297,6 +351,74 @@ test("compaction contracts flag independent import failures even when ordinary r
     }
     expect(result.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=COMPACTION_RETRY_CONTRACTS:failed")
 
+    fs.writeFileSync(file, source)
+    const provenanceSource = fs.readFileSync(provenance, "utf8")
+    const sameWords = provenanceSource.replace(
+      "function answeredElsewhere(step, prompt, at) {",
+      "function answeredElsewhere(step, prompt, at) {\n    return false;",
+    )
+    expect(sameWords).not.toBe(provenanceSource)
+    fs.writeFileSync(provenance, sameWords)
+    const switched = runRetryContract()
+    fs.writeFileSync(provenance, provenanceSource)
+    expect(switched.status, switched.stdout + switched.stderr).toBe(1)
+    expect(switched.stderr).toContain("COMPACTION_RETRY_CONTRACT=switch-same-words:failed")
+    expect(switched.stdout).toContain("COMPACTION_RETRY_CONTRACT=import-replay-hook:passed")
+
+    // Each remaining retry scenario needs a mutation that makes that scenario fail.
+    // A probe that always prints passed would otherwise keep the suite green.
+    const hook = path.join(directory, "dist/opencode2/compaction-hook.js")
+    const plugin = path.join(directory, "dist/plugin.js")
+    const hookSource = fs.readFileSync(hook, "utf8")
+    const pluginSource = fs.readFileSync(plugin, "utf8")
+    const controls = [
+      [hook, hookSource, "const settings = mergeSettings(mergeSettings(provider ?? {}, model ?? {}), variantSettings);",
+        "const settings = mergeSettings(provider ?? {}, model ?? {});",
+        ["opencode2-foreground-hook"], "import-replay-hook"],
+      [file, source, '{ role: "user", content: [{ type: "text", text: HISTORY_IMPORT_ACK }] },',
+        '{ role: "user", content: [{ type: "text", text: "Continue the interrupted turn from the conversation history above. Do not repeat completed work." }] },',
+        ["import-replay-classic", "import-replay-hook"], "pending-modern"],
+      [provenance, provenanceSource, "    if (matchesStep(entry))\n        return undefined;",
+        "    if (false && matchesStep(entry))\n        return undefined;",
+        ["switch-own-repeat", "switch-modern-summary"], "import-replay-hook"],
+      [provenance, provenanceSource, "        return request.repeats > answered.repeats;",
+        "        return false;",
+        ["switch-same-request"], "switch-own-repeat"],
+      [provenance, provenanceSource, ': input.latestAnswer === "cursor" && sameWords(step.summarized, host)));',
+        ': false && input.latestAnswer === "cursor" && sameWords(step.summarized, host)));',
+        ["switch-classic-kept-tail"], "switch-own-repeat"],
+      [plugin, pluginSource, 'promptAnswers.set(sessionID, entry.info.providerID === CURSOR_PROVIDER_ID ? "cursor" : "other");',
+        'promptAnswers.set(sessionID, "cursor");',
+        ["switch-classic-after-summary", "switch-classic-same-request"], "switch-own-repeat"],
+      [provenance, provenanceSource, "export function detectForeignHistory(input) {",
+        "export function detectForeignHistory(input) {\n    return undefined;",
+        ["switch-modern-after-summary", "switch-modern-same-request"], "switch-own-repeat"],
+      [plugin, pluginSource, "summaryProviders.set(message.sessionID, message.providerID);",
+        'summaryProviders.set(message.sessionID, "cursor");',
+        ["switch-classic-other-summary"], "switch-own-repeat"],
+      [file, source, "rememberLostRequest({ sessionKey, conversationId, checkpoint: getCheckpoint(conversationId), text: input.unsentRequest, unsent: true });",
+        "void input.unsentRequest;",
+        ["pending-classic"], "pending-modern"],
+      [file, source, "return (waiting ? withoutWaitingRequest(kept, waiting) : kept) || undefined;",
+        "return kept || undefined;",
+        ["pending-modern"], "pending-classic"],
+      [plugin, pluginSource, "if (facts.pending.length > 0)",
+        "if (false && facts.pending.length > 0)",
+        ["pending-classic"], "pending-modern"],
+    ] as const
+    for (const [target, originalText, before, after, failed, passed] of controls) {
+      expect(originalText.split(before), before).toHaveLength(2)
+      fs.writeFileSync(target, originalText.replace(before, after))
+      const flagged = runRetryContract()
+      fs.writeFileSync(target, originalText)
+      expect(flagged.status, flagged.stdout + flagged.stderr).toBe(1)
+      for (const scenario of failed) {
+        expect(flagged.stderr).toContain(`COMPACTION_RETRY_CONTRACT=${scenario}:failed`)
+      }
+      expect(flagged.stdout).toContain(`COMPACTION_RETRY_CONTRACT=${passed}:passed`)
+      expect(flagged.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=COMPACTION_RETRY_CONTRACTS:failed")
+    }
+
     // Files written elsewhere under TMPDIR fail the Node TMPDIR guard and are removed.
     const leaky = source.replace(
       "export async function settleRunSavesForTests() {",
@@ -311,8 +433,8 @@ test("compaction contracts flag independent import failures even when ordinary r
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
-  // The build limit plus all three contract runs at theirs.
-}, 180_000)
+  // The build limit plus the baseline, existing mutations and one run per remaining scenario.
+}, 300_000)
 
 test.skipIf(posixOnly)("isolated review boundary stages node-tmpdir.mjs alongside contract probes", () => {
   const result = spawnSync("bash", ["-c", `

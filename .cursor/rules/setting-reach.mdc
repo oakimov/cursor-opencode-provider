@@ -1,0 +1,11 @@
+---
+description: Medium. A documented setting reaches the code that uses it on every documented path.
+globs: src/**,scripts/**
+alwaysApply: false
+---
+
+Greptile id: setting-reach
+Severity: medium
+Scope: src/**, scripts/**
+
+When a change adds or documents a setting, such as an environment variable, option or flag, follow it from where an operator sets it to the code that uses it, through every wrapper, sandbox and child process the docs name, and check each value the docs allow there. A wrapper that builds its own environment drops what it does not forward, and a catalog or stand-in may offer fewer values than the docs promise. A documented setting that has no effect on a documented path, or fails for an allowed value, is a finding. A test of the code that reads the setting does not show that the setting reaches it.

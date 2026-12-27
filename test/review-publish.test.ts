@@ -481,6 +481,39 @@ describe.skipIf(posixOnly)("review publication", () => {
     }
   })
 
+  it("rejects email, session, billing and Greptile account details before any GitHub call", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-scan-identity-"))
+    const payload = path.join(directory, "payload.json")
+    const bin = path.join(directory, "bin")
+    const state = path.join(directory, "state")
+    fs.mkdirSync(state)
+    fs.writeFileSync(path.join(state, "reviews.json"), "[]\n")
+    fs.writeFileSync(path.join(state, "head"), head + "\n")
+    writeGh(bin)
+    writeLegacyPayload(
+      payload,
+      draft([{ path: "scripts/live-test.sh", line: 12, side: "RIGHT", body: "See reviewer@example.com, ses_abc123, session bc-abcdef1234, credit balance and Greptile credit remaining." }]),
+    )
+    const env = { PATH: `${bin}:${SYSTEM_PATH}`, GH_STATE: state }
+    try {
+      const stamped = run(["stamp", payload], env)
+      expect(stamped.status).toBe(3)
+      expect(stamped.stderr).toContain("email address")
+      expect(stamped.stderr).toContain("session identifier")
+      expect(stamped.stderr).toContain("billing detail")
+      expect(stamped.stderr).toContain("Greptile account detail")
+      const shown = run(["show", payload], env)
+      expect(shown.status).toBe(3)
+      expect(shown.stderr).toContain("email address")
+      expect(shown.stderr).toContain("session identifier")
+      expect(shown.stderr).toContain("billing detail")
+      expect(shown.stderr).toContain("Greptile account detail")
+      expect(callsOf(state)).toEqual([])
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it("approves only the preview that was shown", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-preview-"))
     const payload = path.join(directory, "payload.json")

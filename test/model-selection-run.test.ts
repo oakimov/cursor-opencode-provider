@@ -23,6 +23,15 @@ import { sessionManager } from "../src/session.js"
 import { CURSOR_DROPPED_VARIANT_OPTION, MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
 import { hostReader } from "./host-reader.js"
+import {
+  anyCommittedId,
+  anyFastPair,
+} from "./committed-metadata.js"
+
+// Fast entries need a Fast price. The windows are fixed: 1M variants leave the base picker.
+const MODEL = anyFastPair().base
+const BASE_WINDOW = "256k"
+const MAX_WINDOW = "500k"
 
 const origin = "https://agentn.model-selection-test.cursor.sh"
 const proxyKeys = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -105,7 +114,7 @@ it("delivers original mixed media through the SDK and warns when the checkpoint 
     const fixture = JSON.parse(await fs.readFile(path.join(import.meta.dir, "fixtures/grok-build-media.vendor.json"), "utf8"))
     const mp4 = Buffer.from(fixture.mp4Shape, "hex")
     const pdf = Buffer.from("%PDF-1.4\n%%EOF\n")
-    const modelId = "gemini-4-neon"
+    const modelId = anyCommittedId()
     cacheHttp2SessionForTests(origin, client)
     const model = createCursor({ name: "cursor", accessToken: "test-token", cacheDir, agentBaseURL: origin,
       nativeMedia: { videoModels: [modelId], pdfModels: [modelId], videoFps: 2 },
@@ -143,7 +152,7 @@ it("has its cache directory created once the saves are settled, so removing it i
   // Many levels take a while to create. Windows limits the length of a path.
   const cacheDir = path.join(directory, ...Array<string>(process.platform === "win32" ? 20 : 300).fill("d"))
   try {
-    createCursor({ name: "cursor", accessToken: "example-token", cacheDir, agentBaseURL: origin }).languageModel("grok-4.7")
+    createCursor({ name: "cursor", accessToken: "example-token", cacheDir, agentBaseURL: origin }).languageModel(MODEL)
     await settleRunSavesForTests()
     // Read at once: an asynchronous read would give the directory time to appear.
     expect(existsSync(path.join(cacheDir, "cursor-conversations"))).toBe(true)
@@ -158,7 +167,7 @@ it("keeps cache roots and atomic generations distinct even when timestamps match
   const timestamp = 1_800_000_000_000
   const parameters = [{ id: "context", value: "1m" }, { id: "reasoning_effort", value: "high" }, { id: "fast", value: "true" }]
   const write = async (directory: string, max: boolean) => {
-    const models = mapAvailableModelsResponse({ models: [{ name: "grok-4.7", variants: [{
+    const models = mapAvailableModelsResponse({ models: [{ name: MODEL, variants: [{
       parameterValues: parameters, isMaxMode: max, isDefaultNonMaxConfig: true,
     }] }] })
     await writeCache(directory, { models, fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
@@ -184,7 +193,7 @@ it("keeps cache roots and atomic generations distinct even when timestamps match
       if (step.remove) await fs.unlink(cacheFilePath(step.directory))
       cacheHttp2SessionForTests(origin, client)
       const model = createCursor({ name: "cursor", accessToken: "example-token", cacheDir: step.directory, agentBaseURL: origin })
-        .languageModel("grok-4.7")
+        .languageModel(MODEL)
       const call = {
         prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "Hello" }] }],
         providerOptions: { cursor: { [CURSOR_VARIANT_PARAMETERS_KEY]: parameters } },
@@ -204,7 +213,7 @@ it("keeps cache roots and atomic generations distinct even when timestamps match
         if (done) break
         expect(value.type).not.toBe("error")
       }
-      expect(requests.at(-1)?.requested_model).toMatchObject({ model_id: "grok-4.7", max_mode: step.expected, parameters })
+      expect(requests.at(-1)?.requested_model).toMatchObject({ model_id: MODEL, max_mode: step.expected, parameters })
       await settleRunSavesForTests()
       sessionManager.dispose()
     }
@@ -221,10 +230,10 @@ const scenarios: Array<{
   options: { maxMode?: boolean; picked?: string }
   marker?: boolean | "absent"
 }> = [
-  { context: "256k", fast: "false", max: false, options: {} },
-  { context: "500k", fast: "false", max: true, options: { maxMode: true } },
-  { context: "500k", fast: "true", max: true, options: { maxMode: false, picked: "500k" } },
-  { context: "256k", fast: "true", max: false, options: { maxMode: true, picked: "256k" } },
+  { context: BASE_WINDOW, fast: "false", max: false, options: {} },
+  { context: MAX_WINDOW, fast: "false", max: true, options: { maxMode: true } },
+  { context: MAX_WINDOW, fast: "true", max: true, options: { maxMode: false, picked: MAX_WINDOW } },
+  { context: BASE_WINDOW, fast: "true", max: false, options: { maxMode: true, picked: BASE_WINDOW } },
   { context: "1m", fast: "true", max: true, options: { maxMode: false, picked: "1m" }, marker: "absent" },
   { context: "1m", fast: "true", max: false, options: { maxMode: true, picked: "1m" }, marker: false },
 ]
@@ -237,19 +246,19 @@ it.each(scenarios)("sends cached selection $context fast=$fast max=$max through 
       { id: "reasoning_effort", value: "high" },
       { id: "fast", value: String(fast) },
     ]
-    const maxContext = scenario.context === "1m" ? "1m" : "500k"
-    const models = mapAvailableModelsResponse({ models: [{ name: "grok-4.7", variants:
-      ["256k", maxContext].flatMap((context) => [false, true].map((fast) => ({
+    const maxContext = scenario.context === "1m" ? "1m" : MAX_WINDOW
+    const models = mapAvailableModelsResponse({ models: [{ name: MODEL, variants:
+      [BASE_WINDOW, maxContext].flatMap((context) => [false, true].map((fast) => ({
         parameterValues: parameters(context, fast),
         ...(scenario.marker === "absent" ? {} : { isMaxMode: scenario.marker ?? context === maxContext }),
-        isDefaultNonMaxConfig: context === "256k" && fast,
+        isDefaultNonMaxConfig: context === BASE_WINDOW && fast,
         isDefaultMaxConfig: context === maxContext && fast,
       }))),
     }] })
     await writeCache(directory, { models, fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
     cacheHttp2SessionForTests(origin, client)
     const model = createCursor({ name: "cursor", accessToken: "example-token", cacheDir: directory, agentBaseURL: origin })
-      .languageModel("grok-4.7")
+      .languageModel(MODEL)
     const { picked, ...hints } = scenario.options
     const { stream } = await model.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
@@ -266,7 +275,7 @@ it.each(scenarios)("sends cached selection $context fast=$fast max=$max through 
     }
     expect(requests).toHaveLength(1)
     expect(requests[0]?.requested_model).toMatchObject({
-      model_id: "grok-4.7", max_mode: scenario.max,
+      model_id: MODEL, max_mode: scenario.max,
       parameters: parameters(scenario.context, scenario.fast === "true"),
     })
   } finally {
@@ -315,8 +324,8 @@ for (const host of ["classic", "modern"] as const) {
   })
 
   const selections = [false, true].flatMap((fast) => [
-    { fast, id: "High 500k" },
-    ...(host === "modern" ? [{ fast, id: "high-500k" }] : []),
+    { fast, id: `High ${MAX_WINDOW}` },
+    ...(host === "modern" ? [{ fast, id: `high-${MAX_WINDOW}` }] : []),
   ])
   it.each(selections)(`sends $id from the ${host} base/Fast catalog (fast=$fast)`, async ({ fast, id: variantId }) => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-saved-variant-run-"))
@@ -325,25 +334,25 @@ for (const host of ["classic", "modern"] as const) {
       { id: "reasoning_effort", value: "high" },
       { id: "fast", value: String(speed) },
     ]
-    const label = (context: string, speed: boolean) => `Grok 4.7 High ${speed ? "Fast " : ""}${context}`
+    const label = (context: string, speed: boolean) => `${MODEL} High ${speed ? "Fast " : ""}${context}`
     try {
-      const models = mapAvailableModelsResponse({ models: [{ name: "grok-4.7",
-        client_display_name: "Grok 4.7",
+      const models = mapAvailableModelsResponse({ models: [{ name: MODEL,
+        client_display_name: MODEL,
         variants:
-        ["256k", "500k"].flatMap((context) => [false, true].map((speed) => ({
+        [BASE_WINDOW, MAX_WINDOW].flatMap((context) => [false, true].map((speed) => ({
           displayName: label(context, speed), parameterValues: parameters(context, speed),
-          isMaxMode: context === "500k", isDefaultNonMaxConfig: context === "256k",
-          isDefaultMaxConfig: context === "500k",
+          isMaxMode: context === MAX_WINDOW, isDefaultNonMaxConfig: context === BASE_WINDOW,
+          isDefaultMaxConfig: context === MAX_WINDOW,
         }))),
       }] })
-      const id = `grok-4.7${fast ? "-fast" : ""}`
+      const id = `${MODEL}${fast ? "-fast" : ""}`
       const classic = modelsToConfig(models)[id]
       const modern = modelsToCatalogModelMap(models)[id]!
       const displayId = shortVariantAliases(modern.variants, modern.limit.context).get(variantId) ?? variantId
       const settings = host === "classic"
         ? classic.variants[variantId]
         : modern.variants.find((variant) => variant.id === displayId)?.settings
-      expect(settings?.[CURSOR_VARIANT_PARAMETERS_KEY]).toEqual(parameters("500k", fast))
+      expect(settings?.[CURSOR_VARIANT_PARAMETERS_KEY]).toEqual(parameters(MAX_WINDOW, fast))
       await writeCache(directory, { models, fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
       cacheHttp2SessionForTests(origin, client)
       const model = createCursor({ name: "cursor", accessToken: "example-token", cacheDir: directory, agentBaseURL: origin })
@@ -362,7 +371,7 @@ for (const host of ["classic", "modern"] as const) {
       }
       expect(requests).toHaveLength(1)
       expect(requests[0]?.requested_model).toMatchObject({
-        model_id: "grok-4.7", max_mode: true, parameters: parameters("500k", fast),
+        model_id: MODEL, max_mode: true, parameters: parameters(MAX_WINDOW, fast),
       })
     } finally {
       await settleRunSavesForTests()
@@ -376,29 +385,30 @@ for (const host of ["classic", "modern"] as const) {
     const effort = (value: string) => ({ id: "reasoning_effort", value })
     const xhigh = [effort("xhigh")]
     try {
-      const before = mapAvailableModelsResponse({ models: [{ name: "gemini-4-neon", client_display_name: "Gemini 4 Neon", variants: [
-        { displayName: "Gemini 4 Neon", isDefaultNonMaxConfig: true, parameterValues: [effort("medium")] },
-        { displayName: "Gemini 4 Neon Extra High", parameterValues: xhigh },
+      const widen = "widen-model"
+      const before = mapAvailableModelsResponse({ models: [{ name: widen, client_display_name: "Widen Model", variants: [
+        { displayName: "Widen Model", isDefaultNonMaxConfig: true, parameterValues: [effort("medium")] },
+        { displayName: "Widen Model Extra High", parameterValues: xhigh },
       ] }] })
-      const classic = modelsToConfig(before)["gemini-4-neon"]
-      const modern = modelsToCatalogModelMap(before)["gemini-4-neon"]!
+      const classic = modelsToConfig(before)[widen]
+      const modern = modelsToCatalogModelMap(before)[widen]!
       const settings = host === "classic"
         ? Object.values(classic.variants as Record<string, Record<string, unknown>>).find((variant) => Bun.deepEquals(variant[CURSOR_VARIANT_PARAMETERS_KEY], xhigh))
         : modern.variants.find((variant) => Bun.deepEquals(variant.settings?.[CURSOR_VARIANT_PARAMETERS_KEY], xhigh))?.settings
       expect(settings?.[CURSOR_VARIANT_PARAMETERS_KEY]).toEqual(xhigh)
 
-      const after = mapAvailableModelsResponse({ models: [{ name: "gemini-4-neon", variants:
-        ["300k", "1m"].flatMap((context) => ["medium", "xhigh"].map((value) => ({
+      const after = mapAvailableModelsResponse({ models: [{ name: widen, variants:
+        [BASE_WINDOW, "1m"].flatMap((context) => ["medium", "xhigh"].map((value) => ({
           parameterValues: [{ id: "context", value: context }, effort(value)],
           isMaxMode: context === "1m",
-          isDefaultNonMaxConfig: context === "300k" && value === "medium",
+          isDefaultNonMaxConfig: context === BASE_WINDOW && value === "medium",
           isDefaultMaxConfig: context === "1m" && value === "medium",
         }))),
       }] })
       await writeCache(directory, { models: after, fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
       cacheHttp2SessionForTests(origin, client)
       const model = createCursor({ name: "cursor", accessToken: "example-token", cacheDir: directory, agentBaseURL: origin })
-        .languageModel(host === "classic" ? "gemini-4-neon" : modern.modelID)
+        .languageModel(host === "classic" ? widen : modern.modelID)
       const { stream } = await model.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
         providerOptions: { cursor: { ...(host === "classic" ? classic.options : modern.settings), ...settings } },
@@ -411,7 +421,7 @@ for (const host of ["classic", "modern"] as const) {
       }
       expect(requests).toHaveLength(1)
       expect(requests[0]?.requested_model).toMatchObject({
-        model_id: "gemini-4-neon", max_mode: false, parameters: [{ id: "context", value: "300k" }, ...xhigh],
+        model_id: widen, max_mode: false, parameters: [{ id: "context", value: BASE_WINDOW }, ...xhigh],
       })
     } finally {
       await settleRunSavesForTests()
@@ -424,17 +434,17 @@ for (const host of ["classic", "modern"] as const) {
 it.each<{ name: string; options: Record<string, JSONValue>; reason: string }>([
   { name: "a stale pick", options: { [CURSOR_VARIANT_PARAMETERS_KEY]: [{ id: "reasoning_effort", value: "max" }] }, reason: "is stale" },
   { name: "an effort hint the model lacks", options: { reasoningEffort: "xhigh" }, reason: "is not offered" },
-  { name: "a variant OpenCode 1.x dropped", options: { [CURSOR_DROPPED_VARIANT_OPTION]: "Grok 4.7 Max" }, reason: "no longer offers" },
+  { name: "a variant OpenCode 1.x dropped", options: { [CURSOR_DROPPED_VARIANT_OPTION]: `${MODEL} Max` }, reason: "no longer offers" },
 ])("ends the turn on $name instead of running another variant", async ({ options, reason }) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-refused-variant-run-"))
   try {
-    const models = mapAvailableModelsResponse({ models: [{ name: "grok-4.7", variants: ["low", "high"].map((value) => ({
+    const models = mapAvailableModelsResponse({ models: [{ name: MODEL, variants: ["low", "high"].map((value) => ({
       parameterValues: [{ id: "reasoning_effort", value }], isDefaultNonMaxConfig: value === "low",
     })) }] })
     await writeCache(directory, { models, fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
     cacheHttp2SessionForTests(origin, client)
     const model = createCursor({ name: "cursor", accessToken: "example-token", cacheDir: directory, agentBaseURL: origin })
-      .languageModel("grok-4.7")
+      .languageModel(MODEL)
     const error = await model.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
       providerOptions: { cursor: options },

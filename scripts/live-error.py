@@ -319,14 +319,18 @@ def lost_run(server, standin):
             probe.release.touch()
         answers = turn.settle(2)
         runs = turn.runs()
-    require(runs == 2, f"Cursor received {runs} Runs, not 2")
-    require(standin.rebuilt()[before:] == ["run rebuilt results=true request=true"],
-            "The next Run must hold the command's result once in its history, and the second message")
-    require(not answers[-1]["error"] and "ok" in answers[-1]["text"], "The rebuilt turn did not finish")
-    require(server.lost.finished.exists(), "The host's command did not finish")
+    check_lost_run(runs, standin.rebuilt()[before:], answers, server.lost.finished.exists())
     server.ask(turn.session, f"{MARKER}: once more")
     require(standin.lines("run resumed ")[resumed:] == ["run resumed checkpoint=true"],
             "The turn after the rebuild did not resume its checkpoint")
+
+
+def check_lost_run(runs, rebuilt, answers, command_finished):
+    require(runs == 2, f"Cursor received {runs} Runs, not 2")
+    require(rebuilt == ["run rebuilt results=true request=true"],
+            "The next Run must hold the command's result once in its history, and the second message")
+    require(answers and not answers[-1]["error"] and "ok" in answers[-1]["text"], "The rebuilt turn did not finish")
+    require(command_finished, "The host's command did not finish")
 
 
 def scenarios(server, standin):

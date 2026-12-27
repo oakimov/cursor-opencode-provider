@@ -6,8 +6,9 @@
     review-upkeep.py prove ID --test FILE::NAME --mutation PATCH [--expect TEXT] -- COMMAND...
     review-upkeep.py reprove               repeat the proofs of an earlier working tree
     review-upkeep.py record ID --outcome OUTCOME [--test FILE::NAME] [--file PATH] --note TEXT
+                             (--eval CASE | --no-eval WHY) (--rule ID | --no-rule WHY)
     review-upkeep.py sync                  compare the copies of the review instructions
-    review-upkeep.py finish                close the audit; the next one starts from it
+    review-upkeep.py finish --review TEXT  close the audit; the next one starts from it
 
 The state file holds the previous audit and the open one. An audit covers the
 commits since the previous one, the changelog sections they changed, the review
@@ -52,6 +53,11 @@ OUTCOMES = {
     "closed": (False, False, "a defect reported earlier is fixed"),
     "not-applicable": (False, False, "nothing here a test, probe, eval or instruction could catch"),
 }
+
+# A test shows that the code breaks, not that a reviewer would notice, so these outcomes
+# also need a decision on an eval case and on a reviewer rule.
+NO_DECISION = {"not-applicable", "closed"}
+DECISIONS = {"evals": ("eval", "an eval case under eval/review/cases"), "rules": ("rule", "a rule id in .greptile/config.json")}
 
 # What the audit examines, and re-examines only after it changed.
 COMPONENTS = {
@@ -301,12 +307,35 @@ def proofs_of(item: dict, reference: str) -> list[dict]:
     return [proof for proof in item.get("proofs", []) if proof["test"] == reference]
 
 
-def record(repo: Repo, identity: str, outcome: str, tests: list[str], files: list[str], note: str) -> None:
+def undecided(item: dict) -> list[str]:
+    """The reviewer decisions an item's outcome needs and lacks."""
+    if item["outcome"] in NO_DECISION:
+        return []
+    return [option for key, (option, _) in DECISIONS.items() if not item.get(key) and not item.get(f"no-{option}")]
+
+
+def reviewer_decisions(repo: Repo, chosen: dict) -> dict:
+    """`chosen` without what was not given. Each named case and rule must exist."""
+    given = {key: value for key, value in chosen.items() if value and (isinstance(value, list) or value.strip())}
+    known = {
+        "evals": {path.name for path in (repo.root / "eval/review/cases").glob("*") if path.is_dir()},
+        "rules": {rule["id"] for rule in json.loads((repo.root / ".greptile/config.json").read_text(encoding="utf-8"))["rules"]},
+    }
+    for key, (option, what) in DECISIONS.items():
+        if key in given and f"no-{option}" in given:
+            raise Refused(f"Give --{option} or --no-{option}, not both.")
+        for name in given.get(key, []):
+            if name not in known[key]:
+                raise Refused(f"--{option} {name}: name {what}.")
+    return given
+
+
+def record(repo: Repo, identity: str, outcome: str, tests: list[str], files: list[str], note: str, chosen: dict) -> None:
     with repo.changing() as state:
-        record_in(repo, item_of(open_audit(state), identity), outcome, tests, files, note)
+        record_in(repo, item_of(open_audit(state), identity), outcome, tests, files, note, chosen)
 
 
-def record_in(repo: Repo, item: dict, outcome: str, tests: list[str], files: list[str], note: str) -> None:
+def record_in(repo: Repo, item: dict, outcome: str, tests: list[str], files: list[str], note: str, chosen: dict) -> None:
     needs_test, needs_proof, _ = OUTCOMES[outcome]
     if not note.strip():
         raise Refused("--note must say what was examined and why this outcome is right.")
@@ -323,7 +352,14 @@ def record_in(repo: Repo, item: dict, outcome: str, tests: list[str], files: lis
     for name in files:
         if outcome == "instructions" and not matches(name, WRITABLE):
             raise Refused(f"{name} is not a review component.")
-    item.update({"outcome": outcome, "note": note.strip()})
+    decisions = reviewer_decisions(repo, chosen)
+    missing = undecided({"outcome": outcome, **decisions})
+    if missing:
+        raise Refused("Decide whether a reviewer would catch this error: " + ", and ".join(
+            f"--{option} or --no-{option} WHY" for option in missing) + ".")
+    for key in ("evals", "no-eval", "rules", "no-rule"):
+        item.pop(key, None)
+    item.update({"outcome": outcome, "note": note.strip(), **decisions})
     for key, value in (("tests", tests), ("changed", files)):
         if value:
             item[key] = value
@@ -559,10 +595,13 @@ def touched(repo: Repo) -> list[str]:
     return names
 
 
-def finish(repo: Repo) -> dict:
+def finish(repo: Repo, review: str) -> dict:
     with repo.changing() as state:
         audit = open_audit(state)
         complete(repo, audit)
+        if not review.strip():
+            raise Refused("--review must say what you found when you read the audit's whole diff for weakened checks.")
+        audit["review"] = review.strip()
         state["previous"], state["current"] = audit, None
         return audit
 
@@ -571,6 +610,9 @@ def complete(repo: Repo, audit: dict) -> None:
     pending = [item["id"] for item in audit["items"] if "outcome" not in item]
     if pending:
         raise Refused(f"{len(pending)} item(s) have no outcome: {', '.join(pending[:20])}")
+    open_decisions = [item["id"] for item in audit["items"] if undecided(item)]
+    if open_decisions:
+        raise Refused(f"{len(open_decisions)} item(s) have no eval or rule decision: {', '.join(open_decisions[:20])}. Record them again.")
     foreign = [name for name in touched(repo) if not matches(name, WRITABLE)]
     if foreign:
         raise Refused("The working tree changes files an audit may not modify: " + ", ".join(foreign[:20]))
@@ -608,7 +650,8 @@ def main(argv: list[str]) -> int:
     commands.add_parser("status")
     commands.add_parser("reprove")
     commands.add_parser("sync")
-    commands.add_parser("finish")
+    end = commands.add_parser("finish")
+    end.add_argument("--review", default="", metavar="TEXT", help="what reading the audit's whole diff for weakened checks found")
     proof = commands.add_parser("prove")
     proof.add_argument("id")
     proof.add_argument("--test", required=True, metavar="FILE::NAME")
@@ -621,6 +664,9 @@ def main(argv: list[str]) -> int:
     note.add_argument("--test", action="append", default=[], metavar="FILE::NAME")
     note.add_argument("--file", action="append", default=[], metavar="PATH")
     note.add_argument("--note", required=True)
+    for key, (option, what) in DECISIONS.items():
+        note.add_argument(f"--{option}", dest=key, action="append", default=[], metavar=option.upper(), help=what)
+        note.add_argument(f"--no-{option}", dest=f"no-{option}", default="", metavar="WHY", help=f"why none is needed: {what}")
     command: list[str] = []
     if "--" in argv:
         split = argv.index("--")
@@ -639,10 +685,11 @@ def main(argv: list[str]) -> int:
         elif args.action == "reprove":
             print(f"REPROVED={reprove(repo)}")
         elif args.action == "record":
-            record(repo, args.id, args.outcome, args.test, args.file, args.note)
+            chosen = {name: getattr(args, name) for name in ("evals", "no-eval", "rules", "no-rule")}
+            record(repo, args.id, args.outcome, args.test, args.file, args.note, chosen)
             print(f"RECORDED={args.id} {args.outcome}")
         elif args.action == "finish":
-            audit = finish(repo)
+            audit = finish(repo, args.review)
             print(f"FINISHED={audit['commit']} items={len(audit['items'])}")
         else:
             problems = sync_problems(repo.root)

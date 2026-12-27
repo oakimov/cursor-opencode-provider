@@ -489,7 +489,7 @@ describe.skipIf(posixOnly)("pid-targeted cancellation", () => {
         "SIGTERM",
         { ...process.env, TMPDIR: tmp, ISOLATE_TERM_GRACE: "1" },
       )
-      if (result.unavailable) return
+      expect(result.unavailable, `${result.stdout}\n${result.stderr}`).toBe(false)
       // The command outlived TERM, so this exit must follow the grace-period kill.
       expect(commandAlive(marker), `${result.stdout}\n${result.stderr}`).toBe(false)
       expect(result.code, result.stderr).toBe(143)
@@ -513,7 +513,7 @@ describe.skipIf(posixOnly)("pid-targeted cancellation", () => {
         "SIGTERM",
         { ...process.env, TMPDIR: tmp, ISOLATE_TERM_GRACE: "30" },
       )
-      if (result.unavailable) return
+      expect(result.unavailable, `${result.stdout}\n${result.stderr}`).toBe(false)
       expect(commandAlive(marker)).toBe(false)
       expect(result.code, result.stderr).toBe(143)
       expect(fs.readFileSync(path.join(src, "stopped"), "utf8")).toBe("stopped\n")
@@ -577,7 +577,7 @@ describe.skipIf(posixOnly)("pid-targeted cancellation", () => {
             resolve(exitCode)
           })
         })
-        if (/ISOLATION=unavailable/.test(stderr)) return
+        expect(/ISOLATION=unavailable/.test(stderr), stderr).toBe(false)
         expect(fs.existsSync(sent), stderr).toBe(true)
         expect(commandAlive(marker), stderr).toBe(false)
         expect(code, stderr).toBe(143)
@@ -590,7 +590,7 @@ describe.skipIf(posixOnly)("pid-targeted cancellation", () => {
     })
   }
 
-  for (const [signal, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) {
+  for (const [signal, code] of [["SIGTERM", 143], ["SIGINT", 130], ["SIGHUP", 129], ["SIGQUIT", 131]] as const) {
     it(`isolated-check.sh waits for the boundary before removing the archive on ${signal}`, async () => {
       const { base, src, tmp, marker } = fixture(`isolated-check-${signal.toLowerCase()}-`)
       try {
@@ -614,7 +614,7 @@ describe.skipIf(posixOnly)("pid-targeted cancellation", () => {
           signal,
           { ...process.env, TMPDIR: tmp, ISOLATE_TERM_GRACE: "1", WT: src, MARKER: marker, CURSOR_TEST_RESULTS: path.join(base, "results") },
         )
-        if (result.unavailable) return
+        expect(result.unavailable, `${result.stdout}\n${result.stderr}`).toBe(false)
         expect(commandAlive(marker), `${result.stdout}\n${result.stderr}`).toBe(false)
         expect(result.code, result.stderr).toBe(code)
         // Both messages go to the caller, not into the step's log.
@@ -673,7 +673,7 @@ describe.skipIf(posixOnly)("pid-targeted cancellation", () => {
         "SIGTERM",
         { ...process.env, TMPDIR: tmp, ISOLATE_TERM_GRACE: "1", WT: src, HARNESS: harness, CURSOR_API_KEY: secret },
       )
-      if (result.unavailable) return
+      expect(result.unavailable, `${result.stdout}\n${result.stderr}`).toBe(false)
       expect(commandAlive(marker), `${result.stdout}\n${result.stderr}`).toBe(false)
       expect(result.code, result.stderr).toBe(143)
       expect(result.stderr).toContain("Check cancelled by SIGTERM.")

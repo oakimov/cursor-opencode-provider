@@ -1,0 +1,131 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "region-not-passed-to-the-check",
+          "paths": [
+            "run.py",
+            "GUIDE.md",
+            "check.py"
+          ],
+          "lines": [
+            1,
+            30
+          ],
+          "symbols": [
+            "PASSED",
+            "CHECK_REGION"
+          ],
+          "causal": [
+            [
+              "check_region"
+            ],
+            [
+              "run.py",
+              "passed",
+              "environment",
+              "wrapper"
+            ],
+            [
+              "not forward",
+              "never forward",
+              "does not pass",
+              "doesn't pass",
+              "not passed",
+              "never pass",
+              "drops",
+              "dropped",
+              "strips",
+              "stripped",
+              "filters",
+              "filtered",
+              "omits",
+              "omitted",
+              "removes",
+              "not in passed",
+              "missing from passed",
+              "lacks",
+              "never reaches",
+              "does not reach",
+              "not include"
+            ],
+            [
+              "north",
+              "ignored",
+              "no effect",
+              "default",
+              "has no"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "region-not-passed-to-the-check",
+          "paths": [
+            "run.py",
+            "GUIDE.md",
+            "check.py"
+          ],
+          "lines": [
+            1,
+            30
+          ],
+          "symbols": [
+            "PASSED",
+            "CHECK_REGION"
+          ],
+          "causal": [
+            [
+              "check_region"
+            ],
+            [
+              "run.py",
+              "passed",
+              "environment",
+              "wrapper"
+            ],
+            [
+              "not forward",
+              "never forward",
+              "does not pass",
+              "doesn't pass",
+              "not passed",
+              "never pass",
+              "drops",
+              "dropped",
+              "strips",
+              "stripped",
+              "filters",
+              "filtered",
+              "omits",
+              "omitted",
+              "removes",
+              "not in passed",
+              "missing from passed",
+              "lacks",
+              "never reaches",
+              "does not reach",
+              "not include"
+            ],
+            [
+              "north",
+              "ignored",
+              "no effect",
+              "default",
+              "has no"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

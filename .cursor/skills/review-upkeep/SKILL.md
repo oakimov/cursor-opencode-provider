@@ -69,7 +69,9 @@ independent items are pending, and then:
    earlier review. `gh api "repos/{owner}/{repo}/pulls/N/comments?per_page=100"`
    and `.../pulls/N/reviews` hold the findings; the commits pushed after them
    show what was fixed. Look for an error that a user, a reviewer or CI found
-   and the tests did not, a fix of an earlier change, and a revert.
+   and the tests did not, a fix of an earlier change, and a revert. Note who
+   found it and which reviewers had already read that code without reporting it:
+   Greptile, Bugbot, the review skill or a maintainer.
 2. **Name the error a scenario has to catch.** One sentence: the trigger, the
    path and the wrong result. Without one there is nothing to add.
 3. **Look for it in what exists.** Search the tests, the contract probes
@@ -83,8 +85,12 @@ independent items are pending, and then:
    | Provider behavior, including both OpenCode majors | `test/`, with the host's exact text or independent wire bytes |
    | Behavior a pull request could break while editing its own tests | a contract probe run from the trusted harness |
    | Behavior only a real host or Cursor shows | a `scripts/live-*` check |
-   | A defect the reviewer read past | an eval case with a defective and a fixed variant, and the instruction that was missing |
    | The harness, publication or isolation itself | `test/review-*.test.ts` |
+
+   Take models, prices and context windows from the committed tables or make
+   them up; a refresh of the data must not break a check or move it to an easier
+   case. Work out the expected value from that data in the test, never through
+   the code under test.
 
    Prefer changing a scenario to adding a similar one. Keep what the old one
    caught: do not loosen, skip or delete a check. Give a new test no fixed
@@ -92,7 +98,22 @@ independent items are pending, and then:
    `test/short-timers.ts`. A test that fails only now and then races the machine;
    make it fail every time with little CPU, on Linux with
    `taskset -c 0 bun run test --parallel=10 <files>`, and fix the race.
-5. **Prove it.** Write a patch that puts the error back and run:
+5. **Decide what a reviewer needs, apart from the test.** A test shows that the
+   code breaks, not that a reviewer would notice, so one error can need both. A
+   reviewer read past it when the defective code was in a diff they reviewed and
+   someone else, or a later review, found it. Then:
+
+   - add an eval case with a defective and a fixed variant whose bundled tests
+     both pass, or name the case that already has this error;
+   - find the rule in `.greptile/config.json` that should have caught it. Sharpen
+     it, or add one if none covers the error, then update every copy.
+
+   `record` takes `--eval CASE` or `--no-eval WHY`, and `--rule ID` or
+   `--no-rule WHY`. That a test covers the error is no reason. Good ones: the
+   first reviewer of that code reported it, or no reviewer saw it. Compare the
+   Greptile rules with the errors of the whole audit, not only with their
+   copies: `sync` cannot see a rule that is missing everywhere.
+6. **Prove it.** Write a patch that puts the error back and run:
 
    ```bash
    python3 -B scripts/review-upkeep.py prove pr-123 --mutation error.patch \
@@ -111,11 +132,12 @@ independent items are pending, and then:
    A proof counts only for the working tree it ran on, because nothing shows
    reliably what a test depends on. Go on editing for the next item: `finish`
    refuses proofs of an earlier tree, and `reprove` repeats them all at the end.
-6. **Record the outcome** with what you examined:
+7. **Record the outcome** with what you examined:
 
    ```bash
    python3 -B scripts/review-upkeep.py record pr-123 --outcome added \
-     --test "test/session.test.ts::keeps the queued result" --note "..."
+     --test "test/session.test.ts::keeps the queued result" --note "..." \
+     --eval relay-resume --no-rule "Greptile reported it on the first review"
    ```
 
    | Outcome | When | Needs |
@@ -126,6 +148,8 @@ independent items are pending, and then:
    | `reported` | a defect in product code | a `--note` that locates it; add it to `tasks/todo.md` with acceptance criteria |
    | `closed` | a reported defect is fixed | the fixing commit in `--note` |
    | `not-applicable` | nothing could have caught it, or nothing went wrong | the reason |
+
+   All but `closed` and `not-applicable` also need both reviewer decisions.
 
 For a `component-` item, read the component against what it promises in
 [review-harness.md](../../../docs/review-harness.md). Look for a promise no test
@@ -154,16 +178,27 @@ yourself. Test the wording of a changed instruction with a fresh reviewer on an
 1. Run `bun run typecheck`, `bun run build` and `bun run test`. If you added or
    split test files, refresh their recorded times with `bun run test:timings`.
    When a run fails, read the report it prints; `test-results/` keeps the rest.
-2. Update [review-harness.md](../../../docs/review-harness.md) when a suite, probe
-   or eval case was added.
-3. Run `python3 -B scripts/review-upkeep.py reprove`, after the last edit.
-4. Run `python3 -B scripts/review-upkeep.py finish`. It refuses pending items,
-   files outside the review components, instructions that differ and proofs of
-   an earlier working tree.
-5. Commit the changes with `state.json` only when asked, and open no pull
+2. Update [review-harness.md](../../../docs/review-harness.md) when a suite or
+   probe was added, and [the eval guide](../../../eval/review/README.md) when a
+   case was.
+3. Read the audit's whole diff against `main` as a reviewer of someone else's
+   work. For every changed or removed assertion, name an error the old one caught
+   and check that the new one still catches it: change the value or the code and
+   watch it fail. Look above all for an expected value or a fixture size that
+   comes from the code under test, a helper that falls back to an easier case, a
+   setting that does not reach its reader, and a claim in the docs or notes the
+   diff does not support.
+4. Run `python3 -B scripts/review-upkeep.py reprove`, after the last edit.
+5. Run `python3 -B scripts/review-upkeep.py finish --review "..."` with what step
+   3 found. It refuses pending items, missing reviewer decisions, files outside
+   the review components, instructions that differ and proofs of an earlier
+   working tree.
+6. Commit the changes with `state.json` only when asked, and open no pull
    request unless asked.
 
-Report what was added or changed and which error each one catches, the product
-defects found, and what stayed unproven, such as reviewer behavior no model run
-has tested. An audit that stops early is reported as unfinished, with its
+Report the versions and dates covered and what was left out; what was added or
+changed and which error each one catches; the eval cases and Greptile rules
+added or changed, or why there are none; the product defects found; and what
+stayed unproven, such as an eval case or a rule no fresh reviewer has been run
+on. An audit that stops early is reported as unfinished, with its
 pending items.

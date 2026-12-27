@@ -31,6 +31,14 @@ import {
   resetTurnStateForTests,
 } from "../src/language-model.js"
 import {
+  anyMeasuredId,
+  anyUnmeasuredId,
+  charsForTokens,
+  measuredBudget,
+  measuredFiller,
+  measuredFitChars,
+} from "./committed-metadata.js"
+import {
   getPersistedConversation,
   resetConversationPersistenceForTests,
 } from "../src/protocol/conversation-persistence.js"
@@ -581,22 +589,25 @@ describe("foreign-history rebase", () => {
   })
 
   it("checks only routes with a measured silent cutoff, like Cursor CLI elsewhere", () => {
+    const unmeasured = anyUnmeasuredId()
+    const measured = anyMeasuredId()
     const huge = [{ role: "user" as const, content: "x".repeat(4_000_000) }]
-    expect(measuredContextBudget("composer-2.5")).toBeUndefined()
-    expect(() => assertMeasuredContextFits({ cursorModelId: "composer-2.5", history: huge, systemPrompt: "s", userText: "next" }))
+    expect(measuredContextBudget(unmeasured)).toBeUndefined()
+    expect(() => assertMeasuredContextFits({ cursorModelId: unmeasured, history: huge, systemPrompt: "s", userText: "next" }))
       .not.toThrow()
-    expect(measuredContextBudget("gpt-5.4-mini")).toBe(44_800)
+    expect(measuredContextBudget(measured)).toBe(measuredBudget(measured))
     expect(() => assertMeasuredContextFits({
-      cursorModelId: "gpt-5.4-mini", history: [{ role: "user", content: "x".repeat(100_000) }], systemPrompt: "s", userText: "next",
+      cursorModelId: measured, history: [{ role: "user", content: "x".repeat(measuredFitChars(measured)) }], systemPrompt: "s", userText: "next",
     })).not.toThrow()
   })
 
   it("raises a host-recognised context overflow for a seed over a measured route's budget", () => {
     let thrown: unknown
+    const measured = anyMeasuredId()
     try {
       assertMeasuredContextFits({
-        cursorModelId: "gpt-5.4-mini",
-        history: [{ role: "user", content: "x".repeat(400_000) }],
+        cursorModelId: measured,
+        history: [{ role: "user", content: measuredFiller(measured) }],
         systemPrompt: undefined,
         userText: "next",
       })
@@ -612,13 +623,15 @@ describe("foreign-history rebase", () => {
   })
 
   it("trims an import to the newest messages that fit and says how many it left out", () => {
+    const measured = anyMeasuredId()
+    const unmeasured = anyUnmeasuredId()
     const history = Array.from({ length: 10 }, (_, i) => ({ role: (i % 2 ? "assistant" : "user") as "user" | "assistant",
-      content: `m${i} ${"y".repeat(40_000)}` }))
-    const trimmed = trimHistoryToMeasuredContext("gpt-5.4-mini", history, 100)
-    expect(trimmed[0]!.content).toMatch(/^\[\d+ earlier message\(s\) omitted: over gpt-5\.4-mini's measured context\]$/)
+      content: `m${i} ${"y".repeat(charsForTokens(Math.ceil(measuredBudget(measured) / 4)))}` }))
+    const trimmed = trimHistoryToMeasuredContext(measured, history, 100)
+    expect(trimmed[0]!.content).toMatch(new RegExp(`^\\[\\d+ earlier message\\(s\\) omitted: over ${measured.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'s measured context\\]$`))
     expect(trimmed.at(-1)).toEqual(history.at(-1))
     expect(trimmed.length).toBeLessThan(history.length)
-    expect(trimHistoryToMeasuredContext("composer-2.5", history, 100)).toEqual(history)
+    expect(trimHistoryToMeasuredContext(unmeasured, history, 100)).toEqual(history)
   })
 })
 

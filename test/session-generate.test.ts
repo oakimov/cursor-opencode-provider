@@ -49,6 +49,14 @@ import {
 } from "../src/shared.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
 import { useTempHostCache } from "./host-cache.js"
+import {
+  anyCommittedId,
+  anyPricedWithCacheWrite,
+  anyPricedWithoutCacheWrite,
+} from "./committed-metadata.js"
+
+const VIDEO_MODEL = "gemini-video"
+const TEXT_MODEL = "text-only-model"
 
 const ORIGIN = "https://agentn.session-generate-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -291,7 +299,7 @@ async function runModel(
     workspaceRoot: cacheDir,
     retry: { baseDelayMs: 1, maxDelayMs: 5 },
     ...(opts?.nativeMedia ? { nativeMedia: opts.nativeMedia } : {}),
-  }).languageModel(opts?.modelId ?? "claude-fable-5-2")
+  }).languageModel(opts?.modelId ?? anyCommittedId())
   const { stream } = await model.doStream({
     prompt,
     headers: { "x-opencode-session-id": sessionID },
@@ -436,7 +444,7 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     expect(getTurnProvenance(sessionID)?.text).toBe("done")
   })
 
-  const videoOptions = { modelId: "gemini-4-neon", nativeMedia: { videoModels: ["gemini-*"] } }
+  const videoOptions = { modelId: VIDEO_MODEL, nativeMedia: { videoModels: ["gemini-*"] } }
   const webm = Buffer.from("1a45dfa3874282847765626d", "hex")
   const clip: LanguageModelV3Prompt[number] = { role: "user", content: [
     { type: "text", text: "Describe the clip" },
@@ -575,7 +583,7 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     setConversationBlob(conversation, Buffer.from("t"), Buffer.from("0a030a0175", "hex"))
     setConversationBlob(conversation, Buffer.from("u"), Buffer.from("1a06ba01030a0176", "hex"))
     const prompt = [...history, assistantMsg("OK"), userMsg("What was the number?")]
-    const target = { modelId: "claude-fable-5-2", nativeMedia: videoOptions.nativeMedia }
+    const target = { modelId: TEXT_MODEL, nativeMedia: videoOptions.nativeMedia }
     expect((await runModel(id, prompt, target)).parts.some(p => p.type === "error")).toBe(true)
     expect(getCheckpoint(conversation)).toEqual(original)
     expect((await runModel(id, prompt, target)).text).toBe("OK")
@@ -650,21 +658,21 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
       stream.end()
     }
 
-    await runModel(sessionID, [userMsg("Describe the clip")], { modelId: "gemini-4-neon", nativeMedia })
+    await runModel(sessionID, [userMsg("Describe the clip")], { modelId: VIDEO_MODEL, nativeMedia })
     const convId = runs[0]!.conversationId
     setConversationBlob(convId, Buffer.from("t"), Buffer.from("0a030a0175", "hex"))
     setConversationBlob(convId, Buffer.from("u"), Buffer.from("1a06ba01030a0176", "hex"))
     const ping: LanguageModelV3Prompt = [userMsg("Describe the clip"), assistantMsg("OK"), userMsg(WARMING_PROMPT)]
 
-    await runModel(sessionID, ping, { generate: true, modelId: "gemini-4-neon", nativeMedia })
+    await runModel(sessionID, ping, { generate: true, modelId: VIDEO_MODEL, nativeMedia })
     expect(runs[1]!.conversationId).toBe(convId)
     expect(Buffer.compare(runs[1]!.checkpoint!, p1)).toBe(0)
 
-    await runModel(sessionID, ping, { generate: true, modelId: "claude-fable-5-2", nativeMedia })
+    await runModel(sessionID, ping, { generate: true, modelId: TEXT_MODEL, nativeMedia })
     expect(runs[2]!.conversationId).not.toBe(convId)
     expect(runs[2]!.checkpoint).toBeUndefined()
     expect(runs[2]!.prependedHistory.join("\n")).toContain("Describe the clip")
-    await runModel(sessionID, ping, { generate: true, modelId: "claude-fable-5-2" })
+    await runModel(sessionID, ping, { generate: true, modelId: TEXT_MODEL })
     expect(runs[3]!.checkpoint).toBeUndefined()
     expect(Buffer.compare(getCheckpoint(convId)!, p1)).toBe(0)
   })
@@ -1101,16 +1109,16 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
       turnEnded: { input_tokens: number; output_tokens: number; cache_read: number; cache_write: number; reasoning_tokens?: number }
       expectStopWarming: boolean
     }> = [
-      // Unpriced cache_write (`composer-2.5`): occupancy shaping put all input in `noCache` (`cacheWrite = 0`).
+      // Unpriced cache_write: occupancy shaping put all input in `noCache` (`cacheWrite = 0`).
       {
-        modelId: "composer-2.5",
-        label: "composer-miss",
+        modelId: anyPricedWithoutCacheWrite(),
+        label: "no-write-miss",
         turnEnded: { input_tokens: 20_200, output_tokens: 4, cache_read: 0, cache_write: 20_200 },
         expectStopWarming: true,
       },
       {
-        modelId: "composer-2.5",
-        label: "composer-hit",
+        modelId: anyPricedWithoutCacheWrite(),
+        label: "no-write-hit",
         turnEnded: { input_tokens: 20_200, output_tokens: 4, cache_read: 20_000, cache_write: 200 },
         expectStopWarming: false,
       },
@@ -1121,11 +1129,11 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
         turnEnded: { input_tokens: 20_200, output_tokens: 4, cache_read: 0, cache_write: 20_200 },
         expectStopWarming: true,
       },
-      // Priced cache_write (`claude-fable-5-2`) partial miss: cost fell between `cacheRead` and `noCache`,
+      // Priced cache_write partial miss: cost fell between `cacheRead` and `noCache`,
       // so occupancy shaping previously dropped `cacheWrite` to `0`.
       {
-        modelId: "claude-fable-5-2",
-        label: "fable-partial-miss",
+        modelId: anyPricedWithCacheWrite(),
+        label: "write-partial-miss",
         turnEnded: { input_tokens: 20_200, output_tokens: 6, cache_read: 5_000, cache_write: 15_200, reasoning_tokens: 2 },
         expectStopWarming: true,
       },

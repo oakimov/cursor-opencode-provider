@@ -8,4 +8,4 @@ Greptile id: no-weakened-tests
 Severity: high
 Scope: test/**
 
-Do not delete, skip, or weaken a test to make the change pass.
+Do not delete, skip, or weaken a test to make the change pass. An expected value must not come from the code it checks: replacing a literal with a call to the function under test, or with a helper that calls it, weakens the test, even when the value now follows a table. So does a fixture sized by that function, and a branch that quietly takes an easier case when the data changes. When a change rewrites expectations, follow each one to its source, and name an error the old assertion caught that the new one still catches.

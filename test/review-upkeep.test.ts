@@ -62,6 +62,7 @@ function repository() {
 }
 
 const breaks = "--- a/src/sum.sh\n+++ b/src/sum.sh\n@@ -1,2 +1,2 @@\n # checked\n-echo \"$(($1 + $2))\"\n+echo \"$(($1 + $2 + 1))\"\n"
+const undecided = ["--no-eval", "no reviewer saw it", "--no-rule", "no reviewer saw it"]
 // 2 * 2 is 4 as well: the existing check cannot see this one.
 const hides = breaks.replace("$1 + $2 + 1", "$1 * $2")
 
@@ -77,11 +78,14 @@ describe.skipIf(posixOnly)("an audit", () => {
       expect(repo.state().current!.items.find((item) => item.id === "pr-7")!.title).toBe("Keep the sum exact")
       expect(ids.filter((id) => id.startsWith("commit-"))).toHaveLength(1)
       expect(ids.filter((id) => id.startsWith("changelog-"))).toEqual(["changelog-0.2.0"])
-      expect(ids).toContain("component-instructions")
+      expect(ids.filter((id) => id.startsWith("component-")).sort()).toEqual([
+        "component-contracts", "component-evals", "component-instructions", "component-isolation",
+        "component-live-runs", "component-publication", "component-test-runs", "component-upkeep",
+      ])
       // An interrupted audit is continued, not replaced.
       expect(repo.run("start").stderr).toContain("An audit is open")
 
-      const added = ["record", "pr-7", "--outcome", "added", "--test", "test/sum.sh::sum of twos", "--note", "checks the sum"]
+      const added = ["record", "pr-7", "--outcome", "added", "--test", "test/sum.sh::sum of twos", "--note", "checks the sum", ...undecided]
       expect(repo.run(...added).stderr).toContain("needs a proof")
       const prove = (mutation: string, expected = "sum of twos: failed") => {
         fs.writeFileSync(patch, mutation)
@@ -100,7 +104,7 @@ describe.skipIf(posixOnly)("an audit", () => {
       }
       // The proof ran on a copy.
       expect(repo.git("status", "--porcelain")).toBe(`?? ${path.dirname(STATE)}/`)
-      expect(repo.run("record", "pr-7", "--outcome", "added", "--test", "test/sum.sh::no such check", "--note", "x").stderr)
+      expect(repo.run("record", "pr-7", "--outcome", "added", "--test", "test/sum.sh::no such check", "--note", "x", ...undecided).stderr)
         .toContain("does not contain that name")
       expect(repo.run(...added).status).toBe(0)
 
@@ -108,7 +112,8 @@ describe.skipIf(posixOnly)("an audit", () => {
       for (const item of repo.state().current!.items) {
         if (item.outcome) continue
         const outcome = item.id.startsWith("commit-") ? "reported" : "not-applicable"
-        expect(repo.run("record", item.id, "--outcome", outcome, "--note", `examined ${item.id}`).status).toBe(0)
+        expect(repo.run("record", item.id, "--outcome", outcome, "--note", `examined ${item.id}`,
+          ...(outcome === "reported" ? undecided : [])).status).toBe(0)
       }
       // Product code is outside the permission to modify.
       repo.write("src/sum.sh", "changed\n")
@@ -121,7 +126,12 @@ describe.skipIf(posixOnly)("an audit", () => {
       repo.write("test/reworked.txt", "as the audit left it\n")
       fs.rmSync(path.join(repo.directory, "test/other.txt"))
       expect(repo.run("reprove").stdout).toBe("REPROVED=1\n")
-      const finished = repo.run("finish")
+      const bugbot = path.join(repo.directory, ".cursor/BUGBOT.md")
+      const originalBugbot = fs.readFileSync(bugbot, "utf8")
+      fs.writeFileSync(bugbot, originalBugbot.replace("## Medium", "## Low"))
+      expect(repo.run("finish").stderr).toContain("not in sync")
+      fs.writeFileSync(bugbot, originalBugbot)
+      const finished = repo.run("finish", "--review", "read the diff")
       expect(finished.status, finished.stderr).toBe(0)
       expect(Object.keys(repo.state().previous!.own)).toEqual(["test/early.txt", "test/late.txt", "test/other.txt", "test/reworked.txt"])
       expect(repo.state().current).toBeNull()
@@ -163,9 +173,50 @@ function auditOf(repo: ReturnType<typeof repository>) {
   }
   return {
     prove: (...command: string[]) => ["prove", "pr-7", "--test", "test/sum.sh::sum of twos", "--mutation", patch, "--expect", "sum of twos: failed", "--", ...command],
-    record: (outcome = "added") => repo.run("record", "pr-7", "--outcome", outcome, "--test", "test/sum.sh::sum of twos", "--note", "checks the sum"),
+    record: (outcome = "added") => repo.run("record", "pr-7", "--outcome", outcome, "--test", "test/sum.sh::sum of twos", "--note", "checks the sum", ...undecided),
   }
 }
+
+describe.skipIf(posixOnly)("the reviewer's side", () => {
+  test("needs an eval and a rule decision for every error, and a read of the audit's own diff", () => {
+    const repo = repository()
+    try {
+      repo.write("eval/review/cases/lost-sum/base/CONTRACT.md", "Sums stay exact.\n")
+      repo.commit("test: an eval case")
+      auditOf(repo)
+      const record = (...decisions: string[]) =>
+        repo.run("record", "pr-7", "--outcome", "covered", "--test", "test/sum.sh::sum of twos", "--note", "checks the sum", ...decisions)
+      expect(record().stderr).toContain("--eval or --no-eval WHY, and --rule or --no-rule WHY")
+      expect(record("--eval", "lost-sum").stderr).toContain("Decide whether a reviewer would catch this error: --rule or --no-rule WHY.")
+      expect(record("--no-eval", " ", "--rule", "changelog").stderr).toContain("--eval or --no-eval WHY.")
+      expect(record("--eval", "no-such-case", "--rule", "changelog").stderr).toContain("--eval no-such-case: name an eval case")
+      expect(record("--eval", "lost-sum", "--rule", "no-such-rule").stderr).toContain("--rule no-such-rule: name a rule id")
+      expect(record("--eval", "lost-sum", "--no-eval", "none", "--rule", "changelog").stderr).toContain("not both")
+      const item = () => repo.state().current!.items.find(({ id }) => id === "pr-7") as Record<string, unknown>
+      expect(item().outcome).toBeUndefined()
+      expect(record("--eval", "lost-sum", "--rule", "changelog").status).toBe(0)
+      expect(item()).toMatchObject({ evals: ["lost-sum"], rules: ["changelog"] })
+      expect(record("--no-eval", "found at once", "--rule", "changelog").status).toBe(0)
+      expect(item()).toMatchObject({ "no-eval": "found at once", rules: ["changelog"] })
+      expect(item().evals).toBeUndefined()
+
+      // An item recorded before decisions were asked for.
+      const state = repo.state()
+      const old = state.current!.items.find(({ id }) => id === "pr-7") as Record<string, unknown>
+      delete old.rules
+      repo.write(STATE, JSON.stringify(state))
+      expect(repo.run("finish", "--review", "read the diff").stderr).toContain("1 item(s) have no eval or rule decision: pr-7")
+      expect(record("--eval", "lost-sum", "--rule", "changelog").status).toBe(0)
+
+      expect(repo.run("finish").stderr).toContain("--review must say")
+      expect(repo.state().current).not.toBeNull()
+      expect(repo.run("finish", "--review", "nothing weakened").status).toBe(0)
+      expect(repo.state().previous).toMatchObject({ review: "nothing weakened" })
+    } finally {
+      repo.remove()
+    }
+  })
+})
 
 describe.skipIf(posixOnly)("a proof", () => {
   test("does not mistake state left by the control for a failing mutation", () => {
@@ -230,7 +281,7 @@ describe.skipIf(posixOnly)("a proof", () => {
       repo.write("test/lib.sh", `# adds\n${helper}`)
       expect(repo.run("reprove").stdout).toBe("REPROVED=1\n")
       expect(repo.run("reprove").stdout).toBe("REPROVED=0\n")
-      const finished = repo.run("finish")
+      const finished = repo.run("finish", "--review", "read the diff")
       expect(finished.status, finished.stderr).toBe(0)
       expect(Object.keys(repo.state().previous!.own)).toEqual(["test/lib.sh", "test/sum.sh"])
     } finally {
@@ -321,6 +372,14 @@ describe.skipIf(posixOnly)("the review instructions", () => {
     const result = python(["sync"])
     expect(result.stdout + result.stderr).toBe("INSTRUCTIONS=in-sync\n")
     expect(result.status).toBe(0)
+    // sync cannot read the prose; path-form was missing there while every copy agreed.
+    const prose = fs.readFileSync(path.join(root, "docs/review-rules.md"), "utf8")
+    expect(prose).toContain(
+      "A file path reported to Cursor or the host keeps the form the request or the staged save named.",
+    )
+    expect(prose).toContain("a separate retry budget")
+    expect(prose).not.toContain("a shared retry budget")
+    expect(fs.readFileSync(path.join(root, ".cursor/BUGBOT.md"), "utf8")).toContain("a separate retry budget")
   })
 
   test("are reported when one copy changes alone", () => {

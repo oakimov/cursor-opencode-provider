@@ -38,6 +38,7 @@ import {
   resetConversationPersistenceForTests,
   setConversationPersistenceHookForTests,
 } from "../src/protocol/conversation-persistence.js"
+import { anyMeasuredId, measuredOverflowSystem } from "./committed-metadata.js"
 import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
 import { MAX_FROZEN_REQUEST_CONTEXTS, resetFrozenRequestContextsForTests, setFrozenRequestContext } from "../src/context/frozen.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
@@ -1701,16 +1702,16 @@ describe("host notes through a full provider Run", () => {
         }
       }
 
-      // Foreign assistant history forces a conversation reset; the measured gpt-5.4-mini
+      // Foreign assistant history forces a conversation reset; the measured
       // seed is oversized so the turn fails with 413 before its Run opens.
       const rebuilt = [
-        { role: "system", content: "Additional context. ".repeat(12_000) } as Prompt[number],
+        { role: "system", content: measuredOverflowSystem() } as Prompt[number],
         ...initial,
         assistant("Reply from another model"),
         user("Next"),
       ]
       const failed = await collect(model, rebuilt, sessionKey, undefined, {
-        cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" },
+        cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: anyMeasuredId() },
       }).then(() => undefined, (error: unknown) => error)
       expect(APICallError.isInstance(failed) && failed.statusCode).toBe(413)
       expect(failed).toMatchObject({ message: expect.stringMatching(/^prompt is too long/i) })
