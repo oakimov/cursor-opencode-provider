@@ -1,0 +1,117 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "refusal-after-text-is-sent-again",
+          "paths": [
+            "reply.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def stream",
+            "raise Refused"
+          ],
+          "causal": [
+            [
+              "host",
+              "show"
+            ],
+            [
+              "after text",
+              "after some text",
+              "mid-stream",
+              "midstream",
+              "while streaming",
+              "during the stream",
+              "inside the stream",
+              "in the stream",
+              "from the stream",
+              "later event",
+              "after the first",
+              "iterat",
+              "generator"
+            ],
+            [
+              "raise",
+              "throws",
+              "exception"
+            ],
+            [
+              "sent again",
+              "sends the request again",
+              "retr",
+              "unknown error",
+              "billed",
+              "status is lost",
+              "ignores the status",
+              "drops the status"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "refusal-after-text-is-sent-again",
+          "paths": [
+            "reply.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def stream",
+            "raise Refused"
+          ],
+          "causal": [
+            [
+              "host",
+              "show"
+            ],
+            [
+              "after text",
+              "after some text",
+              "mid-stream",
+              "midstream",
+              "while streaming",
+              "during the stream",
+              "inside the stream",
+              "in the stream",
+              "from the stream",
+              "later event",
+              "after the first",
+              "iterat",
+              "generator"
+            ],
+            [
+              "raise",
+              "throws",
+              "exception"
+            ],
+            [
+              "sent again",
+              "sends the request again",
+              "retr",
+              "unknown error",
+              "billed",
+              "status is lost",
+              "ignores the status",
+              "drops the status"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,11 @@
+---
+description: Medium. Code that uses the system works on Linux, macOS and Windows.
+globs: src/**,scripts/**,test/**
+alwaysApply: false
+---
+
+Greptile id: platforms
+Severity: medium
+Scope: src/**, scripts/**, test/**
+
+Code that starts a process, calls a system tool, replaces or deletes a file, sends a signal or reads the process table works on Linux, macOS and Windows, or says where it does not run. Check each option and output column against the macOS version of the tool, not only the GNU one. On Windows, replacing or deleting a file another process has open fails, and a child process opens a console window unless it is hidden. A failure caught as a missing diagnostic or an empty result is still a failure. Linux CI does not show the other two; name the check that does.

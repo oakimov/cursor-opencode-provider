@@ -76,6 +76,23 @@ outside `src/`.
    persistence, close the remote stream during that persist and check that
    queued terminal frames still settle the result. A persist that throws
    must not leave a retained response with no owner.
+   Where the change adds state that must outlive a turn, a Run or a process,
+   search the head for every path that creates, saves, replaces, clears,
+   restores or hands it over: the ordinary save, a reset, a settled replay, a
+   compaction, a failure before the Run opens, a second attempt, and each tool
+   path that starts the same work. Run the restart after each one. Make the
+   write that delivers a notice fail, and check that the notice is not already
+   marked delivered.
+   Where the change rewrites host history or leaves part of it out, name the
+   later host step that no longer sees the original, and everything else the
+   omitted message carried.
+   Where the change adds or edits a host hook, send a request for another
+   provider through it and compare what that provider receives with the base.
+   Where the change reads a meaning into an absent marker, list every event
+   that can follow and run one after which the guess must not apply.
+   Where the change calls a system tool, starts a process or replaces a file,
+   check the options against macOS and the file rules against Windows. A pass
+   on Linux says nothing about either.
    Where the change acquires, starts, delegates, or cleans up a resource (a
    process and the work it starts, a worker, a lock, a file or directory, a
    connection, a listener), state its ownership postconditions: the owner, all

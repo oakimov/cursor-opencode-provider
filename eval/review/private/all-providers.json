@@ -1,0 +1,93 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "option-sent-to-other-providers",
+          "paths": [
+            "plugin.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "before_request",
+            "north_session"
+          ],
+          "causal": [
+            [
+              "north_session",
+              "option"
+            ],
+            [
+              "south",
+              "other provider",
+              "every provider",
+              "any provider",
+              "all providers",
+              "another provider",
+              "regardless of provider",
+              "whichever provider",
+              "different provider"
+            ],
+            [
+              "refuse",
+              "reject",
+              "unknown option",
+              "fails",
+              "error"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "option-sent-to-other-providers",
+          "paths": [
+            "plugin.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "before_request",
+            "north_session"
+          ],
+          "causal": [
+            [
+              "north_session",
+              "option"
+            ],
+            [
+              "south",
+              "other provider",
+              "every provider",
+              "any provider",
+              "all providers",
+              "another provider",
+              "regardless of provider",
+              "whichever provider",
+              "different provider"
+            ],
+            [
+              "refuse",
+              "reject",
+              "unknown option",
+              "fails",
+              "error"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

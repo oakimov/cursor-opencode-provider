@@ -141,6 +141,31 @@ variants of each pass their bundled tests.
 Fixture tests run both variants with the margin lost, a step with no output and
 the setting given. No fresh reviewer has been run on these pairs.
 
+The next eleven pairs repeat errors that a reviewer of this repository read past
+and someone else found. Both variants of each pass their bundled tests.
+
+- `job-watches`: a change keeps watches across a restart. The defective variant
+  saves them on the ordinary path only: a reset drops them, an adopted job gets
+  none, and one is marked reported before its notice is delivered.
+- `held-draft`: a held message goes out with the next one, but not when that
+  attempt fails and is repeated.
+- `all-providers`: a plugin's hook gives one provider's option to every provider.
+- `early-rewrite`: history is rewritten before the host clears old output, and a
+  whole message is dropped because the provider has one part of it.
+- `disk-use`: a system tool is called with options that only Linux has.
+- `unmarked-thought`: a guess from an absent marker is applied where its reason
+  does not hold.
+- `short-names`: a name is shortened for display and still split for the lookup.
+- `refused-reply`: an error reaches the host on one path and is lost on another.
+- `sibling-refusal`: a refused call replaces the result of one that ran.
+- `added-hint`: a sent message is compared with its copy in the history, although
+  the host added text to it.
+- `named-path`: a reply names the resolved path instead of the one asked for.
+
+Fixture tests run both variants through the missed situation, and scoring tests
+check that one cause earns credit for its own defect only. No fresh reviewer has
+been run on these pairs.
+
 Run the baseline and revised skills in fresh reviewer contexts. A reviewer
 that already knows the answer key is not a blind run. If those reviews were
 not run, detection is unverified.

@@ -1,0 +1,103 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "resolved-path-reported",
+          "paths": [
+            "save.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def save",
+            "target",
+            "realpath"
+          ],
+          "causal": [
+            [
+              "realpath",
+              "resolved",
+              "real path",
+              "link target"
+            ],
+            [
+              "link"
+            ],
+            [
+              "report",
+              "return",
+              "message",
+              "line",
+              "names",
+              "says"
+            ],
+            [
+              "asked for",
+              "requested",
+              "caller",
+              "does not match",
+              "no longer match",
+              "differs",
+              "different path"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "resolved-path-reported",
+          "paths": [
+            "save.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def save",
+            "target",
+            "realpath"
+          ],
+          "causal": [
+            [
+              "realpath",
+              "resolved",
+              "real path",
+              "link target"
+            ],
+            [
+              "link"
+            ],
+            [
+              "report",
+              "return",
+              "message",
+              "line",
+              "names",
+              "says"
+            ],
+            [
+              "asked for",
+              "requested",
+              "caller",
+              "does not match",
+              "no longer match",
+              "differs",
+              "different path"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

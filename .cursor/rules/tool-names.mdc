@@ -1,0 +1,11 @@
+---
+description: Medium. The name a model is shown finds the same tool for display and execution.
+globs: src/**
+alwaysApply: false
+---
+
+Greptile id: tool-names
+Severity: medium
+Scope: src/**
+
+A tool name shown to the model is looked up among the advertised tools, not split back into server and tool. Check a name that repeats its server's prefix, a server with a dash, the combined name without a separate server, an exact host id that also matches another tool's alias, and two tools that share one combined name. Display and execution resolve the same tool, and an ambiguous name is refused, never guessed. A live run that calls only ordinary names is not evidence.

@@ -1,0 +1,123 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "held-message-lost-on-retry",
+          "paths": [
+            "outbox.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def send",
+            "def retry",
+            "self.held",
+            "self.current"
+          ],
+          "causal": [
+            [
+              "held"
+            ],
+            [
+              "retry",
+              "retries",
+              "second attempt"
+            ],
+            [
+              "lost",
+              "lose",
+              "loses",
+              "omit",
+              "missing",
+              "drop",
+              "discard",
+              "forget",
+              "forgot",
+              "not saved",
+              "never saved",
+              "not written",
+              "does not save",
+              "without the",
+              "erase",
+              "gone",
+              "leaves out",
+              "not include",
+              "disappear",
+              "only the notes",
+              "only notes",
+              "only the new",
+              "only text",
+              "never reaches",
+              "never delivered"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "held-message-lost-on-retry",
+          "paths": [
+            "outbox.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def send",
+            "def retry",
+            "self.held",
+            "self.current"
+          ],
+          "causal": [
+            [
+              "held"
+            ],
+            [
+              "retry",
+              "retries",
+              "second attempt"
+            ],
+            [
+              "lost",
+              "lose",
+              "loses",
+              "omit",
+              "missing",
+              "drop",
+              "discard",
+              "forget",
+              "forgot",
+              "not saved",
+              "never saved",
+              "not written",
+              "does not save",
+              "without the",
+              "erase",
+              "gone",
+              "leaves out",
+              "not include",
+              "disappear",
+              "only the notes",
+              "only notes",
+              "only the new",
+              "only text",
+              "never reaches",
+              "never delivered"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

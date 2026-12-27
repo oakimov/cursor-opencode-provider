@@ -1,0 +1,11 @@
+---
+description: Medium. State that must outlive a turn keeps its meaning on every path.
+globs: src/**
+alwaysApply: false
+---
+
+Greptile id: state-paths
+Severity: medium
+Scope: src/**
+
+When a change adds state that must outlive a turn, a Run or a process, such as a watch, a held message, a receipt or a mark on one, list every path that creates, saves, replaces, clears, restores or hands it over, unchanged code included, and check each: the ordinary save, a reset, a settled replay, a compaction, a failure before the Run opens, a second attempt, and every tool path that can start the same work. A path that writes the snapshot without the new field, or puts a record back without its mark, loses it. Mark something delivered, reported or used only after the write that delivers it succeeded, and check that a failed write leaves it for the next attempt. A test of the ordinary save and restore does not cover the other paths.

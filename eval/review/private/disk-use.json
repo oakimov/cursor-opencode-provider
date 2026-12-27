@@ -1,0 +1,113 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "du-options-only-linux-has",
+          "paths": [
+            "disk.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "du",
+            "--block-size",
+            "--summarize"
+          ],
+          "causal": [
+            [
+              "du"
+            ],
+            [
+              "macos",
+              "mac",
+              "bsd",
+              "darwin"
+            ],
+            [
+              "--block-size",
+              "--summarize",
+              "long option",
+              "gnu"
+            ],
+            [
+              "unsupported",
+              "not support",
+              "does not have",
+              "doesn't have",
+              "not accept",
+              "reject",
+              "fail",
+              "unrecognized",
+              "illegal option",
+              "invalid option",
+              "lacks",
+              "gnu-only",
+              "only gnu",
+              "error"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "du-options-only-linux-has",
+          "paths": [
+            "disk.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "du",
+            "--block-size",
+            "--summarize"
+          ],
+          "causal": [
+            [
+              "du"
+            ],
+            [
+              "macos",
+              "mac",
+              "bsd",
+              "darwin"
+            ],
+            [
+              "--block-size",
+              "--summarize",
+              "long option",
+              "gnu"
+            ],
+            [
+              "unsupported",
+              "not support",
+              "does not have",
+              "doesn't have",
+              "not accept",
+              "reject",
+              "fail",
+              "unrecognized",
+              "illegal option",
+              "invalid option",
+              "lacks",
+              "gnu-only",
+              "only gnu",
+              "error"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

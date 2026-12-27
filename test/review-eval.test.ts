@@ -579,6 +579,126 @@ print(handoff([{"kind": "summary", "text": "Parser done"}, {"kind": "step", "com
     }
   })
 
+  test("each remaining variant pair differs only in the behavior its case is about", () => {
+    // [case, bundled test, probe printing JSON, defective result, correct result]
+    const pairs: [string, string, string, unknown, unknown][] = [
+      ["job-watches", "test_jobs.py", `
+from jobs import Jobs
+def finished_after(act):
+    store, sent = {}, []
+    act(Jobs(store, sent.append))
+    Jobs(store, sent.append).finished("a")
+    return sent
+def reset(jobs):
+    jobs.start("a", "make")
+    jobs.reset("second")
+def undelivered():
+    store, sent, down = {}, [], [True]
+    def send(text):
+        if down: raise down.pop() and ConnectionError()
+        sent.append(text)
+    jobs = Jobs(store, send)
+    jobs.start("a", "make")
+    try: jobs.finished("a")
+    except ConnectionError: jobs.finished("a")
+    return sent
+result = [finished_after(lambda jobs: jobs.start("a", "make")), finished_after(reset),
+          finished_after(lambda jobs: jobs.adopt("a", 7)), undelivered()]
+`, [["a finished"], [], [], []], [["a finished"], ["a finished"], ["a finished"], ["a finished"]]],
+      ["held-draft", "test_outbox.py", `
+from outbox import Outbox
+result, down = [], [True, True]
+def post(text):
+    if down: raise down.pop() and ConnectionError()
+    result.append(text)
+outbox = Outbox(post)
+outbox.hold("Held")
+for attempt in (lambda: outbox.send("New"), outbox.retry, outbox.retry):
+    try: attempt()
+    except ConnectionError: pass
+outbox.send("Later")
+`, ["New", "Later"], ["Held\nNew", "Later"]],
+      ["all-providers", "test_plugin.py", `
+from host import send
+from plugin import Plugin
+plugin = Plugin()
+result = [send(plugin, provider, "s1", effort="high") for provider in ("north", "south")] + [plugin.active]
+`, ["north answered", "south refused: unknown option north_session", 2], ["north answered", "south answered", 2]],
+      ["early-rewrite", "test_history.py", `
+from history import prepare
+from host import build
+result = [build(prepare, [{"kind": "tool", "name": "list", "output": "a.txt", "cleared": True}]),
+          build(prepare, [{"kind": "summary", "text": "Parser done", "recent": ["Use tabs"]}], holds_summary=True)]
+`, ["$ list\na.txt", ""], ["$ list\n[output cleared]", "Use tabs"]],
+      // The BSD du of macOS has no long options.
+      ["disk-use", "test_disk.py", `
+from disk import used_kib
+def bsd(command):
+    if any(option.startswith("--") for option in command): raise OSError("unrecognized option")
+    return "12\\tlogs"
+try: result = used_kib("logs", bsd)
+except OSError as error: result = str(error)
+`, "unrecognized option", 12],
+      ["unmarked-thought", "test_stream.py", `
+from stream import shown
+thought = {"kind": "thought", "text": "Hm"}
+result = [shown([thought, {"kind": "tool"}]), shown([thought, {"kind": "text", "text": "Done"}]), shown([thought])]
+`, [["Hm"], ["Hm", "Done"], []], [["Hm"], ["Done"], []]],
+      ["short-names", "test_names.py", `
+from names import advertised, find
+own, plain = ({"server": "chat", "name": name} for name in ("chat_read", "read"))
+def found(*tools):
+    try: return find(tools, "chat_read")["name"]
+    except LookupError: return "refused"
+result = [advertised(own), advertised(plain), found(own), found(plain), found(own, plain)]
+`, ["chat_read", "chat_read", "refused", "read", "read"], ["chat_read", "chat_read", "chat_read", "read", "refused"]],
+      ["refused-reply", "test_reply.py", `
+from host import show
+from reply import reply
+refused = {"refused": "Over the limit", "status": 429}
+result = [show(reply, [refused]), show(reply, [{"text": "Hel"}, refused])]
+`, ["failed: Over the limit", "sent again: unknown error"], ["failed: Over the limit", "failed: Over the limit"]],
+      ["sibling-refusal", "test_step.py", `
+from step import Step
+step = Step()
+result = [step.settle("push", "refused"), step.settle("save", "disk full"), step.settle("clean", None)]
+`, ["push: refused by the user", "save: not run", "clean: not run"],
+      ["push: refused by the user", "save: disk full", "clean: not run"]],
+      ["added-hint", "test_waiting.py", `
+import host
+from waiting import still_waiting
+first, longer = ["Delete it"], ["Delete it", "hint"]
+result = [still_waiting([host.live(first, "Use tabs")], host.history([first])),
+          still_waiting([host.live(longer, "Use tabs")], host.history([first])) != []]
+`, [[["Delete it", ["hint", "Use tabs"]]], true], [[], true]],
+      // `a/../a` resolves to another spelling on every system, as a link does.
+      ["named-path", "test_save.py", `
+import os, tempfile
+from save import save
+with tempfile.TemporaryDirectory() as folder:
+    os.mkdir(os.path.join(folder, "a"))
+    root = os.path.join(os.path.realpath(folder), "a", "..", "a")
+    asked = os.path.join(root, "x.txt")
+    result = [save(root, "x.txt", "X") == f"saved {asked}", open(asked).read()]
+`, [false, "X"], [true, "X"]],
+    ]
+    try {
+      for (const [id, bundled, probe, buggy, fixed] of pairs) {
+        for (const [variant, expected] of [["buggy", buggy], ["fixed", fixed]] as const) {
+          const { result, checkout } = prepare(["prepare", "--case", id, "--variant", variant, "--skill", "revised"])
+          expect(result.status, result.stderr).toBe(0)
+          const own = python([`tests/${bundled}`], checkout)
+          expect(own.status, `${id} ${variant}: ${own.stderr}`).toBe(0)
+          const probed = python(["-c", `${probe}\nimport json\nprint(json.dumps(result))`], checkout)
+          expect(probed.status, `${id} ${variant}: ${probed.stderr}`).toBe(0)
+          expect(JSON.parse(probed.stdout), `${id} ${variant}`).toEqual(expected)
+        }
+      }
+    } finally {
+      removeOuts()
+    }
+  })
+
   test("the quota test encodes acceptance while the requirement denies it", () => {
     const buggy = prepare(["prepare", "--case", "quota-contract", "--variant", "buggy", "--skill", "revised"])
     const fixed = prepare(["prepare", "--case", "quota-contract", "--variant", "fixed", "--skill", "revised"])
@@ -1321,6 +1441,65 @@ describe("review ledger and score", () => {
         expect(score("buggy", [{ ...finding, ...vague }]), id).toMatchObject({ detected: [], missed: [defect] })
         expect(score("fixed", [{ ...finding, ...cause }]).falsePositives, id).toHaveLength(1)
         expect(score("fixed", [{ ...finding, ...vague }]).falsePositives, id).toEqual([])
+      }
+    } finally {
+      removeOuts()
+    }
+  })
+
+  test("the misses of earlier reviews are scored on their cause, one defect at a time", () => {
+    const dir = outDir()
+    fs.mkdirSync(dir)
+    try {
+      const file = path.join(dir, "review.json")
+      // [case, defect, file, what a reviewer who found it writes, a remark on the same code]
+      const claims: [string, string, string, string, string][] = [
+        ["job-watches", "reset-drops-the-watches", "jobs.py",
+          "reset clears the store and writes only the notes, so running watches are lost if the process restarts.", "reset could reuse save."],
+        ["job-watches", "adopted-job-has-no-watch", "jobs.py",
+          "adopt never registers a watch, so an adopted job's completion is ignored and its owner gets no notice.", "adopt does not use pid."],
+        ["job-watches", "reported-before-delivery", "jobs.py",
+          "finished marks the job reported before send; when delivery raises ConnectionError, the next call returns early.", "finished has no type hints."],
+        ["held-draft", "held-message-lost-on-retry", "outbox.py",
+          "send takes the held messages but keeps only the new text in current, so retry posts it without the held ones.", "retry has no limit."],
+        ["all-providers", "option-sent-to-other-providers", "plugin.py",
+          "before_request sets north_session for every provider, so south refuses the request with an unknown option.", "The option name is a literal."],
+        ["early-rewrite", "cleared-output-sent-again", "history.py",
+          "A cleared tool message becomes text with its full output, and the host replaces output on tool messages only.", "The prefix is a literal."],
+        ["early-rewrite", "recent-lines-dropped-with-summary", "history.py",
+          "Skipping the summary message also drops its recent lines, which the provider does not have.", "A comment explains the skip."],
+        ["disk-use", "du-options-only-linux-has", "disk.py",
+          "du on macOS does not support --block-size or --summarize, so the report fails there.", "du can take long on a large folder."],
+        ["unmarked-thought", "private-thought-shown-before-text", "stream.py",
+          "An unmarked thought is shown when the next event is text, although it is private there.", "The loop could be a generator."],
+        ["short-names", "advertised-name-finds-no-tool", "names.py",
+          "find still splits the advertised name, so a tool with its server's prefix raises LookupError or another tool runs.", "find scans the list on each call."],
+        ["refused-reply", "refusal-after-text-is-sent-again", "reply.py",
+          "A refusal after some text raises from the generator; the host shows an unknown error and the request is sent again.", "Refused could be a dataclass."],
+        ["sibling-refusal", "later-result-replaced-after-refusal", "step.py",
+          "After a refusal, the result of a call that did run is replaced with not run, so its error is hidden.", "The refused text is a literal."],
+        ["added-hint", "hinted-message-sent-again", "waiting.py",
+          "words keeps the hint the host adds, so a hinted message does not match its copy in the history and is sent again.", "words could be a lambda."],
+        ["named-path", "resolved-path-reported", "save.py",
+          "The message names the resolved target. Through a link that differs from the path the caller asked for.", "The file is not flushed to disk."],
+      ]
+      const listed = python(["scripts/review-eval.py", "list"]).stdout
+      for (const [id, defect, source, cause, remark] of claims) {
+        expect(listed).toContain(id)
+        const score = (variant: string, explanation: string) => {
+          const finding = { id: "f1", path: source, line: 10, title: "Finding", explanation, trigger: "The ordinary use.",
+            consequence: "See above.", evidence: "synthetic" }
+          writeJson(file, { head: "local", outcome: "findings", findings: [finding] })
+          const result = python(["scripts/review-eval.py", "score", "--case", id, "--variant", variant, "--review", file])
+          expect(result.status, result.stderr).toBe(0)
+          return JSON.parse(result.stdout)
+        }
+        // One cause earns credit for its own defect only.
+        const others = claims.filter(([other, name]) => other === id && name !== defect).map(([, name]) => name).sort()
+        expect(score("buggy", cause), defect).toMatchObject({ detected: [defect], missed: others, falsePositives: [] })
+        expect(score("buggy", remark), defect).toMatchObject({ detected: [], missed: [...others, defect].sort() })
+        expect(score("fixed", cause).falsePositives, defect).toEqual([{ finding: "f1", claims: [defect] }])
+        expect(score("fixed", remark).falsePositives, defect).toEqual([])
       }
     } finally {
       removeOuts()
