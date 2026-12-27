@@ -278,15 +278,27 @@ def prepare_revision(skill: str, out: Path, repository: Path, revision: str, bas
     })
 
 
+def answer_key_bytes() -> set[bytes]:
+    """Exact private-key files, so a renamed copy is still a leak."""
+    if not PRIVATE.is_dir():
+        return set()
+    return {path.read_bytes() for path in PRIVATE.rglob("*") if path.is_file()}
+
+
 def verify_mount(mount: Path) -> list[str]:
     problems: list[str] = []
     marker = MARKER.encode()
+    answers = answer_key_bytes()
     for path in sorted(mount.rglob("*")):
         relative = path.relative_to(mount)
         if any(part in {"private", "overlays", "ground-truth", "baseline"} for part in relative.parts):
             problems.append(relative.as_posix())
-        if path.is_file() and marker in path.read_bytes():
-            problems.append(f"marker:{relative.as_posix()}")
+        if path.is_file():
+            data = path.read_bytes()
+            if marker in data:
+                problems.append(f"marker:{relative.as_posix()}")
+            if data in answers:
+                problems.append(f"answer-key:{relative.as_posix()}")
     return problems
 
 

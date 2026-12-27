@@ -204,6 +204,8 @@ compares separate disposable copies with and without the error
 (a proof counts only for the working tree it ran on), and keeps the previous and the open audit in the skill's `state.json`. Its
 `sync` command, which the unit suite also runs, compares `.greptile/`,
 `.cursor/rules/`, `.cursor/BUGBOT.md` and the review skill.
+Every recorded error also needs a decision on an eval case and a reviewer rule,
+and `finish` asks what reading the audit's own diff found.
 
 ### Live OpenCode tests
 

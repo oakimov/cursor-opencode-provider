@@ -204,6 +204,24 @@ describe("background child launch receipts", () => {
       .toBe("Subagent denied")
     expect(hookNotes(writes[0]!)).toBeUndefined()
   })
+
+  it("returns OpenCode's launch text for a dynamic subagent call, without naming a transcript", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-child-mcp-"))
+    try {
+      const { session, writes } = liveRun("mcp")
+      session.requestContext = { ...session.requestContext, env: { project_folder: root } }
+      sessionManager.registerPending(12, session, "mcp_result", "subagent", false, {})
+      expect(captureChildLaunch("parent", "cursor_mcp_12", receipt())).toBe(true)
+      expect(session.pending.get(12)?.resultMetadata?.hostTranscriptPath).toContain("agent-transcripts")
+      await deliverContinuationResults(session, [launched(session, 12)])
+      const reply = decodeMessageSparse<any>("AgentClientMessage", writes[0]!).exec_client_message
+      expect(reply.subagent_result).toBeUndefined()
+      expect(reply.mcp_result.success.content[0].text.text).toBe(receipt().output.output)
+      expect(JSON.stringify(reply.mcp_result)).not.toContain("transcript")
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
 })
 
 describe("background child reader", () => {

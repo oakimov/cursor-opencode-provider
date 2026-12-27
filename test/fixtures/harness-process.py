@@ -29,7 +29,10 @@ if role == "adapter":
     harness.ROOT = state / "repo"
     harness.detect = lambda requested: {"backend": "native", "ready": True}
     harness.CHECKS = [[sys.executable, __file__, "leader", str(state), mode]]
-    harness.CLEANUP_GRACE_SECONDS = 0.15
+    # The descendant ignores SIGTERM, so settle always waits this grace and then
+    # SIGKILLs. Repeated-signal cleanup needs the leader to observe SIGTERM and
+    # write term-seen first; 0.15 s is too short when the machine is busy.
+    harness.CLEANUP_GRACE_SECONDS = 5.0 if mode == "repeated" else 0.15
     raise SystemExit(harness.main([]))
 
 if role == "descendant":

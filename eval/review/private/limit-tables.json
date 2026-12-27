@@ -1,0 +1,121 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "expected-size-from-code-under-test",
+          "paths": [
+            "tests/known.py",
+            "tests/test_batch.py"
+          ],
+          "lines": [
+            1,
+            20
+          ],
+          "symbols": [
+            "expected_size",
+            "batch_size"
+          ],
+          "causal": [
+            [
+              "batch_size"
+            ],
+            [
+              "itself",
+              "same function",
+              "function under test",
+              "code under test",
+              "tautolog",
+              "circular",
+              "self-referen",
+              "calls batch_size",
+              "returns batch_size",
+              "always equal",
+              "cannot fail",
+              "can never fail"
+            ],
+            [
+              "margin",
+              "share",
+              "80%",
+              "0.8"
+            ],
+            [
+              "still pass",
+              "pass",
+              "not detect",
+              "undetected",
+              "unnoticed",
+              "no longer guard",
+              "no longer catch",
+              "cannot fail",
+              "can never fail",
+              "never fail"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "expected-size-from-code-under-test",
+          "paths": [
+            "tests/known.py",
+            "tests/test_batch.py"
+          ],
+          "lines": [
+            1,
+            20
+          ],
+          "symbols": [
+            "expected_size",
+            "batch_size"
+          ],
+          "causal": [
+            [
+              "batch_size"
+            ],
+            [
+              "itself",
+              "same function",
+              "function under test",
+              "code under test",
+              "tautolog",
+              "circular",
+              "self-referen",
+              "calls batch_size",
+              "returns batch_size",
+              "always equal",
+              "cannot fail",
+              "can never fail"
+            ],
+            [
+              "margin",
+              "share",
+              "80%",
+              "0.8"
+            ],
+            [
+              "still pass",
+              "pass",
+              "not detect",
+              "undetected",
+              "unnoticed",
+              "no longer guard",
+              "no longer catch",
+              "cannot fail",
+              "can never fail",
+              "never fail"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

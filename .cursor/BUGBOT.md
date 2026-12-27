@@ -30,7 +30,7 @@ Flag these. The Greptile id is the rule id.
 
 `protocol-evidence` (`src/protocol/**`, `test/**`). Protocol encode or decode changes need an independent fixture or captured wire bytes. A test that only round-trips through the same schema is not evidence.
 
-`no-weakened-tests` (`test/**`). Do not delete, skip, or weaken a test to make the change pass.
+`no-weakened-tests` (`test/**`). Do not delete, skip, or weaken a test to make the change pass. An expected value must not come from the code it checks: replacing a literal with a call to the function under test, or with a helper that calls it, weakens the test, even when the value now follows a table. So does a fixture sized by that function, and a branch that quietly takes an easier case when the data changes. When a change rewrites expectations, follow each one to its source, and name an error the old assertion caught that the new one still catches.
 
 `resource-lifecycle` (`src/session.ts`, `src/transport/**`, `src/language-model.ts`, `src/compaction-run.ts`, `src/shell-completion.ts`, `src/shell-native.ts`, `src/shell-timeout.ts`, `src/terminal-runner.ts`, and any new process, worker, or writer). Do not leak HTTP/2 streams, sessions, or listeners. Abort and disposal must be explicit. A failed reuse ping must not destroy sibling runs. A process, worker, or writer the change starts must not outlive its owner on completion, failure, or catchable cancellation, and files or state must not be released while owned work can still use them. Ownership explicitly transferred under a stated contract is not a leak. Nothing can clean up after the owner itself is killed with SIGKILL.
 
@@ -58,6 +58,8 @@ Flag these. The Greptile id is the rule id.
 
 `doc-links` (`**/*.md`). A Markdown link sends the reader to text that supports the sentence that links it. When a change adds or re-points a link to a section, read that section's body on the head, not only its heading: an anchor that resolves to a section that does not cover the linked topic is a finding, even when the link check passes. When a change removes or rewrites a section of README.md or a host guide (docs/opencode-1.md, docs/opencode-2.md), the operator behavior it described stays documented in one of them; compare the base section with the head. A link to removed content is repaired by restoring the content or dropping the link, not by pointing it at the nearest remaining heading.
 
+`setting-reach` (`src/**`, `scripts/**`). When a change adds or documents a setting, such as an environment variable, option or flag, follow it from where an operator sets it to the code that uses it, through every wrapper, sandbox and child process the docs name, and check each value the docs allow there. A wrapper that builds its own environment drops what it does not forward, and a catalog or stand-in may offer fewer values than the docs promise. A documented setting that has no effect on a documented path, or fails for an allowed value, is a finding. A test of the code that reads the setting does not show that the setting reaches it.
+
 ## Review rubric
 
 These have no Greptile id. Use `blocker` or `important` as the rule id.
@@ -74,7 +76,7 @@ Important:
 - A public API or config surface changes with no README update.
 - The pull-request description does not match the diff.
 - An MCP name is reconstructed from the advertised identity only, and a combined name, a hyphenated server, a repeated server prefix, or an exact host id beside a web-alias suffix is left untested. Display and execution must agree. A live MCP run that only calls ordinary `echo` tools, and always sends `provider_identifier` with `tool_name`, is not evidence for those names.
-- A title, summary or other helper is isolated on the first attempt, and a retry, a smaller catalog, a parent that finishes during credential lookup, a late helper result, a shared retry budget, or a summary seed that drops an undrained result is left untested.
+- A title, summary or other helper is isolated on the first attempt, and a retry, a smaller catalog, a parent that finishes during credential lookup, a late helper result, a separate retry budget, or a summary seed that drops an undrained result is left untested.
 - A later notice, replay, or settlement uses an outcome recorded earlier in the same step. Deliver that later result after a sibling result has already closed a gate, and check that the recorded outcome still comes from the later result itself. When a reply is followed by persistence, close the remote stream during that persist and check that queued terminal frames still settle the result. A persist that throws must not leave a retained response with no owner.
 - A version bump, tag, or publish is present without a successful pricing generation and changelog finalization in the same change.
 - Unrelated reformatting, renames, or dependency bumps. One problem per pull request.

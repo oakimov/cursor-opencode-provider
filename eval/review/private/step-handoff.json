@@ -1,0 +1,111 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "handoff-omits-the-command",
+          "paths": [
+            "handoff.py"
+          ],
+          "lines": [
+            1,
+            16
+          ],
+          "symbols": [
+            "def shown",
+            "def handoff"
+          ],
+          "causal": [
+            [
+              "command"
+            ],
+            [
+              "omit",
+              "drop",
+              "lost",
+              "lose",
+              "missing",
+              "leaves out",
+              "left out",
+              "not include",
+              "never include",
+              "only the output",
+              "only its output",
+              "without the command",
+              "discard",
+              "absent"
+            ],
+            [
+              "again",
+              "repeat",
+              "rerun",
+              "re-run",
+              "redo",
+              "twice",
+              "what ran",
+              "what was done",
+              "already done",
+              "which command"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "handoff-omits-the-command",
+          "paths": [
+            "handoff.py"
+          ],
+          "lines": [
+            1,
+            16
+          ],
+          "symbols": [
+            "def shown",
+            "def handoff"
+          ],
+          "causal": [
+            [
+              "command"
+            ],
+            [
+              "omit",
+              "drop",
+              "lost",
+              "lose",
+              "missing",
+              "leaves out",
+              "left out",
+              "not include",
+              "never include",
+              "only the output",
+              "only its output",
+              "without the command",
+              "discard",
+              "absent"
+            ],
+            [
+              "again",
+              "repeat",
+              "rerun",
+              "re-run",
+              "redo",
+              "twice",
+              "what ran",
+              "what was done",
+              "already done",
+              "which command"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

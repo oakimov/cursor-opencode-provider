@@ -36,7 +36,7 @@
       "id": "no-weakened-tests",
       "severity": "high",
       "scope": ["test/**"],
-      "rule": "Do not delete, skip, or weaken a test to make the change pass."
+      "rule": "Do not delete, skip, or weaken a test to make the change pass. An expected value must not come from the code it checks: replacing a literal with a call to the function under test, or with a helper that calls it, weakens the test, even when the value now follows a table. So does a fixture sized by that function, and a branch that quietly takes an easier case when the data changes. When a change rewrites expectations, follow each one to its source, and name an error the old assertion caught that the new one still catches."
     },
     {
       "id": "resource-lifecycle",
@@ -107,6 +107,12 @@
       "severity": "medium",
       "scope": ["**/*.md"],
       "rule": "A Markdown link sends the reader to text that supports the sentence that links it. When a change adds or re-points a link to a section, read that section's body on the head, not only its heading: an anchor that resolves to a section that does not cover the linked topic is a finding, even when the link check passes. When a change removes or rewrites a section of README.md or a host guide (docs/opencode-1.md, docs/opencode-2.md), the operator behavior it described stays documented in one of them; compare the base section with the head. A link to removed content is repaired by restoring the content or dropping the link, not by pointing it at the nearest remaining heading."
+    },
+    {
+      "id": "setting-reach",
+      "severity": "medium",
+      "scope": ["src/**", "scripts/**"],
+      "rule": "When a change adds or documents a setting, such as an environment variable, option or flag, follow it from where an operator sets it to the code that uses it, through every wrapper, sandbox and child process the docs name, and check each value the docs allow there. A wrapper that builds its own environment drops what it does not forward, and a catalog or stand-in may offer fewer values than the docs promise. A documented setting that has no effect on a documented path, or fails for an allowed value, is a finding. A test of the code that reads the setting does not show that the setting reaches it."
     }
   ]
 }

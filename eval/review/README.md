@@ -126,6 +126,21 @@ the preview as well. A report of lost lines alone should earn no credit for
 missing warnings, even if it mentions the queue. These checks cover the
 fixtures and scorer. Detection by a fresh reviewer is measured separately.
 
+The next three pairs repeat errors reviewers met in this repository. Both
+variants of each pass their bundled tests.
+
+- `limit-tables`: a change takes expected values from a table instead of fixed
+  numbers. The defective helper asks the code under test, so losing the margin
+  passes; the fixed one works the value out from the table.
+- `step-handoff`: a change adds what was logged after a summary. The defective
+  variant gives each step's output without its command, so a step with no output
+  disappears.
+- `region-check`: a change documents a setting. The defective variant's wrapper
+  does not pass it on, so it has no effect the documented way.
+
+Fixture tests run both variants with the margin lost, a step with no output and
+the setting given. No fresh reviewer has been run on these pairs.
+
 Run the baseline and revised skills in fresh reviewer contexts. A reviewer
 that already knows the answer key is not a blind run. If those reviews were
 not run, detection is unverified.

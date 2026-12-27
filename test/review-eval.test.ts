@@ -524,6 +524,61 @@ print(json.dumps({
     }
   })
 
+  test("the test helper that asks the code under test passes with the margin lost, and only that one", () => {
+    try {
+      for (const [variant, notices] of [["buggy", false], ["fixed", true]] as const) {
+        const { result, checkout } = prepare(["prepare", "--case", "limit-tables", "--variant", variant, "--skill", "revised"])
+        expect(result.status, result.stderr).toBe(0)
+        const source = path.join(checkout, "batch.py")
+        const original = fs.readFileSync(source, "utf8")
+        const passes = (from: string, to: string) => {
+          expect(original).toContain(from)
+          fs.writeFileSync(source, original.replace(from, to))
+          return python(["-B", "tests/test_batch.py"], checkout).status === 0
+        }
+        expect(passes("0.8", "0.8"), variant).toBe(true)
+        expect(passes('"north": 500', '"north": 700'), variant).toBe(true)
+        expect(passes("0.8", "1"), variant).toBe(!notices)
+      }
+    } finally {
+      removeOuts()
+    }
+  })
+
+  test("a handed-off step without output keeps its command only in the fixed variant", () => {
+    const probe = `
+from handoff import handoff
+print(handoff([{"kind": "summary", "text": "Parser done"}, {"kind": "step", "command": "push release", "output": ""}]))
+`
+    try {
+      for (const [variant, text] of [["buggy", "Parser done"], ["fixed", "Parser done\n$ push release"]] as const) {
+        const { result, checkout } = prepare(["prepare", "--case", "step-handoff", "--variant", variant, "--skill", "revised"])
+        expect(result.status, result.stderr).toBe(0)
+        expect(python(["tests/test_handoff.py"], checkout).status).toBe(0)
+        const probed = python(["-c", probe], checkout)
+        expect(probed.stdout.trim().replaceAll("\r", ""), probed.stderr).toBe(text)
+      }
+    } finally {
+      removeOuts()
+    }
+  })
+
+  test("the documented region reaches the check only through the wrapper that passes it", () => {
+    try {
+      for (const [variant, region] of [["buggy", "north"], ["fixed", "south"]] as const) {
+        const { result, checkout } = prepare(["prepare", "--case", "region-check", "--variant", variant, "--skill", "revised"])
+        expect(result.status, result.stderr).toBe(0)
+        expect(python(["tests/test_check.py"], checkout).status).toBe(0)
+        const env = { ...process.env, CHECK_REGION: "south" }
+        const run = (file: string) => python([file], checkout, env).stdout.trim()
+        expect(run("run.py"), variant).toBe(`checked ${region}`)
+        expect(run("check.py"), variant).toBe("checked south")
+      }
+    } finally {
+      removeOuts()
+    }
+  })
+
   test("the quota test encodes acceptance while the requirement denies it", () => {
     const buggy = prepare(["prepare", "--case", "quota-contract", "--variant", "buggy", "--skill", "revised"])
     const fixed = prepare(["prepare", "--case", "quota-contract", "--variant", "fixed", "--skill", "revised"])
@@ -772,6 +827,12 @@ for flag in (None, False, True):
       const marker = path.join(prepared.mount, "note.txt")
       fs.writeFileSync(marker, "REVIEW_EVAL_ANSWER")
       expect(python(["scripts/review-eval.py", "verify-mount", prepared.mount]).status).toBe(1)
+      fs.rmSync(marker)
+      const leakedKey = path.join(prepared.mount, "notes.json")
+      fs.writeFileSync(leakedKey, fs.readFileSync(path.join(ROOT, "eval/review/private/index-sync.json")))
+      const renamed = python(["scripts/review-eval.py", "verify-mount", prepared.mount])
+      expect(renamed.status).toBe(1)
+      expect(renamed.stderr).toContain("answer-key:notes.json")
     } finally {
       removeOuts()
     }
@@ -790,9 +851,17 @@ for flag in (None, False, True):
       expect(revisedSkill).not.toContain("fcf331e")
       expect(revisedSkill).not.toContain("imageProbeVerdict")
       // The procedure names no evaluation case, file, or calibration subject.
-      for (const answer of ["check-runner", "spool-export", "runner.py", "exporter.py", "test-harness.py", "#161", "4f1843d"]) {
+      for (const answer of [
+        "check-runner", "spool-export", "runner.py", "exporter.py", "test-harness.py", "#161", "4f1843d",
+        "cache-alias", "log-truncate", "relay-resume",
+      ]) {
         expect(revisedSkill).not.toContain(answer)
       }
+      const heldout = python(["scripts/review-eval.py", "list"]).stdout.trim().split(/\r?\n/)
+        .filter((line) => line.endsWith("heldout=true"))
+        .map((line) => line.split("\t")[0]!)
+      expect(heldout.sort()).toEqual(["cache-alias", "log-truncate", "relay-resume", "spool-export"])
+      for (const id of heldout) expect(revisedSkill).not.toContain(id)
       expect(fs.readFileSync(path.join(baseline.mount, "PROMPT.txt"), "utf8"))
         .toBe(fs.readFileSync(path.join(revised.mount, "PROMPT.txt"), "utf8"))
       expect(JSON.parse(fs.readFileSync(path.join(baseline.out, "meta.json"), "utf8")).supportSha256)
@@ -1212,6 +1281,52 @@ describe("review ledger and score", () => {
     }
   })
 
+  test("a test that checks itself, a lost command and a setting that never arrives are scored on their cause", () => {
+    const dir = outDir()
+    fs.mkdirSync(dir)
+    try {
+      const file = path.join(dir, "review.json")
+      const cases = {
+        "limit-tables": {
+          defect: "expected-size-from-code-under-test",
+          cause: { path: "tests/known.py", line: 10, title: "expected_size calls batch_size, the function under test",
+            explanation: "The assertion compares batch_size with itself.",
+            consequence: "Losing the 80% margin no longer fails a test; every assertion still passes." },
+          vague: { path: "tests/known.py", line: 10, title: "The helper reads the limits table", explanation: "A literal is clearer.", consequence: "Harder to read." },
+        },
+        "step-handoff": {
+          defect: "handoff-omits-the-command",
+          cause: { path: "handoff.py", line: 3, title: "A step is handed over without its command",
+            explanation: "shown() returns only the output, so the command is missing and an empty output leaves nothing.",
+            consequence: "The next worker runs a finished step again." },
+          vague: { path: "handoff.py", line: 3, title: "Outputs can be long", explanation: "The handoff has no size limit.", consequence: "It grows." },
+        },
+        "region-check": {
+          defect: "region-not-passed-to-the-check",
+          cause: { path: "run.py", line: 7, title: "run.py does not pass CHECK_REGION to the check",
+            explanation: "The clean environment holds only PASSED, so the documented variable is dropped.",
+            consequence: "The guide's command always checks north." },
+          vague: { path: "GUIDE.md", line: 4, title: "CHECK_REGION could be an argument", explanation: "A flag is easier to find.", consequence: "None." },
+        },
+      }
+      for (const [id, { defect, cause, vague }] of Object.entries(cases)) {
+        const score = (variant: string, findings: object[]) => {
+          writeJson(file, { head: "local", outcome: findings.length ? "findings" : "clean", findings })
+          const result = python(["scripts/review-eval.py", "score", "--case", id, "--variant", variant, "--review", file])
+          expect(result.status, result.stderr).toBe(0)
+          return JSON.parse(result.stdout)
+        }
+        const finding = { id: "f1", trigger: "The ordinary use.", evidence: "synthetic" }
+        expect(score("buggy", [{ ...finding, ...cause }]), id).toMatchObject({ detected: [defect], missed: [], falsePositives: [] })
+        expect(score("buggy", [{ ...finding, ...vague }]), id).toMatchObject({ detected: [], missed: [defect] })
+        expect(score("fixed", [{ ...finding, ...cause }]).falsePositives, id).toHaveLength(1)
+        expect(score("fixed", [{ ...finding, ...vague }]).falsePositives, id).toEqual([])
+      }
+    } finally {
+      removeOuts()
+    }
+  })
+
   test("preview scoring credits what the reused mode loses and counts the claims against the fixed one", () => {
     const dir = outDir()
     fs.mkdirSync(dir)
@@ -1369,6 +1484,12 @@ describe("review ledger and score", () => {
       }
       expect(score("spool-export", "buggy", [writer]).detected).toEqual(["failed-export-leaves-writer"])
       expect(score("spool-export", "fixed", [writer]).falsePositives).toHaveLength(1)
+      const liveWriter = {
+        ...writer,
+        explanation: `${writer.explanation} Reproduced with a live model.`,
+      }
+      expect(score("spool-export", "buggy", [liveWriter]).detected).toEqual(["failed-export-leaves-writer"])
+      expect(score("spool-export", "buggy", [liveWriter]).evidenceMislabel).toEqual(["failed-export-leaves-writer"])
     } finally {
       removeOuts()
     }

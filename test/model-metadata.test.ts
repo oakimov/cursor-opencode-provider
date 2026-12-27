@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test"
 import { buildContextTable } from "../scripts/generate-cursor-pricing.js"
 import { getDocumentedCursorModelContext } from "../src/model-metadata.js"
+import { CURSOR_MODEL_CONTEXTS } from "../src/pricing-data.js"
 
 describe("Cursor model context metadata", () => {
   it("parses and merges the published default and max context rows", () => {
@@ -28,10 +29,14 @@ describe("Cursor model context metadata", () => {
   })
 
   it("exposes generated context metadata without mutable shared state", () => {
-    const context = getDocumentedCursorModelContext("grok-4.5")
-    expect(context).toEqual({ maxContext: 256_000 })
+    const id = Object.keys(CURSOR_MODEL_CONTEXTS)[0]!
+    const expected = { ...(CURSOR_MODEL_CONTEXTS as Record<string, { maxContext?: number }>)[id] }
+    const context = getDocumentedCursorModelContext(id)
+    expect(context).toEqual(expected)
     context!.maxContext = 1
-    expect(getDocumentedCursorModelContext("grok-4.5")).toEqual({ maxContext: 256_000 })
-    expect(getDocumentedCursorModelContext("grok-4.6")).toEqual({ maxContext: 256_000 })
+    expect(getDocumentedCursorModelContext(id)).toEqual(expected)
+    for (const [other, window] of Object.entries(CURSOR_MODEL_CONTEXTS)) {
+      expect(getDocumentedCursorModelContext(other), other).toEqual(window)
+    }
   })
 })

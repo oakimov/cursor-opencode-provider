@@ -42,7 +42,7 @@ const LIMIT_MINUTES = Number(process.env.CURSOR_TEST_LIMIT_MINUTES) || 20
 const OUTPUT_GRACE_MS = 5_000
 /** How long to try to stop what the run started. */
 const STOP_LIMIT_MS = 15_000
-const OUTPUT_LIMIT = 64 * 1024 * 1024
+export const OUTPUT_LIMIT = 64 * 1024 * 1024
 const PRINT_LIMIT = 48 * 1024
 
 export interface Failure {
