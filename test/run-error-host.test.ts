@@ -30,6 +30,14 @@ import { withTempHostCache } from "./host-cache.js"
 import { hostReader } from "./host-reader.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { waitUntil } from "./wait-until.js"
+import {
+  anyMeasuredId,
+  anyUnmeasuredId,
+  measuredPromptPads,
+} from "./committed-metadata.js"
+
+const MEASURED = anyMeasuredId()
+const UNMEASURED = anyUnmeasuredId()
 
 const ORIGIN = "https://agentn.run-error-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -733,7 +741,7 @@ describe("checkpoint eligibility across host results", () => {
         // A route with a measured silent cutoff (src/effective-context-data.ts) checks its seed; others do not.
         const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN,
           workspaceRoot: root, cacheDir: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } })
-          .languageModel(scenario === "oversized" ? "gpt-5.4-mini" : "composer-2.5")
+          .languageModel(scenario === "oversized" ? MEASURED : UNMEASURED)
         const prompt: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text: "Run both commands" }] }]
         const options = { prompt, headers: { "x-opencode-session-id": `ses_result_history_${scenario}` },
           tools: [
@@ -755,7 +763,7 @@ describe("checkpoint eligibility across host results", () => {
           }
           return parts
         }
-        // The rebuild seeds every result; this one cannot fit gpt-5.4-mini's measured context.
+        // The rebuild seeds every result; this one cannot fit the measured route's context.
         const secondOutput = scenario === "oversized" ? `second completed ${"z".repeat(1_000_000)}` : "second completed"
         for (const output of ["first completed", secondOutput]) {
           const parts = await read()
@@ -1136,7 +1144,7 @@ describe("checkpoint eligibility across host results", () => {
     try {
       const cursor = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN,
         workspaceRoot: root, cacheDir: root })
-      const model = cursor.languageModel("gpt-5.4-mini")
+      const model = cursor.languageModel(MEASURED)
       // A tool-less call would be a lifecycle helper, which never rebases.
       const headers = { "x-opencode-session-id": "ses_rebase_overflow" }
       const tools = [{ type: "function" as const, name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
@@ -1157,10 +1165,10 @@ describe("checkpoint eligibility across host results", () => {
       expect(requests).toBe(1)
       // Like Cursor CLI, an unmeasured route gets the whole history; Cursor's harness summarizes what does not fit.
       const other = { "x-opencode-session-id": "ses_rebase_whole" }
-      const hello = await cursor.languageModel("composer-2.5").doStream({ headers: other, tools,
+      const hello = await cursor.languageModel(UNMEASURED).doStream({ headers: other, tools,
         prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }] })
       for (const reader = hostReader(hello.stream); !(await reader.read()).done;) { /* drain */ }
-      const whole = await cursor.languageModel("composer-2.5").doStream({ headers: other, tools, prompt: [
+      const whole = await cursor.languageModel(UNMEASURED).doStream({ headers: other, tools, prompt: [
         { role: "user", content: [{ type: "text", text: "Hello" }] },
         { role: "assistant", content: [{ type: "text", text: `Other model ${"x".repeat(1_000_000)}` }] },
         { role: "user", content: [{ type: "text", text: "Continue" }] },
@@ -1190,17 +1198,18 @@ describe("checkpoint eligibility across host results", () => {
     cacheHttp2SessionForTests(ORIGIN, client)
     try {
       const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN,
-        workspaceRoot: root, cacheDir: root }).languageModel("gpt-5.4-mini")
+        workspaceRoot: root, cacheDir: root }).languageModel(MEASURED)
       const headers = { "x-opencode-session-id": "ses_rebase_system_once" }
       const tools = [{ type: "function" as const, name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
-      const system = { role: "system" as const, content: `Host system prompt ${"s".repeat(60_000)}` }
+      const pads = measuredPromptPads(MEASURED)
+      const system = { role: "system" as const, content: `Host system prompt ${"s".repeat(pads.systemChars)}` }
       const first = await model.doStream({ headers, tools, prompt: [system, { role: "user", content: [{ type: "text", text: "Hello" }] }] })
       for (const reader = hostReader(first.stream); !(await reader.read()).done;) { /* drain */ }
-      // ~36k tokens with the system prompt once, ~51k counted twice; the route keeps 44,800.
+      // Fits when the system prompt is counted once; overflows if it is counted twice.
       const rebased = await model.doStream({ headers, tools, prompt: [
         system,
         { role: "user", content: [{ type: "text", text: "Hello" }] },
-        { role: "assistant", content: [{ type: "text", text: `Other model ${"x".repeat(80_000)}` }] },
+        { role: "assistant", content: [{ type: "text", text: `Other model ${"x".repeat(pads.historyChars)}` }] },
         { role: "user", content: [{ type: "text", text: "Continue" }] },
       ] })
       for (const reader = hostReader(rebased.stream); !(await reader.read()).done;) { /* drain */ }

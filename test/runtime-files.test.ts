@@ -23,6 +23,10 @@ describe("subagent transcripts", () => {
     return frames && result(frames, "read_result")
   }
 
+  it("keeps a transcript for seven days", () => {
+    expect(RUNTIME_FILE_TTL_MS).toBe(7 * 24 * 60 * 60 * 1000)
+  })
+
   it("are read by their own session only, and never written by Cursor", async () => {
     const file = openChildTranscript(root, "ses_parent", "ses_child")!
     expect(file).toBe(path.join(root, "agent-transcripts", "ses_parent", "subagents", "ses_child.jsonl"))

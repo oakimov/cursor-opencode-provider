@@ -608,6 +608,9 @@ describe("background-result host notes", () => {
     expect(isBackgroundCompletionNote(`<system-update>\n${notice}\n</system-update>`)).toBe(true)
     expect(isBackgroundResultHostNote(`The following shell command was executed by the user:\n${notice}`)).toBe(false)
     expect(isBackgroundResultHostNote(notice.replace('state="completed"', 'state="running"'))).toBe(false)
+    const legacy = '<shell id="sh_1" state="completed" command="sleep 1">\nfinished\n</shell>'
+    expect(isBackgroundResultHostNote(legacy)).toBe(false)
+    expect(isBackgroundCompletionNote(legacy)).toBe(false)
   })
 
   it("finds the tag end after a command with redirects and line breaks", () => {

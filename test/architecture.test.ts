@@ -221,6 +221,25 @@ describe("provider / compatibility-layer architecture", () => {
     expect(renames("usage-cache")).toEqual(["rename(candidate, lock)"])
   })
 
+  test("protobufjs stays at or above the advisory floor 7.6.6", () => {
+    const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as {
+      dependencies?: Record<string, string>
+    }
+    const spec = pkg.dependencies?.protobufjs ?? ""
+    const locked = /"protobufjs": \["protobufjs@([^"]+)"/.exec(readFileSync(path.join(ROOT, "bun.lock"), "utf8"))?.[1] ?? ""
+    const atLeast = (version: string, floor: readonly [number, number, number]) => {
+      const parsed = /^(\^|~)?(\d+)\.(\d+)\.(\d+)$/.exec(version)
+      if (!parsed) return false
+      const current = [Number(parsed[2]), Number(parsed[3]), Number(parsed[4])] as const
+      for (let index = 0; index < 3; index++) {
+        if (current[index]! !== floor[index]!) return current[index]! > floor[index]!
+      }
+      return true
+    }
+    expect(atLeast(spec, [7, 6, 6])).toBe(true)
+    expect(atLeast(locked, [7, 6, 6])).toBe(true)
+  })
+
   test("OpenCode 2.x native shell adapter never uses HTTP ShellApi or the classic supervisor", () => {
     expect(importViolations(
       [path.join(ROOT, "src/shell-native.ts")],

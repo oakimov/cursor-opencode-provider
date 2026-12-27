@@ -15,6 +15,13 @@ import { pump } from "../src/language-model.js"
 import { encodeMessage } from "../src/protocol/messages.js"
 import { getCursorModelCost, toOpenCode2Costs, type OpenCodeModelCost } from "../src/pricing.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
+import {
+  anyFastPair,
+  anyNoFastId,
+  committedCost,
+  committedCosts,
+  tierThreshold,
+} from "./committed-metadata.js"
 import { sessionFixture } from "./session-fixture.js"
 
 const GROK: OpenCodeModelCost = {
@@ -65,29 +72,41 @@ describe("pricing a Run", () => {
   })
 
   it("uses the catalog's Fast entry only for a Fast variant with its own rate", () => {
-    expect(cursorPricingId("grok-4.7", [{ id: "fast", value: "true" }])).toBe("grok-4.7-fast")
-    expect(cursorPricingId("grok-4.7", [{ id: "fast", value: "false" }])).toBe("grok-4.7")
-    expect(cursorPricingId("grok-4.7", [])).toBe("grok-4.7")
+    const pair = anyFastPair()
+    expect(cursorPricingId(pair.base, [{ id: "fast", value: "true" }])).toBe(pair.fast)
+    expect(cursorPricingId(pair.base, [{ id: "fast", value: "false" }])).toBe(pair.base)
+    expect(cursorPricingId(pair.base, [])).toBe(pair.base)
     expect(cursorPricingId("no-such-model", [{ id: "fast", value: "true" }])).toBe("no-such-model")
-    expect(getCursorModelCost(cursorPricingId("grok-4.7", [{ id: "fast", value: "true" }]))?.input).toBe(4)
-    expect(cursorPricingId("gpt-5.5", [{ id: "fast", value: "true" }])).toBe("gpt-5.5-fast")
-    expect(getCursorModelCost("gpt-5.5-fast")?.input).toBe(12.5)
-    expect(getCursorModelCost(cursorPricingId("claude-opus-4-8", [{ id: "fast", value: "true" }]))?.input).toBe(10)
+    expect(getCursorModelCost(cursorPricingId(pair.base, [{ id: "fast", value: "true" }]))?.input)
+      .toBe(committedCost(pair.fast).input)
+    const plain = anyNoFastId()
+    expect(cursorPricingId(plain, [{ id: "fast", value: "true" }])).toBe(plain)
   })
 
   it("prices a step at the tier its prompt size selects, unpriced cache categories at nothing", () => {
     expect(hostStepPrices(GROK, 200_000)).toEqual({ input: 2e-6, output: 6e-6, cacheRead: 5e-7, cacheWrite: 0 })
     expect(hostStepPrices(GROK, 200_001)).toEqual({ input: 4e-6, output: 12e-6, cacheRead: 1e-6, cacheWrite: 0 })
     expect(hostStepPrices(undefined, 10)).toBeUndefined()
-    const gpt = getCursorModelCost("gpt-5.4")!
-    expect(hostStepPrices(gpt, 200_001)).toEqual(hostStepPrices(gpt, 272_000))
-    expect(hostStepPrices(gpt, 272_000)).toEqual({ input: 2.5e-6, output: 15e-6, cacheRead: 0.25e-6, cacheWrite: 0 })
-    expect(hostStepPrices(gpt, 272_001)).toEqual({ input: 5e-6, output: 22.5e-6, cacheRead: 0.25e-6, cacheWrite: 0 })
-    const haiku = getCursorModelCost("claude-haiku-5-5")!
-    expect(hostStepPrices(haiku, 100_001)?.input).toBe(0.5e-6)
-    const grok = getCursorModelCost("grok-4.7")!
-    expect(hostStepPrices(grok, 256_000)?.input).toBe(2e-6)
-    expect(hostStepPrices(grok, 256_001)?.input).toBe(4e-6)
+    for (const [id, cost] of Object.entries(committedCosts)) {
+      if (!cost.tiers?.length && !cost.context_over_200k) continue
+      const size = tierThreshold(id)
+      const lower = hostStepPrices(cost, size)
+      const upper = hostStepPrices(cost, size + 1)
+      const long = cost.context_over_200k ?? cost.tiers![0]!
+      expect(hostStepPrices(cost, Math.max(1, size - 1)), id).toEqual(lower)
+      expect(lower, id).toEqual({
+        input: cost.input / 1e6,
+        output: cost.output / 1e6,
+        cacheRead: (cost.cache_read ?? 0) / 1e6,
+        cacheWrite: (cost.cache_write ?? 0) / 1e6,
+      })
+      expect(upper, id).toEqual({
+        input: long.input / 1e6,
+        output: long.output / 1e6,
+        cacheRead: (long.cache_read ?? 0) / 1e6,
+        cacheWrite: (long.cache_write ?? 0) / 1e6,
+      })
+    }
   })
 
   it("computes what Cursor billed for a Run from TurnEnded", () => {

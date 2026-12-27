@@ -180,28 +180,37 @@ class Server(SHELL["Server"]):
         require(not answers[-1]["error"], "The turn ended in an error")
 
 
-def media_reads(server, standin):
-    names = READS[server.major]
-    paths = {}
+def check_media_reads(results, names, files):
+    """Each planned read reached Cursor: image bytes for a PNG, text for the others."""
+    by_name = {Path(result["path"]).name: result for result in results}
+    require(sorted(by_name) == sorted(names), f"Cursor received {len(by_name)} of {len(names)} read results")
     for name in names:
-        path = server.workspace / name
-        path.write_bytes(FILES[name]())
-        paths[name] = path
-    standin.plan([str(paths[name]) for name in names])
-    server.ask(server.new_session(), f"{MARKER}: read the files.")
-    server.prove_plugin()
-    results = {Path(result["path"]).name: result for result in standin.results()}
-    require(sorted(results) == sorted(names), f"Cursor received {len(results)} of {len(names)} read results")
-    for name in names:
-        result = results[name]
+        result = by_name[name]
         require(result["ok"], f"The read of {name} failed: {result['error']}")
         if name.endswith(".png"):
-            digest = hashlib.sha256(paths[name].read_bytes()).hexdigest()
+            digest = hashlib.sha256(files[name]).hexdigest()
             require(result["dataSha256"] == digest, f"Cursor did not receive the bytes of {name} with its read")
         else:
             require(result["dataBytes"] == 0, f"Cursor received data with the read of {name}")
             require(result["content"] and "read successfully" in result["content"],
                     f"The read of {name} reached Cursor without its text")
+    return by_name
+
+
+def media_reads(server, standin):
+    names = READS[server.major]
+    paths = {}
+    files = {}
+    for name in names:
+        path = server.workspace / name
+        path.write_bytes(FILES[name]())
+        paths[name] = path
+        files[name] = path.read_bytes()
+    standin.plan([str(paths[name]) for name in names])
+    server.ask(server.new_session(), f"{MARKER}: read the files.")
+    server.prove_plugin()
+    check_media_reads(standin.results(), names, files)
+    for name in names:
         print(f"LIVE_READ_{server.major}_{name.split('.')[1].upper()}=passed", flush=True)
     require(not standin.refused(), "The host tried to reach another host through the stand-in's proxy")
 

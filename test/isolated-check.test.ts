@@ -180,16 +180,19 @@ describe("isolated check", () => {
       `, env)
       expect(decision.status, decision.stderr).toBe(0)
       expect(decision.stdout).toBe(`true-visible\n${fs.realpathSync(real)}\n`)
-      if (hostKernel() !== "Linux") return
-      const ran = bash(["scripts/isolate-run.sh", "--src", src, "--tool", "opencode", "--", "/bin/sh", "-c", 'printf "where=%s\\n" "$(command -v opencode)"; opencode; if ls "$1" >/dev/null 2>&1; then echo LEAK; else echo hidden; fi', "sh", hidden], {
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` },
-      })
-      expect(ran.status, `${ran.stdout}\n${ran.stderr}`).toBe(0)
-      expect(ran.stdout).toContain("where=/opt/tools/opencode")
-      expect(ran.stdout).toContain("tool-ok")
-      expect(ran.stdout).toContain("hidden")
-      expect(ran.stdout).not.toContain("SECRET")
-      expect(ran.stdout).not.toContain("LEAK")
+      // A sandbox profile cannot be applied inside another.
+      if (process.env.CURSOR_ISOLATE_SANDBOX !== "1") {
+        const ran = bash(["scripts/isolate-run.sh", "--src", src, "--tool", "opencode", "--", "/bin/sh", "-c", 'printf "where=%s\\n" "$(command -v opencode)"; opencode; if ls "$1" >/dev/null 2>&1; then echo LEAK; else echo hidden; fi', "sh", hidden], {
+          env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? SYSTEM_PATH}` },
+        })
+        expect(ran.status, `${ran.stdout}\n${ran.stderr}`).toBe(0)
+        if (hostKernel() === "Linux") expect(ran.stdout).toContain("where=/opt/tools/opencode")
+        else expect(ran.stdout).toMatch(/where=.+\/cursor-isolate-tools\.[^/]+\/opencode/)
+        expect(ran.stdout).toContain("tool-ok")
+        expect(ran.stdout).toContain("hidden")
+        expect(ran.stdout).not.toContain("SECRET")
+        expect(ran.stdout).not.toContain("LEAK")
+      }
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
@@ -606,16 +609,20 @@ exit 0
   })
 
   it.skipIf(posixOnly)("drops reviewer secrets and removes the sandbox on exit", () => {
-    const src = fs.mkdtempSync(path.join(os.tmpdir(), "review-isolate-src-"))
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-isolate-src-"))
+    const src = path.join(directory, "src")
+    const keyFile = path.join(directory, "app-key.pem")
+    fs.mkdirSync(src)
+    fs.writeFileSync(keyFile, "app-key-file-material\n", { mode: 0o600 })
     const result = bashHere(`
       set -euo pipefail
       source scripts/isolated-check.sh
       trap check_cleanup EXIT
       check_begin_sandbox
       printf 'home %s\\n' "$isolate_home"
-      ISOLATE_SRC="$SRC" check_run_isolated /bin/sh -c 'printf "KEY=%s\\nSECRET=%s\\nAPPKEY=%s\\nHOME=%s\\nTMP=%s\\n" "\${CURSOR_API_KEY-}" "\${SECRET_TOKEN-}" "\${REVIEW_APP_PRIVATE_KEY-}" "$HOME" "$TMPDIR"'
-    `, { ...process.env, CURSOR_API_KEY: secret, SECRET_TOKEN: "super-secret", REVIEW_APP_PRIVATE_KEY: "app-key-material", SRC: src })
-    fs.rmSync(src, { recursive: true, force: true })
+      ISOLATE_SRC="$SRC" check_run_isolated /bin/sh -c 'printf "KEY=%s\\nSECRET=%s\\nAPPKEY=%s\\nKEYFILE=%s\\nHOME=%s\\nTMP=%s\\n" "\${CURSOR_API_KEY-}" "\${SECRET_TOKEN-}" "\${REVIEW_APP_PRIVATE_KEY-}" "\${REVIEW_APP_PRIVATE_KEY_FILE-}" "$HOME" "$TMPDIR"; if cat "$1" >/dev/null 2>&1; then echo FILELEAK; else echo FILEHIDDEN; fi' sh "$KEYFILE"
+    `, { ...process.env, CURSOR_API_KEY: secret, SECRET_TOKEN: "super-secret", REVIEW_APP_PRIVATE_KEY: "app-key-material", REVIEW_APP_PRIVATE_KEY_FILE: keyFile, KEYFILE: keyFile, SRC: src })
+    fs.rmSync(directory, { recursive: true, force: true })
     expect(result.status, result.stderr).toBe(0)
     const home = result.stdout.match(/^home (\S+)$/m)?.[1]
     expect(home).toBeTruthy()
@@ -623,7 +630,14 @@ exit 0
     expect(result.stdout).not.toContain(secret)
     expect(result.stdout).not.toContain("super-secret")
     expect(result.stdout).not.toContain("app-key-material")
+    expect(result.stdout).not.toContain("app-key-file-material")
     expect(result.stdout).toContain("APPKEY=")
+    expect(result.stdout).toMatch(/^KEYFILE=$/m)
+    // A sandbox profile cannot be applied inside another.
+    if (process.env.CURSOR_ISOLATE_SANDBOX !== "1") {
+      expect(result.stdout).toContain("FILEHIDDEN")
+      expect(result.stdout).not.toContain("FILELEAK")
+    }
     if (hostKernel() === "Linux") {
       expect(result.stdout).toContain("HOME=/home/reviewer")
       expect(result.stdout).toContain("TMP=/tmp")
@@ -1240,6 +1254,8 @@ exit 0
       ["CHECK_ERROR_PATHS", ["errors", "lost-run-calls"], ["src/protocol/framing.ts", "src/protocol/messages.ts",
         "src/protocol/struct.ts", "src/runtime-files.ts"]],
       ["CHECK_MCP_PATHS", ["rules", "dynamic-catalog"], ["src/context/paths.ts", "src/plugin-opencode2.ts", "src/protocol/tool-call-bridge.ts", "src/protocol/tools.ts"]],
+      ["CHECK_COMPACTION_PATHS", ["compaction-marker", "compaction-run", "compaction-hook", "host-steer",
+        "host-history-rewrite", "lost-request", "turn-provenance"], []],
     ])("%s lists its modules and every file that imports one", (variable, modules, extra) => {
       const listed = bashHere(`source scripts/isolated-check.sh; printf '%s\\n' "\${${variable}[@]}"`, {})
       expect(listed.status, listed.stderr).toBe(0)
@@ -1431,6 +1447,10 @@ exit 0
         expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
         expect(result.stdout).toContain("LIVE_COMPACTION_DIFF=src/host-steer.ts")
         expect(result.stdout.split("\n").filter((line) => line.includes("key="))).toEqual([ran])
+        const marker = checkLive([], { changed: "src/compaction-marker.ts" })
+        expect(marker.status, `${marker.stdout}\n${marker.stderr}`).toBe(0)
+        expect(marker.stdout).toContain("LIVE_COMPACTION_DIFF=src/compaction-marker.ts")
+        expect(marker.stdout.split("\n").filter((line) => line.includes("key="))).toEqual([ran])
       })
 
       it("is reported as needed, exit 3, without trust or a key", () => {
@@ -2117,8 +2137,7 @@ esac
     }
   })
 
-  it("lists processes without the setuid ps binary", () => {
-    if (process.platform !== "darwin") return
+  it.skipIf(process.platform !== "darwin")("lists processes without the setuid ps binary", () => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-darwin-ps-")))
     const src = path.join(directory, "src")
     fs.mkdirSync(src)
@@ -2417,6 +2436,36 @@ print("SAW=" + str(found))
       )
       expect(result.status).toBe(2)
       expect(result.stderr).toContain("ISOLATION=unavailable")
+      expect(fs.existsSync(marker)).toBe(false)
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(posixOnly)("fails closed when Darwin sandbox-exec is unavailable", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-no-sandbox-"))
+    try {
+      const bin = path.join(directory, "bin")
+      const src = path.join(directory, "src")
+      const marker = path.join(directory, "ran")
+      fs.mkdirSync(bin)
+      fs.mkdirSync(src)
+      fs.writeFileSync(path.join(bin, "uname"), "#!/bin/sh\necho Darwin\n")
+      fs.chmodSync(path.join(bin, "uname"), 0o755)
+      // Only the tools isolate-run.sh runs before it looks for sandbox-exec.
+      for (const name of ["bash", "mktemp", "rm"]) {
+        const target = SYSTEM_PATH.split(":").map((dir) => path.join(dir, name)).find((file) => fs.existsSync(file))
+        expect(target, name).toBeDefined()
+        fs.symlinkSync(target!, path.join(bin, name))
+      }
+      fs.symlinkSync(selectedPython(), path.join(bin, "python3"))
+      const result = bash(
+        ["scripts/isolate-run.sh", "--src", src, "--", "python3", "-c", `open(${JSON.stringify(marker)},"w").write("ran")`],
+        { env: { ...process.env, PATH: bin } },
+      )
+      expect(result.status).toBe(2)
+      expect(result.stderr).toContain("ISOLATION=unavailable")
+      expect(result.stderr).toContain("macOS needs sandbox-exec")
       expect(fs.existsSync(marker)).toBe(false)
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })

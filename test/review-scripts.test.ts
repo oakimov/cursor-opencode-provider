@@ -68,6 +68,25 @@ for results in ([], [ok, ok], [{**ok, "ok": False}], [{**ok, "text": "direct.doc
     expect(result.status, result.stderr).toBe(0)
   })
 
+  it("requires the combined-name tool's own answer, not an ordinary echo", () => {
+    const result = run("python3", ["-B", "-c", `
+import runpy
+scenario = runpy.run_path("scripts/live-mcp.py")
+check = scenario["check_results"]
+expected = scenario["prefix_results"]()
+tool = scenario["PREFIX_TOOL"]
+good = {"ok": True, "text": f"direct.docs {tool} received direct_docs {tool}"}
+check({"results": [good, good]}, expected)
+for text in ("direct.docs received direct_docs echo", f"direct.docs echo received {tool}"):
+    try:
+        check({"results": [{"ok": True, "text": text}, good]}, expected)
+    except scenario["Failure"]:
+        continue
+    raise AssertionError(text)
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
   it("writes string arguments that the provider decodes as Cursor's", () => {
     const result = run("node", ["--input-type=module", "-e", `
       import { stringArgs } from "./scripts/lib/cursor-frames.mjs"
@@ -80,7 +99,167 @@ for results in ([], [ok, ok], [{**ok, "ok": False}], [{**ok, "text": "direct.doc
   })
 })
 
+describe("live media-read scenario", () => {
+  it("asks for the stand-in's only model, whatever OPENCODE_LIVE_MODEL names", () => {
+    // Read, not imported: the stand-in starts its servers when it loads.
+    const offered = /^export const MODEL = "([^"]+)"$/m.exec(fs.readFileSync("scripts/cursor-standin.mjs", "utf8"))?.[1]
+    expect(offered).toBeDefined()
+    const result = run("python3", ["-B", "-c", `
+import runpy
+print(runpy.run_path("scripts/live-read.py")["MODEL"])
+`], { env: { ...process.env, OPENCODE_LIVE_MODEL: "cursor/other-model" } })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout.trim()).toBe(`cursor/${offered}`)
+  })
+
+  it("requires the PNG bytes and the PDF and WAV text, and refuses other media data", () => {
+    const result = run("python3", ["-B", "-c", `
+import hashlib, runpy
+scenario = runpy.run_path("scripts/live-read.py")
+check = scenario["check_media_reads"]
+png = scenario["png"]()
+digest = hashlib.sha256(png).hexdigest()
+good = [
+    {"path": "/w/shot.png", "ok": True, "dataBytes": len(png), "dataSha256": digest, "content": None, "error": None},
+    {"path": "/w/doc.pdf", "ok": True, "dataBytes": 0, "dataSha256": None, "content": "PDF read successfully", "error": None},
+    {"path": "/w/voice.wav", "ok": True, "dataBytes": 0, "dataSha256": None, "content": "WAV read successfully", "error": None},
+]
+files = {"shot.png": png, "doc.pdf": scenario["pdf"](), "voice.wav": scenario["wav"]()}
+names = ("shot.png", "doc.pdf", "voice.wav")
+check(good, names, files)
+for bad in (
+    [{**good[0], "dataSha256": "00" * 32}, good[1], good[2]],
+    [good[0], {**good[1], "dataBytes": 4}, good[2]],
+    [good[0], good[1], {**good[2], "dataBytes": 8}],
+    [good[0], {**good[1], "content": ""}, good[2]],
+    [good[0], good[1], {**good[2], "content": ""}],
+    [good[0], good[1]],
+):
+    try:
+        check(bad, names, files)
+    except scenario["Failure"]:
+        continue
+    raise AssertionError(bad)
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it.skipIf(posixOnly)("the stand-in proxy refuses CONNECT to any host but its agent", () => {
+    const result = run("python3", ["-B", "-c", `
+import http.client, runpy, tempfile
+from pathlib import Path
+from urllib.parse import urlparse
+scenario = runpy.run_path("scripts/live-read.py")
+with tempfile.TemporaryDirectory() as directory:
+    # The proxy refusal does not use the Run protocol modules the stand-in loads
+    # at startup, so no prebuilt dist/ is needed.
+    tree = Path(directory) / "subject"
+    protocol = tree / "dist" / "protocol"
+    protocol.mkdir(parents=True)
+    (tree / "package.json").write_text('{"type": "module"}\\n')
+    for name, names in (("messages", ("encodeMessage", "decodeMessage")),
+                        ("framing", ("encodeFrame", "decodeFramePayload"))):
+        stubs = "\\n".join(f"export const {symbol} = () => {{ throw new Error('unused') }}" for symbol in names)
+        (protocol / f"{name}.js").write_text(stubs + "\\n")
+    standin = scenario["Standin"](tree, Path(directory))
+    try:
+        proxy = urlparse(standin.endpoints["proxy"])
+        conn = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=5)
+        conn.request("CONNECT", "example.invalid:443")
+        refused = conn.getresponse()
+        assert refused.status == 403, refused.status
+        conn.close()
+        assert standin.refused(), "CONNECT to another host was not refused"
+        log_text = (standin.root / "standin.log").read_text()
+        assert "proxy refused CONNECT example.invalid:443" in log_text, log_text
+    finally:
+        standin.stop()
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+})
+
 describe("live error scenario", () => {
+  it("ends a final error after one Run with Cursor's message", () => {
+    const result = run("python3", ["-B", "-c", `
+import contextlib, runpy
+scenario = runpy.run_path("scripts/live-error.py")
+
+class Turn:
+    def __init__(self, runs, answer):
+        self._runs, self._answer = runs, answer
+    def settle(self, limit):
+        return [self._answer]
+    def runs(self):
+        return self._runs
+
+@contextlib.contextmanager
+def one_turn(server, standin, plan):
+    yield Turn(plan["runs"], plan["answer"])
+
+final_error = scenario["final_error"]
+final_error.__globals__["one_turn"] = one_turn
+
+class Server:
+    def __init__(self, major):
+        self.major = major
+
+good2 = {"error": {"message": "usage limit", "type": "invalid_request"}, "text": ""}
+good1 = {"error": {"name": "APIError", "data": {"message": "usage limit"}}, "text": ""}
+final_error(Server(2), None, {"runs": 1, "answer": good2}, 1, "usage limit", "invalid_request")
+final_error(Server(1), None, {"runs": 1, "answer": good1}, 1, "usage limit", "invalid_request")
+for major, answer, runs, message, kind in (
+    (2, good2, 2, "usage limit", "invalid_request"),
+    (2, {"error": {"message": "other", "type": "invalid_request"}, "text": ""}, 1, "usage limit", "invalid_request"),
+    (2, {"error": {"message": "usage limit", "type": "rate_limit"}, "text": ""}, 1, "usage limit", "invalid_request"),
+    (1, {"error": {"name": "Error", "data": {"message": "usage limit"}}, "text": ""}, 1, "usage limit", "invalid_request"),
+    (2, {"error": None, "text": ""}, 1, "usage limit", "invalid_request"),
+):
+    try:
+        final_error(Server(major), None, {"runs": runs, "answer": answer}, 1, message, kind)
+    except scenario["Failure"]:
+        continue
+    raise AssertionError((major, answer, runs, message, kind))
+escaped = "Blocked under a policy.\x0500"
+shown = {"error": {"message": escaped, "type": "invalid_request"}, "text": "Partial answer."}
+final_error(Server(2), None, {"runs": 1, "text": "Partial answer.", "answer": shown}, 1, escaped, "invalid_request")
+for answer, message in (
+    ({"error": {"message": "Blocked under a policy.", "type": "invalid_request"}, "text": "Partial answer."}, escaped),
+    ({"error": {"message": "reply write failed", "type": "invalid_request"}, "text": ""}, "reply write failed"),
+    ({"error": {"message": "backpressure drain failed", "type": "invalid_request"}, "text": "ok"}, "backpressure drain failed"),
+):
+    try:
+        final_error(Server(2), None, {"runs": 1, "text": "Partial answer.", "answer": answer}, 1, message, "invalid_request")
+    except scenario["Failure"]:
+        continue
+    raise AssertionError((answer, message))
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  it("requires a lost Run to rebuild the command result and then resume", () => {
+    const result = run("python3", ["-B", "-c", `
+import runpy
+scenario = runpy.run_path("scripts/live-error.py")
+check = scenario["check_lost_run"]
+good = [{"error": None, "text": "ok"}]
+check(2, ["run rebuilt results=true request=true"], good, True)
+for case in (
+    (1, ["run rebuilt results=true request=true"], good, True),
+    (2, ["run resumed checkpoint=true"], good, True),
+    (2, ["run rebuilt results=true"], good, True),
+    (2, ["run rebuilt results=true request=true"], [{"error": {"message": "lost"}, "text": ""}], True),
+    (2, ["run rebuilt results=true request=true"], good, False),
+):
+    try:
+        check(*case)
+    except scenario["Failure"]:
+        continue
+    raise AssertionError(case)
+`])
+    expect(result.status, result.stderr).toBe(0)
+  })
+
   it("distinguishes a host retry after output from a provider reopening its Run", () => {
     const result = run("python3", ["-B", "-c", `
 import runpy
@@ -958,6 +1137,31 @@ describe("live test script", () => {
     const result = run("python3", ["-B", "scripts/live-shell.py"], { env: without(["CURSOR_API_KEY"]) })
     expect(result.status).toBe(0)
     expect(result.stdout).toContain("LIVE_SHELL=skipped")
+  })
+
+  it("uses OPENCODE_LIVE_MODEL for the shell lifecycle, else composer-2.5", () => {
+    const overridden = run("python3", ["-B", "-c", `
+import os, runpy
+os.environ["OPENCODE_LIVE_MODEL"] = "cursor/other-model"
+scenario = runpy.run_path("scripts/live-shell.py")
+assert scenario["MODEL"] == "cursor/other-model", scenario["MODEL"]
+`], { env: { ...process.env, OPENCODE_LIVE_MODEL: "cursor/other-model" } })
+    expect(overridden.status, overridden.stderr).toBe(0)
+    const fallback = run("python3", ["-B", "-c", `
+import os, runpy
+os.environ.pop("OPENCODE_LIVE_MODEL", None)
+scenario = runpy.run_path("scripts/live-shell.py")
+assert scenario["MODEL"] == "cursor/composer-2.5", scenario["MODEL"]
+`], { env: without(["OPENCODE_LIVE_MODEL"]) })
+    expect(fallback.status, fallback.stderr).toBe(0)
+  })
+
+  it.skipIf(posixOnly)("refuses a shell lifecycle model that is not Cursor's", () => {
+    const refused = run(selectedPython(), ["-B", "scripts/live-shell.py"], {
+      env: { ...process.env, OPENCODE_LIVE_MODEL: "openai/gpt", CURSOR_API_KEY: "harmless", PATH: SYSTEM_PATH },
+    })
+    expect(refused.status, refused.stderr).toBe(1)
+    expect(refused.stdout).toContain("LIVE_SHELL=failed (select a Cursor model)")
   })
 
   it("counts only real host notes and running jobs owned by the probe session", () => {

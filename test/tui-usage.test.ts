@@ -56,7 +56,7 @@ function host(options: { get?: () => Promise<unknown>; setEnabled?: (enabled: bo
   const settings: { enabled?: boolean; open?: boolean } = options.hidden ? { enabled: false } : {}
   const calls: unknown[] = []
   const slots = new Map<string, (input: Record<string, unknown>) => unknown>()
-  let layer: (() => { mode?: string; commands: readonly { id: string; title: string; run: () => void }[] }) | undefined
+  let layer: (() => { mode?: string; commands: readonly { id: string; title: string; palette?: boolean; slash?: { name: string }; run: () => void }[] }) | undefined
   const events = new Map<string, (event: { data?: unknown }) => void>()
   const disposed: string[] = []
   const ctx = {
@@ -314,6 +314,10 @@ describe("Cursor usage TUI plugin", () => {
     // Both leave the host's `base` mode, which a layer without a mode belongs to
     // (OpenCode 2.6.7 `packages/tui/src/context/keymap.tsx`, `prompt/autocomplete.tsx`, `ui/dialog.tsx`).
     expect(h.mode()).toBe("global")
+    const toggle = h.command("cursor.usage.toggle") as { palette?: boolean; slash?: { name: string } }
+    const refresh = h.command("cursor.usage.refresh") as { palette?: boolean; slash?: { name: string } }
+    expect(toggle).toMatchObject({ palette: true, slash: { name: "cursor-usage" } })
+    expect(refresh.palette).toBe(true)
   })
 
   it("follows the switch another client flips", async () => {

@@ -2,15 +2,29 @@ import { describe, expect, it } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { modelsToConfig } from "../src/model-config.js"
-import type { ModelInfo } from "../src/models.js"
+import {
+  parseCursorContextLimit,
+  type ModelInfo,
+  type ModelVariant,
+} from "../src/models.js"
 import { modelsToCatalogModelMap } from "../src/opencode2/catalog.js"
 import {
   costForPrompt,
   CURSOR_UNPRICED_MODEL_IDS,
-  getCursorModelCost,
-  toOpenCode2Costs,
 } from "../src/pricing.js"
 import { CURSOR_UNPRICED_MODEL_REASONS } from "../src/pricing-data.js"
+import {
+  anyDualWindowImageReaderId,
+  anyTieredLongFastId,
+  committedContext,
+  committedContexts,
+  committedCosts,
+  contextSuffix,
+  imageReaderIds,
+  longCatalogEntry,
+  openCode2Cost,
+  tierThreshold,
+} from "./committed-metadata.js"
 
 /**
  * Recorded AvailableModels catalog (this account, 2026-11-19). The provider
@@ -27,25 +41,46 @@ const catalog = JSON.parse(
 describe("selectable catalog pricing", () => {
   const config = modelsToConfig(catalog)
   const catalog2 = modelsToCatalogModelMap(catalog)
+  const wireIds = catalog.map((model) => model.id)
+  const wireIdFor = (id: string): string | undefined => {
+    const base = wireIds
+      .filter((wireId) => id === wireId || id.startsWith(`${wireId}-`))
+      .sort((left, right) => right.length - left.length)[0]
+    if (!base) return undefined
+    return base
+  }
+  const expectedFor = (id: string) => {
+    const modelId = wireIdFor(id)
+    if (!modelId) throw new Error(`no catalog model for ${id}`)
+    const wireId = id.endsWith("-fast") ? `${modelId}-fast` : modelId
+    return { modelId, wireId, cost: committedCosts[wireId] }
+  }
 
-  it("prices both Amazon Ergo windows without a cache-write charge", () => {
-    const id = "aws-bedrock-ergo-1-0"
+  it("prices both windows of a dual-window image-reading model from the committed table", () => {
+    const id = anyDualWindowImageReaderId()
+    const context = committedContext(id)
+    expect(committedCosts[id], id).toBeDefined()
+    const baseWindow = contextSuffix(context.maxContext!)
+    const maxWindow = contextSuffix(context.maxContextForMaxMode!)
     const models: ModelInfo[] = [{
-      id, displayName: "Amazon Ergo", supportsMaxMode: true, supportsNonMaxMode: true,
-      maxContext: 300000, maxContextForMaxMode: 1000000,
-      variants: ["300k", "1m"].map(context => ({
-        key: context, displayName: context, isMaxMode: context === "1m",
-        isDefaultNonMax: context === "300k", isDefaultMax: context === "1m",
-        parameterValues: [{ id: "context", value: context }],
+      id, displayName: id, supportsMaxMode: true, supportsNonMaxMode: true,
+      maxContext: context.maxContext, maxContextForMaxMode: context.maxContextForMaxMode,
+      variants: [baseWindow, maxWindow].map(window => ({
+        key: window, displayName: window, isMaxMode: window === maxWindow,
+        isDefaultNonMax: window === baseWindow, isDefaultMax: window === maxWindow,
+        parameterValues: [{ id: "context", value: window }],
       })),
     }]
     const config = modelsToConfig(models)
     const entries = modelsToCatalogModelMap(models)
-    for (const key of [id, id + "-1m"]) {
+    const keys = [id, longCatalogEntry(id)]
+    expect(Object.keys(config).sort()).toEqual([...keys].sort())
+    for (const key of keys) {
+      expect(config[key].attachment).toBe(true)
       expect(config[key].modalities.input).toContain("image")
       expect(entries[key]?.capabilities.input).toContain("image")
-      expect(config[key].cost).toEqual({ input: 1.1, output: 3.3, cache_read: 0.033 })
-      expect(entries[key]?.cost).toEqual([{ input: 1.1, output: 3.3, cache: { read: 0.033, write: 0 } }])
+      expect(config[key].cost, key).toEqual(committedCosts[id])
+      expect(entries[key]?.cost, key).toEqual(openCode2Cost(id))
     }
   })
 
@@ -55,129 +90,164 @@ describe("selectable catalog pricing", () => {
     expect(Object.keys(config).sort()).toEqual(Object.keys(catalog2).sort())
     const uncovered: string[] = []
     for (const id of Object.keys(config)) {
-      const cost = getCursorModelCost(id)
       if (id === "default") {
-        expect(cost).toBeUndefined()
         expect(config[id].cost).toBeUndefined()
         expect(catalog2[id]?.cost).toEqual([])
         continue
       }
+      const { wireId, cost } = expectedFor(id)
       if (!cost) {
         uncovered.push(id)
         continue
       }
-      expect(config[id].cost).toEqual(cost)
-      expect(catalog2[id]?.cost).toEqual(toOpenCode2Costs(cost))
+      expect(config[id].cost, id).toEqual(cost)
+      expect(catalog2[id]?.cost, id).toEqual(openCode2Cost(wireId))
     }
     expect(uncovered).toEqual([])
   })
 
-  it("publishes probed image input and flat Gemini and Kimi K3 rates on both hosts", () => {
-    const models = [
-      { id: "gemini-4-carbon", input: 4, output: 20, cacheRead: 0.2, hasLongEntry: true },
-      { id: "gemini-4-hydrogen", input: 1.5, output: 7.5, cacheRead: 0.075, hasLongEntry: true },
-      { id: "gemini-4-neon", input: 3, output: 15, cacheRead: 0.15, hasLongEntry: true },
-      { id: "gemini-helium", input: 1.5, output: 7.5, cacheRead: 0.075, hasLongEntry: true },
-      { id: "kimi-k3", input: 3, output: 15, cacheRead: 0.3, hasLongEntry: false },
-    ]
-    for (const { id, input, output, cacheRead, hasLongEntry } of models) {
-      const entries = hasLongEntry ? [id, `${id}-1m`] : [id]
-      for (const entry of entries) {
-        expect(config[entry]).toMatchObject({
-          attachment: true,
-          modalities: { input: ["text", "image"], output: ["text"] },
+  it("publishes probed image input and committed rates on both hosts", () => {
+    const imageReaders = imageReaderIds()
+    let imageEntries = 0
+    for (const id of Object.keys(config)) {
+      if (id === "default") {
+        expect(config[id].cost).toBeUndefined()
+        expect(catalog2[id]?.cost).toEqual([])
+        continue
+      }
+      const { modelId, wireId, cost } = expectedFor(id)
+      expect(catalog2[id]?.modelID, id).toBe(modelId)
+      expect(cost, id).toBeDefined()
+      expect(config[id].cost, id).toEqual(cost)
+      expect(catalog2[id]?.cost, id).toEqual(openCode2Cost(wireId))
+      const readsImages = imageReaders.includes(modelId)
+      expect(config[id].attachment === true, id).toBe(readsImages)
+      expect(config[id].modalities.input.includes("image"), id).toBe(readsImages)
+      expect(catalog2[id]?.capabilities.input.includes("image"), id).toBe(readsImages)
+      if (readsImages) imageEntries++
+    }
+    expect(imageEntries).toBeGreaterThan(0)
+  })
+
+  it("keeps effort and thinking variants on the entry price, and splits Fast", () => {
+    const keepsFastOff = (id: string) => {
+      const entry = config[id]
+      if (!entry) throw new Error(`no config entry for ${id}`)
+      return Object.values(entry.variants ?? {}).every((variant) =>
+        !(variant as { cursorVariantParameters?: { id: string; value: string }[] }).cursorVariantParameters
+          ?.some((parameter) => parameter.id === "fast" && parameter.value === "true"),
+      )
+    }
+    for (const id of Object.keys(config)) {
+      if (id === "default") continue
+      const { wireId, cost } = expectedFor(id)
+      expect(cost, id).toBeDefined()
+      expect(config[id].cost, id).toEqual(cost)
+      expect(catalog2[id]?.cost, id).toEqual(openCode2Cost(wireId))
+    }
+    for (const id of Object.keys(config)) {
+      if (id === "default" || !id.endsWith("-fast")) continue
+      const base = id.slice(0, -"-fast".length)
+      expect(config[base], base).toBeDefined()
+      expect(keepsFastOff(base), base).toBe(true)
+      const variants = Object.values(config[id].variants ?? {})
+      expect(variants.length, id).toBeGreaterThan(0)
+      for (const variant of variants) {
+        expect(
+          (variant as { cursorVariantParameters?: { id: string; value: string }[] }).cursorVariantParameters
+            ?.some((parameter) => parameter.id === "fast" && parameter.value === "true"),
+          id,
+        ).toBe(true)
+      }
+    }
+    for (const id of Object.keys(config)) {
+      if (id === "default" || id.endsWith("-fast") || !config[`${id}-fast`]) continue
+      expect(Object.keys(config[id].variants ?? {}).length, id).toBeGreaterThan(0)
+      expect(Object.keys(config[`${id}-fast`].variants ?? {}).length, id).toBeGreaterThan(0)
+      expect(keepsFastOff(id), id).toBe(true)
+    }
+    for (const model of catalog) {
+      const context = committedContexts[model.id]
+      if (!context?.maxContextForMaxMode || context.maxContextForMaxMode === context.maxContext) continue
+      const variants = model.variants ?? []
+      const contextOf = (variant: ModelVariant) =>
+        parseCursorContextLimit(variant.parameterValues?.find((parameter) => parameter.id === "context")?.value)
+      const atMax = variants.filter((variant) => contextOf(variant) === context.maxContextForMaxMode)
+      const fastAtMax = atMax.filter((variant) =>
+        variant.parameterValues?.some((parameter) => parameter.id === "fast" && parameter.value === "true"))
+      const long = longCatalogEntry(model.id)
+      expect(Boolean(config[long]), long).toBe(atMax.length > 0)
+      const longFast = longCatalogEntry(model.id, true)
+      const hasFast = Object.hasOwn(committedCosts, `${model.id}-fast`)
+        || Object.hasOwn(CURSOR_UNPRICED_MODEL_REASONS as Record<string, string>, `${model.id}-fast`)
+      expect(Boolean(config[longFast]), longFast).toBe(hasFast && fastAtMax.length > 0)
+      if (!atMax.length) continue
+      const cost = committedCosts[model.id]
+      if (!cost) throw new Error(`committed metadata has no cost for ${model.id}`)
+      expect(config[long].cost, long).toEqual(cost)
+      expect(config[long].limit.context, long).toBe(context.maxContextForMaxMode)
+      expect(catalog2[long]?.cost, long).toEqual(openCode2Cost(model.id))
+      const upper = catalog2[long]?.cost?.[1]
+      const longRate = cost.context_over_200k ?? cost.tiers?.[0]
+      if (longRate) {
+        expect(upper?.tier, long).toEqual({ type: "context", size: tierThreshold(model.id) })
+        expect([upper?.input, upper?.output], long).toEqual([longRate.input, longRate.output])
+        expect(upper?.cache, long).toEqual({
+          read: longRate.cache_read ?? 0,
+          write: longRate.cache_write ?? 0,
         })
-        expect(config[entry].cost).toEqual({ input, output, cache_read: cacheRead })
-        expect(catalog2[entry]).toMatchObject({
-          modelID: id,
-          capabilities: { input: ["text", "image"], output: ["text"] },
-          cost: [{ input, output, cache: { read: cacheRead, write: 0 } }],
-        })
+      } else {
+        expect(upper, long).toBeUndefined()
+      }
+      if (config[longFast]) {
+        const longFastCost = committedCosts[`${model.id}-fast`]
+        if (!longFastCost) throw new Error(`committed metadata has no Fast cost for ${model.id}`)
+        expect(config[longFast].cost, longFast).toEqual(longFastCost)
+        expect(catalog2[longFast]?.cost, longFast).toEqual(openCode2Cost(`${model.id}-fast`))
       }
     }
   })
 
-  it("keeps effort and thinking variants on the entry price, and splits Fast", () => {
-    expect(Object.keys(config["gpt-5.4"].variants).length).toBeGreaterThan(1)
-    expect(Object.values(config["gpt-5.4"].variants).every((variant) =>
-      !(variant as { cursorVariantParameters?: { id: string; value: string }[] }).cursorVariantParameters
-        ?.some((parameter) => parameter.id === "fast" && parameter.value === "true"),
-    )).toBe(true)
-    expect(Object.keys(config["gpt-5.4-fast"].variants).length).toBeGreaterThan(1)
-    expect(config["gpt-5.4-1m"].cost).toEqual(getCursorModelCost("gpt-5.4"))
-    // This account's GPT-5.4 and GPT-5.5 catalogs offer Fast only at 272k.
-    expect(config["gpt-5.4-1m-fast"]).toBeUndefined()
-    expect(config["gpt-5.5-1m-fast"]).toBeUndefined()
-    expect(config["claude-fable-5-2-fast"].cost).toEqual({
-      input: 16, output: 80, cache_read: 0.4, cache_write: 20,
-    })
-    expect(config["claude-fable-5-2-1m-fast"].cost).toEqual(config["claude-fable-5-2-fast"].cost)
-    expect(config["gpt-5.2-fast"].cost).toEqual({ input: 3.5, output: 28, cache_read: 0.35 })
-    expect(config["gpt-5.3-codex-fast"].cost).toEqual({ input: 3.5, output: 28, cache_read: 0.35 })
-    const keepsFastOff = (id: string) => Object.values(config[id].variants).every((variant) =>
-      !(variant as { cursorVariantParameters?: { id: string; value: string }[] }).cursorVariantParameters
-        ?.some((parameter) => parameter.id === "fast" && parameter.value === "true"),
-    )
-    expect(keepsFastOff("claude-fable-5-2")).toBe(true)
-    expect(keepsFastOff("gpt-5.2")).toBe(true)
-    expect(keepsFastOff("gpt-5.3-codex")).toBe(true)
-    expect(config["gpt-5.6-sol-1m-fast"].cost).toEqual(getCursorModelCost("gpt-5.6-sol-fast"))
-    expect(catalog2["gpt-5.6-sol-1m"]?.cost?.[1]?.tier).toEqual({ type: "context", size: 272_000 })
-    expect(catalog2["gpt-5.6-sol-1m"]?.cost?.[1]?.input).toBe(8)
-    expect(catalog2["gpt-5.6-sol-1m"]?.cost?.[1]?.output).toBe(30)
-    expect(catalog2["gpt-5.6-sol-1m"]?.cost?.[1]?.cache).toEqual({ read: 0.8, write: 10 })
-    expect(catalog2["gpt-5.6-sol-1m-fast"]?.cost?.[1]?.input).toBe(16)
-    expect(catalog2["gpt-5.6-sol-1m-fast"]?.cost?.[1]?.output).toBe(60)
-    expect(catalog2["gpt-5.6-sol-1m-fast"]?.cost?.[1]?.cache).toEqual({ read: 1.6, write: 20 })
-    expect(config["claude-haiku-5-5"].cost?.tiers?.[0]?.tier.size).toBe(100_000)
-    expect(config["grok-4.7-500k"].cost?.tiers?.[0]?.tier.size).toBe(256_000)
-    expect(config["grok-4.7-500k-fast"].cost?.tiers?.[0]?.input).toBe(6)
-    expect(config["gpt-5.5-fast"].cost).toEqual({ input: 12.5, output: 75, cache_read: 1.25 })
-    expect(config["claude-opus-5-fast"].cost).toEqual({
-      input: 10,
-      output: 50,
-      cache_read: 1,
-      cache_write: 12.5,
-    })
-    expect(config["claude-opus-5-5-1m-fast"].cost).toEqual({
-      input: 8,
-      output: 40,
-      cache_read: 0.4,
-      cache_write: 10,
-    })
-  })
-
-  it("publishes the documented GPT-6.2 Astra standard and Fast tiers on both hosts", () => {
-    const id = "gpt-6.2-astra"
-    // The docs publish these context and speed choices. This catalog input is synthetic.
+  it("publishes a committed model's standard and Fast tiers on both hosts", () => {
+    const id = anyTieredLongFastId()
+    const context = committedContext(id)
+    const baseWindow = contextSuffix(context.maxContext!)
+    const maxWindow = contextSuffix(context.maxContextForMaxMode!)
+    const threshold = tierThreshold(id)
     const model: ModelInfo = {
       id,
-      displayName: "GPT-6.2 Astra",
-      variants: ["272k", "1m"].flatMap((context) => [false, true].map((fast) => ({
+      displayName: id,
+      variants: [baseWindow, maxWindow].flatMap((window) => [false, true].map((fast) => ({
         key: id,
-        displayName: `${context}${fast ? " Fast" : ""}`,
-        isDefaultNonMax: context === "272k" && !fast,
-        isDefaultMax: context === "1m" && !fast,
-        parameterValues: [{ id: "context", value: context }, { id: "fast", value: String(fast) }],
+        displayName: `${window}${fast ? " Fast" : ""}`,
+        isMaxMode: window === maxWindow,
+        isDefaultNonMax: window === baseWindow && !fast,
+        isDefaultMax: window === maxWindow && !fast,
+        parameterValues: [{ id: "context", value: window }, { id: "fast", value: String(fast) }],
       }))),
     }
     const classic = modelsToConfig([model])
     const next = modelsToCatalogModelMap([model])
-    const entries = [
-      { entry: `${id}-1m`, lower: [8, 40, 0.4, 10], upper: [16, 60, 0.8, 20] },
-      { entry: `${id}-1m-fast`, lower: [16, 80, 0.8, 20], upper: [32, 120, 1.6, 40] },
-    ]
-    for (const { entry, lower, upper } of entries) {
-      const [input, output, cache_read, cache_write] = upper
-      expect(classic[entry].limit.context).toBe(1_000_000)
-      const below = costForPrompt(classic[entry].cost!, 272_000)
+    for (const [entry, cost] of [
+      [longCatalogEntry(id), committedCosts[id]],
+      [longCatalogEntry(id, true), committedCosts[`${id}-fast`]],
+    ] as const) {
+      if (!cost) throw new Error(`committed metadata has no cost for ${entry}`)
+      const lower = [cost.input, cost.output, cost.cache_read, cost.cache_write]
+      const longRate = cost.context_over_200k ?? cost.tiers![0]!
+      expect(classic[entry].limit.context).toBe(context.maxContextForMaxMode)
+      expect(classic[entry].cost, entry).toEqual(cost)
+      const below = costForPrompt(classic[entry].cost!, threshold)
       expect([below.input, below.output, below.cache_read, below.cache_write]).toEqual(lower)
-      expect(costForPrompt(classic[entry].cost!, 272_001)).toEqual({ input, output, cache_read, cache_write })
-      expect(next[entry]).toMatchObject({ modelID: id, limit: { context: 1_000_000 } })
-      expect(next[entry]?.cost).toEqual([
-        { input: lower[0], output: lower[1], cache: { read: lower[2], write: lower[3] } },
-        { tier: { type: "context", size: 272_000 }, input, output, cache: { read: cache_read, write: cache_write } },
+      const above = costForPrompt(classic[entry].cost!, threshold + 1)
+      expect([above.input, above.output, above.cache_read, above.cache_write]).toEqual([
+        longRate.input,
+        longRate.output,
+        longRate.cache_read,
+        longRate.cache_write,
       ])
+      expect(next[entry]).toMatchObject({ modelID: id, limit: { context: context.maxContextForMaxMode } })
+      expect(next[entry]?.cost).toEqual(openCode2Cost(entry.endsWith("-fast") ? `${id}-fast` : id))
     }
   })
 })

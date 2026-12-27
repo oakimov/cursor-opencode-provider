@@ -179,7 +179,9 @@ CHECK_SWITCH_PATHS=(
 
 # Native compaction and the history it rebuilds: a change here needs the live
 # compaction run, which plants facts, forces two summaries and checks recall.
+# Includes every source file that imports one of those modules.
 CHECK_COMPACTION_PATHS=(
+  src/compaction-marker.ts
   src/compaction-run.ts
   src/opencode2/compaction-hook.ts
   src/language-model.ts
@@ -188,6 +190,7 @@ CHECK_COMPACTION_PATHS=(
   src/host-steer.ts
   src/host-history-rewrite.ts
   src/lost-request.ts
+  src/protocol/conversation-state.ts
   src/protocol/turn-provenance.ts
 )
 

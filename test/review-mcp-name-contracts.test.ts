@@ -70,12 +70,36 @@ test("MCP name contracts flag prefix stripping, dash collisions, alias suffix th
         "mcpRealToolName(args)",
         "display-exec-agree",
       ],
+      [
+        "src/protocol/tools.ts",
+        "if (toolName.startsWith(`${provider}_`)) return toolName",
+        "if (false && toolName.startsWith(`${provider}_`)) return toolName",
+        "run-routes-advertised-identity",
+      ],
+      [
+        "src/protocol/tools.ts",
+        "if (!args.tool_name && args.name && descriptors) {",
+        "if (false && !args.tool_name && args.name && descriptors) {",
+        "combined-name-prefix-repeat",
+      ],
+      [
+        "src/protocol/tools.ts",
+        "if (candidates.length !== 1) {",
+        "if (candidates.length < 1) {",
+        "competing-search-tools-stay-distinct",
+      ],
     ] as const
     for (const [name, before, after, scenario] of mutations) {
       const file = path.join(directory, name)
       const original = fs.readFileSync(file, "utf8")
       expect(original.split(before), before).toHaveLength(2)
-      fs.writeFileSync(file, original.replace(before, after))
+      let mutated = original.replace(before, after)
+      if (scenario === "competing-search-tools-stay-distinct") {
+        const keep = "if (server !== \"opencode\" && tools.some(tool => tool.name === `${server}_${rule.alias}`)) continue"
+        expect(mutated.split(keep), keep).toHaveLength(2)
+        mutated = mutated.replace(keep, "if (false && server !== \"opencode\" && tools.some(tool => tool.name === `${server}_${rule.alias}`)) continue")
+      }
+      fs.writeFileSync(file, mutated)
       const result = run(directory)
       fs.writeFileSync(file, original)
       expect(result.status, result.stdout + result.stderr).toBe(1)
