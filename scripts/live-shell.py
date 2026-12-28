@@ -31,6 +31,7 @@ TURN_TIMEOUT = 90
 DEADLINE_MS = 2000
 TIMEOUT_EXIT_CODE = 124
 MODEL_STATS = runpy.run_path(str(SCRIPTS / "lib" / "model-stats.py"))
+MODEL = os.environ.get("OPENCODE_LIVE_MODEL") or "cursor/composer-2.5"
 
 
 class Failure(Exception):
@@ -801,7 +802,7 @@ def main():
         print("LIVE_SHELL=skipped (CURSOR_API_KEY is unset)")
         return 0
     tree = Path(os.environ.get("OPENCODE_CONFIG_ROOT") or SCRIPTS.parent).resolve()
-    model = os.environ.get("OPENCODE_LIVE_MODEL") or "cursor/composer-2.5"
+    model = MODEL
     if not re.fullmatch(r"cursor/[\w.-]+", model):
         print("LIVE_SHELL=failed (select a Cursor model)", flush=True)
         return 1

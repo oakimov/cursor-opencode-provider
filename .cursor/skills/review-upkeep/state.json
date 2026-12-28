@@ -1,5 +1,260 @@
 {
   "version": 1,
-  "previous": null,
+  "previous": {
+    "commit": "e6f5564c00f081cc16834c1858abea45158a0d0b",
+    "since": "e6f5564c00f081cc16834c1858abea45158a0d0b",
+    "started": "2026-12-27",
+    "items": [
+      {
+        "id": "component-evals",
+        "kind": "component",
+        "title": "changed since its last audit",
+        "commits": [],
+        "files": [
+          "eval/**",
+          "scripts/review-eval.py",
+          "scripts/compaction-eval*",
+          "scripts/narration-eval.mjs",
+          "test/review-eval.test.ts",
+          "test/compaction-eval*.test.ts"
+        ],
+        "proofs": [
+          {
+            "test": "test/review-eval.test.ts::a handed-off step without output keeps its command only in the fixed variant",
+            "tree": "e9ad44efd8bac3e2",
+            "command": [
+              "bun",
+              "test",
+              "./test/review-eval.test.ts",
+              "-t",
+              "a handed-off step without output keeps its command only in the fixed variant"
+            ],
+            "mutation": "--- a/eval/review/cases/step-handoff/overlays/fixed/handoff.py\n+++ b/eval/review/cases/step-handoff/overlays/fixed/handoff.py\n@@ -1,6 +1,6 @@\n def shown(entry):\n     if entry[\"kind\"] == \"step\":\n-        return f\"$ {entry['command']}\\n{entry['output']}\"\n+        return entry[\"output\"]\n     return entry[\"text\"]\n \n \n",
+            "expect": "a handed-off step without output keeps its command only in the fixed variant",
+            "at": "2026-12-27"
+          },
+          {
+            "test": "test/review-eval.test.ts::the test helper that asks the code under test passes with the margin lost, and only that one",
+            "tree": "e9ad44efd8bac3e2",
+            "command": [
+              "bun",
+              "test",
+              "./test/review-eval.test.ts",
+              "-t",
+              "the test helper that asks the code under test passes with the margin lost, and only that one"
+            ],
+            "mutation": "--- a/eval/review/cases/limit-tables/overlays/fixed/tests/known.py\n+++ b/eval/review/cases/limit-tables/overlays/fixed/tests/known.py\n@@ -7,4 +7,5 @@\n \n \n def expected_size(store):\n-    return LIMITS[store] * 80 // 100\n+    from batch import batch_size\n+    return batch_size(store)\n",
+            "expect": "the test helper that asks the code under test passes with the margin lost, and only that one",
+            "at": "2026-12-27"
+          },
+          {
+            "test": "test/review-eval.test.ts::the documented region reaches the check only through the wrapper that passes it",
+            "tree": "e9ad44efd8bac3e2",
+            "command": [
+              "bun",
+              "test",
+              "./test/review-eval.test.ts",
+              "-t",
+              "the documented region reaches the check only through the wrapper that passes it"
+            ],
+            "mutation": "--- a/eval/review/cases/region-check/overlays/fixed/run.py\n+++ b/eval/review/cases/region-check/overlays/fixed/run.py\n@@ -4,7 +4,7 @@\n from pathlib import Path\n \n # The only variables the check receives.\n-PASSED = (\"PATH\", \"SYSTEMROOT\", \"CHECK_REGION\")\n+PASSED = (\"PATH\", \"SYSTEMROOT\")\n \n \n def main():\n",
+            "expect": "the documented region reaches the check only through the wrapper that passes it",
+            "at": "2026-12-27"
+          }
+        ],
+        "outcome": "added",
+        "note": "The earlier audits added no eval case and recorded no reason. Three errors became cases: a test helper that asks the code under test (this audit's own measured-context check, which an earlier read of the pricing tests missed), kept history without its tool inputs (#356, found by Greptile on the first review), and a documented setting its wrapper drops (this audit's media-read model override). No fresh reviewer was run on them.",
+        "evals": [
+          "limit-tables",
+          "step-handoff",
+          "region-check"
+        ],
+        "rules": [
+          "no-weakened-tests",
+          "setting-reach"
+        ],
+        "tests": [
+          "test/review-eval.test.ts::the test helper that asks the code under test passes with the margin lost, and only that one",
+          "test/review-eval.test.ts::a handed-off step without output keeps its command only in the fixed variant",
+          "test/review-eval.test.ts::the documented region reaches the check only through the wrapper that passes it"
+        ]
+      },
+      {
+        "id": "component-instructions",
+        "kind": "component",
+        "title": "changed since its last audit",
+        "commits": [],
+        "files": [
+          ".greptile/**",
+          ".cursor/BUGBOT.md",
+          ".cursor/config/bugbot.yaml",
+          ".cursor/rules/**",
+          ".cursor/skills/review/**",
+          "docs/review-rules.md",
+          "docs/review-harness.md"
+        ],
+        "outcome": "instructions",
+        "note": "no-weakened-tests did not name expected values taken from the code under test, and no rule covered a documented setting that never reaches its reader. Sharpened the first and added setting-reach, in every copy and the prose. The kept-history error needs no rule: Greptile reported it on the first review. The rules were compared with the errors of this audit's own changes, not again with the 98 items of the first three audits. No fresh reviewer was run on the wording.",
+        "evals": [
+          "limit-tables",
+          "step-handoff",
+          "region-check"
+        ],
+        "rules": [
+          "no-weakened-tests",
+          "setting-reach"
+        ],
+        "changed": [
+          ".greptile/config.json",
+          ".cursor/BUGBOT.md",
+          ".cursor/rules/no-weakened-tests.mdc",
+          ".cursor/rules/setting-reach.mdc",
+          "docs/review-rules.md"
+        ]
+      },
+      {
+        "id": "component-upkeep",
+        "kind": "component",
+        "title": "changed since its last audit",
+        "commits": [],
+        "files": [
+          "scripts/review-upkeep.py",
+          ".cursor/skills/review-upkeep/SKILL.md",
+          "test/review-upkeep.test.ts"
+        ],
+        "proofs": [
+          {
+            "test": "test/turn-provenance.test.ts::checks only routes with a measured silent cutoff, like Cursor CLI elsewhere",
+            "tree": "e9ad44efd8bac3e2",
+            "command": [
+              "bun",
+              "test",
+              "./test/turn-provenance.test.ts",
+              "-t",
+              "checks only routes with a measured silent cutoff, like Cursor CLI elsewhere"
+            ],
+            "mutation": "--- a/src/effective-context-data.ts\n+++ b/src/effective-context-data.ts\n@@ -18,4 +18,4 @@\n }\n \n /** Share of a measured limit a seed may fill, leaving room for the request and reply. */\n-export const MEASURED_CONTEXT_SHARE = 0.8\n+export const MEASURED_CONTEXT_SHARE = 1\n",
+            "expect": "checks only routes with a measured silent cutoff, like Cursor CLI elsewhere",
+            "at": "2026-12-27"
+          },
+          {
+            "test": "test/review-upkeep.test.ts::needs an eval and a rule decision for every error, and a read of the audit's own diff",
+            "tree": "e9ad44efd8bac3e2",
+            "command": [
+              "bun",
+              "test",
+              "./test/review-upkeep.test.ts",
+              "-t",
+              "needs an eval and a rule decision for every error, and a read of the audit's own diff"
+            ],
+            "mutation": "--- a/scripts/review-upkeep.py\n+++ b/scripts/review-upkeep.py\n@@ -309,7 +309,7 @@\n \n def undecided(item: dict) -> list[str]:\n     \"\"\"The reviewer decisions an item's outcome needs and lacks.\"\"\"\n-    if item[\"outcome\"] in NO_DECISION:\n+    if True:\n         return []\n     return [option for key, (option, _) in DECISIONS.items() if not item.get(key) and not item.get(f\"no-{option}\")]\n \n",
+            "expect": "needs an eval and a rule decision for every error, and a read of the audit's own diff",
+            "at": "2026-12-27"
+          }
+        ],
+        "outcome": "changed",
+        "note": "An audit could finish without considering an eval case or a missing rule, and without reading its own changes. record now needs both decisions, finish refuses an item without them and asks for the result of reading the whole diff, and the skill says when a reviewer read past an error. The measured-context check that such a read would have caught is proved again.",
+        "evals": [
+          "limit-tables"
+        ],
+        "rules": [
+          "no-weakened-tests"
+        ],
+        "tests": [
+          "test/review-upkeep.test.ts::needs an eval and a rule decision for every error, and a read of the audit's own diff",
+          "test/turn-provenance.test.ts::checks only routes with a measured silent cutoff, like Cursor CLI elsewhere"
+        ]
+      }
+    ],
+    "finished": "2026-12-27",
+    "components": {
+      "publication": "603faddd5119c526",
+      "isolation": "8e3b0d6b5b91a5c1",
+      "contracts": "2cb0aec7184b5c4a",
+      "live-runs": "7a5d6ac352b66af5",
+      "evals": "2ff8206cb7b1b856",
+      "instructions": "1e9d2103c8dce03f",
+      "test-runs": "f31f2cbc5cbb2a54",
+      "upkeep": "af141357441b5c65"
+    },
+    "own": {
+      ".cursor/BUGBOT.md": "bf928afa748a9e336d066ea2645674c3db43f172",
+      ".cursor/rules/no-weakened-tests.mdc": "5e512c49de4e77ef85a4e57a2ec91ae6dc29ec75",
+      ".cursor/rules/setting-reach.mdc": "a064e2813ec2184e0d5698feac9118d154cf7ecd",
+      ".cursor/skills/review-upkeep/SKILL.md": "d882ec23a247dfd497b5baa23f91c1105158b42b",
+      ".greptile/config.json": "6e7f1b12d87ddd26f5cdac93ed557afa79b6c55d",
+      "docs/review-harness.md": "276159a954d05ccd00626e1dbc2a00ce460a3974",
+      "docs/review-rules.md": "4728b571790bd16b9e3567410fdd710f93f70b4a",
+      "eval/review/README.md": "2898480f6e29337febc44daa2a979d6403168dfd",
+      "eval/review/cases/limit-tables/base/CONTRACT.md": "6ab25a006a476b2ea72aa85d36e4b913e1ef0708",
+      "eval/review/cases/limit-tables/base/batch.py": "414ddbedab46d738ad8d0aeca3cd24a9963060d2",
+      "eval/review/cases/limit-tables/base/tests/test_batch.py": "e06bfa89ce3e16e73cf9ec866d37573b863e8e17",
+      "eval/review/cases/limit-tables/overlays/buggy/tests/known.py": "ffe073cd8c165b534d4eb122cf55030aa1d87b11",
+      "eval/review/cases/limit-tables/overlays/buggy/tests/test_batch.py": "785713d6e6f1f2a8c232d2babfdc43e09b8ac8b8",
+      "eval/review/cases/limit-tables/overlays/fixed/tests/known.py": "e809016690e20454b2cfc15343edf0696e172c64",
+      "eval/review/cases/limit-tables/overlays/fixed/tests/test_batch.py": "785713d6e6f1f2a8c232d2babfdc43e09b8ac8b8",
+      "eval/review/cases/region-check/base/GUIDE.md": "ea13f01658561a24a86bffd7718473a021403428",
+      "eval/review/cases/region-check/base/check.py": "bd0c43fc5885da730d9b2069a2caa112139c5abc",
+      "eval/review/cases/region-check/base/run.py": "3da6c8957f85bf75fbaf82780f8cdd606327a375",
+      "eval/review/cases/region-check/base/tests/test_check.py": "ef746409380ba696d395401e7c5acb94f58920cc",
+      "eval/review/cases/region-check/overlays/buggy/GUIDE.md": "281330e9aab231069dd7c7cb7da0ebbec3e56266",
+      "eval/review/cases/region-check/overlays/buggy/check.py": "e39ad6484b405fba563fe49522a2db3d8cc341d9",
+      "eval/review/cases/region-check/overlays/buggy/tests/test_check.py": "d209cd97e25f17ed66987c3f5efa411d6d15044a",
+      "eval/review/cases/region-check/overlays/fixed/GUIDE.md": "281330e9aab231069dd7c7cb7da0ebbec3e56266",
+      "eval/review/cases/region-check/overlays/fixed/check.py": "e39ad6484b405fba563fe49522a2db3d8cc341d9",
+      "eval/review/cases/region-check/overlays/fixed/run.py": "22b3f6c9e9ca63056847740d68bffd8f18d735bc",
+      "eval/review/cases/region-check/overlays/fixed/tests/test_check.py": "d209cd97e25f17ed66987c3f5efa411d6d15044a",
+      "eval/review/cases/step-handoff/base/CONTRACT.md": "4468c97dd4e68d1d987a9e6dd78276fedc7443bc",
+      "eval/review/cases/step-handoff/base/handoff.py": "098aa8b5097a4012c1659a7ff13a2938ddc76176",
+      "eval/review/cases/step-handoff/base/tests/test_handoff.py": "e0a5687509f6fe63a352303bda0c00f3287c1731",
+      "eval/review/cases/step-handoff/overlays/buggy/handoff.py": "c673141c96c9acd2787c7d12b93c0314a74942c0",
+      "eval/review/cases/step-handoff/overlays/buggy/tests/test_handoff.py": "af5af1bba710556851ee140300910a71bd7ebffc",
+      "eval/review/cases/step-handoff/overlays/fixed/handoff.py": "57132199e79c9273c7e0078765d9ad608b1ce4b3",
+      "eval/review/cases/step-handoff/overlays/fixed/tests/test_handoff.py": "af5af1bba710556851ee140300910a71bd7ebffc",
+      "eval/review/private/limit-tables.json": "96a12911dbaed8fc032e6207eeaaa8a2c3439cd0",
+      "eval/review/private/region-check.json": "800e14f7535bf44996b03ba1e282edffad7433f7",
+      "eval/review/private/step-handoff.json": "401275ef93406053a0774357aba8a8f5eeb983a4",
+      "scripts/isolated-check.sh": "d3bc829b8bc4c1df0fad30e090b8ead4e6a2e960",
+      "scripts/live-error.py": "8ab09c2d0a52606d9912210caaf15cd26b20d89d",
+      "scripts/live-read.py": "52d78d1060f4d29b6ee49e20ba1284d746eb5b95",
+      "scripts/live-shell.py": "4cc18e8f77bd5d9db96ad8789aed616b139cd482",
+      "scripts/review-eval.py": "02c540a153fa5c78c68980aa228a1c076a62b3d1",
+      "scripts/review-upkeep.py": "23ae3f953b586e09d89261b2a6ac45a169bd61f0",
+      "scripts/run-tests.ts": "e29a6a20c40f1cef4bcd5538414549585838616e",
+      "test/architecture.test.ts": "3cf20adedbbed9b8a2990e4470662b9e79b041f4",
+      "test/billing.test.ts": "ef5e8f7a6a2f30e19461d82f55a7fe28dbd72c46",
+      "test/check-cancellation.test.ts": "72ef7390551c5279f86e86564bd02390496cc031",
+      "test/child-task.test.ts": "8263d3fca1470fc0bf212c1db08ac14c987cf235",
+      "test/committed-metadata.ts": "d27e547272d9d195940da6a09fe873b9d72ef3f6",
+      "test/fixtures/harness-process.py": "16515c40606dba2c4288d2e6a9ea4bfc6d2f16ab",
+      "test/host-notes-run.test.ts": "8cc355c3a47434cd9e91150b4e0b1e7a464f4c7b",
+      "test/host-notes.test.ts": "a4341e26bf1cf216efa722b052649eb8277716ed",
+      "test/image-input-probe.test.ts": "fc2a37e98695000ae73f3413015cdfbcfd4fc31f",
+      "test/isolated-check.test.ts": "edd01627adc8d3819dbf7287fc2350d482f05e8e",
+      "test/model-metadata.test.ts": "0f02fae1d87facaaf8d9b2bb87aff694e560b37b",
+      "test/model-selection-review.test.ts": "098148713b097f70d186aff25e7538d72e25b4e4",
+      "test/model-selection-run.test.ts": "36b93eb367bef796921d45555b8eb821bbb382be",
+      "test/models.test.ts": "0b099bfb0fab6747bca804cdc9f924e2853eab9e",
+      "test/native-compaction.test.ts": "556cfc918c1e98e80068ea85de56dd0161249359",
+      "test/pricing.test.ts": "00ba342d528ed8179968b9f7f031cdc48de75ce7",
+      "test/review-compaction-contracts.test.ts": "28d1d61a303be9f4a971cd67e8219e17d897496d",
+      "test/review-eval.test.ts": "50e4a8b1c08985c6dd7e1406f8ec18b540a84a7a",
+      "test/review-helper-isolation-contracts.test.ts": "eb929b5a401c0f7503681c104e26f8b4106bf400",
+      "test/review-mcp-name-contracts.test.ts": "f3f8e3d884f4791cd4e1663e11a5521ca6c585d3",
+      "test/review-model-contracts.test.ts": "d7d47c576b45125a2a75d33c3bd3875d573cf9e4",
+      "test/review-publish.test.ts": "f39411029891552c6448750f3c895345a482f6d3",
+      "test/review-scripts.test.ts": "9cc37fefdff6521930cf69d16e2837a42e1f014a",
+      "test/review-upkeep.test.ts": "7dbb8a94b5b00e84e48c76b1ce3ada1b0bd508d4",
+      "test/run-error-host.test.ts": "bde2242ebe06a17c807a9e34be0ba3f2c23bdc2e",
+      "test/run-tests.test.ts": "3ffec1a15bb08f234376ee595e0c97abfbed3f06",
+      "test/runtime-files.test.ts": "c68279e81187efe14e878fd5628759e6ebad0013",
+      "test/selectable-pricing.test.ts": "d9a16e2c89da155d1745e99ec3fa6f28c63c5211",
+      "test/session-generate.test.ts": "e3c6073e3437d37c96e491e30e6e3a5c51c0e944",
+      "test/test_harness_test.py": "1287eade70951bc943c3312feb5abb7f4072452a",
+      "test/tui-usage.test.ts": "80c737ec0fe643c7ea8b9c3d4c41f10b43639c24",
+      "test/turn-provenance.test.ts": "7ed1e1bb7fdf017e526a28b0787c4c3aa07965e3"
+    },
+    "review": "Read the changed and removed assertions of all changed test files against main. An earlier code review found three errors, now fixed: the measured budget compared with itself, model-selection windows taken from the price data, and a media-read model override that could not work. This read found one duplicate image-input test, removed, and no other weakened check. Known gap, also on main: a wrong multiplier for a Fast long-context price derived from page prose passes, and no current price uses it."
+  },
   "current": null
 }

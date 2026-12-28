@@ -131,6 +131,10 @@ class Execution(unittest.TestCase):
         data = run.call_args.kwargs["data"]
         with tarfile.open(fileobj=io.BytesIO(data)) as contents:
             self.assertEqual(contents.getnames(), ["Dockerfile"])
+            dockerfile = contents.extractfile("Dockerfile").read().decode()
+        expected = (ROOT / "scripts/test-harness.Dockerfile").read_text()
+        self.assertEqual(dockerfile, expected)
+        self.assertEqual(expected.splitlines()[0], "FROM oven/bun:1.5.0")
 
     def test_failed_native_check_stops_and_cleans_the_snapshot(self):
         report = {"os": "Darwin", "backend": "native", "ready": True}

@@ -29,6 +29,12 @@ import {
 import { cursorModelFamily, modelInfoToConfig, modelsToConfig } from "../src/model-config.js"
 import { MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
 import { resetClientVersionCache } from "../src/protocol/client-version.js"
+import {
+  anyCommittedContextId,
+  anyImageReaderId,
+  anySecondImageReaderId,
+  committedContext,
+} from "./committed-metadata.js"
 
 const tempDirs: string[] = []
 
@@ -419,33 +425,35 @@ describe("modelInfoToConfig (context window selection)", () => {
   })
 
   it("falls back to generated Cursor docs metadata before 200000", () => {
-    const grok = modelInfoToConfig({ ...base, id: "grok-4.5" } as any)
-    const grok46 = modelInfoToConfig({ ...base, id: "grok-4.6" } as any)
-    const gpt = modelInfoToConfig({ ...base, id: "gpt-5.2" } as any)
-    expect(grok.limit.context).toBe(256000)
-    expect(grok46.limit.context).toBe(256000)
-    // The current docs omit this window. The retained last-known window is 272k.
-    expect(gpt.limit.context).toBe(272000)
+    const id = anyCommittedContextId()
+    const cfg = modelInfoToConfig({ ...base, id } as any)
+    expect(cfg.limit.context).toBe(committedContext(id).maxContext)
   })
 
   it("prefers AvailableModels context over generated docs metadata", () => {
+    const id = anyCommittedContextId()
+    const provided = committedContext(id).maxContext! + 1000
     const cfg = modelInfoToConfig({
       ...base,
-      id: "grok-4.5",
-      maxContext: 300000,
+      id,
+      maxContext: provided,
     } as any)
-    expect(cfg.limit.context).toBe(300000)
+    expect(cfg.limit.context).toBe(provided)
   })
 
   it("advertises image input only where the live probe recorded it, not Cursor's flag", () => {
-    const [readsDespiteFlag, unrecordedWithFlag, unrecordedWithoutFlag] = mapAvailableModelsResponse({ models: [
-      { name: "composer-2.5", supports_images: false },
+    const [readsDespiteFlag, autoSmart, unrecordedWithFlag, unrecordedWithoutFlag] = mapAvailableModelsResponse({ models: [
+      { name: anyImageReaderId(), supports_images: false },
+      { name: anySecondImageReaderId(), supports_images: false },
       { name: "unrecorded-with-flag", supports_images: true },
       { name: "unrecorded-without-flag", supports_images: false },
     ] })
     const reads = modelInfoToConfig(readsDespiteFlag!)
     expect(reads.attachment).toBe(true)
     expect(reads.modalities).toEqual({ input: ["text", "image"], output: ["text"] })
+    const auto = modelInfoToConfig(autoSmart!)
+    expect(auto.attachment).toBe(true)
+    expect(auto.modalities).toEqual({ input: ["text", "image"], output: ["text"] })
     for (const model of [unrecordedWithFlag!, unrecordedWithoutFlag!]) {
       const cfg = modelInfoToConfig(model)
       expect(cfg.attachment).toBe(false)

@@ -18,6 +18,29 @@ test("the harness model contract accepts the current catalogs", () => {
   expect(result.stdout.match(/MODEL_ALIAS_CONTRACT=.*:passed/g)).toHaveLength(9)
 })
 
+test("alias contracts fail when a short id no longer selects its tuple", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-alias-contract-"))
+  try {
+    fs.cpSync(path.join(root, "src"), path.join(directory, "src"), { recursive: true })
+    fs.symlinkSync(path.join(root, "node_modules"), path.join(directory, "node_modules"), process.platform === "win32" ? "junction" : "dir")
+    const catalog = path.join(directory, "src/opencode2/catalog.ts")
+    const source = fs.readFileSync(catalog, "utf8")
+    const dropped = source.replace(
+      "    aliases.set(id, variants[index]!.id)",
+      "    // mutation: drop every short alias",
+    )
+    expect(dropped).not.toBe(source)
+    fs.writeFileSync(catalog, dropped)
+    const result = spawnSync(process.execPath, [script, directory], { encoding: "utf8" })
+    expect(result.status, result.stdout + result.stderr).toBe(1)
+    expect(result.stderr).toContain("MODEL_ALIAS_CONTRACT=declared-base:failed")
+    expect(result.stdout).toContain("MODEL_ALIAS_CONTRACT=ordinary-label:passed")
+    expect(result.stdout).toContain("MODEL_CONTRACT=effort:passed")
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+}, 60_000)
+
 test.skipIf(posixOnly)("the isolated contract uses the trusted harness file and the subject's implementation", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-model-contract-"))
   const subject = path.join(directory, "subject")

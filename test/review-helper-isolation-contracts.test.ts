@@ -54,6 +54,7 @@ test("helper isolation contracts accept this tree and flag each missed bug by wh
       [language, languageSource, "recover: (recovery) => openSession({ recovery, isolate: activeSession.sideRun })",
         "recover: (recovery) => openSession({ recovery })", "title-retry-keeps-parent", "parent conversation stays bound"],
       [language, languageSource, '(admission.sideRun ? "helper:" : "")', '("")', "title-does-not-restore-parent-budget", "Missing expected rejection: parent keeps its spent retry allowance"],
+      [language, languageSource, '(admission.sideRun ? "helper:" : "")', '("")', "helper-retry-budget-separate", "Cursor Run failed after 2 attempts: Cursor API error (code=capacity_limit)"],
       [language, languageSource, "if (reducedHelper || (busyPrior", "if ((busyPrior",
         "parent-finishes-during-lookup", "Run 1 leaves the parent conversation"],
       [language, languageSource, "const replayHelper = sideRun", "const replayHelper = false",
@@ -62,6 +63,8 @@ test("helper isolation contracts accept this tree and flag each missed bug by wh
         "undrained-summary-keeps-result", "helper seed holds build output"],
       [session, sessionSource, "return this.sideRunIds.has(result.sessionId);",
         "return false;", "late-helper-result-isolated", "parent conversation stays bound"],
+      [language, languageSource, "return isProperCatalogSubset(incomingTools, prior.toolCatalog ?? []);",
+        "return false;", "reduced-catalog-retry-isolated", "parent conversation stays bound"],
     ] as const
     for (const [file, source, before, after, scenario, claim] of mutations) {
       expect(source.split(before), before).toHaveLength(2)
@@ -76,5 +79,5 @@ test("helper isolation contracts accept this tree and flag each missed bug by wh
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
-  // All seven contract runs at their limit, and the emit before them.
-}, 170_000)
+  // All nine contract runs at their limit, and the emit before them.
+}, 210_000)

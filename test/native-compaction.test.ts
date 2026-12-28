@@ -28,6 +28,7 @@ import { encodePersistedHostNotes } from "../src/protocol/host-notes.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
 import { sessionManager } from "../src/session.js"
+import { anyMeasuredId, measuredFiller, measuredOverflowSystem, measuredPromptPads } from "./committed-metadata.js"
 import {
   COMPACTION_CONTINUE_TEXT,
   COMPACTION_PENDING_CANCEL_REASON,
@@ -85,6 +86,7 @@ import { hostReader } from "./host-reader.js"
 import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
 import { settles, waitUntil } from "./wait-until.js"
 
+const MEASURED = anyMeasuredId()
 const ORIGIN = "https://agentn.native-compaction-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
 
@@ -2483,10 +2485,10 @@ You are permitted to make file changes, run shell commands, and utilize your ars
     const liveId = runs[0]!.request.conversation_id
     unansweredSteer({ promoted: true, checkpointed: false })
     const oversizedHistory: LanguageModelV3Prompt = [
-      { role: "system", content: "Additional context. ".repeat(12_000) },
+      { role: "system", content: measuredOverflowSystem(MEASURED) },
       ...steerHistory,
     ]
-    const settings = { ...hook, [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+    const settings = { ...hook, [CURSOR_WIRE_MODEL_ID_KEY]: MEASURED }
 
     await expect(compaction(oversizedHistory, settings)).rejects.toThrow("would discard a promoted steer")
     expect(runs).toHaveLength(1)
@@ -2892,9 +2894,9 @@ You are permitted to make file changes, run shell commands, and utilize your ars
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })
     const liveId = runs[0]!.request.conversation_id
-    const request = "Use blue. ".repeat(20_000)
+    const request = measuredFiller(MEASURED)
     rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: request })
-    await expect(compaction([user("Hello")], { ...hook, [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }))
+    await expect(compaction([user("Hello")], { ...hook, [CURSOR_WIRE_MODEL_ID_KEY]: MEASURED }))
       .rejects.toThrow("would discard an uncheckpointed request")
     expect(runs).toHaveLength(1)
     expect(Array.from(getCheckpoint(liveId) ?? [])).toEqual(Array.from(checkpoint(1)))
@@ -3166,11 +3168,11 @@ You are permitted to make file changes, run shell commands, and utilize your ars
       }
       if (restarted === "before the turn") await restartHost()
       const history: LanguageModelV3Prompt = [
-        { role: "system", content: "Additional context. ".repeat(12_000) },
+        { role: "system", content: measuredOverflowSystem(MEASURED) },
         user("<conversation-checkpoint>\n<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n</conversation-checkpoint>"),
         user("Next"),
       ]
-      const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+      const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: MEASURED }
       const turn = await read({ prompt: history, tools, providerOptions: { cursor: settings } })
         .then(() => undefined, (error: unknown) => error)
       expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
@@ -3196,11 +3198,11 @@ You are permitted to make file changes, run shell commands, and utilize your ars
       }
       if (restarted === "before the turn") await restartHost()
       const history: LanguageModelV3Prompt = [
-        { role: "system", content: "Additional context. ".repeat(12_000) },
+        { role: "system", content: measuredOverflowSystem(MEASURED) },
         ...steerHistory,
         user("Next"),
       ]
-      const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+      const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: MEASURED }
       const turn = await read({ prompt: history, tools, providerOptions: { cursor: settings } })
         .then(() => undefined, (error: unknown) => error)
       expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
@@ -3241,9 +3243,9 @@ You are permitted to make file changes, run shell commands, and utilize your ars
       await settleRunSavesForTests()
       const saved = (await getPersistedConversation(root, SESSION))!
       await persistConversation(root, { ...saved, earlySteers: serializeEarlySteers(SESSION) })
-      const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+      const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: MEASURED }
       const oversized: LanguageModelV3Prompt = [
-        { role: "system", content: "Additional context. ".repeat(12_000) },
+        { role: "system", content: measuredOverflowSystem(MEASURED) },
         ...steerHistory,
         user("Next"),
       ]
@@ -3274,8 +3276,8 @@ You are permitted to make file changes, run shell commands, and utilize your ars
     restorePersistedHostNotes(SESSION, encodePersistedHostNotes([note]))
     const rebuilt = [user("Hello"), assistant("Reply from another model"), user("Next")]
     const turn = await read({
-      prompt: [{ role: "system", content: "Additional context. ".repeat(12_000) }, ...rebuilt], tools,
-      providerOptions: { cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" } },
+      prompt: [{ role: "system", content: measuredOverflowSystem(MEASURED) }, ...rebuilt], tools,
+      providerOptions: { cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: MEASURED } },
     }).then(() => undefined, (error: unknown) => error)
     expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
     expect(runs).toHaveLength(1)
@@ -3325,9 +3327,9 @@ You are permitted to make file changes, run shell commands, and utilize your ars
     await settleRunSavesForTests()
     const saved = (await getPersistedConversation(root, SESSION))!
     await persistConversation(root, { ...saved, earlySteers: serializeEarlySteers(SESSION) })
-    const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+    const settings = { [CURSOR_WIRE_MODEL_ID_KEY]: MEASURED }
     const oversized: LanguageModelV3Prompt = [
-      { role: "system", content: "Additional context. ".repeat(12_000) },
+      { role: "system", content: measuredOverflowSystem(MEASURED) },
       ...steerHistory,
       user("Next"),
     ]
@@ -4621,7 +4623,7 @@ describe("native compaction edge cases", () => {
       const liveId = runs[0]!.request.conversation_id
       const request = "Run make\n\nUse clang"
       rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: request, latest: "Use clang" })
-      const filler = "Old text. ".repeat(20_000)
+      const filler = measuredFiller(MEASURED)
       const output = budget.includes("quotes") ? `Log:\n\n${request}\n\nDone` : "built"
       const step: LanguageModelV3Prompt = [
         { role: "assistant", content: [{ type: "tool-call", toolCallId: "call_make", toolName: "bash", input: { command: "make" } }] },
@@ -4632,7 +4634,7 @@ describe("native compaction edge cases", () => {
         : budget.includes("part")
           ? [user("Hello"), user("Run make"), assistant(filler), ...step, user("Use clang")]
           : [user("Run make"), user("Use clang"), assistant(filler), ...step]
-      const compacted = compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook", [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" })
+      const compacted = compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook", [CURSOR_WIRE_MODEL_ID_KEY]: MEASURED })
       if (budget !== "keeps") {
         await expect(compacted).rejects.toThrow("would discard an uncheckpointed request")
         expect(runs).toHaveLength(1)
@@ -4651,11 +4653,11 @@ describe("native compaction edge cases", () => {
     await read({ prompt: [user("Hello")], tools })
     const liveId = runs[0]!.request.conversation_id
     rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Run make" })
-    const filler = "Old text. ".repeat(20_000)
+    const filler = measuredFiller(MEASURED)
     const transcript = budget === "keeps"
       ? `[User]: ${filler}\n\n[Assistant]: Cursor answer\n\n[User]: Run make\n\n[Assistant]: Starting`
       : `[User]: Hello\n\n[User]: Run make\n\n[Assistant]: ${filler}`
-    const compacted = compaction([user(`<conversation>\n${transcript}\n</conversation>\n\nSummarize.`)], { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" })
+    const compacted = compaction([user(`<conversation>\n${transcript}\n</conversation>\n\nSummarize.`)], { [CURSOR_WIRE_MODEL_ID_KEY]: MEASURED })
     if (budget !== "keeps") {
       await expect(compacted).rejects.toThrow("would discard an uncheckpointed request")
       expect(hasLostRequest(SESSION)).toBe(true)
@@ -4665,6 +4667,28 @@ describe("native compaction edge cases", () => {
     const seed = seedText(runs[1]!.request.action.user_message_action)
     expect(seed).toContain("earlier message(s) omitted")
     expect(seed.match(/Run make/g)).toHaveLength(1)
+  })
+
+  it("counts the system prompt once when it trims a compaction import to a measured route's context", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Continue" })
+    const pads = measuredPromptPads(MEASURED)
+    const system = { role: "system" as const, content: `Host system prompt ${"s".repeat(pads.systemChars)}` }
+    const history: LanguageModelV3Prompt = [
+      system,
+      user("Hello"),
+      assistant(`Other model ${"x".repeat(pads.historyChars)}`),
+      user("Continue"),
+    ]
+    expect(textOf(await compaction(history, { [CURSOR_WIRE_MODEL_ID_KEY]: MEASURED }))).toBe("CURSOR SUMMARY")
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    const seed = seedText(imported.action.user_message_action)
+    expect(seed).toContain("Other model")
+    expect(seed).toContain("Continue")
+    expect(seed).not.toContain("earlier message(s) omitted")
   })
 
   it("opens no summary Run for a request that is already aborted", async () => {
