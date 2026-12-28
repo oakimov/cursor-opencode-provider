@@ -486,10 +486,12 @@ import {
   historyCoverage,
   markHistoryRebaseUnsafe,
   markRunInjectionDelivered,
+  MAX_RUN_INJECTIONS,
   parseExecControlAbortField,
   takeAppendedInjection,
   trackRunInjection,
   type ReplayToolLifecycle,
+  type RunInjection,
 } from "./replay-safety.js"
 import { readAllFieldsStrict } from "./protocol/struct.js"
 import {
@@ -6065,6 +6067,17 @@ async function deliverContinuationResultsNow(
   return session
 }
 
+function trackContextInjection(session: CursorSession, injection: RunInjection): void {
+  trackRunInjection(session.injections ??= [], injection)
+  if (!session.videoTurn) return
+  // Replay can consume the echo before TurnEnded. Keep only a bounded set
+  // of text digests with the action across reconnects.
+  const hashes = session.videoTurn.followupHashes ??= new Map()
+  if (hashes.size < MAX_RUN_INJECTIONS) {
+    hashes.set(injection.messageId, imageContentHash(Buffer.from(injection.text)))
+  }
+}
+
 /** Send a host note as Cursor SDK `Run.steer` does, and track it until checkpointed. */
 async function writeHostNotes(session: CursorSession, notes: readonly string[], order = nextHostNoteOrder++): Promise<void> {
   const text = hostNoteText(notes)
@@ -6073,7 +6086,7 @@ async function writeHostNotes(session: CursorSession, notes: readonly string[], 
   const messageId = crypto.randomUUID()
   const sessionKey = session.openCodeSessionId
   if (sessionKey) trackHostNoteInjection(sessionKey, injectionId, [...notes], session, order)
-  trackRunInjection(session.injections ??= [], { kind: "note", injectionId, messageId, text, notes: [...notes] })
+  trackContextInjection(session, { kind: "note", injectionId, messageId, text, notes: [...notes] })
   await writeWithBackpressure(session.stream, encodeMessage("AgentClientMessage", {
     conversation_action: {
       inject_context_action: {
@@ -6486,7 +6499,7 @@ function injectHostSteer(session: CursorSession, steer: HostSteer): boolean {
     return false
   }
   const messageId = crypto.randomUUID()
-  trackRunInjection(session.injections ??= [], { kind: "steer", injectionId, messageId, text: steer.text })
+  trackContextInjection(session, { kind: "steer", injectionId, messageId, text: steer.text })
   // While it waits behind another write, the host may withdraw it, or its Run may end or be replaced.
   writeWithBackpressure(stream, encodeMessage("AgentClientMessage", {
     conversation_action: {
@@ -8334,10 +8347,10 @@ export async function pump(
         return
       }
       if (session.videoTurn && !session.hostInterrupted) {
-        const { messageId, hashes } = session.videoTurn
+        const { messageId, hashes, followupHashes } = session.videoTurn
         const verified = videoReceipt(session.resumeCheckpoint ?? getCheckpoint(session.conversationId),
           messageId, hashes, id => session.blobs.get(Buffer.from(id).toString("hex"))
-            ?? getConversationBlob(session.conversationId, id))
+            ?? getConversationBlob(session.conversationId, id), followupHashes)
         trace(`native video: checkpoint matched=${verified} originals=${hashes.length}`)
         if (!verified) {
           flushToollessText()

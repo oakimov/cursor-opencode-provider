@@ -1,6 +1,6 @@
 import { getMessageTypes } from "../src/protocol/messages.js"
 import { inspectConversationBlobGraph, setConversationBlob, clearConversationBlobs } from "../src/protocol/blob-store.js"
-import { extractCursorPromptImages } from "../src/image-input.js"
+import { extractCursorPromptImages, imageContentHash } from "../src/image-input.js"
 import { describe, expect, it } from "bun:test"
 import { readFileSync, realpathSync, writeFileSync, symlinkSync, unlinkSync } from "node:fs"
 import path from "node:path"
@@ -126,7 +126,45 @@ describe("native attachments", () => {
     expect(videoReceipt(checkpoint, "other", hashes, get)).toBe(false)
     expect(videoReceipt(checkpoint, "m", hashes.slice().reverse(), get)).toBe(false)
     expect(videoReceipt(cat([checkpoint, field(8, "other")]), "m", hashes, get)).toBe(false)
+    const own = new Map(["note", "steer"].map(id => [id, imageContentHash(Buffer.from("text-" + id))]))
+    const later = (id: string) => {
+      blobs.set(id, field(1, field(1, "message-" + id)))
+      blobs.set("message-" + id, cat([field(1, "text-" + id), field(2, id)]))
+      return field(8, id)
+    }
+    const followed = cat([checkpoint, later("note"), later("steer")])
+    expect(videoReceipt(followed, "m", hashes, get, own)).toBe(true)
+    expect(videoReceipt(followed, "m", hashes, get)).toBe(false)
+    expect(videoReceipt(cat([checkpoint, later("other"), later("steer")]), "m", hashes, get, own)).toBe(false)
+    expect(videoReceipt(cat([followed, later("steer")]), "m", hashes, get, own)).toBe(false)
+    expect(videoReceipt(cat([followed, field(8, "missing")]), "m", hashes, get, own)).toBe(false)
+    // ConversationTurnStructure.turn selects either agent (#1) or shell (#2).
+    // AgentConversationTurnStructure.user_message_id (#10) is optional.
+    const agent = (id: string) => field(1, cat([field(1, "message-steer"), field(10, id)]))
+    const shell = field(2, field(1, "command"))
+    const checkSteer = (turn: Uint8Array) => {
+      blobs.set("steer", turn)
+      return videoReceipt(followed, "m", hashes, get, own)
+    }
+    expect(checkSteer(cat([agent("steer"), shell]))).toBe(false)
+    expect(checkSteer(cat([shell, agent("steer")]))).toBe(false)
+    expect(checkSteer(shell)).toBe(false)
+    expect(checkSteer(field(1, Uint8Array.of(0xff)))).toBe(false)
+    expect(checkSteer(field(1, cat([field(1, "message-steer"), field(1, "message-steer")])))).toBe(false)
+    expect(checkSteer(field(1, cat([field(1, "message-steer"), field(10, "steer"), field(10, "steer")])))).toBe(false)
+    expect(checkSteer(agent("foreign"))).toBe(false)
+    expect(checkSteer(agent("steer"))).toBe(true)
+    const note = blobs.get("message-note")!
+    for (const invalid of [field(2, "note"), cat([field(1, "changed"), field(2, "note")]),
+      cat([note, field(1, "text-note")]), cat([note, field(3, field(23, field(8, "another video")))])]) {
+      blobs.set("message-note", invalid)
+      expect(videoReceipt(followed, "m", hashes, get, own)).toBe(false)
+    }
+    // The recorded steer flag and timestamps (#24–26) are metadata.
+    blobs.set("message-note", cat([note, Buffer.from("c00101c80101d00102", "hex")]))
+    expect(videoReceipt(followed, "m", hashes, get, own)).toBe(true)
     blobs.set("video", Buffer.from("changed"))
+    expect(videoReceipt(followed, "m", hashes, get, own)).toBe(false)
     expect(videoReceipt(checkpoint, "m", hashes, get)).toBe(false)
     blobs.delete("video")
     expect(videoReceipt(checkpoint, "m", hashes, get)).toBe(false)

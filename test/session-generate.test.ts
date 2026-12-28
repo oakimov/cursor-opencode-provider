@@ -42,7 +42,7 @@ import {
 } from "../src/protocol/sent-history-images.js"
 import { getTurnProvenance, resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import { sessionManager } from "../src/session.js"
-import { earlySteerRecords, recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
+import { announceHostSteer, earlySteerRecords, recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
 import {
   CURSOR_COMPACTION_OPTION,
   CURSOR_SESSION_GENERATE_OPTION,
@@ -451,9 +451,53 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     { type: "file", mediaType: "video/webm", data: webm },
   ] }
 
+  const field = (tag: number, data: Uint8Array | string) =>
+    protobuf.Writer.create().uint32(tag * 8 + 2).bytes(Buffer.from(data)).finish()
+
+  const steerCases = ["own", "foreign", "changed", "attachment"]
+  it.each(steerCases)("checks a video receipt after reconnect (steer %s)", async kind => {
+    const sessionID = "ses_video_steer"
+    const checkpoint = Buffer.concat([makeCheckpoint(100, 1000, "partial"), field(8, "clip"), field(8, "steer")])
+    handler = async (run, stream, waitClient) => {
+      if (run.index === 1) {
+        if (!announceHostSteer({ sessionID, inboxID: "follow", text: "Which color?" })) {
+          stream.end(endStreamError("invalid_argument", "steer was not accepted"))
+          return
+        }
+        const { conversation_action } = await waitClient() as {
+          conversation_action: { inject_context_action: {
+            injection_id: string
+            user_context: { user_message: { message_id: string; text: string } }
+          } }
+        }
+        const { injection_id, user_context: { user_message } } = conversation_action.inject_context_action
+        const save = (id: string, value: Uint8Array) => setConversationBlob(run.conversationId, Buffer.from(id), value)
+        save("clip", field(1, field(1, "user")))
+        save("user", Buffer.concat([field(2, run.messageId), field(3, field(23, field(8, webm)))]))
+        save("steer", field(1, field(1, "follow")))
+        save("follow", Buffer.concat([
+          field(1, kind === "changed" ? "Different question" : user_message.text),
+          field(2, kind === "foreign" ? "foreign" : user_message.message_id),
+          ...(kind === "attachment" ? [field(3, field(23, field(8, "replacement")))] : []),
+        ]))
+        stream.write(serverFrame({ interaction_update: { context_injection_state: {
+          injection_id, state: { delivered: { step: 1 } },
+        } } }))
+        stream.write(serverFrame({ conversation_checkpoint_update: checkpoint }))
+        stream.end(endStreamError("unavailable", "drop"))
+        return
+      }
+      stream.write(serverFrame({ interaction_update: { text_delta: { text: "Blue." } } }))
+      stream.end(serverFrame({ interaction_update: { turn_ended: { input_tokens: 110, output_tokens: 3 } } }))
+    }
+    const result = await runModel(sessionID, [clip], videoOptions)
+    expect(runs.map(run => run.videos)).toEqual([1, 0])
+    expect(runs[1]?.checkpoint).toEqual(checkpoint)
+    expect(result.text).toContain("Blue.")
+    expect(result.text.includes("unverified")).toBe(kind !== "own")
+  })
+
   it.each([true, false])("preserves video text, tools policy and original receipt on resume (receipt %p)", async confirmed => {
-    const field = (tag: number, data: Uint8Array | string) =>
-      protobuf.Writer.create().uint32(tag * 8 + 2).bytes(Buffer.from(data)).finish()
     const checkpoint = Buffer.concat([makeCheckpoint(100, 1000, "partial"), field(8, "turn")])
     handler = (run, stream) => {
       if (run.index === 1) {
