@@ -61,6 +61,7 @@ interface Harness {
   provider: string
   /** Makes the credential lookup fail. */
   loadFailure?: Error
+  beforeResolve?: () => Promise<void>
   /** Makes `changed` events fail to send. */
   emitFailure?: Error
 }
@@ -96,8 +97,10 @@ function harness(): Harness {
       connection: {
         active: async () => state.token === undefined ? undefined : { type: "credential", id: "c1", label: "Cursor" },
         resolve: async () => {
+          const token = state.token
+          await state.beforeResolve?.()
           if (state.loadFailure) throw state.loadFailure
-          return state.token === undefined ? undefined : { type: "key", key: state.token }
+          return token === undefined ? undefined : { type: "key", key: token }
         },
       },
     } as unknown as PluginContext["integration"],
@@ -463,6 +466,40 @@ describe("cursor.usage RPC", () => {
     await waitUntil(() => shown().length > before)
     expect(new Set(shown())).toEqual(new Set([90]))
     await service.dispose()
+  })
+
+  for (const fails of [false, true]) it(`ignores a credential lookup overtaken by a switch (fails: ${fails})`, async () => {
+    const h = harness()
+    const first = h.token
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const includedSpend = new Headers(init?.headers).get("authorization") === `Bearer ${first}` ? 500 : 900
+      return Response.json(String(input).endsWith("/GetPlanInfo")
+        ? { planInfo: { planName: "Pro" } }
+        : { ...usage, planUsage: { includedSpend, limit: 1000 } })
+    }) as typeof fetch
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root() }))!
+    const used = (state?: UsageState) => state?.snapshot?.lanes.find(lane => lane.id === "total")?.usedPercent
+    const get = () => h.handlers().get({}, { signal: new AbortController().signal }) as Promise<UsageState>
+    const gate = Promise.withResolvers<void>()
+    try {
+      expect(used(await get())).toBe(50)
+      h.beforeResolve = async () => {
+        delete h.beforeResolve
+        await gate.promise
+        if (fails) throw new Error("previous login expired")
+      }
+      const slow = get()
+      await waitUntil(() => !h.beforeResolve)
+      h.token = jwt("auth0|user-b")
+      service.credentialChanged()
+      await waitUntil(() => used(h.emitted.at(-1)) === 90)
+      gate.resolve()
+      expect(used(await slow)).toBe(90)
+      expect(used(h.emitted.at(-1))).toBe(90)
+    } finally {
+      gate.resolve()
+      await service.dispose()
+    }
   })
 
   it("reads nothing more for a read that ends after disposal", async () => {

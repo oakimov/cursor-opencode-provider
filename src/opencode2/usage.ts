@@ -57,6 +57,8 @@ export async function registerCursorUsage(
   let watching: { readonly key: string; readonly stop: () => void } | undefined
   /** Bumped whenever the followed account changes; a read that ends after a bump is stale. */
   let generation = 0
+  // A credential lookup can span a switch before it has a token to follow.
+  let connection = 0
   let registration: RpcRegistration<typeof cursorUsageRpc> | undefined
   const files = options.cacheRoot ? { cacheRoot: options.cacheRoot } : {}
   /** The display switch as clients last heard it. */
@@ -95,10 +97,16 @@ export async function registerCursorUsage(
    * read again for the current account; `restarted`: once already.
    */
   const read = async (maxAgeMs: number, ignoreBackoff = false, restarted = false): Promise<UsageState> => {
+    const started = connection
+    const retry = () => {
+      if (restarted || disposed) throw new UsageAccountChangedError()
+      return read(maxAgeMs, ignoreBackoff, true)
+    }
     let token: string
     try {
       token = await requireCursorAccessToken(ctx.integration)
     } catch (error) {
+      if (started !== connection) return retry()
       if (error instanceof CursorAuthError && error.code === "no_credential") {
         // No account: another process's writes to the last one's usage are not news.
         unfollow()
@@ -106,6 +114,7 @@ export async function registerCursorUsage(
       }
       return { snapshot: null, error: errorMessage(error) }
     }
+    if (started !== connection) return retry()
     follow(token)
     const account = generation
     let state: UsageState
@@ -129,13 +138,12 @@ export async function registerCursorUsage(
         },
       })
     } catch (error) {
-      if (!isUsageAccountChanged(error) || restarted || disposed) throw error
-      return read(maxAgeMs, ignoreBackoff, true)
+      if (!isUsageAccountChanged(error)) throw error
+      return retry()
     }
     // A disposed service reads nothing more; nobody receives its answer.
     if (generation === account || disposed) return state
-    if (restarted) throw new UsageAccountChangedError()
-    return read(maxAgeMs, ignoreBackoff, true)
+    return retry()
   }
 
   const off = (): UsageState => {
@@ -189,6 +197,8 @@ export async function registerCursorUsage(
         .catch((error: unknown) => trace(`opencode2 usage: turn-end refresh failed: ${errorMessage(error)}`))
     },
     credentialChanged: () => {
+      connection++
+      unfollow()
       if (!watched()) return
       void serve(USAGE_REFRESH_MS)
         .then(emit)
