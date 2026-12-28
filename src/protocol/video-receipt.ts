@@ -1,6 +1,7 @@
 import { imageContentHash } from "../image-input.js"
 import type { NativeVideo } from "../native-media.js"
 import { isBlobIdHash } from "./blob-store.js"
+import { injectionEcho } from "./injection-echo.js"
 import { readAllFieldsStrict } from "./struct.js"
 
 const fields = (data: Uint8Array | undefined) => data && readAllFieldsStrict(data)
@@ -34,24 +35,39 @@ export function encodedVideoHashes(request: Uint8Array, expected: readonly Nativ
  * Never search past another user's message, a repeated id or a missing blob. */
 export function videoReceipt(checkpoint: Uint8Array | undefined, runId: string,
   expected: readonly string[], resolve: (id: Uint8Array) => Uint8Array | undefined,
-  followups?: ReadonlySet<string>): boolean {
+  followupHashes?: ReadonlyMap<string, string>): boolean {
   // Match the KV channel's content-as-id convention. Never treat a missing
   // binary hash as if it were the payload itself.
   const lookup = (id?: Uint8Array) => id?.length ? resolve(id) ?? (isBlobIdHash(id) ? undefined : id) : undefined
   if (!runId) return false
   const turns = fields(checkpoint)?.filter(p => p.fn === 8) ?? []
-  const allowed = new Set(followups)
+  const allowed = new Map(followupHashes)
   let user: Uint8Array | undefined
   for (let i = turns.length - 1; i >= 0; i--) {
-    const candidate = lookup(bytes(bytes(lookup(turns[i]?.bytes), 1), 1))
+    // ConversationTurnStructure.turn is a oneof. A shell turn (#2) can
+    // supersede an earlier agent turn (#1) in the same blob.
+    const turn = fields(lookup(turns[i]?.bytes))?.filter(p => p.fn === 1 || p.fn === 2)
+    if (turn?.length !== 1 || turn[0]?.fn !== 1) return false
+    const agent = fields(turn[0].bytes)
+    if (!agent) return false
+    const users = agent.filter(p => p.fn === 1)
+    if (users.length !== 1) return false
+    const candidate = lookup(users[0]?.bytes)
     const message = bytes(candidate, 2)
     if (!message?.length) return false
+    // If the turn also names its user_message_id, both identities must agree.
+    const ids = agent.filter(p => p.fn === 10)
+    if (ids.length > 1 || ids.some(p => !p.bytes || !Buffer.from(p.bytes).equals(message))) return false
     const id = Buffer.from(message).toString()
     if (id === runId) {
       user = candidate
       break
     }
-    if (!allowed.delete(id)) return false
+    const hash = allowed.get(id)
+    if (!hash) return false
+    const echo = injectionEcho(fields(candidate))
+    if (!echo || imageContentHash(echo.text) !== hash) return false
+    allowed.delete(id)
   }
   if (!user) return false
   const clips = fields(bytes(user, 3))?.filter(p => p.fn === 23) ?? []

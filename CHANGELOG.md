@@ -17,9 +17,8 @@
 
 ### Fixed
 
-- OpenCode 2.x: a note or follow-up sent during the same video request no longer causes a false “unverified” warning when the checkpoint still confirms the original clip.
-
 - After a compaction on a Cursor model, the recent messages OpenCode kept beside the summary reach Cursor again. On OpenCode 2.x its lists of subagents and background work do too. Without them, agents could repeat finished work and launch subagents that were still running ([#356](https://github.com/oakimov/cursor-opencode-provider/pull/356)).
+- OpenCode 2.x: a host note or mid-turn instruction no longer triggers an “unverified” warning when the checkpoint confirms the original video. A conflicting turn, changed message or extra attachment still triggers the warning ([#361](https://github.com/oakimov/cursor-opencode-provider/pull/361), [@lazyalex616](https://github.com/lazyalex616)).
 - A connection lost while the model waits for a background shell no longer ends the turn when OpenCode's history holds every tool result: the turn is rebuilt from it ([#355](https://github.com/oakimov/cursor-opencode-provider/issues/355), [@nkoynov](https://github.com/nkoynov)).
 - OpenCode 1.x: a subagent running in the background no longer reaches Cursor with its launch text as the final answer, and one the model started that way is no longer reported as moved there by the user. OpenCode's instruction not to poll the task or duplicate its work still reaches the model ([#354](https://github.com/oakimov/cursor-opencode-provider/pull/354)).
 - A background shell whose supervisor is killed during or right after startup no longer leaves its output process, watchdog, other helpers, or command group running, even before their PID files are written, and does not remove its job directory until every job process has stopped ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).

@@ -205,6 +205,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   replaces the pump and loses any text buffered for title filtering. Send side
   text as it arrives. Video answers lost that text too. Their tool restriction
   and receipt belong to the user action, even when a resume sends no clip.
+  A note or steer can follow the clip in the returned checkpoint. Cross only
+  that action's own follow-ups once each, including after reconnect. Check the
+  turn kind and any turn-level user ID against the referenced message first.
+  An injection ID alone cannot establish that the message is ours. Match its
+  exact text and allow only the same metadata as an appended echo.
   Switching away from a video checkpoint also lost completed tool results
   when the history builder omitted them. Exercise both transitions in
   `test/session-generate.test.ts`. Preview live instructions without admitting them, keep
