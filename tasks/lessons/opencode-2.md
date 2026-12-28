@@ -66,6 +66,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   steps in a small model before choosing the next one. A client drops
   the state of a read or switch that a `changed` event overtook, but still
   takes the answer as proof that the server saved it (`test/tui-usage.test.ts`).
+  Another read can follow a new account before its credential event arrives.
+  A late login lookup then restored the old watch, and even a checked result
+  could become stale while reading the display switch. Check both orders,
+  including renewal, hide and disposal (`test/opencode2-usage.test.ts`).
 - **Published types outrank early API docs.** Hook arity, domains and the
   `aisdk:` discriminator differed. Check actual usages through the compiled
   host contract (`test/opencode2-conformance.types.ts`).

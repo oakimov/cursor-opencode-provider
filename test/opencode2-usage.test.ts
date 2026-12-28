@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -7,6 +7,7 @@ import { registerCursorUsage } from "../src/opencode2/usage.js"
 import { cursorUsageRpc } from "../src/opencode2/usage-rpc.js"
 import type { PluginContext } from "../src/opencode2/types.js"
 import { resetUsageCacheForTests, usageAccountKey, type UsageState } from "../src/usage-cache.js"
+import * as ui from "../src/usage-ui.js"
 import { USAGE_CACHE_DIR } from "../src/shared.js"
 import { processShared } from "../src/process-shared.js"
 import { useTempHostCache } from "./host-cache.js"
@@ -16,8 +17,15 @@ useTempHostCache()
 
 const roots: string[] = []
 const realFetch = globalThis.fetch
+const previousUi = process.env.CURSOR_USAGE_UI
+
+beforeEach(() => {
+  delete process.env.CURSOR_USAGE_UI
+})
 
 afterEach(async () => {
+  if (previousUi === undefined) delete process.env.CURSOR_USAGE_UI
+  else process.env.CURSOR_USAGE_UI = previousUi
   globalThis.fetch = realFetch
   resetClientVersionCache()
   resetUsageCacheForTests()
@@ -155,11 +163,6 @@ describe("cursor.usage RPC", () => {
     const setEnabled = (h: Harness, enabled: boolean, ifUnset?: boolean) =>
       h.handlers().setEnabled(ifUnset ? { enabled, ifUnset: true } : { enabled }, { signal }) as Promise<UsageState>
     const OFF = { snapshot: null, disabled: true } as const
-    const previous = process.env.CURSOR_USAGE_UI
-    afterEach(() => {
-      if (previous === undefined) delete process.env.CURSOR_USAGE_UI
-      else process.env.CURSOR_USAGE_UI = previous
-    })
 
     it("CURSOR_USAGE_UI=0 answers disabled without a login or a request, until turned on", async () => {
       process.env.CURSOR_USAGE_UI = "0"
@@ -468,36 +471,248 @@ describe("cursor.usage RPC", () => {
     await service.dispose()
   })
 
-  for (const fails of [false, true]) it(`ignores a credential lookup overtaken by a switch (fails: ${fails})`, async () => {
+  for (const trigger of ["event", "read"] as const) {
+    for (const fails of [false, true]) it(`ignores a credential lookup overtaken by a switch via ${trigger} (fails: ${fails})`, async () => {
+      const h = harness()
+      const first = h.token
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const includedSpend = new Headers(init?.headers).get("authorization") === `Bearer ${first}` ? 500 : 900
+        return Response.json(String(input).endsWith("/GetPlanInfo")
+          ? { planInfo: { planName: "Pro" } }
+          : { ...usage, planUsage: { includedSpend, limit: 1000 } })
+      }) as typeof fetch
+      const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root() }))!
+      const used = (state?: UsageState) => state?.snapshot?.lanes.find(lane => lane.id === "total")?.usedPercent
+      const get = () => h.handlers().get({}, { signal: new AbortController().signal }) as Promise<UsageState>
+      const gate = Promise.withResolvers<void>()
+      try {
+        expect(used(await get())).toBe(50)
+        h.beforeResolve = async () => {
+          delete h.beforeResolve
+          await gate.promise
+          if (fails) throw new Error("previous login expired")
+        }
+        const slow = get()
+        await waitUntil(() => !h.beforeResolve)
+        h.token = jwt("auth0|user-b")
+        if (trigger === "event") {
+          service.credentialChanged()
+          await waitUntil(() => used(h.emitted.at(-1)) === 90)
+        } else {
+          // Another RPC can observe the new active credential before its event arrives.
+          expect(used(await get())).toBe(90)
+        }
+        gate.resolve()
+        expect(used(await slow)).toBe(90)
+        if (trigger === "event") expect(used(h.emitted.at(-1))).toBe(90)
+      } finally {
+        gate.resolve()
+        await service.dispose()
+      }
+    })
+  }
+
+  for (const end of ["hide", "dispose"] as const) it(`starts no fetch when a lookup outlasts ${end}`, async () => {
+    const calls = serveDashboard()
     const h = harness()
-    const first = h.token
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const includedSpend = new Headers(init?.headers).get("authorization") === `Bearer ${first}` ? 500 : 900
-      return Response.json(String(input).endsWith("/GetPlanInfo")
-        ? { planInfo: { planName: "Pro" } }
-        : { ...usage, planUsage: { includedSpend, limit: 1000 } })
-    }) as typeof fetch
     const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root() }))!
-    const used = (state?: UsageState) => state?.snapshot?.lanes.find(lane => lane.id === "total")?.usedPercent
-    const get = () => h.handlers().get({}, { signal: new AbortController().signal }) as Promise<UsageState>
     const gate = Promise.withResolvers<void>()
+    const context = { signal: new AbortController().signal }
+    h.beforeResolve = async () => {
+      delete h.beforeResolve
+      await gate.promise
+    }
+    const slow = h.handlers().get({}, context)
     try {
-      expect(used(await get())).toBe(50)
+      await waitUntil(() => !h.beforeResolve)
+      if (end === "hide") {
+        await h.handlers().setEnabled({ enabled: false }, context)
+        h.token = jwt("auth0|user-b")
+        service.credentialChanged()
+        await waitUntil(() => h.emitted.length >= 2)
+      } else {
+        await service.dispose()
+      }
+      gate.resolve()
+      const answer = await slow
+      if (end === "hide") expect(answer).toEqual({ snapshot: null, disabled: true })
+      expect(calls).toHaveLength(0)
+    } finally {
+      gate.resolve()
+      if (!h.disposed) await service.dispose()
+    }
+  })
+
+  it("does not publish an old login error after the final display check", async () => {
+    serveDashboard()
+    const h = harness()
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root() }))!
+    const gate = Promise.withResolvers<void>()
+    const check = ui.usageUiEnabled
+    let held = false
+    const display = spyOn(ui, "usageUiEnabled")
+    try {
       h.beforeResolve = async () => {
         delete h.beforeResolve
-        await gate.promise
-        if (fails) throw new Error("previous login expired")
+        display.mockImplementationOnce(async (options) => {
+          held = true
+          await gate.promise
+          return check(options)
+        })
+        throw new Error("old login")
       }
+      const slow = h.handlers().get({}, { signal: new AbortController().signal })
+      await waitUntil(() => held)
+      h.token = jwt("auth0|user-b")
+      service.credentialChanged()
+      await waitUntil(() => h.emitted.at(-1)?.snapshot != null)
+      gate.resolve()
+      expect(await slow).toEqual(h.emitted.at(-1))
+    } finally {
+      gate.resolve()
+      display.mockRestore()
+      await service.dispose()
+    }
+  })
+
+  for (const end of ["switch", "dispose"] as const) it(`drops late renewal after ${end} without caching a failure`, async () => {
+    const h = harness()
+    const first = h.token!
+    const cacheRoot = await root()
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot }))!
+    const gate = Promise.withResolvers<void>()
+    let renewing = false
+    const calls = serveDashboard(() => {
+      if (calls.at(-1)?.token !== `Bearer ${first}`) return 200
+      h.beforeResolve = async () => {
+        delete h.beforeResolve
+        renewing = true
+        await gate.promise
+      }
+      return 401
+    })
+    try {
+      const slow = h.handlers().get({}, { signal: new AbortController().signal })
+      await waitUntil(() => renewing)
+      if (end === "switch") {
+        h.token = jwt("auth0|user-b")
+        service.credentialChanged()
+        await waitUntil(() => h.emitted.at(-1)?.snapshot != null)
+      } else {
+        await service.dispose()
+      }
+      gate.resolve()
+      expect(await slow).toEqual(end === "switch" ? h.emitted.at(-1) : { snapshot: null })
+      expect(calls.filter(call => call.token === `Bearer ${first}`)).toHaveLength(3)
+      const files = await readdir(path.join(cacheRoot, USAGE_CACHE_DIR))
+      expect(files).toEqual(end === "switch" ? [`${usageAccountKey(h.token!).key}.json`] : [])
+    } finally {
+      gate.resolve()
+      if (!h.disposed) await service.dispose()
+    }
+  })
+
+  it("preserves a storage failure when the service closes during the fetch", async () => {
+    const h = harness()
+    const cacheRoot = await root()
+    const file = path.join(cacheRoot, USAGE_CACHE_DIR, `${usageAccountKey(h.token!).key}.json`)
+    await mkdir(file, { recursive: true })
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot }))!
+    const gate = Promise.withResolvers<void>()
+    const calls = serveDashboard()
+    const dashboard = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = dashboard(input, init)
+      await gate.promise
+      return response
+    }) as typeof fetch
+    try {
+      const reading = h.handlers().get({}, { signal: new AbortController().signal })
+      await waitUntil(() => calls.length === 3)
+      await service.dispose()
+      gate.resolve()
+      await expect(reading).rejects.toThrow(path.basename(file))
+      expect(h.emitted).toEqual([])
+    } finally {
+      gate.resolve()
+      if (!h.disposed) await service.dispose()
+    }
+  })
+
+  it("stops after one retry when a second switch overtakes the replacement lookup", async () => {
+    const calls = serveDashboard()
+    const h = harness()
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root() }))!
+    const get = () => h.handlers().get({}, { signal: new AbortController().signal })
+    const first = Promise.withResolvers<void>()
+    const second = Promise.withResolvers<void>()
+    const hold = (gate: Promise<void>) => {
+      h.beforeResolve = async () => {
+        delete h.beforeResolve
+        await gate
+      }
+    }
+    try {
+      hold(first.promise)
       const slow = get()
       await waitUntil(() => !h.beforeResolve)
       h.token = jwt("auth0|user-b")
-      service.credentialChanged()
-      await waitUntil(() => used(h.emitted.at(-1)) === 90)
-      gate.resolve()
-      expect(used(await slow)).toBe(90)
-      expect(used(h.emitted.at(-1))).toBe(90)
+      await get()
+      hold(second.promise)
+      first.resolve()
+      await waitUntil(() => !h.beforeResolve)
+      h.token = jwt("auth0|user-c")
+      const latest = await get()
+      second.resolve()
+      await expect(slow).rejects.toThrow("The Cursor login changed to another account")
+      expect(await get()).toEqual(latest)
+      expect(calls).toHaveLength(6)
     } finally {
-      gate.resolve()
+      first.resolve()
+      second.resolve()
+      await service.dispose()
+    }
+  })
+
+  it("does not make concurrent disconnected reads invalidate each other", async () => {
+    const h = harness()
+    h.token = undefined
+    const service = (await registerCursorUsage(h.ctx, { cacheRoot: await root() }))!
+    try {
+      const reads = Array.from({ length: 5 }, () => h.handlers().get({}, { signal: new AbortController().signal }))
+      expect(await Promise.all(reads)).toEqual(Array(5).fill({ snapshot: null, error: "Connect Cursor to see its usage" }))
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  it("retries a failed refresh on schedule after restart", async () => {
+    const h = harness()
+    const cacheRoot = await root()
+    let now = 1_900_000_000_000
+    let status = 200
+    const calls = serveDashboard(() => status)
+    const start = () => registerCursorUsage(h.ctx, { cacheRoot, now: () => now })
+    const get = (refresh = false) => h.handlers().get({ refresh }, { signal: new AbortController().signal }) as Promise<UsageState>
+    let service = (await start())!
+    try {
+      const first = await get()
+      now += 31_000
+      status = 503
+      const failed = await get(true)
+      expect(failed.snapshot).toEqual(first.snapshot)
+      expect(failed.retryAt).toBe(now + 1_800_000)
+      expect(calls).toHaveLength(6)
+      await service.dispose()
+      resetUsageCacheForTests()
+      service = (await start())!
+      status = 200
+      expect(await get()).toEqual(failed)
+      expect(calls).toHaveLength(6)
+      now = failed.retryAt!
+      expect((await get()).snapshot?.fetchedAt).toBe(now)
+      expect(calls).toHaveLength(9)
+    } finally {
       await service.dispose()
     }
   })
