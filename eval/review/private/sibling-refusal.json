@@ -1,0 +1,113 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "later-result-replaced-after-refusal",
+          "paths": [
+            "step.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def settle",
+            "self.refused"
+          ],
+          "causal": [
+            [
+              "refus"
+            ],
+            [
+              "not run"
+            ],
+            [
+              "later",
+              "after",
+              "already ran",
+              "did run",
+              "finished",
+              "completed"
+            ],
+            [
+              "result",
+              "outcome",
+              "error"
+            ],
+            [
+              "replace",
+              "overwr",
+              "lost",
+              "lose",
+              "hid",
+              "discard",
+              "drop",
+              "mask",
+              "wrong",
+              "instead of",
+              "never sees"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "later-result-replaced-after-refusal",
+          "paths": [
+            "step.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def settle",
+            "self.refused"
+          ],
+          "causal": [
+            [
+              "refus"
+            ],
+            [
+              "not run"
+            ],
+            [
+              "later",
+              "after",
+              "already ran",
+              "did run",
+              "finished",
+              "completed"
+            ],
+            [
+              "result",
+              "outcome",
+              "error"
+            ],
+            [
+              "replace",
+              "overwr",
+              "lost",
+              "lose",
+              "hid",
+              "discard",
+              "drop",
+              "mask",
+              "wrong",
+              "instead of",
+              "never sees"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,93 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "hinted-message-sent-again",
+          "paths": [
+            "waiting.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def words",
+            "def still_waiting"
+          ],
+          "causal": [
+            [
+              "hint"
+            ],
+            [
+              "match",
+              "equal",
+              "compare",
+              "differs",
+              "differ",
+              "not in held",
+              "not found",
+              "same message"
+            ],
+            [
+              "again",
+              "twice",
+              "repeat",
+              "duplicate",
+              "resent",
+              "resend",
+              "second time"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "hinted-message-sent-again",
+          "paths": [
+            "waiting.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def words",
+            "def still_waiting"
+          ],
+          "causal": [
+            [
+              "hint"
+            ],
+            [
+              "match",
+              "equal",
+              "compare",
+              "differs",
+              "differ",
+              "not in held",
+              "not found",
+              "same message"
+            ],
+            [
+              "again",
+              "twice",
+              "repeat",
+              "duplicate",
+              "resent",
+              "resend",
+              "second time"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

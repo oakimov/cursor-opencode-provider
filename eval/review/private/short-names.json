@@ -1,0 +1,103 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "advertised-name-finds-no-tool",
+          "paths": [
+            "names.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def find",
+            "partition",
+            "def advertised"
+          ],
+          "causal": [
+            [
+              "find",
+              "lookup",
+              "look up"
+            ],
+            [
+              "prefix",
+              "chat_read",
+              "partition",
+              "split",
+              "shortened"
+            ],
+            [
+              "advertise"
+            ],
+            [
+              "lookuperror",
+              "not found",
+              "cannot",
+              "can't",
+              "never",
+              "wrong tool",
+              "fails",
+              "no tool",
+              "another tool"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "advertised-name-finds-no-tool",
+          "paths": [
+            "names.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def find",
+            "partition",
+            "def advertised"
+          ],
+          "causal": [
+            [
+              "find",
+              "lookup",
+              "look up"
+            ],
+            [
+              "prefix",
+              "chat_read",
+              "partition",
+              "split",
+              "shortened"
+            ],
+            [
+              "advertise"
+            ],
+            [
+              "lookuperror",
+              "not found",
+              "cannot",
+              "can't",
+              "never",
+              "wrong tool",
+              "fails",
+              "no tool",
+              "another tool"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

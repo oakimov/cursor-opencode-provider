@@ -1,0 +1,11 @@
+---
+description: Medium. A host hook leaves other providers' requests, tools and results alone.
+globs: src/plugin.ts,src/plugin-v2.ts,src/plugin-opencode2.ts,src/opencode2/**
+alwaysApply: false
+---
+
+Greptile id: other-providers
+Severity: medium
+Scope: src/plugin.ts, src/plugin-v2.ts, src/plugin-opencode2.ts, src/opencode2/**
+
+OpenCode calls a plugin's hooks for every provider the user selected, and its tool and catalog editors are shared. When a change adds or edits a hook, follow a request for another provider through it: no Cursor option, metadata, tool placement or rewritten result may reach that provider, unless the hook repairs Cursor's own rows for it. The provider check comes before the first change to the event. A test that sends only Cursor requests does not show it.

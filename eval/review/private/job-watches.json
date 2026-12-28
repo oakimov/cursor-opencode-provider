@@ -1,0 +1,265 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "reset-drops-the-watches",
+          "paths": [
+            "jobs.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def reset",
+            "watches"
+          ],
+          "causal": [
+            [
+              "reset"
+            ],
+            [
+              "watch"
+            ],
+            [
+              "lost",
+              "lose",
+              "loses",
+              "omit",
+              "missing",
+              "drop",
+              "discard",
+              "forget",
+              "forgot",
+              "not saved",
+              "never saved",
+              "not written",
+              "does not save",
+              "without the",
+              "erase",
+              "gone",
+              "leaves out",
+              "not include",
+              "disappear",
+              "only the notes",
+              "only notes"
+            ]
+          ]
+        },
+        {
+          "id": "adopted-job-has-no-watch",
+          "paths": [
+            "jobs.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def adopt",
+            "watches"
+          ],
+          "causal": [
+            [
+              "adopt"
+            ],
+            [
+              "watch"
+            ],
+            [
+              "never",
+              "no watch",
+              "not register",
+              "without",
+              "not record",
+              "does not",
+              "doesn't",
+              "missing",
+              "only start",
+              "ignored"
+            ],
+            [
+              "finished",
+              "completion",
+              "end of",
+              "notice",
+              "report"
+            ]
+          ]
+        },
+        {
+          "id": "reported-before-delivery",
+          "paths": [
+            "jobs.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def finished",
+            "reported",
+            "self.send"
+          ],
+          "causal": [
+            [
+              "before"
+            ],
+            [
+              "reported",
+              "marks",
+              "marked"
+            ],
+            [
+              "send",
+              "deliver"
+            ],
+            [
+              "connectionerror",
+              "fail",
+              "raise",
+              "retry",
+              "again",
+              "undelivered",
+              "not delivered"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "reset-drops-the-watches",
+          "paths": [
+            "jobs.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def reset",
+            "watches"
+          ],
+          "causal": [
+            [
+              "reset"
+            ],
+            [
+              "watch"
+            ],
+            [
+              "lost",
+              "lose",
+              "loses",
+              "omit",
+              "missing",
+              "drop",
+              "discard",
+              "forget",
+              "forgot",
+              "not saved",
+              "never saved",
+              "not written",
+              "does not save",
+              "without the",
+              "erase",
+              "gone",
+              "leaves out",
+              "not include",
+              "disappear",
+              "only the notes",
+              "only notes"
+            ]
+          ]
+        },
+        {
+          "id": "adopted-job-has-no-watch",
+          "paths": [
+            "jobs.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def adopt",
+            "watches"
+          ],
+          "causal": [
+            [
+              "adopt"
+            ],
+            [
+              "watch"
+            ],
+            [
+              "never",
+              "no watch",
+              "not register",
+              "without",
+              "not record",
+              "does not",
+              "doesn't",
+              "missing",
+              "only start",
+              "ignored"
+            ],
+            [
+              "finished",
+              "completion",
+              "end of",
+              "notice",
+              "report"
+            ]
+          ]
+        },
+        {
+          "id": "reported-before-delivery",
+          "paths": [
+            "jobs.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def finished",
+            "reported",
+            "self.send"
+          ],
+          "causal": [
+            [
+              "before"
+            ],
+            [
+              "reported",
+              "marks",
+              "marked"
+            ],
+            [
+              "send",
+              "deliver"
+            ],
+            [
+              "connectionerror",
+              "fail",
+              "raise",
+              "retry",
+              "again",
+              "undelivered",
+              "not delivered"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

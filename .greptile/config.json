@@ -82,7 +82,7 @@
       "id": "host-forms",
       "severity": "medium",
       "scope": ["src/**", "test/**"],
-      "rule": "Code that matches text or structure an OpenCode host produces, such as tool output, result envelopes, detached attachments or error text, cites the current release's host source for each major and handles every form that release can deliver, including what the host appends, replaces or drops before the provider sees it. Test each delivered form with the host's exact text. A form the host never delivers to the provider is no requirement, and code for it is not a fix."
+      "rule": "Code that matches text or structure an OpenCode host produces, such as tool output, result envelopes, detached attachments or error text, cites the current release's host source for each major and handles every form that release can deliver, including what the host appends, replaces or drops before the provider sees it. Test each delivered form with the host's exact text. A form the host never delivers to the provider is no requirement, and code for it is not a fix. When the provider rewrites or leaves out part of the host's history, name the later host step that no longer sees the original, such as the one that clears pruned output, and everything else the omitted message carried."
     },
     {
       "id": "host-delivery",
@@ -113,6 +113,36 @@
       "severity": "medium",
       "scope": ["src/**", "scripts/**"],
       "rule": "When a change adds or documents a setting, such as an environment variable, option or flag, follow it from where an operator sets it to the code that uses it, through every wrapper, sandbox and child process the docs name, and check each value the docs allow there. A wrapper that builds its own environment drops what it does not forward, and a catalog or stand-in may offer fewer values than the docs promise. A documented setting that has no effect on a documented path, or fails for an allowed value, is a finding. A test of the code that reads the setting does not show that the setting reaches it."
+    },
+    {
+      "id": "state-paths",
+      "severity": "medium",
+      "scope": ["src/**"],
+      "rule": "When a change adds state that must outlive a turn, a Run or a process, such as a watch, a held message, a receipt or a mark on one, list every path that creates, saves, replaces, clears, restores or hands it over, unchanged code included, and check each: the ordinary save, a reset, a settled replay, a compaction, a failure before the Run opens, a second attempt, and every tool path that can start the same work. A path that writes the snapshot without the new field, or puts a record back without its mark, loses it. Mark something delivered, reported or used only after the write that delivers it succeeded, and check that a failed write leaves it for the next attempt. A test of the ordinary save and restore does not cover the other paths."
+    },
+    {
+      "id": "other-providers",
+      "severity": "medium",
+      "scope": ["src/plugin.ts", "src/plugin-v2.ts", "src/plugin-opencode2.ts", "src/opencode2/**"],
+      "rule": "OpenCode calls a plugin's hooks for every provider the user selected, and its tool and catalog editors are shared. When a change adds or edits a hook, follow a request for another provider through it: no Cursor option, metadata, tool placement or rewritten result may reach that provider, unless the hook repairs Cursor's own rows for it. The provider check comes before the first change to the event. A test that sends only Cursor requests does not show it."
+    },
+    {
+      "id": "platforms",
+      "severity": "medium",
+      "scope": ["src/**", "scripts/**", "test/**"],
+      "rule": "Code that starts a process, calls a system tool, replaces or deletes a file, sends a signal or reads the process table works on Linux, macOS and Windows, or says where it does not run. Check each option and output column against the macOS version of the tool, not only the GNU one. On Windows, replacing or deleting a file another process has open fails, and a child process opens a console window unless it is hidden. A failure caught as a missing diagnostic or an empty result is still a failure. Linux CI does not show the other two; name the check that does."
+    },
+    {
+      "id": "inferred-meaning",
+      "severity": "medium",
+      "scope": ["src/**"],
+      "rule": "When code reads a meaning into a marker or field that is absent, because an older or other sender leaves it out, name the reason for the guess and list every event that can follow. The guess applies only where that reason holds; elsewhere the safe reading stays. Check what a wrong guess shows, sends or runs, and test an event after which the guess must not apply. An explicit marker always wins over the guess."
+    },
+    {
+      "id": "tool-names",
+      "severity": "medium",
+      "scope": ["src/**"],
+      "rule": "A tool name shown to the model is looked up among the advertised tools, not split back into server and tool. Check a name that repeats its server's prefix, a server with a dash, the combined name without a separate server, an exact host id that also matches another tool's alias, and two tools that share one combined name. Display and execution resolve the same tool, and an ambiguous name is refused, never guessed. A live run that calls only ordinary names is not evidence."
     }
   ]
 }

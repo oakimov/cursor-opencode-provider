@@ -20,63 +20,45 @@
         ],
         "proofs": [
           {
-            "test": "test/review-eval.test.ts::a handed-off step without output keeps its command only in the fixed variant",
-            "tree": "e9ad44efd8bac3e2",
+            "test": "test/review-eval.test.ts::each remaining variant pair differs only in the behavior its case is about",
+            "tree": "5cfc3a14ce66819c",
             "command": [
               "bun",
               "test",
               "./test/review-eval.test.ts",
               "-t",
-              "a handed-off step without output keeps its command only in the fixed variant"
+              "each remaining variant pair differs only in the behavior its case is about"
             ],
-            "mutation": "--- a/eval/review/cases/step-handoff/overlays/fixed/handoff.py\n+++ b/eval/review/cases/step-handoff/overlays/fixed/handoff.py\n@@ -1,6 +1,6 @@\n def shown(entry):\n     if entry[\"kind\"] == \"step\":\n-        return f\"$ {entry['command']}\\n{entry['output']}\"\n+        return entry[\"output\"]\n     return entry[\"text\"]\n \n \n",
-            "expect": "a handed-off step without output keeps its command only in the fixed variant",
-            "at": "2026-12-27"
-          },
-          {
-            "test": "test/review-eval.test.ts::the test helper that asks the code under test passes with the margin lost, and only that one",
-            "tree": "e9ad44efd8bac3e2",
-            "command": [
-              "bun",
-              "test",
-              "./test/review-eval.test.ts",
-              "-t",
-              "the test helper that asks the code under test passes with the margin lost, and only that one"
-            ],
-            "mutation": "--- a/eval/review/cases/limit-tables/overlays/fixed/tests/known.py\n+++ b/eval/review/cases/limit-tables/overlays/fixed/tests/known.py\n@@ -7,4 +7,5 @@\n \n \n def expected_size(store):\n-    return LIMITS[store] * 80 // 100\n+    from batch import batch_size\n+    return batch_size(store)\n",
-            "expect": "the test helper that asks the code under test passes with the margin lost, and only that one",
-            "at": "2026-12-27"
-          },
-          {
-            "test": "test/review-eval.test.ts::the documented region reaches the check only through the wrapper that passes it",
-            "tree": "e9ad44efd8bac3e2",
-            "command": [
-              "bun",
-              "test",
-              "./test/review-eval.test.ts",
-              "-t",
-              "the documented region reaches the check only through the wrapper that passes it"
-            ],
-            "mutation": "--- a/eval/review/cases/region-check/overlays/fixed/run.py\n+++ b/eval/review/cases/region-check/overlays/fixed/run.py\n@@ -4,7 +4,7 @@\n from pathlib import Path\n \n # The only variables the check receives.\n-PASSED = (\"PATH\", \"SYSTEMROOT\", \"CHECK_REGION\")\n+PASSED = (\"PATH\", \"SYSTEMROOT\")\n \n \n def main():\n",
-            "expect": "the documented region reaches the check only through the wrapper that passes it",
+            "mutation": "--- a/eval/review/cases/held-draft/overlays/fixed/outbox.py\n+++ b/eval/review/cases/held-draft/overlays/fixed/outbox.py\n@@ -9,8 +9,8 @@\n \n     def send(self, text):\n         held, self.held = self.held, []\n-        self.current = \"\\n\".join([*held, text])\n-        self.post(self.current)\n+        self.current = text\n+        self.post(\"\\n\".join([*held, text]))\n \n     def retry(self):\n         self.post(self.current)\n",
+            "expect": "each remaining variant pair differs only in the behavior its case is about",
             "at": "2026-12-27"
           }
         ],
         "outcome": "added",
-        "note": "The earlier audits added no eval case and recorded no reason. Three errors became cases: a test helper that asks the code under test (this audit's own measured-context check, which an earlier read of the pricing tests missed), kept history without its tool inputs (#356, found by Greptile on the first review), and a documented setting its wrapper drops (this audit's media-read model override). No fresh reviewer was run on them.",
+        "note": "Compared the cases with the errors behind the 98 items of the first three audits. Eleven errors a reviewer had read past had no case. Error: a review passes a change that loses a held message on its second attempt, or one of ten others. Added a case for each; the defective file in the correct variant fails the named test. No fresh reviewer was run on them.",
         "evals": [
-          "limit-tables",
-          "step-handoff",
-          "region-check"
+          "job-watches",
+          "held-draft",
+          "all-providers",
+          "early-rewrite",
+          "disk-use",
+          "unmarked-thought",
+          "short-names",
+          "refused-reply",
+          "sibling-refusal",
+          "named-path",
+          "added-hint"
         ],
         "rules": [
-          "no-weakened-tests",
-          "setting-reach"
+          "state-paths",
+          "other-providers",
+          "platforms",
+          "inferred-meaning",
+          "tool-names",
+          "host-forms"
         ],
         "tests": [
-          "test/review-eval.test.ts::the test helper that asks the code under test passes with the margin lost, and only that one",
-          "test/review-eval.test.ts::a handed-off step without output keeps its command only in the fixed variant",
-          "test/review-eval.test.ts::the documented region reaches the check only through the wrapper that passes it"
+          "test/review-eval.test.ts::each remaining variant pair differs only in the behavior its case is about"
         ]
       },
       {
@@ -94,21 +76,23 @@
           "docs/review-harness.md"
         ],
         "outcome": "instructions",
-        "note": "no-weakened-tests did not name expected values taken from the code under test, and no rule covered a documented setting that never reaches its reader. Sharpened the first and added setting-reach, in every copy and the prose. The kept-history error needs no rule: Greptile reported it on the first review. The rules were compared with the errors of this audit's own changes, not again with the 98 items of the first three audits. No fresh reviewer was run on the wording.",
+        "note": "No rule asked about state on every path, other providers, other systems, a guess from an absent marker, or combined tool names. Added those five and extended host-forms to history the provider rewrites or leaves out.",
         "evals": [
-          "limit-tables",
-          "step-handoff",
-          "region-check"
+          "job-watches"
         ],
         "rules": [
-          "no-weakened-tests",
-          "setting-reach"
+          "state-paths"
         ],
         "changed": [
           ".greptile/config.json",
           ".cursor/BUGBOT.md",
-          ".cursor/rules/no-weakened-tests.mdc",
-          ".cursor/rules/setting-reach.mdc",
+          ".cursor/rules/state-paths.mdc",
+          ".cursor/rules/other-providers.mdc",
+          ".cursor/rules/platforms.mdc",
+          ".cursor/rules/inferred-meaning.mdc",
+          ".cursor/rules/tool-names.mdc",
+          ".cursor/rules/host-forms.mdc",
+          ".cursor/skills/review/SKILL.md",
           "docs/review-rules.md"
         ]
       },
@@ -124,22 +108,8 @@
         ],
         "proofs": [
           {
-            "test": "test/turn-provenance.test.ts::checks only routes with a measured silent cutoff, like Cursor CLI elsewhere",
-            "tree": "e9ad44efd8bac3e2",
-            "command": [
-              "bun",
-              "test",
-              "./test/turn-provenance.test.ts",
-              "-t",
-              "checks only routes with a measured silent cutoff, like Cursor CLI elsewhere"
-            ],
-            "mutation": "--- a/src/effective-context-data.ts\n+++ b/src/effective-context-data.ts\n@@ -18,4 +18,4 @@\n }\n \n /** Share of a measured limit a seed may fill, leaving room for the request and reply. */\n-export const MEASURED_CONTEXT_SHARE = 0.8\n+export const MEASURED_CONTEXT_SHARE = 1\n",
-            "expect": "checks only routes with a measured silent cutoff, like Cursor CLI elsewhere",
-            "at": "2026-12-27"
-          },
-          {
             "test": "test/review-upkeep.test.ts::needs an eval and a rule decision for every error, and a read of the audit's own diff",
-            "tree": "e9ad44efd8bac3e2",
+            "tree": "5cfc3a14ce66819c",
             "command": [
               "bun",
               "test",
@@ -147,22 +117,19 @@
               "-t",
               "needs an eval and a rule decision for every error, and a read of the audit's own diff"
             ],
-            "mutation": "--- a/scripts/review-upkeep.py\n+++ b/scripts/review-upkeep.py\n@@ -309,7 +309,7 @@\n \n def undecided(item: dict) -> list[str]:\n     \"\"\"The reviewer decisions an item's outcome needs and lacks.\"\"\"\n-    if item[\"outcome\"] in NO_DECISION:\n+    if True:\n         return []\n     return [option for key, (option, _) in DECISIONS.items() if not item.get(key) and not item.get(f\"no-{option}\")]\n \n",
+            "mutation": "--- a/scripts/review-upkeep.py\n+++ b/scripts/review-upkeep.py\n@@ -616,7 +616,7 @@\n     for item in audit[\"items\"]:\n         # A case or rule can be renamed or removed after the item was recorded.\n         try:\n-            reviewer_decisions(repo, {key: item.get(key) for key in (\"evals\", \"no-eval\", \"rules\", \"no-rule\")})\n+            pass\n         except Refused as error:\n             raise Refused(f\"{item['id']}: {error} Record it again.\") from error\n     foreign = [name for name in touched(repo) if not matches(name, WRITABLE)]\n",
             "expect": "needs an eval and a rule decision for every error, and a read of the audit's own diff",
             "at": "2026-12-27"
           }
         ],
-        "outcome": "changed",
-        "note": "An audit could finish without considering an eval case or a missing rule, and without reading its own changes. record now needs both decisions, finish refuses an item without them and asks for the result of reading the whole diff, and the skill says when a reviewer read past an error. The measured-context check that such a read would have caught is proved again.",
-        "evals": [
-          "limit-tables"
-        ],
+        "outcome": "added",
+        "note": "Greptile found on #357 that finish accepted a case or rule renamed after it was recorded. finish now checks the names again; without that check the named test fails. The same review found a fixture sized by the provider's estimator and a fixed 15 s wait, both corrected.",
+        "no-eval": "Greptile reported it on its first review",
         "rules": [
           "no-weakened-tests"
         ],
         "tests": [
-          "test/review-upkeep.test.ts::needs an eval and a rule decision for every error, and a read of the audit's own diff",
-          "test/turn-provenance.test.ts::checks only routes with a measured silent cutoff, like Cursor CLI elsewhere"
+          "test/review-upkeep.test.ts::needs an eval and a rule decision for every error, and a read of the audit's own diff"
         ]
       }
     ],
@@ -172,20 +139,72 @@
       "isolation": "8e3b0d6b5b91a5c1",
       "contracts": "2cb0aec7184b5c4a",
       "live-runs": "7a5d6ac352b66af5",
-      "evals": "2ff8206cb7b1b856",
-      "instructions": "1e9d2103c8dce03f",
+      "evals": "33f2b92bc088cb82",
+      "instructions": "0c2c725cea176634",
       "test-runs": "f31f2cbc5cbb2a54",
-      "upkeep": "af141357441b5c65"
+      "upkeep": "d7e9acb2389b8831"
     },
     "own": {
-      ".cursor/BUGBOT.md": "bf928afa748a9e336d066ea2645674c3db43f172",
+      ".cursor/BUGBOT.md": "e1316c9e4426bffb2bbaf9a2b94c9214c4223dc7",
+      ".cursor/rules/host-forms.mdc": "ccb95d55dbd201413abbedee931bcc521473f031",
+      ".cursor/rules/inferred-meaning.mdc": "49db3d0cbef76cbc8345341b825449aafb79ae38",
       ".cursor/rules/no-weakened-tests.mdc": "5e512c49de4e77ef85a4e57a2ec91ae6dc29ec75",
+      ".cursor/rules/other-providers.mdc": "606caa5e53becb5b6e71f94b76ece8972d1b7195",
+      ".cursor/rules/platforms.mdc": "1939d706864f9d2facb0354c76deccdcfc1072a2",
       ".cursor/rules/setting-reach.mdc": "a064e2813ec2184e0d5698feac9118d154cf7ecd",
+      ".cursor/rules/state-paths.mdc": "2a5cff2177e67cbea4ba060c833ae62203e300f4",
+      ".cursor/rules/tool-names.mdc": "3fd2abc6b8c2734d443924e6b8e916f15a001360",
       ".cursor/skills/review-upkeep/SKILL.md": "d882ec23a247dfd497b5baa23f91c1105158b42b",
-      ".greptile/config.json": "6e7f1b12d87ddd26f5cdac93ed557afa79b6c55d",
+      ".cursor/skills/review/SKILL.md": "d381caa4c864dcdff3bb183485811481aa81fb4c",
+      ".greptile/config.json": "ded8f3817af980bb4f23c790db38faac1db2a3ac",
       "docs/review-harness.md": "276159a954d05ccd00626e1dbc2a00ce460a3974",
-      "docs/review-rules.md": "4728b571790bd16b9e3567410fdd710f93f70b4a",
-      "eval/review/README.md": "2898480f6e29337febc44daa2a979d6403168dfd",
+      "docs/review-rules.md": "9c59ae63a8c04efd9010be606ecda3f1cc2e644b",
+      "eval/review/README.md": "4476ed3abbc3376af0be1e487c820853dc18f1d3",
+      "eval/review/cases/added-hint/base/CONTRACT.md": "efebcdb517729585a201aca857a14e3749be786f",
+      "eval/review/cases/added-hint/base/host.py": "2af84a2648030a5e0ce95c0125321d4ca6413b8c",
+      "eval/review/cases/added-hint/base/tests/test_waiting.py": "2917a3e02e8abec2bf2cf414b2ade05fb8310032",
+      "eval/review/cases/added-hint/base/waiting.py": "aca9b7fe33682ec6243f6a3ab88469a19db4c659",
+      "eval/review/cases/added-hint/overlays/buggy/tests/test_waiting.py": "d9081c179de1dfd00dc8ad80c7dbd71b550c7a1b",
+      "eval/review/cases/added-hint/overlays/buggy/waiting.py": "f54a9829abd5834132e82d245b3f21060794326d",
+      "eval/review/cases/added-hint/overlays/fixed/tests/test_waiting.py": "d9081c179de1dfd00dc8ad80c7dbd71b550c7a1b",
+      "eval/review/cases/added-hint/overlays/fixed/waiting.py": "296fca7c1709ec49f6e724de0bb2842655830a58",
+      "eval/review/cases/all-providers/base/CONTRACT.md": "4dcb49db62ad3df8408cd92a0816337c79cbc93e",
+      "eval/review/cases/all-providers/base/host.py": "6851a506d9d7d3ef6a170a05d74e000e4f8ff9e5",
+      "eval/review/cases/all-providers/base/plugin.py": "cf6208ace6762a48e0f759df68423ea00d4dfeeb",
+      "eval/review/cases/all-providers/base/tests/test_plugin.py": "115c16ef72fc4d7f869fa0630436e685728cf6b1",
+      "eval/review/cases/all-providers/overlays/buggy/plugin.py": "506ec0f1589fbe9efda469bcb3511460d1023827",
+      "eval/review/cases/all-providers/overlays/buggy/tests/test_plugin.py": "7616eeeb88d0c0609ec6e57da1c9acc1bd14ecf9",
+      "eval/review/cases/all-providers/overlays/fixed/plugin.py": "abcd72988cc98a6b0b680ba7437d13d1f415264b",
+      "eval/review/cases/all-providers/overlays/fixed/tests/test_plugin.py": "7616eeeb88d0c0609ec6e57da1c9acc1bd14ecf9",
+      "eval/review/cases/disk-use/base/CONTRACT.md": "be51b33287b94407db6eb64460ddc6d2deedf020",
+      "eval/review/cases/disk-use/base/disk.py": "90af9b1793fbf90b8e184a96a36b17cbe6c25836",
+      "eval/review/cases/disk-use/base/tests/test_disk.py": "f3881a2ed1ecdfac790d48dfa2de533b03757579",
+      "eval/review/cases/disk-use/overlays/buggy/disk.py": "5f21ac63f0104d26a53f72a98dc278a72ddff1dc",
+      "eval/review/cases/disk-use/overlays/buggy/tests/test_disk.py": "1fe6c8fd163fe62b63720d3ecc3c45e5ae56dc56",
+      "eval/review/cases/disk-use/overlays/fixed/disk.py": "065f27eccee4519007c2c90517af122f79d9ad1f",
+      "eval/review/cases/disk-use/overlays/fixed/tests/test_disk.py": "1fe6c8fd163fe62b63720d3ecc3c45e5ae56dc56",
+      "eval/review/cases/early-rewrite/base/CONTRACT.md": "5324e0df493478b304a152a20d57452facca56f1",
+      "eval/review/cases/early-rewrite/base/history.py": "e6d1f95dee49b441686be4dd74d7516b0429177c",
+      "eval/review/cases/early-rewrite/base/host.py": "0cfbe225f7c1f2575e024b0b3e499ddf7df57b6d",
+      "eval/review/cases/early-rewrite/base/tests/test_history.py": "18461c1d578edb523acecb2f9e0cbe0d52decee4",
+      "eval/review/cases/early-rewrite/overlays/buggy/history.py": "b19488755e62ba174fa3fac7011bc040bd1438b4",
+      "eval/review/cases/early-rewrite/overlays/buggy/tests/test_history.py": "9c9667fd9b4cf792f89a77bf4c0e292e8c8f538c",
+      "eval/review/cases/early-rewrite/overlays/fixed/history.py": "a0e3c0900b5e714ade21ce8557ab6d2a6be6b1fe",
+      "eval/review/cases/early-rewrite/overlays/fixed/tests/test_history.py": "9c9667fd9b4cf792f89a77bf4c0e292e8c8f538c",
+      "eval/review/cases/held-draft/base/CONTRACT.md": "4b1478e6e22b1581250b6cff8e765092ad501613",
+      "eval/review/cases/held-draft/base/outbox.py": "56df707e26cbc22eab241720b984ba528b879c56",
+      "eval/review/cases/held-draft/base/tests/test_outbox.py": "4d51377c05bbc67089054e280b6cb005abecb9bf",
+      "eval/review/cases/held-draft/overlays/buggy/outbox.py": "8e528b64e384f11238bca9adaac1499766703043",
+      "eval/review/cases/held-draft/overlays/buggy/tests/test_outbox.py": "18080eb4f433df6bdc0e5a58049ebb45514125f7",
+      "eval/review/cases/held-draft/overlays/fixed/outbox.py": "07b1719f9266f8e2fe70ee61975bf92a79e57083",
+      "eval/review/cases/held-draft/overlays/fixed/tests/test_outbox.py": "18080eb4f433df6bdc0e5a58049ebb45514125f7",
+      "eval/review/cases/job-watches/base/CONTRACT.md": "47ecffd47f0807803751c4311c46a3dc17fd9ea3",
+      "eval/review/cases/job-watches/base/jobs.py": "f04481de0f341991a2ef2a42c8c363b2249ab779",
+      "eval/review/cases/job-watches/base/tests/test_jobs.py": "88044df6f8057fc5b22481407c7a281022498d0d",
+      "eval/review/cases/job-watches/overlays/buggy/jobs.py": "94d9da6de7a823c30854e6fb07ee1dc48e571147",
+      "eval/review/cases/job-watches/overlays/buggy/tests/test_jobs.py": "7a9b63e687431f9da5f0c0b9336cdd7b74f29ca2",
+      "eval/review/cases/job-watches/overlays/fixed/jobs.py": "d5622a1596dbdd0d34fd384847e42d74bca06ccc",
+      "eval/review/cases/job-watches/overlays/fixed/tests/test_jobs.py": "7a9b63e687431f9da5f0c0b9336cdd7b74f29ca2",
       "eval/review/cases/limit-tables/base/CONTRACT.md": "6ab25a006a476b2ea72aa85d36e4b913e1ef0708",
       "eval/review/cases/limit-tables/base/batch.py": "414ddbedab46d738ad8d0aeca3cd24a9963060d2",
       "eval/review/cases/limit-tables/base/tests/test_batch.py": "e06bfa89ce3e16e73cf9ec866d37573b863e8e17",
@@ -193,6 +212,21 @@
       "eval/review/cases/limit-tables/overlays/buggy/tests/test_batch.py": "785713d6e6f1f2a8c232d2babfdc43e09b8ac8b8",
       "eval/review/cases/limit-tables/overlays/fixed/tests/known.py": "e809016690e20454b2cfc15343edf0696e172c64",
       "eval/review/cases/limit-tables/overlays/fixed/tests/test_batch.py": "785713d6e6f1f2a8c232d2babfdc43e09b8ac8b8",
+      "eval/review/cases/named-path/base/CONTRACT.md": "cc2d8ab598c78b5f7bf1370d727e3617a61a8462",
+      "eval/review/cases/named-path/base/save.py": "8eef3f01e3a9dd62a834d6291c868b1e87fb0fd6",
+      "eval/review/cases/named-path/base/tests/test_save.py": "fd5d19a50abb37ab20cafa8160642f46b20a1896",
+      "eval/review/cases/named-path/overlays/buggy/save.py": "8624fd879c11cdd5d27c7f4629fc9f0164c949ce",
+      "eval/review/cases/named-path/overlays/buggy/tests/test_save.py": "23f1318fa11c925d2da2fb7f00ba4720249087da",
+      "eval/review/cases/named-path/overlays/fixed/save.py": "39e8ff0b01259269261cf6ced09b87e78bf8e3c1",
+      "eval/review/cases/named-path/overlays/fixed/tests/test_save.py": "23f1318fa11c925d2da2fb7f00ba4720249087da",
+      "eval/review/cases/refused-reply/base/CONTRACT.md": "4b2f38b4613a74d7835a96d96fa83c13d29b5bf9",
+      "eval/review/cases/refused-reply/base/host.py": "320ac7d160e0d83177eb4e62d75ebba7bbc7833a",
+      "eval/review/cases/refused-reply/base/reply.py": "c096d3ee799bd9a1145a26864b58f20eb1ed59ac",
+      "eval/review/cases/refused-reply/base/tests/test_reply.py": "6b4ae2e244c7a6cac1716b2d11cf744f52a2c84f",
+      "eval/review/cases/refused-reply/overlays/buggy/reply.py": "a72138d1d4314058519a17c06b944959e67d93a3",
+      "eval/review/cases/refused-reply/overlays/buggy/tests/test_reply.py": "4ba65163b9828f23b902522efc67861bed5320c6",
+      "eval/review/cases/refused-reply/overlays/fixed/reply.py": "decf30ed3198f13255b4dd283ff0ffc5b904053a",
+      "eval/review/cases/refused-reply/overlays/fixed/tests/test_reply.py": "4ba65163b9828f23b902522efc67861bed5320c6",
       "eval/review/cases/region-check/base/GUIDE.md": "ea13f01658561a24a86bffd7718473a021403428",
       "eval/review/cases/region-check/base/check.py": "bd0c43fc5885da730d9b2069a2caa112139c5abc",
       "eval/review/cases/region-check/base/run.py": "3da6c8957f85bf75fbaf82780f8cdd606327a375",
@@ -204,6 +238,20 @@
       "eval/review/cases/region-check/overlays/fixed/check.py": "e39ad6484b405fba563fe49522a2db3d8cc341d9",
       "eval/review/cases/region-check/overlays/fixed/run.py": "22b3f6c9e9ca63056847740d68bffd8f18d735bc",
       "eval/review/cases/region-check/overlays/fixed/tests/test_check.py": "d209cd97e25f17ed66987c3f5efa411d6d15044a",
+      "eval/review/cases/short-names/base/CONTRACT.md": "d7ff2743a58b6c03bed9bac785a582acdc01eecb",
+      "eval/review/cases/short-names/base/names.py": "ce2f509bcb663b54394c1aa3fafe7956761f5113",
+      "eval/review/cases/short-names/base/tests/test_names.py": "67a037b7c8262857aaf856282fb707b2f4d2b979",
+      "eval/review/cases/short-names/overlays/buggy/names.py": "5476d7ea19d0811cdbeec82c55d0e7d4acd6d51c",
+      "eval/review/cases/short-names/overlays/buggy/tests/test_names.py": "0c319eed9dc2fdd443bc3676cf013c39547a1b30",
+      "eval/review/cases/short-names/overlays/fixed/names.py": "be86e399a656ecbef0183bcf1ecd8c05458d6c59",
+      "eval/review/cases/short-names/overlays/fixed/tests/test_names.py": "0c319eed9dc2fdd443bc3676cf013c39547a1b30",
+      "eval/review/cases/sibling-refusal/base/CONTRACT.md": "63db43c5af5e56ee6181e33444971e4af8f2fe24",
+      "eval/review/cases/sibling-refusal/base/step.py": "830d7a6a566488c3e23d9b36ce8d166d8fcb261d",
+      "eval/review/cases/sibling-refusal/base/tests/test_step.py": "eb573259375a567b3ba511c37bac6986e5341fdc",
+      "eval/review/cases/sibling-refusal/overlays/buggy/step.py": "0c99657073b72398d1dadb8e9d2e17f3264ef6b9",
+      "eval/review/cases/sibling-refusal/overlays/buggy/tests/test_step.py": "c6aaac2debbfb3a436eeb4670b3cf04f2e04b4bb",
+      "eval/review/cases/sibling-refusal/overlays/fixed/step.py": "8b16b46cef08fb80430c213b7ba2fc3818aad94c",
+      "eval/review/cases/sibling-refusal/overlays/fixed/tests/test_step.py": "c6aaac2debbfb3a436eeb4670b3cf04f2e04b4bb",
       "eval/review/cases/step-handoff/base/CONTRACT.md": "4468c97dd4e68d1d987a9e6dd78276fedc7443bc",
       "eval/review/cases/step-handoff/base/handoff.py": "098aa8b5097a4012c1659a7ff13a2938ddc76176",
       "eval/review/cases/step-handoff/base/tests/test_handoff.py": "e0a5687509f6fe63a352303bda0c00f3287c1731",
@@ -211,21 +259,39 @@
       "eval/review/cases/step-handoff/overlays/buggy/tests/test_handoff.py": "af5af1bba710556851ee140300910a71bd7ebffc",
       "eval/review/cases/step-handoff/overlays/fixed/handoff.py": "57132199e79c9273c7e0078765d9ad608b1ce4b3",
       "eval/review/cases/step-handoff/overlays/fixed/tests/test_handoff.py": "af5af1bba710556851ee140300910a71bd7ebffc",
+      "eval/review/cases/unmarked-thought/base/CONTRACT.md": "efbb706f3dd8bd58ce679f33480a5a5ce829d2af",
+      "eval/review/cases/unmarked-thought/base/stream.py": "13f5ae9d430bfbbcbf99e8dd10d804622c40a806",
+      "eval/review/cases/unmarked-thought/base/tests/test_stream.py": "01ab21878bc35bb44de75ae29f69b0e4ff981ba6",
+      "eval/review/cases/unmarked-thought/overlays/buggy/stream.py": "3bb98eb9517a8658b980eebd2fd305bb270f5f7b",
+      "eval/review/cases/unmarked-thought/overlays/buggy/tests/test_stream.py": "e4dee0931d541f08508b7409d39d5b4490548295",
+      "eval/review/cases/unmarked-thought/overlays/fixed/stream.py": "246a3ed3ee919d6fb6598eaafcee1bfffdbf1ebe",
+      "eval/review/cases/unmarked-thought/overlays/fixed/tests/test_stream.py": "e4dee0931d541f08508b7409d39d5b4490548295",
+      "eval/review/private/added-hint.json": "1ede32b99d575e0bb18613b3b6c24c6e0e86890a",
+      "eval/review/private/all-providers.json": "909d54c0c067f8fa2a97a2a74dabc4346bd05b2c",
+      "eval/review/private/disk-use.json": "0cb197da09fd72b1275b1ed92949e1f343cfa697",
+      "eval/review/private/early-rewrite.json": "9cb8f24cf6fbe9e1b9d8ec97834fdb740aeabc90",
+      "eval/review/private/held-draft.json": "13f8a7dbb998a0a1f8cfd0ec1093f4a681b738d7",
+      "eval/review/private/job-watches.json": "c3f66d61cbb181bfd3b178be24f9df1400a6731a",
       "eval/review/private/limit-tables.json": "96a12911dbaed8fc032e6207eeaaa8a2c3439cd0",
+      "eval/review/private/named-path.json": "6591266a0bd9f938261b71f17b8bda5b2aaf7d5a",
+      "eval/review/private/refused-reply.json": "8c0f9526099ae6b10ef8ca64a5081e8b66c9e48d",
       "eval/review/private/region-check.json": "800e14f7535bf44996b03ba1e282edffad7433f7",
+      "eval/review/private/short-names.json": "2c5db1b1ed109312b99a197e36f658e1ff558978",
+      "eval/review/private/sibling-refusal.json": "afdc00b4468bee9561b1ce5e2a5718c545d19950",
       "eval/review/private/step-handoff.json": "401275ef93406053a0774357aba8a8f5eeb983a4",
+      "eval/review/private/unmarked-thought.json": "4fc59421d5048f47ccd76599b5b765c6c20d94f8",
       "scripts/isolated-check.sh": "d3bc829b8bc4c1df0fad30e090b8ead4e6a2e960",
       "scripts/live-error.py": "8ab09c2d0a52606d9912210caaf15cd26b20d89d",
       "scripts/live-read.py": "52d78d1060f4d29b6ee49e20ba1284d746eb5b95",
       "scripts/live-shell.py": "4cc18e8f77bd5d9db96ad8789aed616b139cd482",
       "scripts/review-eval.py": "02c540a153fa5c78c68980aa228a1c076a62b3d1",
-      "scripts/review-upkeep.py": "23ae3f953b586e09d89261b2a6ac45a169bd61f0",
+      "scripts/review-upkeep.py": "774c6fe15e58ae099342c101907e2159e41bb5d6",
       "scripts/run-tests.ts": "e29a6a20c40f1cef4bcd5538414549585838616e",
       "test/architecture.test.ts": "3cf20adedbbed9b8a2990e4470662b9e79b041f4",
       "test/billing.test.ts": "ef5e8f7a6a2f30e19461d82f55a7fe28dbd72c46",
       "test/check-cancellation.test.ts": "72ef7390551c5279f86e86564bd02390496cc031",
       "test/child-task.test.ts": "8263d3fca1470fc0bf212c1db08ac14c987cf235",
-      "test/committed-metadata.ts": "d27e547272d9d195940da6a09fe873b9d72ef3f6",
+      "test/committed-metadata.ts": "d361b930573c2678d08f787d7e52e1c852095425",
       "test/fixtures/harness-process.py": "16515c40606dba2c4288d2e6a9ea4bfc6d2f16ab",
       "test/host-notes-run.test.ts": "8cc355c3a47434cd9e91150b4e0b1e7a464f4c7b",
       "test/host-notes.test.ts": "a4341e26bf1cf216efa722b052649eb8277716ed",
@@ -238,15 +304,15 @@
       "test/native-compaction.test.ts": "556cfc918c1e98e80068ea85de56dd0161249359",
       "test/pricing.test.ts": "00ba342d528ed8179968b9f7f031cdc48de75ce7",
       "test/review-compaction-contracts.test.ts": "28d1d61a303be9f4a971cd67e8219e17d897496d",
-      "test/review-eval.test.ts": "50e4a8b1c08985c6dd7e1406f8ec18b540a84a7a",
+      "test/review-eval.test.ts": "c8557436e3189eed92dd1869a1a64d12d59508be",
       "test/review-helper-isolation-contracts.test.ts": "eb929b5a401c0f7503681c104e26f8b4106bf400",
       "test/review-mcp-name-contracts.test.ts": "f3f8e3d884f4791cd4e1663e11a5521ca6c585d3",
       "test/review-model-contracts.test.ts": "d7d47c576b45125a2a75d33c3bd3875d573cf9e4",
       "test/review-publish.test.ts": "f39411029891552c6448750f3c895345a482f6d3",
       "test/review-scripts.test.ts": "9cc37fefdff6521930cf69d16e2837a42e1f014a",
-      "test/review-upkeep.test.ts": "7dbb8a94b5b00e84e48c76b1ce3ada1b0bd508d4",
+      "test/review-upkeep.test.ts": "f0c7f977fddb060890e3856952372c3c7da4b241",
       "test/run-error-host.test.ts": "bde2242ebe06a17c807a9e34be0ba3f2c23bdc2e",
-      "test/run-tests.test.ts": "3ffec1a15bb08f234376ee595e0c97abfbed3f06",
+      "test/run-tests.test.ts": "272432bfd77399cf488b2886329a502d10081f96",
       "test/runtime-files.test.ts": "c68279e81187efe14e878fd5628759e6ebad0013",
       "test/selectable-pricing.test.ts": "d9a16e2c89da155d1745e99ec3fa6f28c63c5211",
       "test/session-generate.test.ts": "e3c6073e3437d37c96e491e30e6e3a5c51c0e944",
@@ -254,7 +320,7 @@
       "test/tui-usage.test.ts": "80c737ec0fe643c7ea8b9c3d4c41f10b43639c24",
       "test/turn-provenance.test.ts": "7ed1e1bb7fdf017e526a28b0787c4c3aa07965e3"
     },
-    "review": "Read the changed and removed assertions of all changed test files against main. An earlier code review found three errors, now fixed: the measured budget compared with itself, model-selection windows taken from the price data, and a media-read model override that could not work. This read found one duplicate image-input test, removed, and no other weakened check. Known gap, also on main: a wrong multiplier for a Fast long-context price derived from page prose passes, and no current price uses it."
+    "review": "Read the whole diff. Eleven eval cases with keys and tests, five rules, one rule extended, matching questions in the review skill. No existing assertion was loosened. The size fixture no longer calls the estimator and fails when it overcounts. Greptile found that the correct added-hint variant dropped user text; the host's part now has its own type."
   },
   "current": null
 }

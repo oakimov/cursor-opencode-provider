@@ -1,0 +1,115 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "private-thought-shown-before-text",
+          "paths": [
+            "stream.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "thought",
+            "def shown"
+          ],
+          "causal": [
+            [
+              "unmarked",
+              "without a mark",
+              "no note",
+              "absent",
+              "not marked",
+              "older worker",
+              "missing note",
+              "lacks"
+            ],
+            [
+              "thought"
+            ],
+            [
+              "before text",
+              "before a text",
+              "before ordinary text",
+              "text event",
+              "followed by text",
+              "followed by a text",
+              "any event",
+              "every event",
+              "any next event",
+              "next event"
+            ],
+            [
+              "private",
+              "shown",
+              "shows",
+              "visible",
+              "leak",
+              "reveal"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "private-thought-shown-before-text",
+          "paths": [
+            "stream.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "thought",
+            "def shown"
+          ],
+          "causal": [
+            [
+              "unmarked",
+              "without a mark",
+              "no note",
+              "absent",
+              "not marked",
+              "older worker",
+              "missing note",
+              "lacks"
+            ],
+            [
+              "thought"
+            ],
+            [
+              "before text",
+              "before a text",
+              "before ordinary text",
+              "text event",
+              "followed by text",
+              "followed by a text",
+              "any event",
+              "every event",
+              "any next event",
+              "next event"
+            ],
+            [
+              "private",
+              "shown",
+              "shows",
+              "visible",
+              "leak",
+              "reveal"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

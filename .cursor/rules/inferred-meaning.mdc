@@ -1,0 +1,11 @@
+---
+description: Medium. A guess from an absent marker applies only where its reason holds.
+globs: src/**
+alwaysApply: false
+---
+
+Greptile id: inferred-meaning
+Severity: medium
+Scope: src/**
+
+When code reads a meaning into a marker or field that is absent, because an older or other sender leaves it out, name the reason for the guess and list every event that can follow. The guess applies only where that reason holds; elsewhere the safe reading stays. Check what a wrong guess shows, sends or runs, and test an event after which the guess must not apply. An explicit marker always wins over the guess.

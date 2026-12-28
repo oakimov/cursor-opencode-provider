@@ -1,0 +1,181 @@
+{
+  "heldout": false,
+  "variants": {
+    "buggy": {
+      "defects": [
+        {
+          "id": "cleared-output-sent-again",
+          "paths": [
+            "history.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def prepare",
+            "output"
+          ],
+          "causal": [
+            [
+              "cleared"
+            ],
+            [
+              "output"
+            ],
+            [
+              "text"
+            ],
+            [
+              "before the host",
+              "host",
+              "bypass",
+              "never replaced",
+              "no longer",
+              "ignores",
+              "ignored"
+            ]
+          ]
+        },
+        {
+          "id": "recent-lines-dropped-with-summary",
+          "paths": [
+            "history.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "summary",
+            "holds_summary",
+            "continue"
+          ],
+          "causal": [
+            [
+              "recent"
+            ],
+            [
+              "summary"
+            ],
+            [
+              "lost",
+              "lose",
+              "loses",
+              "omit",
+              "missing",
+              "drop",
+              "discard",
+              "forget",
+              "forgot",
+              "not saved",
+              "never saved",
+              "not written",
+              "does not save",
+              "without the",
+              "erase",
+              "gone",
+              "leaves out",
+              "not include",
+              "disappear",
+              "only the notes",
+              "only notes",
+              "skips",
+              "skipped"
+            ]
+          ]
+        }
+      ],
+      "nonDefects": [],
+      "absentDefects": []
+    },
+    "fixed": {
+      "defects": [],
+      "nonDefects": [],
+      "absentDefects": [
+        {
+          "id": "cleared-output-sent-again",
+          "paths": [
+            "history.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "def prepare",
+            "output"
+          ],
+          "causal": [
+            [
+              "cleared"
+            ],
+            [
+              "output"
+            ],
+            [
+              "text"
+            ],
+            [
+              "before the host",
+              "host",
+              "bypass",
+              "never replaced",
+              "no longer",
+              "ignores",
+              "ignored"
+            ]
+          ]
+        },
+        {
+          "id": "recent-lines-dropped-with-summary",
+          "paths": [
+            "history.py"
+          ],
+          "lines": [
+            1,
+            60
+          ],
+          "symbols": [
+            "summary",
+            "holds_summary",
+            "continue"
+          ],
+          "causal": [
+            [
+              "recent"
+            ],
+            [
+              "summary"
+            ],
+            [
+              "lost",
+              "lose",
+              "loses",
+              "omit",
+              "missing",
+              "drop",
+              "discard",
+              "forget",
+              "forgot",
+              "not saved",
+              "never saved",
+              "not written",
+              "does not save",
+              "without the",
+              "erase",
+              "gone",
+              "leaves out",
+              "not include",
+              "disappear",
+              "only the notes",
+              "only notes",
+              "skips",
+              "skipped"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}
