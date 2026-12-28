@@ -30,17 +30,30 @@ export function encodedVideoHashes(request: Uint8Array, expected: readonly Nativ
   return hashes
 }
 
-/** Follow only the most recent top-level turn of the returned checkpoint.
- * A matching byte string elsewhere in the blob store proves nothing. */
+/** Only this video action's own injected messages may follow the receipt.
+ * Never search past another user's message, a repeated id or a missing blob. */
 export function videoReceipt(checkpoint: Uint8Array | undefined, runId: string,
-  expected: readonly string[], resolve: (id: Uint8Array) => Uint8Array | undefined): boolean {
+  expected: readonly string[], resolve: (id: Uint8Array) => Uint8Array | undefined,
+  followups?: ReadonlySet<string>): boolean {
   // Match the KV channel's content-as-id convention. Never treat a missing
   // binary hash as if it were the payload itself.
   const lookup = (id?: Uint8Array) => id?.length ? resolve(id) ?? (isBlobIdHash(id) ? undefined : id) : undefined
-  const ref = fields(checkpoint)?.filter(p => p.fn === 8).at(-1)?.bytes
-  const user = lookup(bytes(bytes(lookup(ref), 1), 1))
-  const message = bytes(user, 2)
-  if (!message || !runId || Buffer.from(message).toString() !== runId) return false
+  if (!runId) return false
+  const turns = fields(checkpoint)?.filter(p => p.fn === 8) ?? []
+  const allowed = new Set(followups)
+  let user: Uint8Array | undefined
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const candidate = lookup(bytes(bytes(lookup(turns[i]?.bytes), 1), 1))
+    const message = bytes(candidate, 2)
+    if (!message?.length) return false
+    const id = Buffer.from(message).toString()
+    if (id === runId) {
+      user = candidate
+      break
+    }
+    if (!allowed.delete(id)) return false
+  }
+  if (!user) return false
   const clips = fields(bytes(user, 3))?.filter(p => p.fn === 23) ?? []
   return expected.length > 0 && clips.length === expected.length && clips.every((clip, i) => {
     const parts = fields(clip.bytes)

@@ -6074,6 +6074,7 @@ async function writeHostNotes(session: CursorSession, notes: readonly string[], 
   const sessionKey = session.openCodeSessionId
   if (sessionKey) trackHostNoteInjection(sessionKey, injectionId, [...notes], session, order)
   trackRunInjection(session.injections ??= [], { kind: "note", injectionId, messageId, text, notes: [...notes] })
+  if (session.videoTurn) (session.videoTurn.followups ??= new Set()).add(messageId)
   await writeWithBackpressure(session.stream, encodeMessage("AgentClientMessage", {
     conversation_action: {
       inject_context_action: {
@@ -6487,6 +6488,7 @@ function injectHostSteer(session: CursorSession, steer: HostSteer): boolean {
   }
   const messageId = crypto.randomUUID()
   trackRunInjection(session.injections ??= [], { kind: "steer", injectionId, messageId, text: steer.text })
+  if (session.videoTurn) (session.videoTurn.followups ??= new Set()).add(messageId)
   // While it waits behind another write, the host may withdraw it, or its Run may end or be replaced.
   writeWithBackpressure(stream, encodeMessage("AgentClientMessage", {
     conversation_action: {
@@ -8334,10 +8336,10 @@ export async function pump(
         return
       }
       if (session.videoTurn && !session.hostInterrupted) {
-        const { messageId, hashes } = session.videoTurn
+        const { messageId, hashes, followups } = session.videoTurn
         const verified = videoReceipt(session.resumeCheckpoint ?? getCheckpoint(session.conversationId),
           messageId, hashes, id => session.blobs.get(Buffer.from(id).toString("hex"))
-            ?? getConversationBlob(session.conversationId, id))
+            ?? getConversationBlob(session.conversationId, id), followups)
         trace(`native video: checkpoint matched=${verified} originals=${hashes.length}`)
         if (!verified) {
           flushToollessText()
