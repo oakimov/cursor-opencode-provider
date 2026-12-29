@@ -168,7 +168,9 @@ values that appear in the login's `GetTeams` response. Compare the allowance
 and spend with the matching dashboard views. Refresh one and verify that the
 other keeps its reading. Switch to a login without the configured membership
 and check that usage follows its default. With no selection, verify that
-usage skips the membership lookup.
+usage skips the membership lookup. If the login has two provider entries,
+set distinct IDs. Check that the primary entry wins, removing its header
+uses the existing selection, and an invalid value uses the login default.
 
 ## OpenCode 2.x
 

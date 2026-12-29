@@ -383,6 +383,54 @@ describe("cursor.usage RPC", () => {
     }
   })
 
+  it.each([
+    ["default", ["cursor"], "111"],
+    ["current", ["grokbuild"], "222"],
+    ["no-field", ["grokbuild", "cursor"], "111"],
+    ["no-provider", ["grokbuild", "cursor"], "111"],
+    ["headers-get", ["grokbuild"], "222"],
+    ["invalid", ["grokbuild"], null],
+  ] as const)(
+    "reads the allowance from the primary provider (%s)", async (scenario, lookups, expected) => {
+      const h = harness()
+      const lookedUp: string[] = []
+      const accounts: string[] = []
+      const active = h.ctx.integration.connection.active
+      const integration = {
+        ...h.ctx.integration,
+        connection: { ...h.ctx.integration.connection, active: (id: string) => { accounts.push(id); return active(id) } },
+      }
+      const provider = { get: async ({ providerID }: { providerID: string }) => {
+        lookedUp.push(providerID)
+        if (providerID === "grokbuild" && scenario === "no-provider") throw new Error("not installed")
+        if (providerID === "grokbuild" && scenario === "headers-get") {
+          const headers = { get: (key: string) => key === "x-cursor-team-id" ? "222" : null }
+          return { data: { headers: headers as unknown as Record<string, string> } }
+        }
+        const headers: Record<string, string> = {}
+        if (providerID === "cursor") headers["x-cursor-team-id"] = "111"
+        else if (scenario !== "no-field") headers["X-Cursor-Team-ID"] = scenario === "current" ? "222" : "0"
+        return { data: { headers } }
+      } }
+      const scopes: (string | null)[] = []
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/GetTeams")) return Response.json({ teams: [{ id: 111 }, { id: 222 }] })
+        scopes.push(new Headers(init?.headers).get("x-cursor-team-id"))
+        return Response.json(usage)
+      }) as typeof fetch
+      const primary = scenario === "default" ? undefined : "grokbuild"
+      const service = (await registerCursorUsage({ ...h.ctx, provider, integration }, { cacheRoot: await root() }, primary))!
+      try {
+        await h.handlers().get({}, { signal: new AbortController().signal })
+        expect(lookedUp).toEqual([...lookups])
+        expect(accounts).toEqual(["cursor"])
+        expect(scopes).toEqual([expected, expected, expected])
+      } finally {
+        await service.dispose()
+      }
+    },
+  )
+
   it("does not consult memberships or forward malformed or unavailable provider headers", async () => {
     const h = harness()
     const calls = serveDashboard()

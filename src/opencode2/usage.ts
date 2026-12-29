@@ -34,19 +34,25 @@ const CONSUMER_WINDOW_MS = 10 * 60_000
 
 type UsageProvider = Pick<PluginContext["provider"], "get">
 
-/** Read just the selected scope. Provider headers may also hold credentials. */
-async function configuredTeam(provider: UsageProvider | undefined): Promise<number | undefined> {
+/** Prefer the current provider, but a registered provider can have no selection yet. */
+async function configuredTeam(provider: UsageProvider | undefined, primaryID: string): Promise<number | undefined> {
   if (!provider) return undefined
-  try {
-    const { data: { headers } } = await provider.get({ providerID: CURSOR_PROVIDER_ID })
-    const field = "x-cursor-team-id"
-    if (headers instanceof Headers) return usageTeamId(headers.get(field)?.trim())
-    const entries = Object.entries(headers ?? {}).filter(([name]) => name.toLowerCase() === field)
-    const value = entries.length === 1 ? entries[0]![1] : undefined
-    return typeof value === "string" ? usageTeamId(value.trim()) : undefined
-  } catch {
-    return undefined
+  const field = "x-cursor-team-id"
+  const ids = primaryID === CURSOR_PROVIDER_ID ? [primaryID] : [primaryID, CURSOR_PROVIDER_ID]
+  for (const providerID of ids) {
+    try {
+      const { data } = await provider.get({ providerID })
+      const headers = data.headers as Record<string, string> | Pick<Headers, "get"> | undefined
+      const values = typeof headers?.get === "function"
+        ? [headers.get(field)].filter(value => value != null)
+        : Object.entries(headers ?? {}).filter(([name]) => name.toLowerCase() === field).map(([, value]) => value)
+      if (!values.length) continue
+      return values.length === 1 && typeof values[0] === "string" ? usageTeamId(values[0].trim()) : undefined
+    } catch {
+      // A host may have only one of the two registrations.
+    }
   }
+  return undefined
 }
 
 /** Read per fetch, like the login's: the environment names the hosts. */
@@ -65,6 +71,7 @@ export interface CursorUsageService {
 export async function registerCursorUsage(
   ctx: Pick<PluginContext, "rpc" | "integration" | "session"> & { readonly provider?: UsageProvider },
   options: { readonly now?: () => number; readonly cacheRoot?: string } = {},
+  primaryID: string = CURSOR_PROVIDER_ID,
 ): Promise<CursorUsageService | undefined> {
   const rpc = ctx.rpc
   if (!rpc) return undefined
@@ -163,7 +170,7 @@ export async function registerCursorUsage(
       return finish(generation, { snapshot: null, error: errorMessage(error) })
     }
 
-    const requested = await configuredTeam(ctx.provider)
+    const requested = await configuredTeam(ctx.provider, primaryID)
     // Either lookup can outlast a hide, disposal or a newer RPC reading the
     // active credential before OpenCode delivers its switch event.
     if (disposed) return { snapshot: null }
