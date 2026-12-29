@@ -1497,7 +1497,11 @@ describe("loadModels on cache miss", () => {
     expect(Object.keys(config.provider!)).toEqual(["cursor"])
     expect(config.provider!.cursor).toMatchObject({ name: "Grok Build" })
     expect(plugin.auth?.provider).toBe("cursor")
-    expect(plugin.auth?.methods.find(method => method.type === "oauth")?.label).toBe("Grok Build account (browser login)")
+    const oauth = plugin.auth?.methods.find(method => method.type === "oauth")
+    expect(oauth?.label).toBe("Grok Build account (browser login)")
+    expect((await oauth?.authorize({}))?.instructions).toContain("sign in to Grok Build")
+    const key = plugin.auth?.methods.find(method => method.type === "api")
+    expect(key?.prompts?.[0]).toMatchObject({ key: "apiKey", message: "Grok Build API key" })
     const existing = { provider: { cursor: { name: "My subscription" } } }
     await plugin.config?.(existing as never)
     expect(existing.provider.cursor.name).toBe("My subscription")

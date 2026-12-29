@@ -720,6 +720,7 @@ describe("opencode2 integration", () => {
         return Response.json({ accessToken: jwt, refreshToken: "refresh-1" })
       }, async () => {
         const result = await oauth.authorize()
+        expect(result.instructions).toContain("sign in to Grok Build")
         expect(result.url.startsWith("http://127.0.0.1:4100/loginDeepControl?")).toBe(true)
         // The poll's first request waits about a second; it must happen while fetch is stubbed.
         return result.callback

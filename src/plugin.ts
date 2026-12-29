@@ -720,7 +720,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
 
             return {
               url,
-              instructions: "Open this URL in a browser to sign in to Cursor",
+              instructions: `Open this URL in a browser to sign in to ${CURSOR_DISPLAY_NAME}`,
               method: "auto",
               async callback() {
                 const result = await pollForTokens(params.uuid, params.verifier, apiBaseUrl)
@@ -742,7 +742,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
             {
               type: "text",
               key: "apiKey",
-              message: "Cursor API key",
+              message: `${CURSOR_DISPLAY_NAME} API key`,
               placeholder: "crsr_... or grok_...",
               validate(value: string) {
                 if (!isExchangeableApiKey(value)) return "API key should start with crsr_ or grok_"

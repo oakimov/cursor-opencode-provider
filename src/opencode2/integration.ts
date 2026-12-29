@@ -54,7 +54,7 @@ async function authorizeOAuth() {
 
   return {
     url,
-    instructions: "Open this URL in a browser to sign in to Cursor",
+    instructions: `Open this URL in a browser to sign in to ${CURSOR_DISPLAY_NAME}`,
     mode: "auto" as const,
     callback: pollForTokens(params.uuid, params.verifier, apiBaseURL).then(
       (result): CredentialOAuth => ({
