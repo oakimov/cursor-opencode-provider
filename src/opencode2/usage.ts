@@ -82,6 +82,10 @@ export async function registerCursorUsage(
   let watching: { readonly key: string; readonly stop: () => void } | null | undefined
   /** Bumped whenever the followed account changes; a read that ends after a bump is stale. */
   let generation = 0
+  // Returning to A while B is still checking membership keeps A's watch
+  // and generation. Remember which lookup confirmed it most recently.
+  let lookup = 0
+  let confirmed = 0
   // A credential lookup can span a switch before it has a token to follow.
   let connection = 0
   let registration: RpcRegistration<typeof cursorUsageRpc> | undefined
@@ -139,6 +143,7 @@ export async function registerCursorUsage(
     if (disposed) return { snapshot: null }
     enabled = true
 
+    const order = ++lookup
     const started = connection
     const beforeLookup = generation
     const retry = () => {
@@ -158,7 +163,7 @@ export async function registerCursorUsage(
       token = await requireCursorAccessToken(ctx.integration)
     } catch (error) {
       if (disposed) return { snapshot: null }
-      if (beforeLookup !== generation) return retry()
+      if (beforeLookup !== generation || (order < confirmed && watching)) return retry()
       if (error instanceof CursorAuthError && error.code === "no_credential") {
         // Concurrent confirmations of the same disconnect do not supersede each other.
         if (watching !== null) {
@@ -185,7 +190,8 @@ export async function registerCursorUsage(
       if (disposed) return { snapshot: null }
       if (started !== connection) return retry()
     }
-    if (beforeLookup !== generation && watching?.key !== usageAccountKey(token, teamId).key) return retry()
+    if ((beforeLookup !== generation || order < confirmed) && watching?.key !== usageAccountKey(token, teamId).key) return retry()
+    confirmed = Math.max(confirmed, order)
     follow(token, teamId)
     const account = generation
     // A superseded fetch must leave no failure backoff in the shared cache.

@@ -441,6 +441,41 @@ describe("cursor.usage RPC", () => {
     },
   )
 
+  it("ignores a late selection when the same login has already returned to its previous allowance", async () => {
+    const h = harness()
+    let selected = "222"
+    const provider = { get: async () => ({ data: { headers: { "x-cursor-team-id": selected } } }) }
+    const service = (await registerCursorUsage({ ...h.ctx, provider }, { cacheRoot: await root() }))!
+    const gate = Promise.withResolvers<void>()
+    let checks = 0
+    const scopes: (string | null)[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/GetTeams")) {
+        if (++checks === 2) await gate.promise
+        return Response.json({ teams: [{ id: 111 }, { id: 222 }] })
+      }
+      const id = new Headers(init?.headers).get("x-cursor-team-id")
+      scopes.push(id)
+      return Response.json({ ...usage, planUsage: { includedSpend: id === "222" ? 700 : 100, limit: 1000 } })
+    }) as typeof fetch
+    const read = () => h.handlers().get({}, { signal: new AbortController().signal }) as Promise<UsageState>
+    try {
+      const first = await read()
+      expect(first.snapshot?.lanes[0]?.usedPercent).toBe(70)
+      selected = "111"
+      const pending = read()
+      await waitUntil(() => checks === 2)
+      selected = "222"
+      expect(await read()).toEqual(first)
+      gate.resolve()
+      expect(await pending).toEqual(first)
+      expect(scopes).toEqual(["222", "222", "222"])
+    } finally {
+      gate.resolve()
+      await service.dispose()
+    }
+  })
+
   it("does not consult memberships or forward malformed or unavailable provider headers", async () => {
     const h = harness()
     const calls = serveDashboard()
@@ -707,8 +742,8 @@ describe("cursor.usage RPC", () => {
     await service.dispose()
   })
 
-  for (const trigger of ["event", "read"] as const) {
-    for (const fails of [false, true]) it(`ignores a credential lookup overtaken by a switch via ${trigger} (fails: ${fails})`, async () => {
+  for (const trigger of ["event", "read", "same login"] as const) {
+    for (const fails of [false, true]) it(`ignores a superseded credential lookup (${trigger}) (fails: ${fails})`, async () => {
       const h = harness()
       const first = h.token
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -730,16 +765,17 @@ describe("cursor.usage RPC", () => {
         }
         const slow = get()
         await waitUntil(() => !h.beforeResolve)
-        h.token = jwt("auth0|user-b")
+        if (trigger !== "same login") h.token = jwt("auth0|user-b")
+        const expected = trigger === "same login" ? 50 : 90
         if (trigger === "event") {
           service.credentialChanged()
           await waitUntil(() => used(h.emitted.at(-1)) === 90)
         } else {
           // Another RPC can observe the new active credential before its event arrives.
-          expect(used(await get())).toBe(90)
+          expect(used(await get())).toBe(expected)
         }
         gate.resolve()
-        expect(used(await slow)).toBe(90)
+        expect(used(await slow)).toBe(expected)
         if (trigger === "event") expect(used(h.emitted.at(-1))).toBe(90)
       } finally {
         gate.resolve()
