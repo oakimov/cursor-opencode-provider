@@ -5027,6 +5027,30 @@ describe("native compaction across OpenCode Locations", () => {
   })
 })
 
+describe("a message sent right after a Stop and compacted before it goes out", () => {
+  it("is not told to go on with the task the user stopped", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 0) return answer(run, message)
+      if (message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(1) })
+        run.send({ interaction_update: { text_delta: { text: "Working" } } })
+      } else if (message.conversation_action) {
+        setTimeout(() => { run.send({ conversation_checkpoint_update: checkpoint(2) }); run.end() }, 300)
+      }
+    }
+    const first = read({ prompt: [user("Refactor everything")], tools }).catch(() => undefined)
+    await waitUntil(() => (sessionManager.findOpenByOpenCodeSessionId(SESSION)?.resumeCheckpoint?.length ?? 0) > 0)
+    await stopAfterEarlierCalls()
+    await compaction([user("Refactor everything"), assistant("Working"), user("Only explain it")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await first
+    await read({ prompt: [user("<conversation-checkpoint>\nHistory.\n\n<summary>\nCURSOR SUMMARY\n</summary>\n\n<recent-context>\n"
+      + "[User]: Refactor everything\n\n[Assistant]: Working\n\n[User]: Only explain it\n</recent-context>\n</conversation-checkpoint>")], tools })
+    const text = runs.at(-1)!.request.action.user_message_action.user_message.text as string
+    expect(text).not.toContain(COMPACTION_CONTINUE_TEXT)
+    expect(text.split("Only explain it")).toHaveLength(2)
+  })
+})
+
 describe("compactionCallHistory", () => {
   it("takes OpenCode 1.x's transcript, split at each user entry, with its prior summary and without the template", () => {
     const history = compactionCallHistory([user(

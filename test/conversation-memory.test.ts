@@ -62,6 +62,23 @@ test("idle expiry releases a saved graph together and refills it on every return
   }
 }))
 
+test("a save that keeps the next Run's blobs leaves the conversation releasable", () => withTempHostCache(async cache => {
+  using timers = idleTimers()
+  const input = seed("stopped")
+  const { sessionKey, conversationId } = input
+  const next = new Uint8Array(32).fill(0xab)
+  setConversationBlob(conversationId, next, data)
+  await persistConversationState(cache, { ...input, keepBlobs: true })
+  expect(getConversationBlob(conversationId, next)).toEqual(data)
+  timers.elapse()
+  expect(getCheckpoint(conversationId)).toBeUndefined()
+  expect(getConversationBlob(conversationId, hash)).toBeUndefined()
+  expect(getConversationBlob(conversationId, next)).toBeUndefined()
+  await hydrateConversationState(cache, sessionKey)
+  expect(getCheckpoint(conversationId)).toEqual(checkpoint)
+  expect(getConversationBlob(conversationId, hash)).toEqual(data)
+}))
+
 test("pressure evicts the least recently used idle bytes and overlapping owners protect a large Run", () => {
   using timers = idleTimers()
   const released: string[] = []

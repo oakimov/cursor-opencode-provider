@@ -1444,6 +1444,32 @@ describe("steer restart and mixed-message regressions", () => {
     }, 30_000)
   }
 
+  it("does not go out again when a message follows the Stop before Cursor has ended the Run", async () => {
+    await withModel("stop-after-answer", async (model) => {
+      const sessionKey = "ses_stop_after_answer"
+      const { first, announce } = await waitingRun(model, sessionKey, {
+        inject: (run, id) => {
+          injectionState(run, id, "delivered")
+          run.send({ interaction_update: { text_delta: { text: "STEERED" } } })
+        },
+        next: (run, next) => {
+          if (next.conversation_action?.cancel_action) {
+            setTimeout(() => endTurn(run, ""), 100)
+          } else if (next.run_request) endTurn(run, "AFTER_STOP")
+        },
+      })
+      const message = announce("Stop waiting and say STEERED.")
+      const stopped = failure(first)
+      await waitUntil(() => injectionsOf(runs[0]!).length === 1)
+      await Bun.sleep(20)
+      await notifyHostInterrupt(sessionKey, "user", Date.now())
+      await collect(model, [ask, assistant("Waiting for the job.\n\nSTEERED"), user(message.text), user("NEW_REQUEST")], sessionKey)
+      await stopped
+      expect(userText(runs.at(-1)!)).toContain("NEW_REQUEST")
+      expect(userText(runs.at(-1)!)).not.toContain(message.text)
+    })
+  }, 30_000)
+
   for (const withLaterMessage of [false, true]) {
     it(`keeps an undelivered steer's host copy after Stop (${withLaterMessage ? "with another message" : "alone"})`, async () => {
       await withModel(`stop-before-copy-${withLaterMessage}`, async (model) => {
