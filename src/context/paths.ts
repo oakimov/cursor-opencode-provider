@@ -44,6 +44,14 @@ function openCodeGlobalCacheDir(env: HostPathEnv = process.env): string {
   return path.join(xdgCacheHome(env), "opencode")
 }
 
+/** Scope only the catalog and usage caches, never the shared host state. */
+export function cursorTeamCacheDir(root: string, headers?: Record<string, string>): string {
+  const id = headers?.["x-cursor-team-id"]
+  return id && /^[1-9][0-9]*$/.test(id) && Number.isSafeInteger(Number(id))
+    ? path.join(root, `team-${id}`)
+    : root
+}
+
 function bridgeGlobalDataDir(): string | undefined {
   const value = pathBridge()?.globalDataDir?.()
   return typeof value === "string" && value.length > 0 ? path.resolve(value) : undefined

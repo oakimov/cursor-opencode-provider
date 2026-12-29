@@ -82,6 +82,8 @@ npm install cursor-opencode-provider   # or: bun add cursor-opencode-provider
 
 From source: `git clone … && bun install && bun run build`. Local clones, `plugin/v2`, and leftover `providers.cursor` cleanup are in the host guides.
 
+OpenCode 2.x can [select a Cursor team](docs/opencode-2.md#select-a-team) with the plugin option `teamId`.
+
 ## OpenCode setup
 
 Follow [OpenCode 1.x](docs/opencode-1.md) or [OpenCode 2.x](docs/opencode-2.md) for host config and local wiring.

@@ -14,7 +14,7 @@ import {
   CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION,
 } from "./shared.js"
 import { createSdk, cursorApiBaseURL, cursorGetServerConfigTelemetryEnabled, isCursorPackage } from "./plugin-core.js"
-import { opencode2PlanDir, opencodeGlobalCacheDir, opencodeProjectDir, setNativePlansDir } from "./context/paths.js"
+import { cursorTeamCacheDir, opencode2PlanDir, opencodeGlobalCacheDir, opencodeProjectDir, setNativePlansDir } from "./context/paths.js"
 import { removeSessionTranscripts } from "./runtime-files.js"
 import {
   discoverModelCache,
@@ -121,8 +121,9 @@ async function loadModels(
   cacheDir: string,
   accessToken: string,
   forceRefresh = false,
+  headers?: Record<string, string>,
 ): Promise<ModelCache> {
-  const options = { baseURL: cursorApiBaseURL() }
+  const options = { baseURL: cursorApiBaseURL(), ...(headers && { headers }) }
   // A credential switch or an expired published catalog must not fall back to
   // the shared cache: another account may have written it.
   if (forceRefresh) return discoverModelCache(accessToken, cacheDir, { ...options, forceRefresh: true })
@@ -177,7 +178,13 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
   server: CursorPlugin,
 
   setup: async (ctx: PluginContext): Promise<Cleanup> => {
+    const teamId = ctx.options?.teamId
+    if (teamId !== undefined && (typeof teamId !== "number" || !Number.isSafeInteger(teamId) || teamId <= 0)) {
+      throw new Error("Cursor teamId must be a positive integer")
+    }
+    const teamHeaders = teamId ? { "x-cursor-team-id": String(teamId) } : undefined
     const cacheDir = opencodeGlobalCacheDir()
+    const modelCacheDir = cursorTeamCacheDir(cacheDir, teamHeaders)
     const workspaceRoot = ctx.location?.directory || process.cwd()
     // CreatePlan writes where OpenCode 2.0's Plan agent keeps plan files.
     // OpenCode 2.0 sets a plugin up once per location instance and again on a
@@ -410,7 +417,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     const readinessStartedAt = Date.now()
     try {
       await withAbortDeadline(MODEL_READINESS_TIMEOUT_MS, modelReadinessTimeout, async (signal) => {
-        const cached = await readCache(cacheDir)
+        const cached = await readCache(modelCacheDir)
         if (cached?.models.length && !signal.aborted) {
           await publishModels(cached.models, () => !disposed && !signal.aborted)
         }
@@ -426,6 +433,9 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       workspaceRoot,
       cacheDir,
       ...hostOptions,
+      ...(teamHeaders && providerID === CURSOR_PROVIDER_ID && {
+        headers: { ...(hostOptions.headers as Record<string, string>), ...teamHeaders },
+      }),
       nativeMedia: providerID === CURSOR_PROVIDER_ID ? nativeMedia : undefined,
       childTasks: providerID === CURSOR_PROVIDER_ID ? hostChildTasks(ctx.session) : undefined,
       // Resolve the current login for every Run, including during compaction.
@@ -828,7 +838,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
             // Preserve auth failures; only a missing connection is normal startup.
             token = await requireCursorAccessToken(ctx.integration)
             if (!current()) continue
-            loaded = await loadModels(cacheDir, token, forceRefresh)
+            loaded = await loadModels(modelCacheDir, token, forceRefresh, teamHeaders)
           } catch (error) {
             if (!current()) continue
             if (error instanceof CursorAuthError && error.code === "no_credential") {
@@ -840,7 +850,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
             // successful recheck, and do not adopt the shared cache after a
             // credential switch.
             if (!forceRefresh) {
-              const cached = await readCache(cacheDir)
+              const cached = await readCache(modelCacheDir)
               if (cached?.models.length && current()) {
                 loadedCatalog = cached
                 catalogNeedsRecheck = true
@@ -906,7 +916,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     ;(retry as unknown as { unref?: () => void }).unref?.()
 
     // ── Usage limits ────────────────────────────────────────
-    const usage = await registerCursorUsage(ctx).catch((error: unknown) => {
+    const usage = await registerCursorUsage(ctx, teamId ? { teamId, cacheRoot: modelCacheDir } : {}).catch((error: unknown) => {
       // Usage is a display aid: a host that refuses the RPC keeps the provider.
       trace(`opencode2 usage: rpc registration failed: ${errorMessage(error)}`)
       return undefined

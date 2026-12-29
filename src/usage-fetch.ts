@@ -22,6 +22,7 @@ import {
 } from "./usage-limits.js"
 
 export interface FetchCursorUsageOptions {
+  readonly teamId?: number
   readonly apiBaseURL?: string
   /** Cursor's website, which serves the dashboard's usage summary (`https://cursor.com`). */
   readonly websiteBaseURL?: string
@@ -160,7 +161,7 @@ async function fetchUsageSummary(
       return undefined
     }
     const url = new URL(USAGE_SUMMARY_PATH, site.origin)
-    const teamId = await fetchTeamId(getMe)
+    const teamId = options.teamId ?? await fetchTeamId(getMe)
     if (teamId !== undefined) url.searchParams.set("teamId", String(teamId))
     const timeoutMs = options.timeoutMs ?? USAGE_SUMMARY_TIMEOUT_MS
     return await withAbortDeadline(timeoutMs, () => new Error(`timed out after ${timeoutMs}ms`), async (signal) => {
@@ -198,6 +199,7 @@ export async function fetchCursorUsage(
     unaryDashboard(method, token, {
       ...(options.apiBaseURL ? { apiBaseURL: options.apiBaseURL } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
+      ...(options.teamId && { headers: { "x-cursor-team-id": String(options.teamId) } }),
       signal: siblings.signal,
     }, body)
   const pending = call("GetCurrentPeriodUsage")

@@ -4,6 +4,8 @@
 
 ### Added
 
+- OpenCode 2.x: select a Cursor team with the optional numeric plugin option `teamId`.
+
 - On OpenCode 2.x, each Run accepts up to 16 concurrent subagent waits. The plugin removes cached transcripts when the parent or child session is deleted. Project cache maintenance also expires transcripts after seven days without an update ([#354](https://github.com/oakimov/cursor-opencode-provider/pull/354)).
 - The review-upkeep skill audits the tests, the review harness, the evals and the reviewer instructions against the changelog and merged pull requests, and fixes the gaps it finds. It continues where the previous audit ended. `scripts/review-upkeep.py sync` checks that the Greptile, Bugbot, Cursor-rule and review-skill copies agree ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - A failed `bun run test`, `scripts/isolated-check.sh` or `scripts/test-harness.py` keeps bounded, redacted diagnostics in `test-results/` and rotates only completed reports ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
