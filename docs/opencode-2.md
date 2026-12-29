@@ -45,7 +45,7 @@ new inventory. See [startup acceptance checks](host-compat-acceptance.md#opencod
 
 You do **not** need a hand-written `providers` entry, and there is no `enabled` flag.
 
-Synced models set `time.released` to `0` (Cursor AvailableModels does not expose release dates). OpenCode 2.x's picker sorts by `released` descending, so filter by provider **Cursor** or search a model id if the global list looks empty.
+Synced models set `time.released` to `0` (Cursor AvailableModels does not expose release dates). OpenCode 2.x's picker sorts by `released` descending, so filter by provider **Grok Build** or search a model id if the global list looks empty.
 
 ## Compaction on a Cursor model
 
@@ -219,7 +219,7 @@ cp /absolute/path/to/cursor-opencode-provider/dist/gui-experimental/plugin.toml 
 
 ## Authenticate
 
-Inside `opencode2`, run `/connect`, choose **Cursor**, then browser login or an API key. `CURSOR_API_KEY` is also picked up automatically.
+Inside `opencode2`, run `/connect`, choose **Grok Build**, then browser login or an API key. `CURSOR_API_KEY` is also picked up automatically.
 
 After auth, Cursor models appear in the picker from the in-memory inventory. The `<host-cache>/cursor-models.json` cache is still used as the discovery source; it is not copied into config.
 
@@ -939,7 +939,7 @@ Open `$OPENCODE_CONFIG_DIR/opencode.json` (or `opencode.jsonc`).
   ```json
   "providers": {
     "cursor": {
-      "name": "Cursor",
+      "name": "Grok Build",
       "package": "aisdk:file:///…/dist/index.js",
       "integrationID": "cursor"
     }
@@ -975,14 +975,14 @@ opencode2 service start
 
 A local clone needs no further variable; see [From a local clone](#from-a-local-clone).
 
-Then `/connect` → **Cursor** if credentials are missing. Filter the picker by provider **Cursor**. Models should appear without a `providers.cursor` block.
+Then `/connect` → **Grok Build** if credentials are missing. Filter the picker by provider **Grok Build**. Models should appear without a `providers.cursor` block.
 
 ## Troubleshooting
 
 | Problem | What to try |
 |---------|-------------|
 | `opencode2 plugin list` shows `-` for the ID and version, or the log says `Plugin entrypoint not found` or `Package checks only support registry and Git package specs` | The `plugins` entry has a subpath. Use the package name: `"cursor-opencode-provider@latest"` ([From npm](#from-npm)), then restart the service. |
-| No Cursor models in the picker | `/connect` → **Cursor** (or shared `auth.json`). Dedicated `OPENCODE_CONFIG_DIR`. npm: the `plugins` entry is the package name without a subpath. Local build: it is a **directory** re-exporting `dist/plugin-opencode2.js`, not a bare `.js`. Filter by provider **Cursor** (`time.released` is `0`). Remove leftover `providers.cursor` (see [Safe transition](#safe-transition)). |
+| No Grok Build models in the picker | `/connect` → **Grok Build** (or shared `auth.json`). Dedicated `OPENCODE_CONFIG_DIR`. npm: the `plugins` entry is the package name without a subpath. Local build: it is a **directory** re-exporting `dist/plugin-opencode2.js`, not a bare `.js`. Filter by provider **Grok Build** (`time.released` is `0`). Remove leftover `providers.cursor` (see [Safe transition](#safe-transition)). |
 | Local daemon publishes the npm package | `opencode2 api provider.list` shows `"package": "aisdk:cursor-opencode-provider"` for `cursor`. Rebuild (`bun run build`) so `dist/index.js` exists, load the plugin from that build rather than a copy under `node_modules`, unset `CURSOR_OPENCODE2_USE_LOCAL_DIST`, and restart the daemon. To name the entry yourself, set `CURSOR_OPENCODE2_DEV_ENTRY` before start; see [From a local clone](#from-a-local-clone). |
 | No *Cursor Usage* sidebar section or footer | **No `/cursor-usage` command in the palette:** the TUI half did not load. A local wrapper needs `tui.js`, or a `"./tui"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); restart OpenCode after adding it. **The command is there:** check that it reads *Hide Cursor usage*; *Show Cursor usage* means the display is off, by `/cursor-usage` or `CURSOR_USAGE_UI=0` ([Hiding usage](#usage-limits)). The footer shows only in a session on a Cursor model, and so does the section until a first snapshot exists. **Still nothing:** the TUI waits for the server plugin's `cursor.usage` RPC, retrying up to every 30 s, so the server half (`index.js`) must load too. With `CURSOR_PROVIDER_DEBUG=1`, a host that refuses the RPC logs `opencode2 usage: rpc registration failed`. `Usage unavailable: …` in the section is the fetch's error; every process retries it 30 min later. |
 | No Cursor usage pill in OpenCode Desktop | The pill shows only on a session whose composer uses a Cursor model, once the server answered, and not while usage is hidden (run `/cursor-usage`; see [Hiding usage](#usage-limits)). Check that the plugin is listed in `opencode.json(c)` (the desktop app ignores `cli.json`) and that **Settings › Extensions › Plugins** lists it as loaded, approved (`server-rpc` capability) and switched on. A local wrapper needs `plugin.toml` and `init.js` inside the wrapper directory (not symlinked outside it), or a `"./gui-experimental"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); re-copy after `bun run build`. |
@@ -991,5 +991,5 @@ Then `/connect` → **Cursor** if credentials are missing. Filter the picker by 
 | A server's tools are missing | Check that it is connected and the agent permits its tools. With Code Mode enabled, look in `execute` rather than only the direct list. Right after startup a slow server may still be connecting; its tools appear on a later step. |
 | Picker / auth broke after an upgrade | You are likely still on the next-era `ctx.catalog` build or the dump-era plugin. Follow [Safe transition](#safe-transition) and restart. |
 | `opencode.json` ballooned to thousands of lines | That was the dump-era `providers.cursor.models` map. Remove `providers.cursor` as above. The current plugin will not recreate it. |
-| `401` / "sign in to Cursor again" | A browser login is renewed through Cursor's `/oauth/token` when a request needs a token and less than 1272 h of the 60-day session remain. The credential stores the JWT expiry as `expires`; the 2.x host refreshes it within five minutes of that and persists the renewal the plugin already holds in memory. A daemon that serves no request for the whole 60 days lets the session expire; reconnect (`/connect` → **Cursor**) then. API keys (`/connect` key or `CURSOR_API_KEY`) are re-exchanged within five minutes of the exchanged JWT's expiry. |
+| `401` / "sign in to Cursor again" | A browser login is renewed through Cursor's `/oauth/token` when a request needs a token and less than 1272 h of the 60-day session remain. The credential stores the JWT expiry as `expires`; the 2.x host refreshes it within five minutes of that and persists the renewal the plugin already holds in memory. A daemon that serves no request for the whole 60 days lets the session expire; reconnect (`/connect` → **Grok Build**) then. API keys (`/connect` key or `CURSOR_API_KEY`) are re-exchanged within five minutes of the exchanged JWT's expiry. |
 | Content refusal that looks like auth | When the model's provider refuses the request for its content, Cursor can return the same Connect code and login action as a rejected session. The provider reports that as a refused request and records it as a content-filter failure (final, no token renewal), not as a failed login. Do not reconnect for that message. |

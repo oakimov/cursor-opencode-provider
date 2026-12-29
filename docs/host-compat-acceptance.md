@@ -150,6 +150,10 @@ isolated host state, and provider debug logs. Use Cursor's own summary path
 3. Verify CreatePlan first emits a host `write` (or patch) of the plan file, then shows the plan in the assistant transcript before the `question` approval prompt. The provider must not write the file itself (`src/protocol/interactions.ts`, `src/protocol/create-plan.ts`, `src/language-model.ts`).
 4. Answer No: the turn ends and the plan agent stays selected. Type freeform feedback instead of Yes/No: the CreatePlan reply carries that text, the turn continues in plan mode, and no build-agent switch starts. Answer Yes: after successful reply delivery, verify a native build-agent turn starts and the requested implementation happens once (`src/language-model.ts`, `src/host-agent-mode.ts`).
 
+## Provider name on both majors
+
+Check that a default install lists **Grok Build** once and offers **Grok Build account (browser login)**. Open a saved `cursor/` session with an existing login. Verify that the same model is selected and the host uses the existing credential. On 1.x, repeat with a custom `provider.cursor.name` and check that it remains visible.
+
 ## OpenCode 1.x without `plan_enter`
 
 1. Start OpenCode 1.x in a TTY with `OPENCODE_EXPERIMENTAL_PLAN_MODE=1` (so `plan_exit` is advertised) and provider debug logging, in the default build agent.
@@ -166,7 +170,7 @@ isolated host state, and provider debug logs. Use Cursor's own summary path
 Install and leftover-dump cleanup: [OpenCode 2.x setup](./opencode-2.md) ([safe transition](./opencode-2.md#safe-transition)).
 
 1. Load only the 2.x plugin in stock 2.x: `cursor-opencode-provider` (no subpath) from npm, or a local build (prefer a dedicated `OPENCODE_CONFIG_DIR`; for a local build use a `$OPENCODE_CONFIG_DIR/plugins/<name>/` package directory, not a bare `.js` path).
-2. Confirm Cursor auth + models: `/connect` → Cursor, then Cursor models in the picker (in-memory `ctx.provider` inventory). There must be no leftover `providers.cursor` in `opencode.json`. Filter picker by provider Cursor if needed (`time.released` is `0`).
+2. Select **Grok Build** in `/connect` and filter the model picker by **Grok Build** (`time.released` is `0`). The in-memory `ctx.provider` inventory uses the `cursor` id. Check that no old `providers.cursor` block remains in `opencode.json`.
 3. Enter plan mode (Tab to Plan, or ask the model to switch). If the model uses SwitchMode from the build agent, that Run should end and a Plan-agent turn should start (`host-agent-mode: switched`); CreatePlan belongs in that Plan turn.
 4. Verify the plan is written to the Plan directory, the plan appears in the transcript before the advertised `question` approval prompt, and the session is the Plan agent.
 5. Answer No: end the turn and remain in plan mode. Answer Yes: verify the native build-agent continuation and one implementation. Also check a manual switch to build: `host-agent-mode: host left plan agent`, `cursorMode=agent`, and implementation follows the plan.

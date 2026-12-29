@@ -9,6 +9,8 @@ export const CURSOR_WEBSITE_HOST = "cursor.com"
 export const CURSOR_OAUTH_CLIENT_ID = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
 export const FALLBACK_CLIENT_VERSION = "cli-2026.07.09-a3815c0"
 export const CURSOR_PROVIDER_ID = "cursor"
+/** The picker and login share a label. Stored credentials and model paths use the provider id. */
+export const CURSOR_DISPLAY_NAME = "Grok Build"
 /**
  * OpenCode 1.x: the variant the user's message names, set only when the model
  * no longer offers it. The host then sends no variant at all, so the provider

@@ -1,6 +1,6 @@
 # cursor-opencode-provider
 
-Use [Cursor](https://cursor.com) subscription models from [OpenCode](https://opencode.ai) by speaking Cursor's Connect-RPC agent protocol.
+Use [Grok Build](https://docs.grok.com/build) subscription models in [OpenCode](https://opencode.ai) over Cursor's Connect-RPC agent protocol.
 
 AI SDK `LanguageModelV3` provider plus an OpenCode plugin for auth and model discovery. Runs encode/decode Cursor's protobuf agent protocol over HTTP/2 — not a generic chat-completions API.
 
@@ -90,8 +90,10 @@ Follow [OpenCode 1.x](docs/opencode-1.md) or [OpenCode 2.x](docs/opencode-2.md) 
 
 | Host | How |
 |------|-----|
-| **1.x** | `opencode auth login` → **cursor** |
-| **2.x** | `/connect` → **Cursor** (`CURSOR_API_KEY` is also picked up) |
+| **1.x** | `opencode auth login` → **Grok Build** (provider id `cursor`) |
+| **2.x** | `/connect` → **Grok Build** (`CURSOR_API_KEY` is also picked up) |
+
+Already signed in to Cursor? Your login still works. Keep the package name `cursor-opencode-provider` and the `cursor/` prefix in model names. OpenCode 1.x keeps any display name you set in `provider.cursor.name`.
 
 Then use **browser login** (PKCE) or paste a legacy (`crsr_…`) or fine-grained (`grok_…`) API key from the [Cursor API Keys page](https://cursor.com/dashboard/api). For a fine-grained key, select the [Sign in to the Cursor CLI and SDK permission](https://docs.grok.com/build/agents-window/security/api-keys#permissions).
 

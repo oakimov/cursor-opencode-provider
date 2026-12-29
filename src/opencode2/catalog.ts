@@ -2,7 +2,7 @@ import { nativeAccess, type NativeMediaOptions } from "../native-media.js"
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { CURSOR_PROVIDER_ID } from "../shared.js"
+import { CURSOR_DISPLAY_NAME, CURSOR_PROVIDER_ID } from "../shared.js"
 import {
   CURSOR_VARIANT_PARAMETERS_KEY,
   CURSOR_WIRE_MODEL_ID_KEY,
@@ -296,7 +296,7 @@ export function applyCursorProviderInventory(
   editor.add({
     info: {
       id: CURSOR_PROVIDER_ID,
-      name: "Cursor",
+      name: CURSOR_DISPLAY_NAME,
       activation: "enabled",
       package: CURSOR_AISDK_PACKAGE,
       integrationID: CURSOR_INTEGRATION_ID,

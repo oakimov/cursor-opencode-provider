@@ -188,6 +188,8 @@ describe("opencode2 provider inventory", () => {
 
     const provider = providers.get("cursor")
     expect(provider).toBeDefined()
+    expect(provider!.name).toBe("Grok Build")
+    expect(providers.size).toBe(1)
     expect(provider!.package).toBe(CURSOR_AISDK_PACKAGE)
     // `aisdk:` is what selects the hook-driven path we supply the SDK through.
     expect(provider!.package.startsWith("aisdk:")).toBe(true)
@@ -664,7 +666,9 @@ describe("opencode2 integration", () => {
     const { draft, refs, methods } = fakeIntegrationDraft()
     applyCursorIntegration(draft)
 
-    expect(refs.get("cursor")?.name).toBe("Cursor")
+    expect(refs.get("cursor")?.name).toBe("Grok Build")
+    expect(refs.size).toBe(1)
+    expect(methods.find(m => m.method.type === "oauth")?.method).toMatchObject({ label: "Grok Build account (browser login)" })
     const types = methods.map((m) => m.method.type)
     expect(types).toContain("oauth")
     expect(types).toContain("key")
