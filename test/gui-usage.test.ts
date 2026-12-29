@@ -1067,7 +1067,12 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
         throw new Error(`unexpected require: ${name}`)
       }, module, module.exports)
 
-      const h = createHost({ rpc: async () => ({ ok: true, status: 200, json: { output: spendState(1_500_000, 42) }, text: "" }) })
+      const h = createHost({
+        rpc: async (_id, _method, _input, { directory }) => {
+          const output = directory === "/opt-in" ? { ...baseState, providerID: "grokbuild" } : spendState(1_500_000, 42)
+          return { ok: true, status: 200, json: { output }, text: "" }
+        },
+      })
       cleanups.push(() => h.dispose())
       ;(module.exports.__setup as (ctx: unknown) => void)(h.ctx)
       await settle()
@@ -1076,6 +1081,14 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
       expect(texts).toContain("1.5M")
       expect(texts).toContain("Extra usage (team): $0.00 / $34,300.00")
       expect(texts.some((text) => text.includes("% / day to last until reset"))).toBe(true)
+
+      // The shipped bundle also has to drop the menu memo from the old project.
+      h.setDirectory("/opt-in")
+      h.setProvider("grokbuild")
+      h.navigate()
+      await settle()
+      expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 50% left")
+      expect(allTexts(h.pill().renderMenu!(h.view, h.pillProps)!)).not.toContain("$1,234.50")
     } finally {
       ;(globalThis as { Intl?: unknown }).Intl = savedIntl
     }
