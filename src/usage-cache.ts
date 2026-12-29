@@ -73,6 +73,8 @@ export interface UsageRecord {
 /** What clients receive: the latest snapshot, and the last failure while it backs off. */
 export interface UsageState {
   readonly snapshot: CursorUsageSnapshot | null
+  /** Optional 2.x provider id supplied by this Location's RPC. */
+  readonly providerID?: string
   readonly error?: string
   readonly retryAt?: number
   /** Usage display is off (`usage-ui.ts`): nothing was read, and clients show nothing. */

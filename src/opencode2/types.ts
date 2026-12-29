@@ -42,6 +42,7 @@ export type Transform<Input> = (callback: (input: Input) => void) => Promise<Reg
 
 export type ProviderInfo = {
   id: string
+  canonical?: string
   name: string
   /** `"aisdk:<pkg>"` selects the AI SDK path; a bare specifier selects native. */
   package: string
@@ -74,7 +75,7 @@ export type ModelInfo2 = {
     output: number
     cache: { read: number; write: number }
   }[]
-  status: "active"
+  status: "active" | "deprecated"
   enabled: boolean
   limit: { context: number; input?: number; output: number }
   settings?: Record<string, any>

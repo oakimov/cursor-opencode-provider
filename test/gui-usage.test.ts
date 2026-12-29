@@ -332,6 +332,18 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
     expect(h.rpcCalls).toEqual([{ rpcId: "cursor.usage", method: "get", input: {}, options: REQUEST_OPTIONS }])
   })
 
+  it("shows the pill on grokbuild only when the server opted in", async () => {
+    const h = createHost({ providerId: "grokbuild" })
+    cleanups.push(() => h.dispose())
+    setupDesktopUsage(h.ctx as never)
+    await settle()
+    expect(h.pill().show(h.pillProps)).toBeNull()
+    h.emitChanged({ ...baseState, providerID: "grokbuild" })
+    expect(h.pill().show(h.pillProps)).toMatchObject({ label: "Cursor 50% left" })
+    h.setProvider("cursor")
+    expect(h.pill().show(h.pillProps)).toMatchObject({ label: "Cursor 50% left" })
+  })
+
   it("retries initial RPC errors via task.delay and shows the pill on Cursor sessions only", async () => {
     const delayed: Array<{ seconds: number; cb: () => void; cancelled: boolean }> = []
     ;(globalThis as { task?: unknown }).task = {

@@ -182,6 +182,25 @@ describe("opencode2 provider inventory", () => {
     expect(models.size).toBe(0)
   })
 
+  test("the opt-in provider and legacy catalog share one connection and wire model", () => {
+    const connection = { type: "credential" as const, id: "saved", label: "Existing login" }
+    const published: Parameters<ProviderEditor["add"]>[0][] = []
+    const wires = applyCursorProviderInventory({ add: input => { published.push(input) } }, [baseModel], connection,
+      undefined, "grokbuild")
+    expect(published.map(item => item.info)).toMatchObject([
+      { id: "grokbuild", name: "Grok Build", integrationID: "cursor", package: CURSOR_AISDK_PACKAGE },
+      { id: "cursor", name: "Grok Build (legacy)", canonical: "grokbuild", integrationID: "cursor", package: CURSOR_AISDK_PACKAGE },
+    ])
+    for (const { info, models, sourceConnection } of published) {
+      expect(sourceConnection).toBe(connection)
+      expect(models[0]).toMatchObject({
+        providerID: info.id, id: baseModel.id, modelID: baseModel.id,
+        status: info.id === "cursor" ? "deprecated" : "active",
+      })
+    }
+    expect(wires.get(baseModel.id)).toBe(baseModel.id)
+  })
+
   test("registers the cursor provider on the aisdk path with an integration link", () => {
     const { editor, providers } = fakeProviderEditor()
     applyCursorProviderInventory(editor, [baseModel])
@@ -871,9 +890,10 @@ function fakeContext(events: readonly unknown[] = []) {
     hook: async (name: string, callback: (input: any) => any, options?: { providerID?: string }) => {
       // Mirror the host's ModelHookOptions scoping: a scoped hook skips events
       // for any other provider (opencode `packages/core/src/plugin/hooks.ts`).
+      const previous = hooks.get(`${domain}.${name}`)
       hooks.set(`${domain}.${name}`, (input: any) =>
         options?.providerID !== undefined && options.providerID !== input?.model?.providerID
-          ? undefined
+          ? previous?.(input)
           : callback(input),
       )
       return registration(`${domain}.${name}`)
@@ -1010,17 +1030,18 @@ describe("opencode2 setup", () => {
     resetCursorShellCalls()
   })
 
-  test("native input hooks forward only the selected Cursor session's current attachments", async () => {
+  test.each(["cursor", "grokbuild"])("native input hooks forward only the selected %s session's attachments", async providerID => {
     await withTempHostCache(async cacheDir => {
       const id = "gemini-4-neon"
       await writeCache(cacheDir, { models: [{ ...baseModel, id }], fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
       const { ctx, hooks, inventory } = fakeContext()
+      if (providerID === "grokbuild") ctx.options.providerID = providerID
       ctx.options.nativeMedia = { originalImages: true, videoModels: ["gemini-*"], videoFps: 2 }
-      const model = { providerID: "cursor", id }
+      const model = { providerID, id }
       ctx.session.get = async () => ({ id: "media", model, location: { directory: cacheDir } })
       const cleanup = await setupPlugin(ctx)
       try {
-        expect(inventory.models.get("cursor/" + id)?.capabilities.input).toContain("video")
+        expect(inventory.models.get(providerID + "/" + id)?.capabilities.input).toContain("video")
         const data = "iVBORw0KGgoB"
         const request = { sessionID: "media", messageID: "m", delivery: "steer",
           prompt: { text: "inspect", files: [{ name: "item.png", uri: "data:image/png;base64," + data }] },
@@ -1035,10 +1056,47 @@ describe("opencode2 setup", () => {
         await hooks.get("session.context")!(other)
         expect(other.options).toEqual({})
         expect(other.messages[0]?.content).toHaveLength(1)
-        const current = turn("cursor")
+        const current = turn(providerID)
         await hooks.get("session.context")!(current)
         expect(current.options).toMatchObject({ cursorSelectedVideos: { model: id, files: [{ data }] } })
         expect(JSON.stringify(current.messages[0]?.content)).not.toContain(data)
+        if (providerID === "grokbuild") {
+          const sdk: any = { model, package: CURSOR_AISDK_PACKAGE, options: {} }
+          await hooks.get("aisdk.sdk")!(sdk)
+          await hooks.get("aisdk.language")!(sdk)
+          expect(sdk.language.provider).toBe(providerID)
+          // The bridged options must reach media validation before auth or a Run.
+          const providerOptions = { cursor: { cursorSelectedVideos: {} }, grokbuild: current.options }
+          await expect(sdk.language.doStream({ prompt: [], providerOptions })).rejects.toThrow("Missing inline Cursor media part")
+        }
+      } finally { await cleanup() }
+    })
+  })
+
+  test.each([undefined, "other", "grokbuild"])("scopes new and saved model paths to each Location (%p)", async primary => {
+    await withTempHostCache(async cacheDir => {
+      await writeCache(cacheDir, { models: [baseModel], fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
+      const { ctx, hooks, inventory, sessionLocations } = fakeContext()
+      if (primary) ctx.options.providerID = primary
+      sessionLocations.set("s", cacheDir)
+      const cleanup = await setupPlugin(ctx)
+      try {
+        const ids = primary === "grokbuild" ? ["grokbuild", "cursor"] : ["cursor"]
+        expect([...inventory.providers.keys()]).toEqual(ids)
+        for (const providerID of ["grokbuild", "cursor", "other"]) {
+          const own = ids.includes(providerID)
+          const model = { providerID, id: baseModel.id }
+          const request = modelRequest("s", providerID)
+          await hooks.get("session.model.request")!(request)
+          expect(opencodeDirectoryHeader(request.headers)).toBe(own ? cacheDir : undefined)
+          const event: any = { model, sessionID: "s", agent: "build", options: {}, messages: [], system: [] }
+          await hooks.get("session.generate")!(event)
+          expect(event.options.opencodeSessionGenerate).toBe(own ? true : undefined)
+          const sdk: any = { model, package: "unrelated", options: {} }
+          await hooks.get("aisdk.sdk")!(sdk)
+          await hooks.get("aisdk.language")!(sdk)
+          expect(sdk.language?.provider).toBe(own ? providerID : undefined)
+        }
       } finally { await cleanup() }
     })
   })
@@ -3705,12 +3763,13 @@ describe("opencode2 setup", () => {
   })
 
   describe("native compaction preference", () => {
-    const setup = async (value?: string, bus?: ReturnType<typeof fakeEventBus>) => {
+    const setup = async (value?: string, bus?: ReturnType<typeof fakeEventBus>, providerID?: string) => {
       const previous = process.env.CURSOR_OPENCODE2_NATIVE_COMPACTION
       try {
         if (value === undefined) delete process.env.CURSOR_OPENCODE2_NATIVE_COMPACTION
         else process.env.CURSOR_OPENCODE2_NATIVE_COMPACTION = value
         const { ctx, hooks } = fakeContext()
+        if (providerID) ctx.options.providerID = providerID
         if (bus) ctx.event.subscribe = bus.subscribe
         await setupPlugin(ctx)
         const resolve = hooks.get("session.experimental.model.resolve")!
@@ -3728,6 +3787,16 @@ describe("opencode2 setup", () => {
 
     const primary = { providerID: "cursor", id: "composer-long", variant: "High" }
     const foreign = { providerID: "other", id: "summary", variant: "cheap" }
+
+    test("keeps saved agent defaults under either provider id", async () => {
+      const resolve = await setup("1", undefined, "grokbuild")
+      const next = { ...primary, providerID: "grokbuild" }
+      await resolve("old", primary, "primary", "build")
+      await resolve("new", next, "primary", "plan")
+      expect(await resolve("old", foreign)).toEqual(primary)
+      expect(await resolve("new", foreign)).toEqual(next)
+      expect(await resolve("new", primary)).toBe(primary)
+    })
 
     test.each([undefined, "0", "false", "yes"])("keeps the configured agent by default (%p)", async value => {
       const resolve = await setup(value)
@@ -3849,14 +3918,15 @@ describe("opencode2 setup", () => {
       options: {} as Record<string, unknown>,
     })
 
-    test("declines a background precompute before resolving a model", async () => {
+    test.each(["cursor", "grokbuild"])("declines a %s background precompute anchored on a saved cursor turn", async providerID => {
       const { ctx, hooks } = fakeContext()
+      if (providerID === "grokbuild") ctx.options.providerID = providerID
       ctx.session.context = async () => [
         { id: "m2", type: "assistant", model: { providerID: "cursor" }, tokens: { input: 900, output: 10 } },
       ]
       const list = spyOn(ctx.model, "list")
       await setupPlugin(ctx)
-      const event = compactionEvent()
+      const event = compactionEvent(providerID)
       await hooks.get("session.compaction")!(event)
       expect(event.options.opencodeCompactionHook).toBe("declined")
       expect(event.options.opencodeCompactionFailure).toBeUndefined()

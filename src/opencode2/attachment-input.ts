@@ -6,7 +6,7 @@ import { sniffImageMime } from "../image-bytes.js"
 import { canForwardCursorImages } from "../model-metadata.js"
 import { attachmentLimits, MAX_RUN_BYTES, USER_ATTACHMENTS } from "../attachment-limits.js"
 import { isPdf, MEDIA_REJECTION_PREFIX, nativeAccess, rejectMedia, userBatchStart, type NativeMediaOptions } from "../native-media.js"
-import { CURSOR_PROVIDER_ID } from "../shared.js"
+import { isCursorProvider } from "../shared.js"
 import { asRecord } from "../values.js"
 import type { PluginContext, SessionContext, SessionPrompt } from "./types.js"
 
@@ -116,14 +116,14 @@ async function authorize(ctx: Reader, sessionID: string, agent: string | undefin
 }
 
 export async function admitAttachments(ctx: PluginContext, event: SessionPrompt, options: NativeMediaOptions,
-  resolve: ResolveTarget) {
+  resolve: ResolveTarget, primary?: string) {
   if (event.metadata) delete event.metadata[USER_ATTACHMENTS]
   const desktop = event.metadata?.attachments
   const files = event.prompt.files ?? []
   if (!files.length && !Array.isArray(desktop)) return
   const session = await ctx.session.get({ sessionID: event.sessionID })
   const selected = session.model
-  if (selected?.providerID !== CURSOR_PROVIDER_ID || session.id !== event.sessionID) return
+  if (!selected || !isCursorProvider(selected.providerID, primary) || session.id !== event.sessionID) return
   const target = resolve(selected.id)
   if (!target) return
   const choice = asRecord(event.metadata?.model)

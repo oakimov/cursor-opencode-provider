@@ -12,7 +12,7 @@
  *     follows changes until the connection ends; the TUI's `ctx.data.on` with
  *     `rpc.cursor.usage.changed` keeps going after a reconnect
  *
- * `UsageState` is `{ snapshot: CursorUsageSnapshot | null, error?, retryAt?, disabled? }`;
+ * `UsageState` is `{ snapshot: CursorUsageSnapshot | null, error?, retryAt?, disabled?, providerID? }`;
  * `disabled: true` while usage is hidden, when nothing is fetched.
  */
 
@@ -20,6 +20,7 @@ const usageState = {
   type: "object",
   properties: {
     snapshot: {},
+    providerID: { type: "string" },
     error: { type: "string" },
     retryAt: { type: "number" },
     disabled: { type: "boolean" },

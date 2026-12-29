@@ -9,6 +9,33 @@ If you previously ran this plugin against **OpenCode next** (`ctx.catalog`) or a
 This guide follows the development checkout. Check [Unreleased](../CHANGELOG.md#unreleased)
 for fixes that require a rebuilt local install until the next release.
 
+## Optional grokbuild model paths
+
+The default provider id is `cursor`. To use model names such as
+`grokbuild/composer-2.5`, set `providerID` on your existing plugin entry.
+If you use `nativeMedia`, keep it alongside `providerID` in `options`.
+
+```json
+{
+  "plugins": [
+    {
+      "package": "cursor-opencode-provider@latest",
+      "options": { "providerID": "grokbuild" }
+    }
+  ]
+}
+```
+
+Both paths use the same `cursor` login and `cursor.usage` service.
+Keep existing `providers.cursor` settings for old sessions. OpenCode
+applies per-provider overrides separately, so put overrides for new
+sessions under `providers.grokbuild`. The picker lists the new models under
+**Grok Build**. Saved `cursor/` sessions and agent defaults keep working
+through **Grok Build (legacy)**, whose models are marked deprecated.
+OpenCode 2.7 looks up the saved provider before the plugin can resolve
+the model. Removing the option leaves only `cursor/` available, so change
+any new `grokbuild/` selections back to `cursor/` first.
+
 ## How models register (current)
 
 Discovered Cursor models are published **in memory** through `ctx.provider.transform` → `editor.add({ info, models })` → `ctx.provider.reload()`. The plugin does **not** write a model list into `opencode.json`.
@@ -438,7 +465,7 @@ The npm package exports `./tui` and `./gui-experimental` (`plugin.toml`). A loca
 
 OpenCode 2.x's long-lived daemon often starts from `$HOME` (or another spawn cwd), so `process.cwd()` is not the active project. The provider resolves the session workspace in this order:
 
-1. Request header `x-opencode-directory` (URI-encoded absolute path; per-request). The plugin adds it on `session.hook("model.request")` for the `cursor` provider from `ctx.session.get()` → `info.location.directory`, falling back to the last known session directory, then `ctx.location.directory`. It rides the AI SDK call options only and is never sent to Cursor, so it does not depend on in-memory state shared with the module copy that runs the model.
+1. Request header `x-opencode-directory` (URI-encoded absolute path; per-request). The plugin adds it on `session.hook("model.request")` for `cursor` and the optional `grokbuild` provider from `ctx.session.get()` → `info.location.directory`, falling back to the last known session directory, then `ctx.location.directory`. It rides the AI SDK call options only and is never sent to Cursor, so it does not depend on in-memory state shared with the module copy that runs the model.
 2. Session mark from session hooks → `ctx.session.get()` (`info.location.directory`) — fallback within the same module copy only
 3. Static `createSdk({ workspaceRoot })` / process cwd as last resort
 

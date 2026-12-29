@@ -121,11 +121,12 @@ const promptTokens = (tokens: unknown): number => {
 export function isBackgroundCompaction(
   hookMessages: readonly unknown[] | undefined,
   sessionMessages: readonly unknown[] | undefined,
-  providerID: string,
+  provider: string | ((id: unknown) => boolean),
 ): boolean | undefined {
+  const matches = typeof provider === "string" ? (id: unknown) => id === provider : provider
   const anchor = [...(sessionMessages ?? [])].reverse().map(rec).find((message) =>
     message?.type === "assistant"
-    && rec(message.model)?.providerID === providerID
+    && matches(rec(message.model)?.providerID)
     && !message.error
     && promptTokens(message.tokens) > 0)
   if (typeof anchor?.id !== "string") return undefined

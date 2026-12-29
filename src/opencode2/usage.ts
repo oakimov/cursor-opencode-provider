@@ -12,7 +12,7 @@
 import { CursorAuthError, isRejectedCredentialError } from "../errors.js"
 import { errorMessage, trace } from "../debug.js"
 import { cursorApiBaseURL, cursorWebsiteURL } from "../plugin-core.js"
-import { CURSOR_PROVIDER_ID } from "../shared.js"
+import { CURSOR_PROVIDER_ID, GROKBUILD_PROVIDER_ID, isCursorProvider } from "../shared.js"
 import {
   readUsage,
   usageAccountKey,
@@ -48,6 +48,7 @@ export interface CursorUsageService {
 export async function registerCursorUsage(
   ctx: Pick<PluginContext, "rpc" | "integration" | "session">,
   options: { readonly now?: () => number; readonly cacheRoot?: string } = {},
+  primaryID: string = CURSOR_PROVIDER_ID,
 ): Promise<CursorUsageService | undefined> {
   const rpc = ctx.rpc
   if (!rpc) return undefined
@@ -62,6 +63,10 @@ export async function registerCursorUsage(
   let connection = 0
   let registration: RpcRegistration<typeof cursorUsageRpc> | undefined
   const files = options.cacheRoot ? { cacheRoot: options.cacheRoot } : {}
+  // GUI and TUI run outside this Location. Advertise the extra id on the
+  // RPC response only, never in the shared account cache.
+  const forClient = (state: UsageState) => primaryID === GROKBUILD_PROVIDER_ID
+    ? { ...state, providerID: primaryID } : { ...state }
   /** The display switch as clients last heard it. */
   let enabled = true
   let stopSwitch: (() => void) | undefined
@@ -69,7 +74,7 @@ export async function registerCursorUsage(
   const emit = (state: UsageState) => {
     // While the display is off, usage read or stored meanwhile would turn it back on.
     if (disposed || !registration || (!enabled && !state.disabled)) return
-    void registration.events.emit("changed", { ...state }).catch((error: unknown) => {
+    void registration.events.emit("changed", forClient(state)).catch((error: unknown) => {
       trace(`opencode2 usage: changed event failed: ${errorMessage(error)}`)
     })
   }
@@ -198,14 +203,14 @@ export async function registerCursorUsage(
     get: async (input: { readonly refresh?: boolean } | undefined) => {
       lastReadAt = now()
       const refresh = input?.refresh === true
-      return serve(refresh ? USAGE_FRESH_MS : USAGE_REFRESH_MS, refresh)
+      return forClient(await serve(refresh ? USAGE_FRESH_MS : USAGE_REFRESH_MS, refresh))
     },
     setEnabled: async (input: { readonly enabled: boolean; readonly ifUnset?: boolean }) => {
       lastReadAt = now()
       const written = await setUsageUiEnabled(input.enabled, { ...files, ...(input.ifUnset ? { ifUnset: true } : {}) })
       const state = await serve(USAGE_REFRESH_MS)
       if (written) emit(state)
-      return state
+      return forClient(state)
     },
   })
 
@@ -216,7 +221,7 @@ export async function registerCursorUsage(
       if (!watched()) return
       void ctx.session.get({ sessionID })
         .then(async (info) => {
-          if (info.model?.providerID !== CURSOR_PROVIDER_ID) return
+          if (!isCursorProvider(info.model?.providerID, primaryID)) return
           emit(await serve(USAGE_FRESH_MS))
         })
         .catch((error: unknown) => trace(`opencode2 usage: turn-end refresh failed: ${errorMessage(error)}`))

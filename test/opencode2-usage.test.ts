@@ -765,6 +765,33 @@ describe("cursor.usage RPC", () => {
     await service.dispose()
   }, 15_000)
 
+  it("advertises the optional provider id per Location and refreshes both model paths", async () => {
+    const calls = serveDashboard()
+    const cacheRoot = await root()
+    const h = harness()
+    const signal = new AbortController().signal
+    let now = 1_900_000_000_000
+    const options = { cacheRoot, now: () => now }
+    const service = (await registerCursorUsage(h.ctx, options, "grokbuild"))!
+    try {
+      expect(await h.handlers().get({}, { signal })).toMatchObject({ providerID: "grokbuild" })
+      for (const id of ["grokbuild", "cursor"]) {
+        h.provider = id
+        const count = calls.length
+        now += 31_000
+        service.executionEnded("s")
+        await settle()
+        expect(calls.length).toBeGreaterThan(count)
+        expect(h.emitted.at(-1)?.providerID).toBe("grokbuild")
+      }
+    } finally { await service.dispose() }
+    const other = harness()
+    const standard = (await registerCursorUsage(other.ctx, options))!
+    try {
+      expect(await other.handlers().get({}, { signal })).not.toHaveProperty("providerID")
+    } finally { await standard.dispose() }
+  })
+
   it("refreshes after a Cursor turn only while a client watches", async () => {
     const calls = serveDashboard()
     const h = harness()

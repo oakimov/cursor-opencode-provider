@@ -137,6 +137,18 @@ describe("Cursor usage TUI plugin", () => {
     expect(text(h.slots.get("prompt.footer.status")!({}))).toBe("")
   })
 
+  it("uses the current server's optional provider id in the footer", async () => {
+    const h = host({ provider: "grokbuild" })
+    cleanup = plugin.setup(h.ctx as never)
+    await settle()
+    const footer = () => text(h.slots.get("prompt.footer.status")!({ sessionID: "s" }))
+    expect(footer()).toBe("")
+    h.changed({ ...state, providerID: "grokbuild" })
+    expect(footer()).toBe("Total 75% left")
+    h.changed(state)
+    expect(footer()).toBe("")
+  })
+
   it("puts Total last and CodexBar's cost grid below the cards, a blank row apart", async () => {
     const spend = { days: 7, since: 0, meteredUsd: 338.33, costUsd: 338.48, tokens: 1_500, requests: 3, today: { day: localDay(Date.now()), costUsd: 70.28 } }
     const h = host({

@@ -154,6 +154,8 @@ isolated host state, and provider debug logs. Use Cursor's own summary path
 
 Check that a default install lists **Grok Build** once and offers **Grok Build account (browser login)**. Open a saved `cursor/` session with an existing login. Verify that the same model is selected and the host uses the existing credential. On 1.x, repeat with a custom `provider.cursor.name` and check that it remains visible.
 
+On 2.x, set [the optional provider id](opencode-2.md#optional-grokbuild-model-paths) to `grokbuild`. Start a new `grokbuild/` session, reopen a saved `cursor/` session and try an agent whose default is still `cursor/`. Check that all three use one login and show the same usage. Inspect the catalog for active `grokbuild` models and deprecated `cursor` models. Switch the new session back to `cursor/`, remove the option and check that only the default catalog remains.
+
 ## OpenCode 1.x without `plan_enter`
 
 1. Start OpenCode 1.x in a TTY with `OPENCODE_EXPERIMENTAL_PLAN_MODE=1` (so `plan_exit` is advertised) and provider debug logging, in the default build agent.

@@ -19,7 +19,7 @@ import plugin, {
   type DesktopWindowContext,
 } from "@opencode/plugin"
 import ui, { type DesktopUiNode } from "@opencode/ui"
-import { CURSOR_PROVIDER_ID } from "../shared.js"
+import { isCursorProvider } from "../shared.js"
 import type { UsageState } from "../usage-cache.js"
 import {
   usageStatusLine,
@@ -309,7 +309,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     }
   }
 
-  const isCursorModel = () => Composer.Model()?.providerId === CURSOR_PROVIDER_ID
+  const isCursorModel = () => isCursorProvider(Composer.Model()?.providerId, state.providerID)
 
   const load = (refresh = false) => {
     if (disposed) return
