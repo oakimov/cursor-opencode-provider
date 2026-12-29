@@ -27,6 +27,7 @@ If you use `nativeMedia`, keep it alongside `providerID` in `options`.
 ```
 
 Both paths use the same `cursor` login and `cursor.usage` service.
+The Desktop usage pill follows the active project when you switch tabs.
 Keep existing `providers.cursor` settings for old sessions. OpenCode
 applies per-provider overrides separately, so put overrides for new
 sessions under `providers.grokbuild`. The picker lists the new models under

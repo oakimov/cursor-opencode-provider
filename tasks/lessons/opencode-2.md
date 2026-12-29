@@ -36,7 +36,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   active server follows the tab, so key plugin state to `Servers.Current()` and
   drop replies from the previous one. `Server.RpcAsync` without `directory`
   reaches the server's own Location, where a project-only plugin has no RPC, and
-  waits ten minutes without `timeout`. Its compact notation drops the fraction
+  waits ten minutes without `timeout`. Two projects on one server may opt
+  into different model paths. Checking the previous project's provider before
+  looking up the new one kept the pill on the old directory even after refresh
+  (`test/gui-usage.test.ts`). Desktop compact notation drops the fraction
   (`2m` for 1.5M). A fake host built on `Intl` hid that: copy the host's
   behaviour from its source (`test/gui-usage.test.ts`). It has no environment
   access either, so a setting both clients share belongs on the server

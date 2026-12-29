@@ -44,7 +44,7 @@ declare module "@opencode/plugin" {
       input?: TInput,
       options?: DesktopServerRequestOptions,
     ): Promise<DesktopServerResponse<T>>
-    OnEvent<T = unknown>(prefix: string): DesktopSignal<[{ readonly data: T; readonly serverId?: string }]>
+    OnEvent<T = unknown>(prefix: string): DesktopSignal<[{ readonly data: T; readonly serverId?: string; readonly directory?: string }]>
     readonly Connected?: DesktopSignal<[boolean]>
   }
 
@@ -90,6 +90,7 @@ declare module "@opencode/plugin" {
   }
 
   export interface DesktopWindowContext {
+    GetService(name: "App"): { readonly RouteChanged: DesktopSignal<[unknown]> }
     GetService(name: "Server"): DesktopServerService
     GetService(name: "Servers"): DesktopServersService
     GetService(name: "Composer"): DesktopComposerService

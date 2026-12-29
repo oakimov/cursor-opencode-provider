@@ -19,7 +19,7 @@ import plugin, {
   type DesktopWindowContext,
 } from "@opencode/plugin"
 import ui, { type DesktopUiNode } from "@opencode/ui"
-import { isCursorProvider } from "../shared.js"
+import { GROKBUILD_PROVIDER_ID, isCursorProvider } from "../shared.js"
 import type { UsageState } from "../usage-cache.js"
 import {
   usageStatusLine,
@@ -240,7 +240,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
   /** The server `state` came from; another tab can move the window to a different one. */
   let server = Servers.Current()
   /** A plugin listed only in a project answers only in that project's Location. */
-  let directory = ""
+  let directory = Composer.Directory()
   let state: UsageState = { snapshot: null }
   let reached = false
   let now = currentTime()
@@ -263,16 +263,21 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     }
   }
 
-  const onStateServer = () => {
+  // Both model paths can lead to a new Location. Only its own RPC can
+  // confirm that grokbuild is enabled there.
+  const onStateLocation = () => {
     const current = Servers.Current()
-    return current === null || current === server
+    if (current !== null && current !== server) return false
+    if (reached && !isCursorProvider(Composer.Model()?.providerId, GROKBUILD_PROVIDER_ID)) return true
+    const folder = Composer.Directory()
+    return !folder || folder === directory
   }
 
-  /** Forgets the previous server's usage and any request still out for it. */
-  const followServer = () => {
-    if (onStateServer()) return
-    server = Servers.Current()
-    directory = ""
+  /** Forget the previous Location's usage and any request still out for it. */
+  const followLocation = () => {
+    if (onStateLocation()) return
+    server = Servers.Current() ?? server
+    directory = Composer.Directory()
     state = { snapshot: null }
     reached = false
     loading = false
@@ -313,7 +318,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
 
   const load = (refresh = false) => {
     if (disposed) return
-    followServer()
+    followLocation()
     if (!Server.IsLive() || (loading && !refresh)) return
     call("get", refresh ? { refresh: true } : {})
   }
@@ -324,7 +329,6 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     loadedAt = currentTime()
     const gen = ++requestGen
     let answered = false
-    if (!reached || isCursorModel()) directory = Composer.Directory() || directory
     const options = {
       ...(server === null ? {} : { server }),
       ...(directory ? { directory } : {}),
@@ -363,7 +367,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
   }
 
   const enabled = () => state.disabled !== true
-  const visible = () => reached && enabled() && onStateServer() && isCursorModel()
+  const visible = () => reached && enabled() && onStateLocation() && isCursorModel()
 
   ctx.AddComposerPill({
     id: "usage",
@@ -411,7 +415,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     slash: { name: "cursor-usage" },
     enabled: () => Server.IsLive(),
     run: () => {
-      followServer()
+      followLocation()
       // Until this server answered, its switch is unknown.
       if (reached) call("setEnabled", { enabled: !enabled() })
     },
@@ -421,19 +425,26 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     if (disposed) return
     const next = unwrapEventUsageState(event?.data)
     if (!next) return
-    followServer()
-    if (event?.serverId && server !== null && event.serverId !== server) return
+    const source = Servers.Current() ?? server
+    if (event?.serverId && source !== null && event.serverId !== source) return
+    const target = onStateLocation() ? directory : Composer.Directory()
+    if (event?.directory && target && event.directory !== target) return
+    followLocation()
     // Supersede any in-flight poll so an older response cannot overwrite this push.
     requestGen++
     loading = false
     apply(next)
   })
 
+  ctx.GetService("App").RouteChanged.Connect(() => {
+    if (!disposed && !onStateLocation()) load()
+  })
+
   // Fires as the connection drops or returns, and as the window moves to another server.
   Server.Connected?.Connect((up) => {
     if (disposed) return
     if (!up) {
-      followServer()
+      followLocation()
       return
     }
     clearRetry()
@@ -450,7 +461,7 @@ export function setupDesktopUsage(ctx: DesktopWindowContext): void {
     if (disposed) return
     now = currentTime()
     if (reached && enabled()) changed.Fire()
-    if (now - loadedAt >= DESKTOP_USAGE_POLL_MS) load(false)
+    if (!onStateLocation() || now - loadedAt >= DESKTOP_USAGE_POLL_MS) load(false)
   }, DESKTOP_USAGE_CLOCK_MS)
 
   ctx.Disposing.Connect(() => {

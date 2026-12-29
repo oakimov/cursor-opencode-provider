@@ -156,6 +156,8 @@ Check that a default install lists **Grok Build** once and offers **Grok Build a
 
 On 2.x, set [the optional provider id](opencode-2.md#optional-grokbuild-model-paths) to `grokbuild`. Start a new `grokbuild/` session, reopen a saved `cursor/` session and try an agent whose default is still `cursor/`. Check that all three use one login and show the same usage. Inspect the catalog for active `grokbuild` models and deprecated `cursor` models. Switch the new session back to `cursor/`, remove the option and check that only the default catalog remains.
 
+In Desktop, switch between two projects on the same server with different provider choices. Check that the usage pill follows the active project in both directions. A late update from the other project must leave the current reading alone.
+
 ## OpenCode 1.x without `plan_enter`
 
 1. Start OpenCode 1.x in a TTY with `OPENCODE_EXPERIMENTAL_PLAN_MODE=1` (so `plan_exit` is advertised) and provider debug logging, in the default build agent.
