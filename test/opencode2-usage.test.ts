@@ -327,6 +327,157 @@ describe("cursor.usage RPC", () => {
     }
   })
 
+  it("reads only a selected scope the active login belongs to, including after a switch", async () => {
+    const h = harness()
+    const first = h.token!
+    const calls: { url: string; headers: Headers; body: unknown }[] = []
+    let configured = " 111 "
+    const provider = { get: async () => ({ data: { headers: {
+      "X-Cursor-Team-Id": configured, authorization: "unrelated", "x-other": "unrelated",
+    } } }) }
+    const cacheRoot = await root()
+    const service = (await registerCursorUsage({ ...h.ctx, provider }, { cacheRoot }))!
+    const get = () => h.handlers().get({}, { signal: new AbortController().signal }) as Promise<UsageState>
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const headers = new Headers(init?.headers)
+      calls.push({ url, headers, body: JSON.parse(String(init?.body ?? "{}")) })
+      const a = headers.get("authorization") === `Bearer ${first}`
+      if (url.endsWith("/GetTeams")) return Response.json({ teams: a ? [{ id: 111 }, { id: "333" }] : [{ id: 222 }] })
+      if (url.endsWith("/GetMe")) return Response.json({ teamId: a ? 999 : 222 })
+      if (url.includes("/api/usage-summary")) {
+        const used = Number(new URL(url).searchParams.get("teamId")) / 111
+        return Response.json({ individualUsage: { overall: { used, limit: 10 } } })
+      }
+      return Response.json({})
+    }) as typeof fetch
+    try {
+      const [a, concurrent] = await Promise.all([get(), get()])
+      expect(a.snapshot?.lanes[0]?.usedPercent).toBe(10)
+      expect(concurrent).toEqual(a)
+      expect(await get()).toEqual(a)
+      expect(calls).toHaveLength(5)
+      expect(calls[0]!.url).toEndWith("/GetTeams")
+      expect(calls[0]!.body).toEqual({ activeOnly: true, includePersonalTeam: true })
+      expect(calls[0]!.headers.get("x-cursor-team-id")).toBeNull()
+      for (const call of calls.slice(1, 4)) {
+        expect(call.headers.get("x-cursor-team-id")).toBe("111")
+        expect(call.headers.get("x-other")).toBeNull()
+        expect(call.headers.get("authorization")).toBe(`Bearer ${first}`)
+      }
+      expect(calls[4]!.url).toEndWith("/api/usage-summary?teamId=111")
+      expect(calls[4]!.headers.has("x-cursor-team-id")).toBe(false)
+      expect(calls[4]!.headers.has("authorization")).toBe(false)
+      configured = "333"
+      expect((await get()).snapshot?.lanes[0]?.usedPercent).toBe(30)
+      const offset = calls.length
+      h.token = jwt("auth0|user-b")
+      expect((await get()).snapshot?.lanes[0]?.usedPercent).toBe(20)
+      expect(calls.slice(offset).every(c => !c.headers.has("x-cursor-team-id"))).toBe(true)
+      expect(calls.at(-1)?.url).toEndWith("/api/usage-summary?teamId=222")
+      expect((await readdir(path.join(cacheRoot, USAGE_CACHE_DIR))).sort()).toEqual([
+        usageAccountKey(first, 111), usageAccountKey(first, 333), usageAccountKey(h.token),
+      ].map(x => x.key + ".json").sort())
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  it("does not consult memberships or forward malformed or unavailable provider headers", async () => {
+    const h = harness()
+    const calls = serveDashboard()
+    let headers: unknown
+    const provider = {
+      get: async () => {
+        if (headers instanceof Error) throw headers
+        return { data: { headers: headers as Record<string, string> } }
+      },
+    }
+    let now = 1_900_000_000_000
+    const service = (await registerCursorUsage({ ...h.ctx, provider }, { cacheRoot: await root(), now: () => now }))!
+    try {
+      for (headers of [
+        new Error("not ready"), undefined, { "X-Cursor-Team-ID": "12", "x-cursor-team-id": "34" },
+        ...[12, true, "", " ", "0", "-1", "0x2a", "1e2", "2.5", "2147483648", "42\nother: 1"].map(value => ({ "x-cursor-team-id": value })),
+      ]) {
+        const offset = calls.length
+        const read = await h.handlers().get({}, { signal: new AbortController().signal }) as UsageState
+        expect(read.snapshot?.lanes[0]?.usedPercent).toBe(50)
+        expect(calls.slice(offset)).toHaveLength(3)
+        now += 300_001
+      }
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  it("falls back to the active account on a failed membership check without creating a scoped snapshot", async () => {
+    const h = harness()
+    const headers = new Headers({ "x-cursor-team-id": "111" })
+    const provider = { get: async () => ({ data: { headers: headers as unknown as Record<string, string> } }) }
+    const cacheRoot = await root()
+    const service = (await registerCursorUsage({ ...h.ctx, provider }, { cacheRoot }))!
+    const scopes: (string | null)[] = []
+    let checks = 0
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/GetTeams")) {
+        checks++
+        return new Response("private", { status: 503 })
+      }
+      scopes.push(new Headers(init?.headers).get("x-cursor-team-id"))
+      return Response.json(usage)
+    }) as typeof fetch
+    try {
+      const state = await h.handlers().get({}, { signal: new AbortController().signal }) as UsageState
+      expect(state.snapshot?.lanes[0]?.usedPercent).toBe(50)
+      expect(scopes).toEqual([null, null, null])
+      expect(checks).toBe(1)
+      expect(await readdir(path.join(cacheRoot, USAGE_CACHE_DIR))).toEqual([usageAccountKey(h.token!).key + ".json"])
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  for (const end of ["switch", "hide", "dispose"] as const) it(`drops a late membership response after ${end}`, async () => {
+    const h = harness()
+    const first = h.token!
+    const provider = { get: async () => ({ data: { headers: { "x-cursor-team-id": "111" } } }) }
+    const service = (await registerCursorUsage({ ...h.ctx, provider }, { cacheRoot: await root() }))!
+    const gate = Promise.withResolvers<void>()
+    let pending = false
+    const tokens: (string | null)[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const token = new Headers(init?.headers).get("authorization")
+      if (String(input).endsWith("/GetTeams")) {
+        if (token !== `Bearer ${first}`) return Response.json({ teams: [] })
+        pending = true
+        await gate.promise
+        return Response.json({ teams: [{ id: 111 }] })
+      }
+      tokens.push(token)
+      return Response.json(usage)
+    }) as typeof fetch
+    try {
+      const slow = h.handlers().get({}, { signal: new AbortController().signal })
+      await waitUntil(() => pending)
+      if (end === "switch") {
+        h.token = jwt("auth0|user-b")
+        service.credentialChanged()
+        await waitUntil(() => h.emitted.at(-1)?.snapshot != null)
+      } else if (end === "hide") {
+        await h.handlers().setEnabled({ enabled: false }, { signal: new AbortController().signal })
+      } else {
+        await service.dispose()
+      }
+      gate.resolve()
+      expect(await slow).toEqual(end === "dispose" ? { snapshot: null } : h.emitted.at(-1))
+      expect(tokens).toEqual(end === "switch" ? Array(3).fill(`Bearer ${h.token}`) : [])
+    } finally {
+      gate.resolve()
+      if (!h.disposed) await service.dispose()
+    }
+  })
+
   it("asks for a connection when there is no Cursor login", async () => {
     serveDashboard()
     const h = harness()
@@ -373,6 +524,33 @@ describe("cursor.usage RPC", () => {
     expect(state.error).toBeUndefined()
     expect(state.snapshot).not.toBeNull()
     expect(calls).toHaveLength(6)
+  })
+
+  it("rechecks the selection when renewal restores a rejected membership lookup", async () => {
+    const h = harness()
+    const first = h.token!
+    const provider = { get: async () => ({ data: { headers: { "x-cursor-team-id": "111" } } }) }
+    const scopes: (string | null)[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers)
+      if (headers.get("authorization") === `Bearer ${first}`) {
+        h.token = first + "-renewed"
+        return new Response("expired", { status: 401 })
+      }
+      if (String(input).endsWith("/GetTeams")) return Response.json({ teams: [{ id: 111 }] })
+      scopes.push(headers.get("x-cursor-team-id"))
+      return Response.json(usage)
+    }) as typeof fetch
+    const cacheRoot = await root()
+    const service = (await registerCursorUsage({ ...h.ctx, provider }, { cacheRoot }))!
+    try {
+      const result = await h.handlers().get({}, { signal: new AbortController().signal }) as UsageState
+      expect(result.snapshot?.lanes[0]?.usedPercent).toBe(50)
+      expect(scopes).toEqual(["111", "111", "111"])
+      expect(await readdir(path.join(cacheRoot, USAGE_CACHE_DIR))).toEqual([usageAccountKey(first, 111).key + ".json"])
+    } finally {
+      await service.dispose()
+    }
   })
 
   it("reads the new account again when a renewal finds the login switched", async () => {

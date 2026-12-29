@@ -22,6 +22,8 @@ import {
 } from "./usage-limits.js"
 
 export interface FetchCursorUsageOptions {
+  /** An explicit dashboard selection verified for this account. */
+  readonly teamId?: number
   readonly apiBaseURL?: string
   /** Cursor's website, which serves the dashboard's usage summary (`https://cursor.com`). */
   readonly websiteBaseURL?: string
@@ -111,6 +113,23 @@ export function cursorSessionCookie(token: string): string | undefined {
   return `WorkosCursorSessionToken=${userId}%3A%3A${token}`
 }
 
+/** Cursor's dashboard uses a positive int32 for a team id. */
+export function usageTeamId(value: unknown): number | undefined {
+  const id = typeof value === "string" && /^\d{1,10}$/.test(value) ? Number(value) : value
+  return typeof id === "number" && Number.isInteger(id) && id > 0 && id <= 0x7fffffff ? id : undefined
+}
+
+/** The provider header belongs to the Location. Only the active login can confirm membership. */
+export async function confirmUsageTeam(token: string, teamId: number, apiBaseURL: string): Promise<number | undefined> {
+  try {
+    const { teams } = await unaryDashboard("GetTeams", token, { apiBaseURL }, { activeOnly: true, includePersonalTeam: true })
+    if (Array.isArray(teams) && teams.some(team => usageTeamId(record(team)?.id) === teamId)) return teamId
+  } catch {
+    trace("usage team selection unavailable")
+  }
+  return undefined
+}
+
 /**
  * The account's team, as Cursor CLI's `/usage` reads it for an Enterprise
  * account: `GetMe`'s `teamId`, which Cursor CLI also stores as the login's team.
@@ -122,9 +141,7 @@ async function fetchTeamId(
 ): Promise<number | undefined> {
   try {
     const me = await call()
-    const raw = me.teamId ?? me.team_id
-    const id = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw
-    return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? id : undefined
+    return usageTeamId(me.teamId ?? me.team_id)
   } catch {
     // Connect errors may include response text with account information.
     trace("usage summary team unavailable")
@@ -160,7 +177,7 @@ async function fetchUsageSummary(
       return undefined
     }
     const url = new URL(USAGE_SUMMARY_PATH, site.origin)
-    const teamId = await fetchTeamId(getMe)
+    const teamId = options.teamId ?? await fetchTeamId(getMe)
     if (teamId !== undefined) url.searchParams.set("teamId", String(teamId))
     const timeoutMs = options.timeoutMs ?? USAGE_SUMMARY_TIMEOUT_MS
     return await withAbortDeadline(timeoutMs, () => new Error(`timed out after ${timeoutMs}ms`), async (signal) => {
@@ -196,6 +213,7 @@ export async function fetchCursorUsage(
   const siblings = new AbortController()
   const call = (method: DashboardUsageMethod, body?: Readonly<Record<string, unknown>>, timeoutMs = options.timeoutMs) =>
     unaryDashboard(method, token, {
+      ...(options.teamId !== undefined ? { headers: { "x-cursor-team-id": String(options.teamId) } } : {}),
       ...(options.apiBaseURL ? { apiBaseURL: options.apiBaseURL } : {}),
       ...(timeoutMs ? { timeoutMs } : {}),
       signal: siblings.signal,

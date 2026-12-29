@@ -79,6 +79,34 @@ describe("usage account key", () => {
 })
 
 describe("readUsage", () => {
+  it("separates concurrent selections, disk snapshots, file events and failure backoff for one subject", async () => {
+    const cacheRoot = await root()
+    const time = clock()
+    const options = { cacheRoot, maxAgeMs: 30_000, now: time.now }
+    const seen: UsageState[] = []
+    const stop = watchUsage(tokenA, state => seen.push(state), { ...options, teamId: 222 })
+    const read = (teamId: number, usedPercent: number) => readUsage(tokenA, {
+      ...options, teamId, fetch: async () => snapshot(time.now(), usedPercent),
+    })
+    try {
+      const [first, second] = await Promise.all([read(111, 10), read(222, 20)])
+      expect(first.snapshot).toEqual(snapshot(T0, 10))
+      expect(second.snapshot).toEqual(snapshot(T0, 20))
+      await waitUntil(() => seen.length > 0)
+      expect(seen).toEqual([second])
+    } finally {
+      stop()
+    }
+    resetUsageCacheForTests()
+    expect((await read(222, 30)).snapshot).toEqual(snapshot(T0, 20))
+    time.advance(31_000)
+    const failed = await readUsage(tokenA, { ...options, teamId: 111, fetch: async () => { throw new Error("down") } })
+    expect(failed.snapshot).toEqual(snapshot(T0, 10))
+    expect(failed.retryAt).toBeDefined()
+    expect(await read(222, 30)).toEqual({ snapshot: snapshot(time.now(), 30) })
+    expect(usageAccountKey("opaque-token", 111).key).not.toBe(usageAccountKey("opaque-token", 222).key)
+  })
+
   it("fetches once, serves the fresh record, and refetches after the window", async () => {
     const cacheRoot = await root()
     const time = clock()

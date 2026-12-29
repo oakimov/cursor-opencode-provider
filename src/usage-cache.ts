@@ -1,5 +1,5 @@
 /**
- * One usage snapshot per Cursor account, shared by every session, Location and
+ * One usage snapshot per Cursor account and selection, shared by every session, Location and
  * OpenCode process.
  *
  * - In a process, every module copy shares one record and one in-flight fetch
@@ -12,7 +12,7 @@
  *   its observed owner is unchanged.
  * - Failures back off for every process through the record's `retryAt`.
  *
- * The account key is a hash of the token's `sub`; the token itself is never
+ * The account key hashes the token's `sub` and any selected team. The token itself is never
  * written. Timings follow Cursor IDE's usage view: 30 s cache, 5 min refresh,
  * 30 min after a failure.
  */
@@ -80,6 +80,7 @@ export interface UsageState {
 }
 
 export interface UsageReadOptions {
+  readonly teamId?: number
   /** Oldest snapshot age that needs no fetch. */
   readonly maxAgeMs: number
   readonly fetch: (token: string) => Promise<CursorUsageSnapshot>
@@ -127,15 +128,15 @@ function shared(): SharedUsage {
  */
 const MAX_PERSISTED_SUBJECT_BYTES = 142
 
-export function usageAccountKey(token: string): { readonly key: string; readonly persistent: boolean } {
+export function usageAccountKey(token: string, teamId?: number): { readonly key: string; readonly persistent: boolean } {
   const sub = decodeJwtPayload(token)?.sub
   if (typeof sub === "string" && sub !== "" && Buffer.byteLength(sub) <= MAX_PERSISTED_SUBJECT_BYTES) {
-    // Serialize only the account identifier. JSON escapes lone surrogates
+    // JSON omits undefined teamId, preserving the unscoped key. It escapes lone surrogates
     // that raw UTF-8 would collapse into the same replacement character.
-    const account = JSON.stringify({ sub })
+    const account = JSON.stringify({ sub, teamId })
     return { key: `h-${createHash("sha256").update(account).digest("hex")}`, persistent: true }
   }
-  return { key: `t-${token}`, persistent: false }
+  return { key: teamId === undefined ? `t-${token}` : `s-${teamId}-${token}`, persistent: false }
 }
 
 function accountFiles(key: string, cacheRoot: string): AccountFiles {
@@ -321,7 +322,7 @@ async function refresh(
  */
 export async function readUsage(token: string, options: UsageReadOptions): Promise<UsageState> {
   const now = options.now ?? Date.now
-  const { key, persistent } = usageAccountKey(token)
+  const { key, persistent } = usageAccountKey(token, options.teamId)
   const files = persistent ? accountFiles(key, options.cacheRoot ?? opencodeGlobalCacheDir()) : undefined
   const state = shared()
   const record = newer(state.records.get(key), files ? await readRecord(files.file) : undefined)
@@ -345,10 +346,10 @@ export async function readUsage(token: string, options: UsageReadOptions): Promi
 export function watchUsage(
   token: string,
   onChange: (state: UsageState) => void,
-  options: { readonly cacheRoot?: string; readonly now?: () => number } = {},
+  options: { readonly cacheRoot?: string; readonly now?: () => number; readonly teamId?: number } = {},
 ): () => void {
   const now = options.now ?? Date.now
-  const { key, persistent } = usageAccountKey(token)
+  const { key, persistent } = usageAccountKey(token, options.teamId)
   if (!persistent) return () => {}
   const files = accountFiles(key, options.cacheRoot ?? opencodeGlobalCacheDir())
   const state = shared()

@@ -35,7 +35,7 @@ Host guides: [OpenCode clones](https://github.com/oakimov/opencode-plugin-compat
 - [OpenCode 2.x MCP tools](docs/opencode-2.md#mcp-tools) follow the host's Code Mode settings. Set `codemode: false` on a server to expose its tools individually.
 - Native Cursor compaction (`summarize_action`) for Cursor models; image input only where live probes recorded a positive result
 - Reasoning deltas, plan/todo display bridges, and priced Fast / long-context catalog entries
-- OpenCode 2.x: Cursor plan usage (lanes, pace, reset, 7-day spend, extra usage) in the TUI sidebar and prompt footer, as a desktop app composer pill, and as the `cursor.usage` RPC ([guide](docs/opencode-2.md#usage-limits))
+- OpenCode 2.x shows [plan usage](docs/opencode-2.md#usage-limits) in the TUI sidebar, prompt footer, desktop composer and `cursor.usage` RPC. If you already set `providers.cursor.headers["x-cursor-team-id"]`, the allowance and recent spend follow that selection when it belongs to the current login.
 
 ## Requirements
 

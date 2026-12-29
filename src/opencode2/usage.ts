@@ -24,13 +24,30 @@ import {
   watchUsageDirectory,
   type UsageState,
 } from "../usage-cache.js"
-import { fetchCursorUsage } from "../usage-fetch.js"
+import { confirmUsageTeam, fetchCursorUsage, usageTeamId } from "../usage-fetch.js"
 import { setUsageUiEnabled, usageUiEnabled } from "../usage-ui.js"
 import { requireCursorAccessToken } from "./integration.js"
 import type { PluginContext, RpcRegistration } from "./types.js"
 import { cursorUsageRpc } from "./usage-rpc.js"
 
 const CONSUMER_WINDOW_MS = 10 * 60_000
+
+type UsageProvider = Pick<PluginContext["provider"], "get">
+
+/** Read just the selected scope. Provider headers may also hold credentials. */
+async function configuredTeam(provider: UsageProvider | undefined): Promise<number | undefined> {
+  if (!provider) return undefined
+  try {
+    const { data: { headers } } = await provider.get({ providerID: CURSOR_PROVIDER_ID })
+    const field = "x-cursor-team-id"
+    if (headers instanceof Headers) return usageTeamId(headers.get(field)?.trim())
+    const entries = Object.entries(headers ?? {}).filter(([name]) => name.toLowerCase() === field)
+    const value = entries.length === 1 ? entries[0]![1] : undefined
+    return typeof value === "string" ? usageTeamId(value.trim()) : undefined
+  } catch {
+    return undefined
+  }
+}
 
 /** Read per fetch, like the login's: the environment names the hosts. */
 function endpoints() {
@@ -46,7 +63,7 @@ export interface CursorUsageService {
 }
 
 export async function registerCursorUsage(
-  ctx: Pick<PluginContext, "rpc" | "integration" | "session">,
+  ctx: Pick<PluginContext, "rpc" | "integration" | "session"> & { readonly provider?: UsageProvider },
   options: { readonly now?: () => number; readonly cacheRoot?: string } = {},
 ): Promise<CursorUsageService | undefined> {
   const rpc = ctx.rpc
@@ -74,15 +91,25 @@ export async function registerCursorUsage(
     })
   }
 
-  /** Follows the active account: one watch, replaced when the token's account changes. */
-  const follow = (token: string) => {
-    const { key } = usageAccountKey(token)
+  // Share a pending membership check and its result over the same freshness
+  // window as the reading. Only the current subject and selection can reuse it.
+  let selection: { key: string; at: number; result: Promise<number | undefined> } | undefined
+  const selectTeam = (token: string, requested: number, maxAgeMs: number) => {
+    const key = usageAccountKey(token, requested).key
+    if (selection?.key === key && now() - selection.at < maxAgeMs) return selection.result
+    selection = { key, at: now(), result: confirmUsageTeam(token, requested, cursorApiBaseURL()) }
+    return selection.result
+  }
+
+  /** Replace the watch on a switch of either the account or its selected scope. */
+  const follow = (token: string, teamId: number | undefined) => {
+    const { key } = usageAccountKey(token, teamId)
     if (disposed || watching?.key === key) return
     unfollow()
     // A report the previous account's watch delivers after this is dropped.
     const stop: () => void = watchUsage(token, (state) => {
       if (watching?.stop === stop) emit(state)
-    }, { ...files, now })
+    }, { ...files, now, teamId })
     watching = { key, stop }
   }
 
@@ -136,14 +163,23 @@ export async function registerCursorUsage(
       return finish(generation, { snapshot: null, error: errorMessage(error) })
     }
 
-    // The lookup can outlast a hide, disposal or a newer RPC reading the
+    const requested = await configuredTeam(ctx.provider)
+    // Either lookup can outlast a hide, disposal or a newer RPC reading the
     // active credential before OpenCode delivers its switch event.
     if (disposed) return { snapshot: null }
     if (!(await usageUiEnabled(files))) return off()
     if (disposed) return { snapshot: null }
     if (started !== connection) return retry()
-    if (beforeLookup !== generation && watching?.key !== usageAccountKey(token).key) return retry()
-    follow(token)
+    let teamId: number | undefined
+    if (requested !== undefined) {
+      teamId = await selectTeam(token, requested, maxAgeMs)
+      if (disposed) return { snapshot: null }
+      if (!(await usageUiEnabled(files))) return off()
+      if (disposed) return { snapshot: null }
+      if (started !== connection) return retry()
+    }
+    if (beforeLookup !== generation && watching?.key !== usageAccountKey(token, teamId).key) return retry()
+    follow(token, teamId)
     const account = generation
     // A superseded fetch must leave no failure backoff in the shared cache.
     const checkAccount = () => {
@@ -151,6 +187,7 @@ export async function registerCursorUsage(
     }
     try {
       const state = await readUsage(token, {
+        teamId,
         maxAgeMs,
         ignoreBackoff,
         now,
@@ -158,7 +195,7 @@ export async function registerCursorUsage(
         fetch: async (current) => {
           checkAccount()
           try {
-            return await fetchCursorUsage(current, { ...endpoints(), now })
+            return await fetchCursorUsage(current, { ...endpoints(), now, teamId })
           } catch (error) {
             // A rejected token is renewed once, like a Run's (`callCredential`).
             if (!isRejectedCredentialError(error)) throw error
@@ -171,7 +208,14 @@ export async function registerCursorUsage(
             }
             // The active login may now be another account, whose usage is not this one's.
             if (usageAccountKey(renewed).key !== usageAccountKey(current).key) throw new UsageAccountChangedError()
-            return fetchCursorUsage(renewed, { ...endpoints(), now })
+            if (requested !== undefined) {
+              // The expired credential may have failed the membership check as well.
+              selection = undefined
+              const renewedTeam = await selectTeam(renewed, requested, maxAgeMs)
+              checkAccount()
+              if (renewedTeam !== teamId) throw new UsageAccountChangedError()
+            }
+            return fetchCursorUsage(renewed, { ...endpoints(), now, teamId })
           }
         },
       })
@@ -223,6 +267,7 @@ export async function registerCursorUsage(
     },
     credentialChanged: () => {
       connection++
+      selection = undefined
       unfollow()
       if (!watched()) return
       void serve(USAGE_REFRESH_MS)
@@ -231,6 +276,7 @@ export async function registerCursorUsage(
     },
     dispose: async () => {
       disposed = true
+      selection = undefined
       unfollow()
       stopSwitch?.()
       await registration?.dispose()

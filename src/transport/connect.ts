@@ -160,9 +160,9 @@ export async function unaryAvailableModels(
 
 /**
  * Account usage reads: those Cursor IDE's usage view makes (`usageDataService`),
- * and `GetMe`, whose team Cursor CLI's `/usage` reads for an Enterprise account.
+ * the default team from `GetMe`, and membership for an explicit selection.
  */
-export type DashboardUsageMethod = "GetCurrentPeriodUsage" | "GetPlanInfo" | "GetFilteredUsageEvents" | "GetMe"
+export type DashboardUsageMethod = "GetCurrentPeriodUsage" | "GetPlanInfo" | "GetFilteredUsageEvents" | "GetMe" | "GetTeams"
 
 export async function unaryDashboard(
   method: DashboardUsageMethod,
