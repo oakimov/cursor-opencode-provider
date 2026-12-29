@@ -400,31 +400,41 @@ describe("cursor.usage RPC", () => {
         ...h.ctx.integration,
         connection: { ...h.ctx.integration.connection, active: (id: string) => { accounts.push(id); return active(id) } },
       }
+      let starting = scenario === "no-provider"
       const provider = { get: async ({ providerID }: { providerID: string }) => {
         lookedUp.push(providerID)
-        if (providerID === "grokbuild" && scenario === "no-provider") throw new Error("not installed")
+        if (providerID === "grokbuild" && starting) throw new Error("not ready")
         if (providerID === "grokbuild" && scenario === "headers-get") {
           const headers = { get: (key: string) => key === "x-cursor-team-id" ? "222" : null }
           return { data: { headers: headers as unknown as Record<string, string> } }
         }
         const headers: Record<string, string> = {}
         if (providerID === "cursor") headers["x-cursor-team-id"] = "111"
-        else if (scenario !== "no-field") headers["X-Cursor-Team-ID"] = scenario === "current" ? "222" : "0"
+        else if (scenario !== "no-field") headers["X-Cursor-Team-ID"] = scenario === "invalid" ? "0" : "222"
         return { data: { headers } }
       } }
       const scopes: (string | null)[] = []
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         if (String(input).endsWith("/GetTeams")) return Response.json({ teams: [{ id: 111 }, { id: 222 }] })
-        scopes.push(new Headers(init?.headers).get("x-cursor-team-id"))
-        return Response.json(usage)
+        const id = new Headers(init?.headers).get("x-cursor-team-id")
+        scopes.push(id)
+        return Response.json({ ...usage, planUsage: { includedSpend: id === "222" ? 700 : 100, limit: 1000 } })
       }) as typeof fetch
       const primary = scenario === "default" ? undefined : "grokbuild"
       const service = (await registerCursorUsage({ ...h.ctx, provider, integration }, { cacheRoot: await root() }, primary))!
       try {
-        await h.handlers().get({}, { signal: new AbortController().signal })
+        const read = () => h.handlers().get({}, { signal: new AbortController().signal }) as Promise<UsageState>
+        const first = await read()
         expect(lookedUp).toEqual([...lookups])
         expect(accounts).toEqual(["cursor"])
         expect(scopes).toEqual([expected, expected, expected])
+        if (starting) {
+          // The provider can appear while the previous reading is still fresh.
+          starting = false
+          expect(first.snapshot?.lanes[0]?.usedPercent).toBe(10)
+          expect((await read()).snapshot?.lanes[0]?.usedPercent).toBe(70)
+          expect(scopes.slice(3)).toEqual(["222", "222", "222"])
+        }
       } finally {
         await service.dispose()
       }
