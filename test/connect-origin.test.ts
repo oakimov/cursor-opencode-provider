@@ -1,4 +1,5 @@
 import { describe, it, expect } from "bun:test"
+import { EventEmitter } from "node:events"
 import http2 from "node:http2"
 import type net from "node:net"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
@@ -9,6 +10,7 @@ import {
   closeCachedHttp2SessionsForTests,
   cursorRunTerminationError,
   fetchAgentUrl,
+  getSession,
   HTTP2_SESSION_MAX_AGE_MS,
   isAllowedAgentHost,
   normalizeAgentRunOrigin,
@@ -20,6 +22,8 @@ import { createCursor } from "../src/index.js"
 import { resetClientVersionCache } from "../src/protocol/client-version.js"
 import { CursorProtocolError, CursorTransportError } from "../src/errors.js"
 import { useTempHostCache } from "./host-cache.js"
+import { heldTimers } from "./short-timers.js"
+import { settles, waitUntil } from "./wait-until.js"
 
 useTempHostCache()
 
@@ -361,6 +365,176 @@ describe("Run transport lifecycle", () => {
       else process.env.CURSOR_CLIENT_VERSION = savedClientVersion
       resetClientVersionCache()
     }
+  })
+})
+
+describe("Run reset ordering", () => {
+  // Control the order in which the runtime exposes end, the reset and its cause.
+  const baseURL = "https://agentn.reset-test.cursor.sh"
+  function cacheStream() {
+    const events = new EventEmitter()
+    const stream = Object.assign(events, {
+      rstCode: 0,
+      writes: 0,
+      write() { this.writes++; return false },
+      close() { events.emit("close") },
+    })
+    const client = Object.assign(new EventEmitter(), {
+      ref() {}, unref() {}, close() {}, destroy() {},
+      ping(done: () => void) { done(); return true },
+      request: () => stream,
+    })
+    cacheHttp2SessionForTests(baseURL, client as unknown as http2.ClientHttp2Session)
+    return stream
+  }
+
+  async function open(unanswered = false) {
+    const stream = cacheStream()
+    if (unanswered) await getSession(baseURL) // Reuse without a ping, so a refusal can be resent.
+    const run = await bidiRunStream("test", { baseURL })
+    if (!unanswered) stream.emit("response", { ":status": 200 })
+    const terminal = new Promise(resolve => run.onTerminal(resolve))
+    return { stream, run, terminal, [Symbol.dispose]() { run.destroy(); closeCachedHttp2SessionsForTests() } }
+  }
+
+  for (const aborted of [true, false]) {
+    it(`keeps CANCEL reported a turn after end (aborted=${aborted})`, async () => {
+      using fixture = await open()
+      using timers = heldTimers(ms => ms === 25)
+      const { run, stream, terminal } = fixture
+      const read = run.frames()[Symbol.asyncIterator]().next().catch(error => error)
+      stream.emit("end")
+      expect(run.isClosed()).toBe(true)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      if (aborted) stream.emit("aborted")
+      stream.rstCode = http2.constants.NGHTTP2_CANCEL
+      stream.emit("close")
+      const failure = await settles(read)
+      expect(failure).toMatchObject({ code: "ERR_HTTP2_STREAM_CANCEL", rstCode: 8 })
+      expect(await settles(terminal)).toEqual({ kind: "remote-error", error: failure })
+    })
+  }
+
+  it("settles a failed drain if the response ends and close never comes", async () => {
+    using fixture = await open()
+    using timers = heldTimers(ms => ms === 25)
+    const { run, stream } = fixture
+    await run.write(Uint8Array.of(1))
+    const drain = run.waitForDrain!().catch(error => error)
+    stream.emit("end")
+    timers.elapse()
+    expect((await settles(drain)).message).toContain("ended before drain")
+    expect(stream.listenerCount("drain")).toBe(0)
+  })
+
+  it("keeps a local stop local while waiting for close", async () => {
+    using fixture = await open()
+    const { run, stream, terminal } = fixture
+    stream.emit("end")
+    run.destroy()
+    stream.emit("aborted")
+    expect(await settles(terminal)).toEqual({ kind: "local-close" })
+  })
+
+  it("does not delay a completed Connect response", async () => {
+    using fixture = await open()
+    using timers = heldTimers(ms => ms === 25)
+    const { stream, terminal } = fixture
+    stream.emit("data", Uint8Array.of(2, 0, 0, 0, 2, 123, 125))
+    stream.emit("end")
+    expect(timers.delays).toEqual([])
+    expect(await settles(terminal)).toEqual({ kind: "remote-clean-close" })
+  })
+
+  it("retains the original error and the reset even when the stream detaches", async () => {
+    using fixture = await open()
+    const { stream, terminal } = fixture
+    const cause = new Error("cancelled")
+    stream.rstCode = http2.constants.NGHTTP2_CANCEL
+    stream.emit("aborted")
+    stream.rstCode = 0
+    stream.emit("error", cause)
+    stream.emit("close")
+    expect(await settles(terminal)).toMatchObject({ kind: "remote-error", error: { code: "ERR_HTTP2_STREAM_CANCEL", rstCode: 8, cause } })
+  })
+
+  it("neither infers RST 8 from abort nor labels a different reset CANCEL", async () => {
+    for (const reset of [0, http2.constants.NGHTTP2_INTERNAL_ERROR]) {
+      using fixture = await open()
+      const { stream, terminal } = fixture
+      stream.rstCode = reset
+      stream.emit("aborted")
+      stream.emit("close")
+      expect(await settles(terminal)).toMatchObject({
+        kind: "remote-error",
+        error: { code: reset ? "ERR_HTTP2_STREAM_ERROR" : "ERR_HTTP2_STREAM_CANCEL", rstCode: reset || undefined },
+      })
+    }
+  })
+
+  it("includes a late reset in the failed drain without making it replayable", async () => {
+    using fixture = await open()
+    const { run, stream } = fixture
+    expect(await run.write(Uint8Array.of(1))).toBe(false)
+    const drain = run.waitForDrain!().catch(error => error)
+    const cause = Object.assign(new Error("reset"), { code: "ERR_HTTP2_STREAM_ERROR" })
+    stream.emit("error", cause)
+    expect(() => run.write(Uint8Array.of(2))).toThrow()
+    stream.emit("drain")
+    stream.rstCode = http2.constants.NGHTTP2_INTERNAL_ERROR
+    stream.emit("close")
+    const failure = await settles(drain)
+    expect(failure).toMatchObject({ code: cause.code, rstCode: 2, replaySafe: false })
+    expect(failure.cause).toBe(cause)
+  })
+
+  it("reports a server rejection to a blocked writer even if the error arrives first", async () => {
+    using fixture = await open()
+    const { run, stream } = fixture
+    await run.write(Uint8Array.of(1))
+    const drain = run.waitForDrain!().catch(error => error)
+    stream.emit("error", new Error("reset"))
+    expect(() => run.write(Uint8Array.of(2))).toThrow()
+    stream.emit("trailers", { "grpc-status": "14" })
+    stream.emit("close")
+    expect(await settles(drain)).toMatchObject({ grpcStatus: "14" })
+  })
+
+  it("settles a blocked unanswered write on local stop or read idle even without close", async () => {
+    for (const stop of [true, false]) {
+      using timers = heldTimers(ms => ms === 120_000)
+      using fixture = await open(true)
+      const { run, stream } = fixture
+      await run.write(Uint8Array.of(1))
+      const drain = run.waitForDrain!().catch(error => error)
+      stream.emit("error", new Error("before headers"))
+      await new Promise<void>(resolve => setImmediate(resolve))
+      if (stop) run.destroy()
+      else timers.elapse()
+      const failure = await settles(drain)
+      if (stop) expect(failure.name).toBe("CursorLocalCancellationError")
+      else expect(failure.code).toBe("CURSOR_READ_IDLE_TIMEOUT")
+      expect(stream.listenerCount("drain")).toBe(0)
+    }
+  })
+
+  it("ignores a refused stream's late drain while waiting for the replacement", async () => {
+    using fixture = await open(true)
+    const { run, stream, terminal } = fixture
+    await run.write(Uint8Array.of(1))
+    let drained = false
+    const drain = run.waitForDrain!().then(() => { drained = true })
+    stream.rstCode = http2.constants.NGHTTP2_REFUSED_STREAM
+    stream.emit("close")
+    stream.emit("drain")
+    const replacement = cacheStream()
+    await waitUntil(() => replacement.writes === 1)
+    expect(drained).toBe(false)
+    replacement.emit("drain")
+    await settles(drain)
+    replacement.emit("aborted")
+    replacement.emit("close")
+    expect(await settles(terminal)).toMatchObject({ kind: "remote-error", error: { rstCode: undefined } })
   })
 })
 

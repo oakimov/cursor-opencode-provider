@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test"
 import type { BidiStream } from "../src/transport/connect.js"
-import { CursorProviderError } from "../src/errors.js"
+import { CursorProviderError, CursorTransportError, hostFacingError } from "../src/errors.js"
 import { StreamWriteDrainError, waitForStreamWrites, writeStreamMessage } from "../src/stream-write.js"
 
 type FakeStream = BidiStream & { written: number[] }
@@ -24,6 +24,19 @@ function stream(options: {
 const frame = (id: number) => Uint8Array.of(id)
 
 describe("writeStreamMessage", () => {
+  it("keeps the reset visible without replaying a buffered write", async () => {
+    const cause = new CursorTransportError("private detail", {
+      code: "ERR_HTTP2_STREAM_CANCEL", rstCode: 8, transient: true, replaySafe: false,
+    })
+    const s = stream({ write: () => false, waitForDrain: async () => { throw cause } })
+    const error = await writeStreamMessage(s, frame(1), "test").catch(e => e)
+    expect(error).toMatchObject({ code: "CURSOR_WRITE_BACKPRESSURE", replaySafe: false, retryable: false })
+    const host = hostFacingError(error)
+    expect(host.message).toContain("ERR_HTTP2_STREAM_CANCEL, HTTP/2 RST 8")
+    expect(host.message).not.toContain("private detail")
+    expect(s.written).toEqual([1])
+  })
+
   it("returns once an accepted write is buffered", async () => {
     const s = stream()
     await writeStreamMessage(s, frame(1), "test")

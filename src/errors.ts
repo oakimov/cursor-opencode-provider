@@ -171,7 +171,7 @@ export function hostFacingError(error: unknown): Error {
   if (!auth && (!(error instanceof CursorProviderError) || error.retryable !== false)) return error
   const refused = error instanceof CursorContentRefusalError
   const status = auth ? (error.statusCode === 403 ? 403 : 401) : refused ? 400 : statusForConnectCode(error)
-  const message = sanitizeHostTerminalMessage(error.message)
+  const message = sanitizeHostTerminalMessage(error.message + transportDetails(error))
   const errorData = refused ? { error: { message, code: "content_filter" } } : { error: { message } }
   return new APICallError({
     message,
@@ -402,6 +402,21 @@ const TRANSIENT_NETWORK_CODES = new Set([
   "ERR_HTTP2_STREAM_ERROR",
   "ETIMEDOUT",
 ])
+
+// Expose known codes only. A failed drain wraps the stream error because
+// the bytes were already accepted and cannot be sent again.
+function transportDetails(error: CursorProviderError): string {
+  if (error.origin !== "transport") return ""
+  const network = error.code === "CURSOR_WRITE_BACKPRESSURE" && error.cause instanceof CursorTransportError
+    ? error.cause : error
+  const details: string[] = []
+  if (network.code && TRANSIENT_NETWORK_CODES.has(network.code) && !error.message.includes(network.code)) {
+    details.push(network.code)
+  }
+  const rst = network.rstCode
+  if (rst !== undefined && Number.isInteger(rst) && rst > 0 && rst <= 13) details.push(`HTTP/2 RST ${rst}`)
+  return details.length ? ` (${details.join(", ")})` : ""
+}
 
 export function isTransientGrpcStatus(status: number | string): boolean {
   const normalized = String(status).toLowerCase().replaceAll("-", "_")

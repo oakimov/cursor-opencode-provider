@@ -452,6 +452,7 @@ describe("checkpoint eligibility across host results", () => {
     "malformed-completion", "repeated-completion-id",
     "inline-catalog", "spilled-catalog", "unfinished-catalog", "unacknowledged-checkpoint",
     "post-result-abort", "malformed-abort", "text-then-abort", "repeated-id-then-abort",
+    "usage-update", "mixed-usage", "usage-without-result",
     "terminal-poll", "terminal-poll-after-result",
     "missing-read", "missing-read-after-result", "refused-read", "new-file-edit",
     "soft-denied-background", "soft-denied-background-after-result", "soft-denied-fetch",
@@ -533,6 +534,12 @@ describe("checkpoint eligibility across host results", () => {
           // A valid post-result abort must preserve the earlier text delta's replay verdict.
           if (withAbortText) stream.write(textDeltaWithId("Checking both.", scenario === "text-then-abort" ? 1 : 2))
           if (scenario === "unknown") stream.write(frame(Uint8Array.of(0xa2, 0x06, 0))) // unknown field 100
+          if (scenario === "usage-update" || scenario === "mixed-usage" || scenario === "usage-without-result") {
+            // InteractionUpdate.model_call_completed, independent of our decoder.
+            const usage = bytes(31, [...text(1, "call-1"), ...number(2, 42)])
+            const extra = scenario === "mixed-usage" ? bytes(99, []) : []
+            stream.write(frame(Uint8Array.from(bytes(1, [...usage, ...number(1001, 7000), ...extra]))))
+          }
           if (scenario === "unrepresented-exec") send({ exec_server_message: { id: 90, list_mcp_resources_exec_args: {} } })
           if (scenario === "duplicate-exec") send({ exec_server_message: { id: 1, list_mcp_resources_exec_args: {} } })
           // A call Cursor runs itself: announced, never claimed by a host exec.
@@ -779,9 +786,9 @@ describe("checkpoint eligibility across host results", () => {
           ] })
           prompt.push({ role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "text", value: output } }] })
         }
-        if (scenario === "missing-history") prompt.splice(1, 2)
+        if (scenario === "missing-history" || scenario === "usage-without-result") prompt.splice(1, 2)
         if (scenario === "complete" || scenario === "announced" || scenario === "announced-shell" || scenario === "inline-catalog"
-          || scenario === "post-result-abort" || scenario === "text-then-abort"
+          || scenario === "post-result-abort" || scenario === "text-then-abort" || scenario === "usage-update"
           || scenario === "unacknowledged-checkpoint" || scenario === "terminal-poll"
           || scenario === "missing-read" || scenario === "new-file-edit" || scenario === "soft-denied-background"
           // A wait that timed out, or a sleep that ran its whole length, told the model nothing history lacks.

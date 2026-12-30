@@ -330,24 +330,42 @@ describe("held Run reader", () => {
     expect(queued.session.replaySafety?.historyRebaseUnsafe).toBe(true)
   })
 
+  it("withdraws the matching exec when timing precedes or follows a held abort", async () => {
+    const timing = [0x42, 2, 0x38, 1] // ttft_breakdown with boolean field 7
+    const abort = [0x2a, 4, 10, 2, 8, 2]
+    for (const bytes of [[...timing, ...abort], [...abort, ...timing]]) {
+      const live = heldRun()
+      sessionManager.registerPending(2, live.session, "shell_result", "bash", false)
+      sessionManager.registerPending(3, live.session, "read_result", "read", false)
+      readHeldRun(live.session)
+      live.sendRaw({ flags: 0, payload: Uint8Array.from(bytes) })
+      await settle()
+      expect(live.session.pending.get(2)?.aborted).toBe(true)
+      expect(live.session.pending.get(3)?.aborted).toBeUndefined()
+      expect(live.session.replaySafety?.historyRebaseUnsafe).toBe(true)
+    }
+  })
+
   it("leaves an exec abort with extra fields queued for the pump instead of applying it in the held reader", async () => {
     // 5:2{1:2{1:0,2:0}}: abort id=2 plus an unknown field #2 inside ExecServerAbort.
     const extraAbortField: Frame = { flags: 0, payload: Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x02, 0x10, 0x00) }
     // 5:2{1:2{1:0},2:0}: abort id=2 plus an unknown field #2 beside abort.
     const extraControlField: Frame = { flags: 0, payload: Uint8Array.of(0x2a, 0x06, 0x0a, 0x02, 0x08, 0x02, 0x10, 0x00) }
+    const badTiming: Frame = { flags: 0, payload: Uint8Array.of(0x42, 2, 0x38, 2, 0x2a, 4, 10, 2, 8, 2) }
 
     const live = heldRun()
     sessionManager.registerPending(2, live.session, "shell_result", "bash", false)
     readHeldRun(live.session)
     live.sendRaw(extraAbortField)
     live.sendRaw(extraControlField)
+    live.sendRaw(badTiming)
     await settle()
     expect(live.session.pending.get(2)?.aborted).toBeUndefined()
-    expect(live.session.heldFrames).toEqual([extraAbortField, extraControlField])
+    expect(live.session.heldFrames).toEqual([extraAbortField, extraControlField, badTiming])
 
     // Re-checking the queue via readHeldRun must also leave malformed aborts queued for the pump.
     readHeldRun(live.session)
     expect(live.session.pending.get(2)?.aborted).toBeUndefined()
-    expect(live.session.heldFrames).toEqual([extraAbortField, extraControlField])
+    expect(live.session.heldFrames).toEqual([extraAbortField, extraControlField, badTiming])
   })
 })

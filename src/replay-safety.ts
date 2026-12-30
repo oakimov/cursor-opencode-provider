@@ -488,13 +488,42 @@ function appendedEcho(topLevel: StrictRawField | undefined): AppendedUserMessage
 // members stay barriers. `user_message_appended` #6 is recognized but stateful:
 // the shipped CLI commits its pending turn and starts one from the user message.
 // An echo of this client's own injection can still be rebuilt from host history.
-const INTERACTION_UPDATE_FIELDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 23, 24, 27])
-/** `InteractionUpdate.message_started_at_ms` #25: a timestamp beside the oneof member. */
-const INTERACTION_UPDATE_STARTED_AT = 25
+const INTERACTION_UPDATE_FIELDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 23, 24, 27, 31])
+/** message_started_at_ms and the microsecond timestamp used by agent-host 2.0.25. */
+const INTERACTION_TIMESTAMPS = [25, 1001]
 const INTERACTION_QUERY_FIELDS = new Set([2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14])
 const TOP_LEVEL_FIELDS = new Set([1, 2, 3, 4, 5, 7])
 /** `AgentServerMessage.ttft_breakdown` #8: timing metrics beside the oneof member. */
 const SERVER_MESSAGE_TTFT = 8
+
+// Agent-host 2.0.25 and 2.0.31: doubles, a bool (#7), and optional client
+// preparation timings (#9) containing doubles and two uint32 counts.
+function validMetric(field: StrictRawField, max: bigint): boolean {
+  if (field.fixed64) {
+    const { buffer, byteOffset } = field.fixed64
+    return Number.isFinite(new DataView(buffer, byteOffset, 8).getFloat64(0, true))
+  }
+  return field.varint !== undefined && field.varint <= max
+}
+
+function validTiming(bytes: Uint8Array | undefined): boolean {
+  const timing = onlyFields(bytes, { 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 0, 8: 1, 9: 2 })
+  if (!timing?.every(field => field.fn === 9 || validMetric(field, 1n))) return false
+  const prep = timing.find(field => field.fn === 9)
+  if (!prep) return true
+  const legs = onlyFields(prep.bytes, { 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1, 10: 0, 11: 0 })
+  return !!legs && legs.every(field => validMetric(field, 0xffff_ffffn))
+}
+
+/** One AgentServerMessage member, optionally accompanied by a single timing block. */
+export function replayMessageField(fields: StrictRawField[] | undefined): StrictRawField | undefined {
+  if (!fields || fields.length > 2) return
+  if (fields.length === 2) {
+    const timing = fields.find(field => field.fn === SERVER_MESSAGE_TTFT)
+    if (timing?.wt !== 2 || !validTiming(timing.bytes)) return
+  }
+  return fields.find(field => field.fn !== SERVER_MESSAGE_TTFT && field.wt === 2)
+}
 
 /** At most one occurrence of an optional field, with the expected wire type. */
 function optionalField(fields: readonly StrictRawField[], fn: number, wt: number): boolean {
@@ -550,10 +579,22 @@ function validInteractionUpdateWire(
 ): boolean {
   if (!decoded) return true
   const all = nestedFields(topLevel, 1)
-  if (!optionalField(all, INTERACTION_UPDATE_STARTED_AT, 0)) return false
-  const fields = all.filter((field) => field.fn !== INTERACTION_UPDATE_STARTED_AT)
+  if (!INTERACTION_TIMESTAMPS.every(fn => optionalField(all, fn, 0))) return false
+  const fields = all.filter(field => !INTERACTION_TIMESTAMPS.includes(field.fn))
   const update = fields.length === 1 ? fields[0] : undefined
   if (!update || update.wt !== 2 || !INTERACTION_UPDATE_FIELDS.has(update.fn)) return false
+  if (update.fn === 31) {
+    // model_call_completed is accounting only. The decoder skips this member.
+    const usage = onlyFields(update.bytes, { 1: 2, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 })
+    if (!usage || Object.keys(decoded).length || usage.some(field => (field.varint ?? 0n) > 0x7fff_ffff_ffff_ffffn)) return false
+    const id = usage.find(field => field.fn === 1)?.bytes
+    if (!id?.length) return false
+    try {
+      return strictUtf8.decode(id).trim().length > 0
+    } catch {
+      return false
+    }
+  }
   if (update.fn === 5) {
     // A duplicate or non-boolean flag must not turn reasoning into text.
     const completion = onlyFields(update.bytes, { 1: 0, 2: 0 })
@@ -668,14 +709,10 @@ export function analyzeReplayFrame(
   payload: Uint8Array,
   decoded: DecodedReplayFrame,
 ): ReplayFrameAnalysis {
-  const allTopLevel = readAllFieldsStrict(payload) ?? []
-  const ttftValid = optionalField(allTopLevel, SERVER_MESSAGE_TTFT, 2)
-  const topLevelFields = allTopLevel.filter((field) => field.fn !== SERVER_MESSAGE_TTFT)
-  const topLevel = ttftValid && topLevelFields.length === 1 ? topLevelFields[0] : undefined
+  const topLevel = replayMessageField(readAllFieldsStrict(payload))
   const exec = analyzeExecWire(topLevel)
   const validKv = validKvWire(topLevel)
   const malformed = !topLevel
-    || topLevel.wt !== 2
     || !TOP_LEVEL_FIELDS.has(topLevel.fn)
     || !validInteractionUpdateWire(topLevel, decoded.interactionUpdate)
     || !validInteractionQueryWire(topLevel, decoded.interactionQuery)

@@ -488,6 +488,7 @@ import {
   markRunInjectionDelivered,
   MAX_RUN_INJECTIONS,
   parseExecControlAbortField,
+  replayMessageField,
   takeAppendedInjection,
   trackRunInjection,
   type ReplayToolLifecycle,
@@ -2980,6 +2981,7 @@ export async function pumpWithRecovery(input: {
       trace(`recovery: interrupted hostSessionId=${pumpedSession.openCodeSessionId} sessionId=${pumpedSession.sessionId} ` +
         `attempt=${attempt} elapsedMs=${Date.now() - pumpStartedAt} code=${failure.code} transient=${failure.transient} ` +
         `replaySafe=${failure.replaySafe} barrier=${failure.replayBarrier ?? "none"} ` +
+        `turnBarrier=${pumpedSession.replaySafety?.statefulBarrier ?? "none"} rst=${failure.rstCode ?? "none"} ` +
         `checkpoint=${!!pumpedSession.resumeCheckpoint} revoked=${!!pumpedSession.checkpointRevoked} pending=${pumpedSession.pending.size}`)
       if (pumpedSession.readOnlyConversation && pumpedSession.blobs.size > 0) {
         turnReadOnlyBlobs ??= new Map()
@@ -4677,12 +4679,13 @@ function heldControlFrame(frame: Frame, observeToolLifecycle = false): HeldContr
     return undefined
   }
   const fields = readAllFieldsStrict(payload)
-  if (!fields || fields.length !== 1 || fields[0]!.wt !== 2) return undefined
-  const field = fields[0]!
+  const field = replayMessageField(fields)
+  if (!field) return undefined
   if (field.fn === ASM_EXEC_SERVER_CONTROL_FIELD) {
     const id = parseExecControlAbortField(field)
     return id === undefined ? undefined : { kind: "exec-control", control: { abort: { id } } }
   }
+  if (fields?.length !== 1) return undefined
   if (field.fn === ASM_INTERACTION_UPDATE_FIELD) {
     const update = field.bytes ? readAllFieldsStrict(field.bytes) : undefined
     const heartbeat = update?.length === 1

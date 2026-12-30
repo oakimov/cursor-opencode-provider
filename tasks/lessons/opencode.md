@@ -245,7 +245,10 @@ These are failure lessons shared by both hosts, not a replacement for
   runtime) also emits `error` for it while the response is open; a test run on
   a newer Bun missed that. Stream events do not say who closed; check the
   local-close flag, and run transport checks on the host's runtime too
-  (`test/run-close-trace.test.ts`).
+  (`test/run-close-trace.test.ts`). Bun can emit `end` before a reset becomes
+  visible. Reset the loopback stream after the first frame and check what
+  the terminal observer received. A half-closed response can also end
+  without a reset while an upload is blocked (`test/connect-origin.test.ts`).
 - **The shared session can reject an otherwise valid Run.** Unsent sibling DATA
   exceeded the runtime's default 10 MB memory accounting and refused new Runs
   with `ENHANCE_YOUR_CALM`; Node could also reject one large upload. Verify the
@@ -255,7 +258,10 @@ These are failure lessons shared by both hosts, not a replacement for
 - **A checkpoint is not permission to replay side effects.** Resume the newest
   eligible checkpoint only behind the replay barrier; a late tool result needs
   history recovery because `resume_action` re-requests that tool
-  (`pumpWithRecovery`, `test/parallel-pump.test.ts`).
+  (`pumpWithRecovery`, `test/parallel-pump.test.ts`). A model usage update
+  can accompany completed work without adding a tool result. Cover both
+  complete history and a missing result when replaying the same update
+  (`test/run-error-host.test.ts`).
   A checkpoint resume also repeated an entire streamed answer across
   different delta boundaries. Flushing a matching prefix on disconnect
   corrupted the next resume's comparison. Test a second drop, a normal
