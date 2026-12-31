@@ -21,6 +21,8 @@ import {
   sessionIdToUuid,
 } from "./conversation-bind.js"
 import {
+  clearConversationBlobs,
+  conversationBlobRevision,
   compactConversationBlobs,
   restoreConversationBlobs,
 } from "./blob-store.js"
@@ -34,7 +36,8 @@ import {
   restoreTurnProvenance,
   serializeTurnProvenance,
 } from "./turn-provenance.js"
-import { heldHistoryImagesSnapshot, restoreHeldHistoryImages } from "./sent-history-images.js"
+import { holdConversation, resetConversationMemoryForTests, setSavedPayload } from "./conversation-memory.js"
+import { checkpointFingerprint, heldHistoryImagesSnapshot, restoreHeldHistoryImages } from "./sent-history-images.js"
 import { restoreSessionEditsDenySent, sessionEditsDenySent } from "./session-edits.js"
 import {
   deletePersistedConversation,
@@ -73,7 +76,18 @@ type SnapshotNotes = { conversationId: string; hostNote?: string; runHostNote?: 
 const notesByGeneration = processShared("conversation-snapshot-notes.v1",
   () => new Map<number, SnapshotNotes & { updatedAt: number }>())
 
+// A copy can still own the latest notes, provenance and frozen context after
+// giving up its heavy payload. Tie that fact to the bounded generation record.
+type ReleasedPayload = {
+  conversationId: string
+  fingerprint?: string
+  blobBytes: number
+  reading?: Promise<PersistedConversationLoad>
+}
+const released = new WeakMap<SnapshotRecord, ReleasedPayload>()
+
 function advanceSnapshot(record: SnapshotRecord, unsaved: boolean, notes?: SnapshotNotes): void {
+  released.delete(record)
   notesByGeneration.delete(record.generation)
   record.generation = ++snapshots.next
   record.unsaved = unsaved
@@ -116,9 +130,35 @@ function heldGeneration(key: string): number | undefined {
   return snapshots.bySession.get(key)?.held.get(copyId)
 }
 
+export function needsConversationPayload(cacheDir: string, sessionKey: string): boolean {
+  const record = snapshots.bySession.get(snapshotKey(cacheDir, sessionKey))
+  return !!record && released.has(record)
+}
+
+function trackPayload(
+  key: string, sessionKey: string, conversationId: string, checkpoint: Uint8Array | undefined,
+  revision: number | undefined, blobBytes: number,
+): void {
+  if (revision === undefined && !checkpoint) return
+  setSavedPayload(sessionKey, {
+    conversationId,
+    bytes: blobBytes + (checkpoint?.length ?? 0),
+    release() {
+      if (getCheckpoint(conversationId) !== checkpoint || conversationBlobRevision(conversationId) !== revision) return
+      const record = snapshots.bySession.get(key)
+      if (record && isActiveConversationBinding(sessionKey, conversationId)) {
+        released.set(record, { conversationId, blobBytes, fingerprint: checkpoint && checkpointFingerprint(checkpoint) })
+      }
+      clearConversationBlobs(conversationId)
+      clearCheckpoint(conversationId)
+      trace(`conversation memory: released conversationId=${conversationId} blobBytes=${blobBytes}`)
+    },
+  })
+}
+
 function holdsLatestSnapshot(key: string): boolean {
   const record = snapshots.bySession.get(key)
-  return !!record && record.held.get(copyId) === record.generation
+  return !!record && !released.has(record) && record.held.get(copyId) === record.generation
 }
 
 function queuedWrite(key: string, otherCopiesOnly: boolean): boolean {
@@ -132,12 +172,14 @@ function queuedWrite(key: string, otherCopiesOnly: boolean): boolean {
 async function trackedSnapshotWrite(
   cacheDir: string, sessionKey: string, write: () => Promise<boolean>, notes?: SnapshotNotes,
 ): Promise<void> {
+  using lease = holdConversation(sessionKey)
   const record = snapshotRecord(snapshotKey(cacheDir, sessionKey), sessionKey)
   record.queued.set(copyId, (record.queued.get(copyId) ?? 0) + 1)
   try {
     if (!await write()) return
     advanceSnapshot(record, false, notes)
   } catch (error) {
+    setSavedPayload(sessionKey, undefined)
     // The disk misses this state, but this copy's memory still holds it.
     advanceSnapshot(record, true, notes)
     throw error
@@ -172,6 +214,7 @@ function replaceCopyState(
   loaded?: PersistedConversationLoad,
 ): void {
   const record = snapshotRecord(key, sessionKey)
+  released.delete(record)
   const servedBefore = record.held.has(copyId)
   const heldElsewhere = [...record.held].some(([copy, held]) => copy !== copyId && held === record.generation)
   record.held.set(copyId, generation)
@@ -182,10 +225,14 @@ function replaceCopyState(
   const fallback = notes?.conversationId === conversationId && Date.now() - notes.updatedAt <= resolveConversationCacheTtlMs()
     ? notes : undefined
   for (const reset of copyStateResets) reset(sessionKey, fallback)
-  if (servedBefore || newerElsewhere || heldElsewhere) clearCheckpoint(conversationId)
+  if (servedBefore || newerElsewhere || heldElsewhere) {
+    clearCheckpoint(conversationId)
+    clearConversationBlobs(conversationId)
+  }
 }
 
 export function resetSnapshotGenerationsForTests(): void {
+  resetConversationMemoryForTests()
   notesByGeneration.clear()
   snapshots.next = 0
   snapshots.bySession.clear()
@@ -210,6 +257,7 @@ export async function hydrateConversationState(
   /** Another copy advanced this binding: the snapshot replaces this copy's per-session turn state. */
   replacesCopyState?: true
 } | undefined> {
+  using lease = holdConversation(sessionKey)
   // Bindings are process-shared but checkpoints and frozen contexts live per module copy (one per
   // Location): a copy behind the latest snapshot any copy saved restores it.
   const key = snapshotKey(cacheDir, sessionKey)
@@ -219,6 +267,7 @@ export async function hydrateConversationState(
   // An unbound session binds its default conversation id next, which a checkpoint of this copy may still hold.
   const conversationId = bound ?? sessionIdToUuid(sessionKey)
   const entryCheckpoint = getCheckpoint(conversationId)
+  const entryBlobs = conversationBlobRevision(conversationId)
   // A concurrent request moved, created or evicted the binding meanwhile. Unless this copy holds the latest
   // generation, the checkpoint it started with may lack turns another copy ran; one set since is that request's own.
   const bindingMoved = (): boolean => {
@@ -240,14 +289,21 @@ export async function hydrateConversationState(
       return undefined
     }
     try {
-      await forgetCachedConversation(cacheDir, sessionKey)
       const record = snapshotRecord(key, sessionKey)
       generation = record.generation
       record.reading++
       let read: PersistedConversationLoad
+      const refill = record.held.get(copyId) === generation ? released.get(record) : undefined
+      const load = async () => {
+        await forgetCachedConversation(cacheDir, sessionKey)
+        return loadPersistedConversation(cacheDir, sessionKey)
+      }
       try {
-        read = await loadPersistedConversation(cacheDir, sessionKey)
+        // Several calls (for example a warming ping and a turn) can return
+        // together. Decode the graph once, still fencing each reader below.
+        read = await (refill ? refill.reading ??= load() : load())
       } finally {
+        if (refill) refill.reading = undefined
         record.reading--
       }
       // A write that landed or was queued during the read, also this copy's own, may be newer than what was read.
@@ -271,7 +327,13 @@ export async function hydrateConversationState(
   }
   if (bindingMoved()) return undefined
   // A concurrent request in this copy already restored this generation.
-  if (bound !== undefined && heldGeneration(key) === generation) return undefined
+  const record = snapshotRecord(key, sessionKey)
+  const evicted = released.get(record)
+  if (bound !== undefined && heldGeneration(key) === generation && !evicted) return undefined
+  // Never restore over a Run that obtained a new checkpoint or KV update during the read.
+  released.delete(record)
+  if (evicted && (getCheckpoint(conversationId) !== entryCheckpoint
+    || conversationBlobRevision(conversationId) !== entryBlobs)) return undefined
   // This copy was behind: what is on disk (a snapshot, or none after a delete) replaces its per-session state, also
   // once the binding, and maybe the record, were evicted but this copy's per-session state was not.
   const replacing = heldGeneration(key) !== generation
@@ -308,13 +370,29 @@ export async function hydrateConversationState(
     restoreLostRequest(sessionKey, persisted.lostRequest)
     restorePlanOperations(sessionKey, persisted.planOperations)
   }
+  const id = persisted.conversationId
+  const blobBytes = persisted.blobs.reduce((sum, blob) => sum + blob.data.length, 0)
+  const refill = bound !== undefined && !replacing && evicted
+  if (refill && (id !== refill.conversationId || blobBytes !== refill.blobBytes
+    || (persisted.checkpoint && checkpointFingerprint(persisted.checkpoint)) !== refill.fingerprint)) {
+    trace(`conversation memory: snapshot changed conversationId=${id}`)
+    return undefined
+  }
   // Snapshots written before this marker existed came from releases that never sent a deny.
   restoreSessionEditsDenySent(persisted.conversationId, persisted.sessionEditsDenySent === true, replacing)
   if (replacing) clearCheckpoint(persisted.conversationId)
   if (persisted.occupancyCheckpoint) restoreCheckpointOccupancy(persisted.conversationId, persisted.occupancyCheckpoint)
   restoreCheckpointOccupancyGuard(persisted.conversationId, persisted.occupancyGuard)
   if (persisted.checkpoint) setCheckpoint(persisted.conversationId, persisted.checkpoint)
-  restoreConversationBlobs(persisted.conversationId, persisted.blobs)
+  restoreConversationBlobs(id, persisted.blobs)
+  trackPayload(key, sessionKey, id, getCheckpoint(id), conversationBlobRevision(id), blobBytes)
+  if (refill) {
+    // Replaying the whole snapshot would roll back live session metadata and
+    // discard the materialized prompt prefix just because the bytes were idle.
+    if (!getFrozenRequestContext(id)) setFrozenRequestContext(id, persisted.requestContext)
+    trace(`conversation memory: restored conversationId=${id} blobBytes=${blobBytes}`)
+    return undefined
+  }
   if (replacing) clearFrozenRequestContext(persisted.conversationId)
   setFrozenRequestContext(persisted.conversationId, persisted.requestContext)
   if (persisted.provisionalBaseline) markProvisionalContextEpoch(persisted.conversationId)
@@ -375,6 +453,12 @@ type ConversationStateSave = {
  */
 export async function persistConversationState(cacheDir: string, input: ConversationStateSave): Promise<void> {
   await writeActiveConversationState(cacheDir, input.sessionKey, input, async () => {
+    // A late save must not overwrite the durable graph with an empty one.
+    const record = snapshots.bySession.get(snapshotKey(cacheDir, input.sessionKey))
+    if (record && released.get(record)?.conversationId === input.conversationId && !getCheckpoint(input.conversationId)) {
+      return false
+    }
+    setSavedPayload(input.sessionKey, undefined)
     await saveConversationState(cacheDir, input)
     return true
   })
@@ -451,12 +535,13 @@ async function saveConversationState(cacheDir: string, input: ConversationStateS
   const blobCompaction = compactConversationBlobs(input.conversationId, checkpoint, {
     keepInMemory: input.runInProgress,
   })
+  const revision = conversationBlobRevision(input.conversationId)
   const blobs = blobCompaction.blobs
   const requestContext = getFrozenRequestContext(input.conversationId) ?? input.requestContext
   const provenance = getTurnProvenance(input.sessionKey)
   const heldImages = heldHistoryImagesSnapshot(input.sessionKey, input.conversationId, checkpoint)
   const shellCompletions = encodeShellCompletions(input.sessionKey)
-  await persistConversation(cacheDir, {
+  const readable = await persistConversation(cacheDir, {
     sessionKey: input.sessionKey,
     conversationId: input.conversationId,
     checkpoint,
@@ -481,6 +566,10 @@ async function saveConversationState(cacheDir: string, input: ConversationStateS
       : {}),
     ...(shellCompletions ? { shellCompletions } : {}),
   })
+  if (readable && !input.runInProgress) {
+    trackPayload(snapshotKey(cacheDir, input.sessionKey), input.sessionKey, input.conversationId,
+      checkpoint, revision, blobCompaction.afterBytes)
+  }
   trace(
     `conversation persistence: saved${input.runInProgress ? " in-progress" : ""} sessionKey=${input.sessionKey} ` +
       `conversationId=${input.conversationId} checkpoint=${checkpoint?.length ?? 0}B ` +
@@ -496,6 +585,7 @@ export async function clearPersistedConversationState(
   expectedConversationId?: string,
 ): Promise<void> {
   await trackedSnapshotWrite(cacheDir, sessionKey, () => queueConversationStateWrite(cacheDir, sessionKey, async () => {
+    setSavedPayload(sessionKey, undefined)
     await deletePersistedConversation(cacheDir, sessionKey, expectedConversationId)
     return true
   }))

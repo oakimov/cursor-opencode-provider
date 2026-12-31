@@ -19,21 +19,24 @@ function hex(b: Uint8Array): string {
   return s
 }
 
-const byConversation = new Map<string, Map<string, Uint8Array>>()
+type Bucket = { blobs: Map<string, Uint8Array>; revision: number }
+const byConversation = new Map<string, Bucket>()
+let nextRevision = 0
+
+/** A write can change the bytes without changing the checkpoint, id, count or size. */
+export function conversationBlobRevision(conversationId: string): number | undefined {
+  return byConversation.get(conversationId)?.revision
+}
+
+function replaceBucket(conversationId: string, blobs: Map<string, Uint8Array>): void {
+  if (blobs.size) byConversation.set(conversationId, { blobs, revision: ++nextRevision })
+  else byConversation.delete(conversationId)
+}
 
 function retainedBlobStats(current: Map<string, Uint8Array>): { count: number; bytes: number } {
   let bytes = 0
   for (const data of current.values()) bytes += data.length
   return { count: current.size, bytes }
-}
-
-function bucket(conversationId: string): Map<string, Uint8Array> {
-  let m = byConversation.get(conversationId)
-  if (!m) {
-    m = new Map()
-    byConversation.set(conversationId, m)
-  }
-  return m
 }
 
 export function setConversationBlob(
@@ -43,7 +46,9 @@ export function setConversationBlob(
 ): string {
   const key = hex(blobId)
   // Copy so decode buffers can't mutate the store later.
-  bucket(conversationId).set(key, Uint8Array.from(blobData))
+  const blobs = byConversation.get(conversationId)?.blobs ?? new Map<string, Uint8Array>()
+  blobs.set(key, Uint8Array.from(blobData))
+  replaceBucket(conversationId, blobs)
   return key
 }
 
@@ -51,11 +56,11 @@ export function getConversationBlob(
   conversationId: string,
   blobId: Uint8Array,
 ): Uint8Array | undefined {
-  return bucket(conversationId).get(hex(blobId))
+  return byConversation.get(conversationId)?.blobs.get(hex(blobId))
 }
 
 export function conversationBlobCount(conversationId: string): number {
-  return byConversation.get(conversationId)?.size ?? 0
+  return byConversation.get(conversationId)?.blobs.size ?? 0
 }
 
 export type ConversationBlobSnapshot = {
@@ -90,7 +95,7 @@ export function inspectConversationBlobGraph(
   conversationId: string,
   checkpoint: Uint8Array | undefined,
 ): ConversationBlobGraphStats {
-  const current = byConversation.get(conversationId) ?? new Map<string, Uint8Array>()
+  const current = byConversation.get(conversationId)?.blobs ?? new Map<string, Uint8Array>()
   const retainedStats = (fallbackReason?: string): ConversationBlobGraphStats => ({
     ...retainedBlobStats(current),
     complete: fallbackReason === undefined,
@@ -122,7 +127,7 @@ export function inspectConversationBlobGraph(
 
 /** Copy all durable blobs so a completed turn can be persisted atomically. */
 export function snapshotConversationBlobs(conversationId: string): ConversationBlobSnapshot[] {
-  return [...(byConversation.get(conversationId) ?? [])].map(([id, data]) => ({
+  return [...(byConversation.get(conversationId)?.blobs ?? [])].map(([id, data]) => ({
     id,
     data: Uint8Array.from(data),
   }))
@@ -140,7 +145,7 @@ export function compactConversationBlobs(
   checkpoint: Uint8Array | undefined,
   options?: { keepInMemory?: boolean },
 ): ConversationBlobCompaction {
-  const current = byConversation.get(conversationId) ?? new Map<string, Uint8Array>()
+  const current = byConversation.get(conversationId)?.blobs ?? new Map<string, Uint8Array>()
   const before = retainedBlobStats(current)
   const beforeCount = before.count
   const beforeBytes = before.bytes
@@ -166,10 +171,7 @@ export function compactConversationBlobs(
     const retained = new Map(
       [...current].filter(([id]) => reachable.has(id)),
     )
-    if (!options?.keepInMemory) {
-      if (retained.size > 0) byConversation.set(conversationId, retained)
-      else byConversation.delete(conversationId)
-    }
+    if (!options?.keepInMemory) replaceBucket(conversationId, retained)
     const afterBytes = [...retained.values()].reduce((total, data) => total + data.length, 0)
     return {
       blobs: [...retained].map(([id, data]) => ({ id, data: Uint8Array.from(data) })),
@@ -195,8 +197,7 @@ export function restoreConversationBlobs(
     if (!/^(?:[0-9a-f]{2})+$/i.test(blob.id)) continue
     restored.set(blob.id.toLowerCase(), Uint8Array.from(blob.data))
   }
-  if (restored.size > 0) byConversation.set(conversationId, restored)
-  else byConversation.delete(conversationId)
+  replaceBucket(conversationId, restored)
 }
 
 /** Drop all blobs for a conversation (compaction conversation reset). */

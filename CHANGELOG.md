@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Long-running OpenCode servers now release saved checkpoints, tool results and images from idle sessions and reload them on demand ([#368](https://github.com/oakimov/cursor-opencode-provider/issues/368), [@nkoynov](https://github.com/nkoynov)).
 - OpenCode 2.x: the usage sidebar and desktop pill keep the current account's reading when an earlier login lookup finishes late. Hiding usage or closing the service during lookup prevents a new dashboard request ([#360](https://github.com/oakimov/cursor-opencode-provider/pull/360), [@lazyalex616](https://github.com/lazyalex616)).
 - After a compaction on a Cursor model, the recent messages OpenCode kept beside the summary reach Cursor again. On OpenCode 2.x its lists of subagents and background work do too. Without them, agents could repeat finished work and launch subagents that were still running ([#356](https://github.com/oakimov/cursor-opencode-provider/pull/356)).
 - OpenCode 2.x: a host note or mid-turn instruction no longer triggers an “unverified” warning when the checkpoint confirms the original video. A conflicting turn, changed message or extra attachment still triggers the warning ([#361](https://github.com/oakimov/cursor-opencode-provider/pull/361), [@lazyalex616](https://github.com/lazyalex616)).

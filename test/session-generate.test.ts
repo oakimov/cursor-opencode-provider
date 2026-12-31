@@ -48,6 +48,7 @@ import {
   CURSOR_SESSION_GENERATE_OPTION,
 } from "../src/shared.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { heldTimers } from "./short-timers.js"
 import { useTempHostCache } from "./host-cache.js"
 import {
   anyCommittedId,
@@ -328,6 +329,44 @@ async function runModel(
 }
 
 describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () => {
+  it("returns an idle checkpoint and its KV bytes to a read-only Run and the next ordinary turn", async () => {
+    using idle = heldTimers(ms => ms === 900_000)
+    const key = "idle-warm"
+    const hash = makeBlobHash(77)
+    const checkpoint = makeCheckpoint(48, 256, "idle", hash)
+    const bytes = Uint8Array.of(19, 20, 21)
+    const replies: unknown[] = []
+    handler = async (run, stream, waitClient) => {
+      // A timer that survived setup could take the bytes before this get.
+      idle.elapse()
+      const args = run.index === 1
+        ? { set_blob_args: { blob_id: hash, blob_data: bytes } }
+        : { get_blob_args: { blob_id: hash } }
+      stream.write(serverFrame({ kv_server_message: { id: 8, ...args } }))
+      const reply = await waitClient()
+      if (run.index > 1) replies.push(reply.kv_client_message)
+      stream.write(serverFrame({ conversation_checkpoint_update: checkpoint }))
+      stream.write(serverFrame({ interaction_update: { text_delta: { text: "OK" } } }))
+      stream.end(serverFrame({ interaction_update: { turn_ended: { input_tokens: 48, output_tokens: 1 } } }))
+    }
+    await runModel(key, [userMsg("first")])
+    const first = runs[0]!
+    for (const generate of [true, false]) {
+      expect(getConversationBlob(first.conversationId, hash)).toEqual(bytes)
+      idle.elapse()
+      expect(getCheckpoint(first.conversationId)).toBeUndefined()
+      expect(getConversationBlob(first.conversationId, hash)).toBeUndefined()
+      const result = await runModel(key, [userMsg("first"), assistantMsg("OK"), userMsg("again")], { generate })
+      expect(result.text).toBe("OK")
+      const run = runs.at(-1)!
+      expect(run.conversationId).toBe(first.conversationId)
+      expect(run.checkpoint).toEqual(checkpoint)
+      expect(run.requestContextBytes).toEqual(first.requestContextBytes)
+      expect(replies.at(-1)).toMatchObject({ id: 8, get_blob_result: { blob_data: bytes } })
+    }
+    expect(replies).toHaveLength(2)
+  })
+
   it("text-only session: warming pings resume Turn 1's checkpoint warmly without overwriting checkpoint, blobs, or provenance", async () => {
     const sessionID = "ses_warm_text"
     const blob1 = makeBlobHash(1)
