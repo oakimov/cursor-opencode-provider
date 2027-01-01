@@ -47,7 +47,7 @@ export interface CursorUsageService {
 
 export async function registerCursorUsage(
   ctx: Pick<PluginContext, "rpc" | "integration" | "session">,
-  options: { readonly now?: () => number; readonly cacheRoot?: string } = {},
+  options: { readonly now?: () => number; readonly cacheRoot?: string; readonly teamId?: number } = {},
 ): Promise<CursorUsageService | undefined> {
   const rpc = ctx.rpc
   if (!rpc) return undefined
@@ -158,7 +158,7 @@ export async function registerCursorUsage(
         fetch: async (current) => {
           checkAccount()
           try {
-            return await fetchCursorUsage(current, { ...endpoints(), now })
+            return await fetchCursorUsage(current, { ...endpoints(), now, teamId: options.teamId })
           } catch (error) {
             // A rejected token is renewed once, like a Run's (`callCredential`).
             if (!isRejectedCredentialError(error)) throw error
@@ -171,7 +171,7 @@ export async function registerCursorUsage(
             }
             // The active login may now be another account, whose usage is not this one's.
             if (usageAccountKey(renewed).key !== usageAccountKey(current).key) throw new UsageAccountChangedError()
-            return fetchCursorUsage(renewed, { ...endpoints(), now })
+            return fetchCursorUsage(renewed, { ...endpoints(), now, teamId: options.teamId })
           }
         },
       })

@@ -194,6 +194,18 @@ Do not add a subpath. `plugins` accepts npm and Git package specs, so OpenCode 2
 
 OpenCode 2.x installs the published package into its host cache and loads the AI SDK entry from there (`aisdk:cursor-opencode-provider`). No extra env vars are required.
 
+## Select a team
+
+If you belong to multiple Cursor teams, replace the plugin entry in `opencode.jsonc` with an object and set `options.teamId` to the positive integer ID of your team:
+
+```json
+{
+  "plugins": [{ "package": "cursor-opencode-provider@latest", "options": { "teamId": 42 } }]
+}
+```
+
+Model discovery, runs, compaction and usage requests select that team. Model and usage caches are separate per team. Omit the option to use Cursor's default routing.
+
 ## Config isolation
 
 `opencode2` defaults to the same `~/.config/opencode` as OpenCode 1.x unless you set `OPENCODE_CONFIG_DIR`. Prefer a dedicated directory so 1.x `plugin` / `provider` entries and 2.x `plugins/` do not share one file:

@@ -1749,6 +1749,21 @@ describe("opencode2 setup", () => {
       rmSync(cacheDir, { recursive: true, force: true })
     })
 
+    test("teamId scopes discovery and keeps the default model cache untouched", async () => {
+      const teams: (string | null)[] = []
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!String(input).endsWith("/AvailableModels")) return Response.json({})
+        teams.push(new Headers(init?.headers).get("x-cursor-team-id"))
+        return modelResponse()
+      }) as typeof fetch
+      const { ctx } = connectedContext()
+      ctx.options.teamId = 42
+      await setupPlugin(ctx)
+      expect(teams).toEqual(["42"])
+      expect(existsSync(join(cacheDir, "team-42", "cursor-models.json"))).toBe(true)
+      expect(existsSync(join(cacheDir, "cursor-models.json"))).toBe(false)
+    })
+
     test("an immediate cold-cache selection waits for discovery AND publication", async () => {
       const discovery = deferred()
       const publication = deferred()

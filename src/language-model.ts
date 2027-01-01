@@ -410,6 +410,7 @@ import {
   opencodeGlobalCacheDir,
   opencodeProjectDir,
   setHostCacheDirOverride,
+  cursorTeamCacheDir,
 } from "./context/paths.js"
 import { resolveAgentUrl } from "./agent-url.js"
 import {
@@ -1474,7 +1475,7 @@ async function resolveCompactionTarget(
   const picked = extractCursorVariantParameters(providerOptions)
   const cursorModelId = resolveCursorWireModelId(providerOptions, modelId)
   const hintMaxMode = !!(providerOptions?.maxMode ?? false)
-  const modelInfo = (await loadAvailableModels(opencodeGlobalCacheDir()))?.find((m) => m.id === cursorModelId)
+  const modelInfo = (await loadAvailableModels(opencodeGlobalCacheDir(), options.headers))?.find((m) => m.id === cursorModelId)
   const parameterValues = resolveVariantParameters(modelInfo, {
     reasoningEffort: typeof providerOptions?.reasoningEffort === "string" ? providerOptions.reasoningEffort : undefined,
     maxMode: hintMaxMode,
@@ -3927,7 +3928,7 @@ async function startSession(
       })
     }
   }
-  const availableModels = await loadAvailableModels(cacheDir)
+  const availableModels = await loadAvailableModels(cacheDir, options.headers)
 
   const agentBaseUrl = await resolveRunAgentBaseUrl(token, options)
 
@@ -6923,7 +6924,8 @@ function appendedInjectionsInRebuild(failed: CursorSession, prompt: LanguageMode
   return true
 }
 
-async function loadAvailableModels(cacheDir: string): Promise<ModelInfo[] | undefined> {
+async function loadAvailableModels(root: string, headers?: Record<string, string>): Promise<ModelInfo[] | undefined> {
+  const cacheDir = cursorTeamCacheDir(root, headers)
   const filePath = cacheFilePath(cacheDir)
   let generation = "missing"
   try {

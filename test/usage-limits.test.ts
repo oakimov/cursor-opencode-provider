@@ -764,6 +764,19 @@ describe("DashboardService fetch", () => {
       expect(cursorSessionCookie("crsr_raw")).toBeUndefined()
     })
 
+    it("uses the selected team for dashboard requests and the web summary instead of GetMe", async () => {
+      const calls: { url: string; init: RequestInit }[] = []
+      await withFetch(
+        enterpriseDashboard(() => Response.json(enterpriseSummary), calls),
+        () => fetchCursorUsage(member, { apiBaseURL: BASE, now: () => NOW, teamId: 42 }),
+      )
+      expect(calls.some(({ url }) => url.endsWith("/GetMe"))).toBe(false)
+      expect(calls.map(({ url }) => url)).toContain("https://cursor.com/api/usage-summary?teamId=42")
+      const dashboard = calls.filter(({ url }) => url.startsWith(BASE))
+      expect(dashboard.length).toBeGreaterThan(0)
+      for (const { init } of dashboard) expect(new Headers(init.headers).get("x-cursor-team-id")).toBe("42")
+    })
+
     it("reads the dashboard's summary of the account's team for usage without plan usage (#272)", async () => {
       const calls: { url: string; init: RequestInit }[] = []
       const result = await withFetch(

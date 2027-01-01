@@ -4,6 +4,7 @@ import { existsSync, rmSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
+  cursorTeamCacheDir,
   ensureOpencodeProjectDir,
   getHostCacheDirOverride,
   hostPlanFilePath,
@@ -292,4 +293,13 @@ describe("opencodeProjectDir", () => {
       rmSync(cacheRoot, { recursive: true, force: true })
     }
   })
+})
+
+it("scopes team caches only for valid numeric Cursor team headers", () => {
+  const root = os.tmpdir()
+  expect(cursorTeamCacheDir(root)).toBe(root)
+  for (const id of ["0", "../other", "9007199254740992", "1.5"]) {
+    expect(cursorTeamCacheDir(root, { "x-cursor-team-id": id })).toBe(root)
+  }
+  expect(cursorTeamCacheDir(root, { "x-cursor-team-id": "42" })).toBe(path.join(root, "team-42"))
 })
