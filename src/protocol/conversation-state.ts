@@ -444,6 +444,8 @@ type ConversationStateSave = {
   /** Notes the saved checkpoint holds and a next Run without it must send again. */
   runHostNote?: string
   runInProgress?: boolean
+  /** The next Run may already store blobs this checkpoint doesn't reach. */
+  keepBlobs?: boolean
 }
 
 /**
@@ -533,7 +535,7 @@ async function writeActiveConversationState(
 async function saveConversationState(cacheDir: string, input: ConversationStateSave): Promise<void> {
   const checkpoint = getCheckpoint(input.conversationId)
   const blobCompaction = compactConversationBlobs(input.conversationId, checkpoint, {
-    keepInMemory: input.runInProgress,
+    keepInMemory: input.runInProgress || input.keepBlobs,
   })
   const revision = conversationBlobRevision(input.conversationId)
   const blobs = blobCompaction.blobs

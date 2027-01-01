@@ -1333,6 +1333,40 @@ describe("host notes through a full provider Run", () => {
     }
   }, 30_000)
 
+  it("a settled wake opens no Run right after a Stop either", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cursor-quiet-wake-stop-")))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const sessionKey = "ses_quiet_wake_stop"
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+      onRun = (run, message) => {
+        if (message.run_request) run.send({ interaction_update: { text_delta: { text: "Working" } } })
+        else if (message.conversation_action?.cancel_action) setTimeout(() => endTurn(run, ""), 100)
+      }
+      const hostShellId = "sh_wake_stop"
+      const view = registerNativeBackgroundedShell({
+        sessionKey, hostShellId, outputFile: path.join(root, "output"), command: "serve", workingDirectory: root, terminalsRoot: root,
+      })!
+      trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "serve", hostShellId, view })
+      const first = collect(model, [user("Go.")], sessionKey).catch(() => undefined)
+      await waitUntil(() => runs[0]?.received.some((message) => message.run_request) === true)
+      recordNativeShellExit(hostShellId, "exited", 0)
+      markShellCompletionSeen(sessionKey, view.shellId)
+      await Bun.sleep(20)
+      await notifyHostInterrupt(sessionKey, "user", Date.now())
+      const notice = `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nbye\n</background-result>`
+      const parts = await collect(model, [user("Go."), { role: "assistant", content: [{ type: "text", text: "Working" }] }, user(notice)], sessionKey)
+      expect(textOf(parts)).toBe("")
+      expect(runs).toHaveLength(1)
+      await first
+    } finally {
+      resetNativeShellViews()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
   it("opens a Run again when the host retries a wake whose Run failed", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-wake-retry-"))
     cacheHttp2SessionForTests(ORIGIN, client)

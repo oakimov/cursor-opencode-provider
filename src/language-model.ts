@@ -1877,7 +1877,7 @@ async function summarizeForHostCompactionBody(
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
     unsent = unsentRequest(sessionKey, callOptions, input.history, {
-      classic: input.recordStep, checkpointed: !!checkpoint?.length && !lostRequest, midTask: !!held && !historyReplaced,
+      classic: input.recordStep, checkpointed: !!checkpoint?.length && !lostRequest, midTask: !!held && !held.hostInterrupted && !historyReplaced,
       omitted: !input.recordStep ? waiting ?? omittedLostText : hostSaysForeign ? undefined : waiting,
     })
     // The next turn rebuilds from host history over a steer Cursor never answered
@@ -2316,6 +2316,8 @@ async function doStreamImpl(
   }
   const rewriteSessionKey = sessionKeyForCall
   const rewriteTools = extractTools(callOptions)
+  // Everything below judges the session by its open Run, which a stopped one is until Cursor ends it.
+  if (!sessionGenerate && computeAllowTools(rewriteTools.length, callOptions.toolChoice)) await stoppedRunsEnded(sessionKeyForCall)
   const reducedHelper = admission.sideRun || (
     !sessionGenerate && !!rewriteSessionKey && rewriteTools.length > 0
     && shouldIsolateInSessionHelper(rewriteSessionKey, rewriteTools, extractToolResults(callOptions.prompt))
@@ -4401,7 +4403,8 @@ export function shouldIsolateInSessionHelper(
   historicalResults: ExtractedToolResult[] = [],
 ): boolean {
   const prior = sessionManager.findOpenByOpenCodeSessionId(openCodeSessionId)
-  if (!prior || prior.closed) return false
+  // A Run the host stopped has no helpers: the next request is the user's.
+  if (!prior || prior.closed || prior.hostInterrupted) return false
   if (historicalResults.some(result =>
     result.sessionId === prior.sessionId && prior.pending.has(result.execId),
   )) return false
@@ -4423,7 +4426,7 @@ export const FRESH_TURN_PENDING_CANCEL_REASON =
 /** Persist an acknowledged terminal checkpoint without inventing usage counters. */
 async function persistTerminalCheckpoint(session: Pick<CursorSession,
   "openCodeSessionId" | "cacheDir" | "conversationId" | "requestContext" | "toolCatalog"
-  | "postCompactionRebase" | "hostAgent" | "stableSystemPromptHash">): Promise<void> {
+  | "postCompactionRebase" | "hostAgent" | "stableSystemPromptHash">, keepBlobs?: boolean): Promise<void> {
   if (!session.openCodeSessionId) return
   endTurnResults(session.openCodeSessionId, session.conversationId)
   await persistConversationState(session.cacheDir ?? opencodeGlobalCacheDir(), {
@@ -4435,6 +4438,7 @@ async function persistTerminalCheckpoint(session: Pick<CursorSession,
     hostAgent: session.hostAgent,
     systemPromptHash: session.stableSystemPromptHash,
     ...sessionHostNotes(session.openCodeSessionId),
+    keepBlobs,
   }).catch((error) => {
     trace(`conversation persistence: terminal save failed sessionKey=${session.openCodeSessionId}: ${String(error)}`)
   })
@@ -4837,7 +4841,7 @@ async function readHeldFrames(session: CursorSession, frames: CursorSession["fra
   }
 }
 
-/** In-progress saves still writing; see `settleRunSavesForTests`. */
+/** Saves nobody may be waiting for; see `settleRunSavesForTests`. */
 const runSavesInFlight = new Set<Promise<void>>()
 
 /** Save a Run's conversation before Cursor ends its turn, with the latest checkpoint Cursor sent. */
@@ -4857,9 +4861,13 @@ function persistRunInProgress(session: CursorSession, where: string): Promise<vo
   }).catch((error) => {
     trace(`conversation persistence: ${where} save failed sessionKey=${sessionKey}: ${String(error)}`)
   })
+  trackRunSave(save)
+  return save
+}
+
+function trackRunSave(save: Promise<void>): void {
   runSavesInFlight.add(save)
   void save.finally(() => runSavesInFlight.delete(save))
-  return save
 }
 
 /** Unlike a best-effort cache save, a plan receipt must reach disk before mutation. */
@@ -4981,15 +4989,21 @@ async function cancelRun(session: CursorSession, reason: string, opts?: { graceM
   const saved = outcome === "turn-ended" || outcome === "cancelled"
   if (!saved) keepUndeliveredHostNotes(session)
   sessionManager.close(session, "host-interrupted")
-  // Closing leaves the conversation's checkpoint and blobs in place for this save.
-  if (!saved) await persistRunInProgress(session, "host interrupt")
+  // Closing leaves the conversation's checkpoint and blobs in place for this save, which the next turn doesn't wait for.
+  if (!saved) void persistRunInProgress(session, "host interrupt")
+}
+
+/** Until Cursor has ended the Runs the host stopped in this session, at most `HOST_INTERRUPT_GRACE_MS`. */
+async function stoppedRunsEnded(sessionKey: string | undefined): Promise<void> {
+  if (!sessionKey) return
+  await Promise.all([...cancelsInFlight].flatMap(([run, cancel]) => run.openCodeSessionId === sessionKey ? [cancel] : []))
 }
 
 const HOST_INTERRUPT_MEMORY_MS = 10 * 60_000
 /** The latest stop per OpenCode session, for a Run whose model call started before it but opened after it. */
 const hostInterrupts = new Map<string, { at: number; reason: string }>()
 
-/** Cancels still draining; a shutdown or the next turn waits for them so their final save is not cut off. */
+/** Cancels still draining. The next turn waits for them, a shutdown for the saves they start too. */
 const cancelsInFlight = new Map<CursorSession, Promise<void>>()
 
 /**
@@ -5031,6 +5045,8 @@ onHostInterrupt(async (openCodeSessionId, reason, at) => {
       ...open.map((session) => persistRunInProgress(session, "shutdown")),
       ...cancelsInFlight.values(),
     ])
+    // A cancel starts its save once its Run has ended.
+    await Promise.all([...runSavesInFlight])
     return
   }
   if (!openCodeSessionId) return
@@ -5114,6 +5130,13 @@ export async function drainSessionUntilTurnEnded(
   let outcome: "turn-ended" | "cancelled" | "busy" | "timeout" | "interrupted" = "timeout"
   let cancellationCheckpoint = false
   const cancelling = opts?.cancelReason !== undefined || opts?.cancelled === true
+  // The message after a Stop waits for this drain, not for the save (`stoppedRunsEnded`). So the save can
+  // run beside that message's Run, and must not prune the blobs Cursor stores for it.
+  const saveTurnEnd = async () => {
+    const save = persistTerminalCheckpoint(session, opts?.cancelled)
+    if (opts?.cancelled) trackRunSave(save)
+    else await save
+  }
 
   try {
     if (opts?.cancelReason) {
@@ -5157,7 +5180,7 @@ export async function drainSessionUntilTurnEnded(
             trace(`fresh turn drain: cancellation terminal code=${failure.code ?? "unknown"} checkpoint=${cancellationCheckpoint}`)
             if (failure.origin === "server" && failure.code === "canceled" && cancellationCheckpoint) {
               keepUndeliveredHostNotes(session)
-              await persistTerminalCheckpoint(session)
+              await saveTurnEnd()
               sessionManager.close(session)
               outcome = "cancelled"
               break
@@ -5232,7 +5255,7 @@ export async function drainSessionUntilTurnEnded(
         settleEarlySteers(session.openCodeSessionId, session.sessionId)
         confirmRunImagesAtTurnEnd(session)
         if (session.openCodeSessionId && !session.readOnlyConversation) clearActiveTurnRequest(session.openCodeSessionId)
-        await persistTerminalCheckpoint(session)
+        await saveTurnEnd()
         // Record TurnEnded cache counters on diagnostics for the abandoned Run
         // even though no OpenCode stream consumer will see this finish.
         const turnEnded = iu.turn_ended as Record<string, unknown>

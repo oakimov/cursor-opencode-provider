@@ -227,6 +227,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   system-instructions rule. Never read instruction/skill bodies yourself,
   seed `root_prompt_messages_json`, or use `system_prompt_override` as a carrier.
   History for an uncheckpointed Run goes in `seedHistoryUserText`.
+- A Run the host stopped stays open until Cursor ends it. A turn with tools
+  waits for that before it judges the session (`stoppedRunsEnded`: helper
+  isolation, answered steers, quiet wakes), not for the save that follows, which
+  must not prune blobs: it can run beside the next Run.
 - Freeze the workspace base and baseline rule per conversation. Later agent,
   skill, MCP or prompt changes ride chronological user-context updates; they
   must not remint the conversation or rewrite its baseline. Recover the saved

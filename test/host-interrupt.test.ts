@@ -14,6 +14,7 @@ import {
   preparePriorSessionForFreshTurn,
   pumpWithRecovery,
   resetTurnStateForTests,
+  settleRunSavesForTests,
 } from "../src/language-model.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { toolsToDescriptors } from "../src/protocol/tools.js"
@@ -151,6 +152,8 @@ function stoppedToolStep(frames: AsyncIterator<Frame>): Held {
 }
 
 async function savedState(session: CursorSession) {
+  // The cancel doesn't wait for the save it starts once the Run has ended.
+  if (session.closed) await settleRunSavesForTests()
   const saved = await getPersistedConversation(cacheDir, session.openCodeSessionId!)
   return {
     conversationId: saved?.conversationId,
