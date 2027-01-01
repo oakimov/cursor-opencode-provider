@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test"
-import { spawnSync } from "node:child_process"
+import { execFile, spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { noteProcess } from "./diagnostics.js"
 import { posixOnly } from "./platform.js"
+import { waitUntil } from "./wait-until.js"
 
 const root = path.resolve(import.meta.dir, "..")
 const scorer = path.join(root, "scripts/compaction-eval-score.py")
@@ -354,7 +355,7 @@ test.skipIf(posixOnly)("the grader is rejected only when it is the model under t
   }
 })
 
-test.skipIf(posixOnly)("the import model is rejected when it is the model under test", () => {
+test.skipIf(posixOnly)("the import model is rejected when it is the model under test", async () => {
   // Provider prefix and a # or @ variant are the same id. -fast stays a
   // different id. cursor/auto is not cursor/default.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-other-"))
@@ -370,7 +371,7 @@ test.skipIf(posixOnly)("the import model is rejected when it is the model under 
   ]
   try {
     for (const item of cases) {
-      const result = runEval(tmp, {
+      const result = await runEval(tmp, {
         OPENCODE_LIVE_MODEL: item.live,
         OPENCODE_EVAL_OTHER_MODEL: item.other,
         OPENCODE_COMPACTION_GRADER_MODEL: "cursor/grok-4.7",
@@ -394,13 +395,13 @@ test.skipIf(posixOnly)("the import model is rejected when it is the model under 
   }
 })
 
-test.skipIf(posixOnly)("the default model ids are distinct spellings", () => {
+test.skipIf(posixOnly)("the default model ids are distinct spellings", async () => {
   // cursor/default, cursor/composer-2.5, and cursor/grok-4.7 differ as ids.
   // The check does not ask what cursor/default routes to. Another setup is
   // selected with the three env overrides.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-defaults-"))
   try {
-    const defaults = runEval(tmp, {})
+    const defaults = await runEval(tmp, {})
     const defaultsOutput = `${defaults.stdout}${defaults.stderr}`
     expect(defaults.status, defaultsOutput).toBe(1)
     expect(defaultsOutput).toContain("EVAL_COMPACTION models live=cursor/default other=cursor/composer-2.5 grader=cursor/grok-4.7")
@@ -410,7 +411,7 @@ test.skipIf(posixOnly)("the default model ids are distinct spellings", () => {
     expect(defaultsOutput).toContain("missing=compaction-eval-missing-bin")
     expect(fs.readdirSync(tmp), defaultsOutput).toEqual([])
 
-    const sameDefault = runEval(tmp, {
+    const sameDefault = await runEval(tmp, {
       OPENCODE_LIVE_MODEL: "cursor/default",
       OPENCODE_COMPACTION_GRADER_MODEL: "cursor/default#high",
       OPENCODE_EVAL_OTHER_MODEL: "default",
@@ -573,10 +574,11 @@ test("S3 fails when only the second summary loses a fact", () => {
   }
 })
 
-function runEval(tmp: string, extra: Record<string, string>) {
-  return noteProcess("compaction-eval.sh", spawnSync("bash", [path.join(root, "scripts/compaction-eval.sh")], {
+async function runEval(tmp: string, extra: Record<string, string>) {
+  let output = ""
+  let result: { status: number | null; stdout: string; stderr: string; error?: Error } | undefined
+  const child = execFile("bash", [path.join(root, "scripts/compaction-eval.sh")], {
     encoding: "utf8",
-    timeout: 55_000,
     maxBuffer: 4 * 1024 * 1024,
     env: {
       ...process.env,
@@ -597,7 +599,30 @@ function runEval(tmp: string, extra: Record<string, string>) {
       OPENCODE_COMPACTION_GRADER_MODEL: "",
       ...extra,
     },
-  }))
+  }, (error, stdout, stderr) => {
+    const status = !error ? 0 : typeof error.code === "number" ? error.code : null
+    result = noteProcess("compaction-eval.sh", { status, stdout, stderr, error: error ?? undefined })
+  })
+  // The driver performs three complete imports. Bound a stalled run, even
+  // under load, without charging the third for the first two. Count only the
+  // expected run markers, never arbitrary log activity.
+  child.stdout?.on("data", chunk => { output += chunk })
+  try {
+    const major = extra.EVAL_COMPACTION_MAJORS?.split("|")[0]
+    if (major) {
+      for (const run of [2, 3]) {
+        const next = `EVAL_COMPACTION major=${major} scenario=s4 run=${run}\n`
+        await waitUntil(() => !!result || output.includes(next), 55_000)
+      }
+    }
+    await waitUntil(() => !!result, 55_000)
+    return result!
+  } finally {
+    if (!result) {
+      child.kill("SIGTERM")
+      await waitUntil(() => !!result)
+    }
+  }
 }
 
 function pathWithoutOpenCode(): string {
@@ -637,7 +662,8 @@ function fakeHost(tmp: string, names: string[]): string {
   return `${bin}:${pathWithoutOpenCode()}`
 }
 
-test.skipIf(posixOnly).each(["1", "2"])("the OpenCode %s eval imports a durable summary and grades without tools", (major) => {
+const plantCases = [["1", false], ["2", false], ["1", true], ["2", true]] as const
+test.skipIf(posixOnly).each(plantCases)("OpenCode %s compaction eval (failed plant: %s)", async (major, failPlant) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-driver-"))
   try {
     const calls = path.join(tmp, "calls")
@@ -652,22 +678,23 @@ test.skipIf(posixOnly).each(["1", "2"])("the OpenCode %s eval imports a durable 
       OPENCODE_CONFIG_PROJECT_DISABLE: "0",
       COMP_FAKE_CALLS: calls,
     }
-    const ok = runEval(tmp, options)
+    if (failPlant) {
+      const failed = await runEval(tmp, { ...options, COMP_FAKE_FAIL_PLANT: "1" })
+      expect(failed.status, failed.stdout + failed.stderr).toBe(1)
+      expect(failed.stdout).toContain("EVAL_COMPACTION=failed")
+      expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(Array(3).fill("Record"))
+      return
+    }
+    const ok = await runEval(tmp, options)
     const output = ok.stdout + ok.stderr
     expect(ok.status, `${ok.error ?? ""}\n${output.slice(-8000)}`).toBe(0)
     expect(output).toContain(`scenario=s4 major=${major} result=passed`)
     expect(fs.readFileSync(calls, "utf8").match(/^grade$/gm)).toHaveLength(3)
     expect(fs.readdirSync(tmp).some((name) => name.startsWith("compaction-eval."))).toBe(false)
-
-    fs.writeFileSync(calls, "")
-    const failed = runEval(tmp, { ...options, COMP_FAKE_FAIL_PLANT: "1" })
-    expect(failed.status, failed.stdout + failed.stderr).toBe(1)
-    expect(failed.stdout).toContain("EVAL_COMPACTION=failed")
-    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(Array(3).fill("Record"))
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
-}, 65_000)
+}, 180_000)
 
 test.skipIf(posixOnly)("the live harness requires two durable summaries and recall on the planted conversation on both majors", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-live-driver-"))

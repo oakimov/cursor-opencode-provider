@@ -38,10 +38,10 @@ test("compaction contracts accept this tree", () => {
   expect(result.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=COMPACTION_CONTRACTS:passed")
 })
 
-test.skipIf(posixOnly)("live compaction follows the live trust rule and a compaction diff", () => {
+function invoke(diff: string | null, trust: boolean, extra: Record<string, string> = {}) {
   const base = "b".repeat(40)
   const head = "a".repeat(40)
-  const invoke = (diff: string | null, trust: boolean, extra: Record<string, string> = {}) => spawnSync("bash", ["-c", `
+  return noteProcess(`isolated-check --live-compaction diff=${diff} trust=${trust}`, spawnSync("bash", ["-c", `
     set -euo pipefail
     source scripts/isolated-check.sh
     check_install_harness_deps() { return 0; }
@@ -95,8 +95,10 @@ test.skipIf(posixOnly)("live compaction follows the live trust rule and a compac
       OTHER_SHA: "",
       ...extra,
     },
-  })
+  }))
+}
 
+test.skipIf(posixOnly)("live compaction follows the live trust rule and a compaction diff", () => {
   const docs = invoke("README.md", true)
   expect(docs.status, docs.stdout + docs.stderr).toBe(0)
   expect(docs.stdout).toContain("LIVE_PRICING=skipped (no pricing changes)")
@@ -117,41 +119,6 @@ test.skipIf(posixOnly)("live compaction follows the live trust rule and a compac
   expect(touched.stdout).toContain("COMPACTION_RETRY_CONTRACTS=passed")
   expect(touched.stdout, `${touched.stdout}\n${touched.stderr}`).toContain("LIVE_COMPACTION_DIFF=src/language-model.ts")
   expect(touched.stdout).toContain("COMPACTION_INVOKED")
-
-  const mismatchSha = "c".repeat(40)
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-trust-"))
-  try {
-    for (const changed of ["src/host-steer.ts", "src/host-history-rewrite.ts", "src/lost-request.ts", "src/protocol/turn-provenance.ts",
-      "src/compaction-marker.ts", "src/protocol/conversation-state.ts"]) {
-      const history = invoke(changed, true)
-      expect(history.status, `${changed}\n${history.stdout}\n${history.stderr}`).toBe(0)
-      expect(history.stdout, changed).toContain(`LIVE_COMPACTION_DIFF=${changed}`)
-      expect(history.stdout, changed).toContain("COMPACTION_INVOKED")
-      expect(history.stdout, changed).toContain("KEY_PRESENT=1")
-      expect(history.stdout + history.stderr, changed).not.toContain("test-only-no-credential")
-
-      const withheld = invoke(changed, false)
-      expect(withheld.status, `${changed}\n${withheld.stdout}\n${withheld.stderr}`).toBe(3)
-      expect(withheld.stdout, changed).toContain("LIVE_COMPACTION=skipped")
-      expect(withheld.stdout, changed).toContain("CURSOR_API_KEY was not passed")
-      expect(withheld.stdout, changed).not.toContain("COMPACTION_INVOKED")
-      expect(withheld.stdout, changed).not.toContain("KEY_PRESENT=1")
-      expect(withheld.stdout + withheld.stderr, changed).not.toContain("test-only-no-credential")
-
-      const mismatch = invoke(changed, true, {
-        MISMATCH_AFTER: "1",
-        OTHER_SHA: mismatchSha,
-        REVPARSE_COUNT_FILE: path.join(scratch, changed.replaceAll("/", "-")),
-      })
-      expect(mismatch.status, `${changed}\n${mismatch.stdout}\n${mismatch.stderr}`).toBe(2)
-      expect(mismatch.stderr, changed).toContain("Refusing to forward the key")
-      expect(mismatch.stdout + mismatch.stderr, changed).not.toContain("COMPACTION_INVOKED")
-      expect(mismatch.stdout + mismatch.stderr, changed).not.toContain("KEY_PRESENT=1")
-      expect(mismatch.stdout + mismatch.stderr, changed).not.toContain("test-only-no-credential")
-    }
-  } finally {
-    fs.rmSync(scratch, { recursive: true, force: true })
-  }
   expect(touched.stdout).toContain("KEY_PRESENT=1")
   expect(touched.stdout).not.toContain("test-only-no-credential")
 
@@ -160,6 +127,43 @@ test.skipIf(posixOnly)("live compaction follows the live trust rule and a compac
   expect(unavailable.stdout).toContain("LIVE_COMPACTION_DIFF=unavailable")
   expect(unavailable.stdout).not.toContain("COMPACTION_INVOKED")
 }, 30_000)
+
+test.skipIf(posixOnly).each([
+  "src/host-steer.ts", "src/host-history-rewrite.ts", "src/lost-request.ts", "src/protocol/turn-provenance.ts",
+  "src/compaction-marker.ts", "src/protocol/conversation-state.ts",
+])("live compaction forwards credentials only for the trusted revision changing %s", changed => {
+  const mismatchSha = "c".repeat(40)
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-trust-"))
+  try {
+    const history = invoke(changed, true)
+    expect(history.status, `${changed}\n${history.stdout}\n${history.stderr}`).toBe(0)
+    expect(history.stdout, changed).toContain(`LIVE_COMPACTION_DIFF=${changed}`)
+    expect(history.stdout, changed).toContain("COMPACTION_INVOKED")
+    expect(history.stdout, changed).toContain("KEY_PRESENT=1")
+    expect(history.stdout + history.stderr, changed).not.toContain("test-only-no-credential")
+
+    const withheld = invoke(changed, false)
+    expect(withheld.status, `${changed}\n${withheld.stdout}\n${withheld.stderr}`).toBe(3)
+    expect(withheld.stdout, changed).toContain("LIVE_COMPACTION=skipped")
+    expect(withheld.stdout, changed).toContain("CURSOR_API_KEY was not passed")
+    expect(withheld.stdout, changed).not.toContain("COMPACTION_INVOKED")
+    expect(withheld.stdout, changed).not.toContain("KEY_PRESENT=1")
+    expect(withheld.stdout + withheld.stderr, changed).not.toContain("test-only-no-credential")
+
+    const mismatch = invoke(changed, true, {
+      MISMATCH_AFTER: "1",
+      OTHER_SHA: mismatchSha,
+      REVPARSE_COUNT_FILE: path.join(scratch, changed.replaceAll("/", "-")),
+    })
+    expect(mismatch.status, `${changed}\n${mismatch.stdout}\n${mismatch.stderr}`).toBe(2)
+    expect(mismatch.stderr, changed).toContain("Refusing to forward the key")
+    expect(mismatch.stdout + mismatch.stderr, changed).not.toContain("COMPACTION_INVOKED")
+    expect(mismatch.stdout + mismatch.stderr, changed).not.toContain("KEY_PRESENT=1")
+    expect(mismatch.stdout + mismatch.stderr, changed).not.toContain("test-only-no-credential")
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true })
+  }
+})
 
 test("compaction contracts fail when the prepend cap or the summarize action changes", () => {
   const directory = copySubject()

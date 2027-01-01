@@ -27,6 +27,7 @@ import {
 } from "../src/protocol/session-edits.js"
 import { clearCheckpoint, getCheckpoint, resetCheckpointsForTests, setCheckpoint } from "../src/protocol/checkpoint.js"
 import { encodeMessage } from "../src/protocol/messages.js"
+import { heldTimers } from "./short-timers.js"
 import { resolveConversationCacheTtlMs } from "../src/shared.js"
 
 const roots: string[] = []
@@ -141,6 +142,7 @@ const otherGraph = async () => {
   symlinkSync(resolve(import.meta.dir, "../node_modules"), join(graph, "node_modules"), process.platform === "win32" ? "junction" : "dir")
   const load = (file: string) => import(pathToFileURL(join(graph, "src", file)).href)
   return {
+    binding: await load("protocol/conversation-bind.ts") as typeof import("../src/protocol/conversation-bind.js"),
     state: await load("protocol/conversation-state.ts") as typeof import("../src/protocol/conversation-state.js"),
     checkpoint: await load("protocol/checkpoint.ts") as typeof import("../src/protocol/checkpoint.js"),
     frozen: await load("context/frozen.ts") as typeof import("../src/context/frozen.js"),
@@ -206,6 +208,57 @@ test("a copy behind another copy's newer save restores it", async () => {
     expect(other.checkpoint.getCheckpoint(conversationId)).toEqual(newer)
   } finally {
     other.persistence.resetConversationPersistenceForTests()
+    resetCheckpointsForTests()
+  }
+})
+
+test("a reset in another copy retires the idle graph when the session returns here", async () => {
+  const cache = root()
+  const other = await otherGraph()
+  const sessionKey = "idle-reset"
+  const conversationId = peekConversationId(sessionKey)
+  const requestContext = { rules_info_complete: true }
+  try {
+    setCheckpoint(conversationId, checkpointBytes)
+    await persistConversationState(cache, { sessionKey, conversationId, requestContext })
+    const next = other.binding.bindConversationId(sessionKey, { reset: true }).conversationId
+    other.checkpoint.setCheckpoint(next, checkpointBytes)
+    await other.state.persistConversationState(cache, { sessionKey, conversationId: next, requestContext })
+    expect(getCheckpoint(conversationId)).toEqual(checkpointBytes)
+    expect((await hydrateConversationState(cache, sessionKey))?.conversationId).toBe(next)
+    expect(getCheckpoint(conversationId)).toBeUndefined()
+    expect(getCheckpoint(next)).toEqual(checkpointBytes)
+  } finally {
+    other.persistence.resetConversationPersistenceForTests()
+    other.state.resetSnapshotGenerationsForTests()
+    resetCheckpointsForTests()
+  }
+})
+
+test("another copy advancing an idle session during refill wins over the evicted generation", async () => {
+  const cache = root()
+  const other = await otherGraph()
+  using idle = heldTimers(ms => ms === 900_000)
+  const sessionKey = "refill-race"
+  const conversationId = peekConversationId(sessionKey)
+  const input = { sessionKey, conversationId, requestContext: { rules_info_complete: true } }
+  const newer = Uint8Array.of(42, 4, 8, 7, 16, 9)
+  try {
+    setCheckpoint(conversationId, checkpointBytes)
+    await persistConversationState(cache, input)
+    idle.elapse()
+    expect(getCheckpoint(conversationId)).toBeUndefined()
+    setConversationPersistenceHookForTests(async phase => {
+      if (phase !== "full-decode") return
+      setConversationPersistenceHookForTests()
+      other.checkpoint.setCheckpoint(conversationId, newer)
+      await other.state.persistConversationState(cache, input)
+    })
+    expect((await hydrateConversationState(cache, sessionKey))?.replacesCopyState).toBe(true)
+    expect(getCheckpoint(conversationId)).toEqual(newer)
+  } finally {
+    other.persistence.resetConversationPersistenceForTests()
+    other.state.resetSnapshotGenerationsForTests()
     resetCheckpointsForTests()
   }
 })

@@ -1,8 +1,9 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
-import { spawnSync } from "node:child_process"
+import { spawnSync, type SpawnSyncReturns } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { noteProcess } from "./diagnostics.js"
 import { posixOnly } from "./platform.js"
 
 const root = path.resolve(import.meta.dir, "..")
@@ -41,7 +42,12 @@ test("alias contracts fail when a short id no longer selects its tuple", () => {
   }
 }, 60_000)
 
-test.skipIf(posixOnly)("the isolated contract uses the trusted harness file and the subject's implementation", () => {
+function withIsolatedCatalog(check: (fixture: {
+  subject: string
+  catalog: string
+  implementation: (broken: boolean, empty?: boolean, swapped?: boolean) => string
+  run: () => SpawnSyncReturns<string>
+}) => void) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "review-model-contract-"))
   const subject = path.join(directory, "subject")
   const trusted = path.join(directory, "trusted")
@@ -73,12 +79,20 @@ test.skipIf(posixOnly)("the isolated contract uses the trusted harness file and 
       }))
     }
   `
-  const run = () => spawnSync("bash", [
+  const run = () => noteProcess("isolate-run review-model-contracts.mjs", spawnSync("bash", [
     "scripts/isolate-run.sh", "--src", subject, "--tool", "bun",
     "--ro-bind", `${trusted}:/opt/harness/scripts`,
     "--", "bun", "/opt/harness/scripts/review-model-contracts.mjs", "/src",
-  ], { cwd: root, encoding: "utf8" })
+  ], { cwd: root, encoding: "utf8" }))
   try {
+    check({ subject, catalog, implementation, run })
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+test.skipIf(posixOnly)("the isolated contract uses the trusted harness file and the subject's implementation", () => {
+  withIsolatedCatalog(({ catalog, implementation, run }) => {
     fs.writeFileSync(catalog, implementation(true))
     const broken = run()
     expect(broken.status, broken.stderr).toBe(1)
@@ -88,24 +102,37 @@ test.skipIf(posixOnly)("the isolated contract uses the trusted harness file and 
     const fixed = run()
     expect(fixed.status, fixed.stderr).toBe(0)
     expect(fixed.stdout.match(/MODEL_CONTRACT=.*:passed/g)).toHaveLength(3)
+  })
+})
+
+test.skipIf(posixOnly)("the isolated contract detects missing variants", () => {
+  withIsolatedCatalog(({ catalog, implementation, run }) => {
     fs.writeFileSync(catalog, implementation(false, true))
     const empty = run()
     expect(empty.status, empty.stderr).toBe(1)
     expect(empty.stderr).toContain("lost an upstream tuple")
-    for (const [expression, diagnostic] of [
-      ['.map(choice => ({...choice, id: choice.id + "-changed"}))', "changed an original display-label selection"],
-      ['.map(choice => ({...choice, settings: {cursorVariantParameters: [{id:"invented",value:"invented"}]}}))', "published a tuple absent from discovery"],
-      ['.flatMap(choice => [choice, choice])', "invalid or duplicate ids"],
-      ['.map(choice => ({...choice, id:"__proto__"}))', "object-control variant id"],
-    ]) {
-      const valid = implementation(false)
-      const original = "Object.entries(source.variants).map(([id, settings]) => ({id, settings}))"
-      expect(valid.includes(original)).toBe(true)
-      fs.writeFileSync(catalog, valid.replace(original, original + expression))
-      const mutated = run()
-      expect(mutated.status, mutated.stderr).toBe(1)
-      expect(mutated.stderr).toContain(diagnostic!)
-    }
+  })
+})
+
+test.skipIf(posixOnly).each([
+  ["changed an original display-label selection", '.map(choice => ({...choice, id: choice.id + "-changed"}))'],
+  ["published a tuple absent from discovery", '.map(choice => ({...choice, settings: {cursorVariantParameters: [{id:"invented",value:"invented"}]}}))'],
+  ["invalid or duplicate ids", '.flatMap(choice => [choice, choice])'],
+  ["object-control variant id", '.map(choice => ({...choice, id:"__proto__"}))'],
+] as const)("the isolated contract reports %s", (diagnostic, expression) => {
+  withIsolatedCatalog(({ catalog, implementation, run }) => {
+    const valid = implementation(false)
+    const original = "Object.entries(source.variants).map(([id, settings]) => ({id, settings}))"
+    expect(valid.includes(original)).toBe(true)
+    fs.writeFileSync(catalog, valid.replace(original, original + expression))
+    const mutated = run()
+    expect(mutated.status, mutated.stderr).toBe(1)
+    expect(mutated.stderr).toContain(diagnostic)
+  })
+})
+
+test.skipIf(posixOnly)("the isolated contract detects swapped models and wrong wire ids", () => {
+  withIsolatedCatalog(({ catalog, implementation, run }) => {
     fs.writeFileSync(catalog, implementation(false).replace("modelID:entry.options.cursorModelId", 'modelID:"wrong-wire-id"'))
     const wire = run()
     expect(wire.status, wire.stderr).toBe(1)
@@ -115,7 +142,11 @@ test.skipIf(posixOnly)("the isolated contract uses the trusted harness file and 
     expect(swapped.status, swapped.stderr).toBe(1)
     expect(swapped.stderr).toContain("assigned a tuple to the wrong model")
     expect(swapped.stderr).toContain("example=two-model")
+  })
+})
 
+test.skipIf(posixOnly)("the isolated contract reports both majors' failures together", () => {
+  withIsolatedCatalog(({ subject, catalog, implementation, run }) => {
     const classic = path.join(subject, "src/model-config.ts")
     const source = fs.readFileSync(classic, "utf8")
     const options = "options: {cursorModelId:model.id}"
@@ -126,9 +157,7 @@ test.skipIf(posixOnly)("the isolated contract uses the trusted harness file and 
     expect(combined.status, combined.stderr).toBe(1)
     expect(combined.stderr).toContain("OpenCode 1.x published invalid catalog rates")
     expect(combined.stderr).toContain("OpenCode 2.x advertises the reserved default id")
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true })
-  }
+  })
 })
 
 // Stub process invocations, while keeping the real result reader and gate.

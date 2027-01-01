@@ -11,6 +11,7 @@ import http2 from "node:http2"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { heldTimers } from "./short-timers.js"
 import { directoryLinkType } from "./platform.js"
 import { pathToFileURL } from "node:url"
 import { APICallError, type JSONValue, type LanguageModelV3CallOptions, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
@@ -343,9 +344,14 @@ async function setupWithoutModels(ctx: PluginContext): Promise<() => Promise<voi
 const summaryCopy = () => user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
 
 describe("native compaction", () => {
-  it("summarizes the idle conversation in place, and the next turn continues on the summary's checkpoint", async () => {
+  it.each([false, true])("summarizes in place and continues on the summary checkpoint (idle eviction: %s)", async evict => {
+    using idle = heldTimers(ms => ms === 900_000)
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })
+    if (evict) {
+      idle.elapse()
+      expect(getCheckpoint(runs[0]!.request.conversation_id)).toBeUndefined()
+    }
     const parts = await compaction([user("<conversation>\n[User]: Hello\n</conversation>\n\nSummarize.")])
     expect(textOf(parts)).toBe("CURSOR SUMMARY")
     const finish = parts.find((part) => part.type === "finish")
@@ -359,6 +365,10 @@ describe("native compaction", () => {
     // Cursor asks for the request context; the Run carries none of its own.
     expect(summarize.action.user_message_action?.request_context).toBeUndefined()
 
+    if (evict) {
+      idle.elapse()
+      expect(getCheckpoint(summarize.conversation_id)).toBeUndefined()
+    }
     // OpenCode 1.x after a compaction that kept no tail: its request, the summary, the next message.
     await read({ prompt: [user("What did we do so far?"), assistant("CURSOR SUMMARY"), user("Next")], tools })
     const next = runs[2]!.request
