@@ -3,6 +3,7 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
+import { noteProcess } from "./diagnostics.js"
 
 // The debug switch is read once at module load, so each case runs a child
 // process with tracing on against a local HTTP/2 server and reads its log.
@@ -29,7 +30,7 @@ client.request = (...args) => {
 
 const CONNECT_MODULE = pathToFileURL(path.resolve(import.meta.dir, "../src/transport/connect.ts")).href
 
-function childScript(onServerStream: string, run: string, clientSetup = ""): string {
+function childScript(run: string, clientSetup = ""): string {
   return `
 import http2 from "node:http2"
 import { bidiRunStream, cacheHttp2SessionForTests } from ${JSON.stringify(CONNECT_MODULE)}
@@ -45,7 +46,6 @@ server.on("stream", (stream) => {
   stream.on("data", () => {})
   // One Connect frame: flags 0, length 1, payload 0x2a.
   stream.write(Uint8Array.of(0, 0, 0, 0, 1, 42))
-  ${onServerStream}
   arrived(stream)
 })
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
@@ -98,7 +98,8 @@ async function streamClosedTraces(
     const code = await child.exited
     clearTimeout(timer)
     // The stream's `close` trace is written before its session lets the child exit.
-    expect({ code, stderr: (await stderr).replace(/^\[cursor-provider\].*\n/gm, "") })
+    const result = noteProcess(file, { status: code, stderr: await stderr })
+    expect({ code, stderr: result.stderr.replace(/^\[cursor-provider\].*\n/gm, "") })
       .toEqual({ code: 0, stderr: "" })
     const lines = (await fs.readFile(log, "utf8")).split("\n")
     return lines.filter((line) => match.test(line)).map((line) => line.replace(/^\[[^\]]*\] /, ""))
@@ -109,7 +110,7 @@ async function streamClosedTraces(
 
 describe("Run stream close trace", () => {
   it("writes a line per received frame only at CURSOR_PROVIDER_DEBUG=2", async () => {
-    const script = childScript("", `
+    const script = childScript(`
 const controller = undefined
 ${OPEN_REQUEST}
 run.destroy()
@@ -123,7 +124,7 @@ run.destroy()
   }, 30_000)
 
   it("does not record a destroyed Run as aborted by remote", async () => {
-    const traces = await streamClosedTraces(childScript("", `
+    const traces = await streamClosedTraces(childScript(`
 const controller = undefined
 ${OPEN_REQUEST}
 run.destroy()
@@ -132,7 +133,7 @@ run.destroy()
   }, 15_000)
 
   it("does not record a Run closed by its abort signal as aborted by remote", async () => {
-    const traces = await streamClosedTraces(childScript("", `
+    const traces = await streamClosedTraces(childScript(`
 const controller = new AbortController()
 ${OPEN_REQUEST}
 controller.abort()
@@ -145,7 +146,7 @@ controller.abort()
     ["run.end() then run.destroy()", "run.end()\nrun.destroy()"],
   ] as const) {
     it(`does not record Bun 1.3's error for our own CANCEL after ${label}`, async () => {
-      const traces = await streamClosedTraces(childScript("", `
+      const traces = await streamClosedTraces(childScript(`
 const controller = undefined
 ${OPEN_REQUEST}
 ${close}
@@ -154,19 +155,26 @@ ${close}
     }, 15_000)
   }
 
-  it("still records a reset from Cursor as a remote abort", async () => {
-    const traces = await streamClosedTraces(childScript(
-      `setTimeout(() => stream.close(http2.constants.NGHTTP2_CANCEL), 100)`,
-      `
+  it("reports the server reset after the client receives a frame", async () => {
+    const traces = await streamClosedTraces(childScript(`
 const controller = undefined
 ${OPEN_REQUEST}
-`,
-    ))
+server.ref()
+try {
+  const terminal = new Promise(resolve => run.onTerminal(resolve))
+  const peer = await serverStream
+  peer.close(http2.constants.NGHTTP2_CANCEL)
+  const event = await terminal
+  if (event.kind !== "remote-error") throw new Error("expected a remote stream error, got " + event.kind)
+} finally {
+  server.unref()
+}
+`))
     // Node and Bun 1.4 report the reset as `aborted`; Bun 1.3 as a stream error.
     const closed = traces.filter((line) => line.startsWith("h2 stream closed"))
     expect(closed).toHaveLength(1)
     expect(closed[0]).toMatch(
-      /^h2 stream closed \(status=200, local=false, err=(Cursor Run stream aborted by remote|Stream closed with error code NGHTTP2_CANCEL)\)$/,
+      /^h2 stream closed \(status=200, local=false, err=(Cursor Run stream aborted before local close|Stream closed with error code NGHTTP2_CANCEL)\)$/,
     )
   }, 15_000)
 })

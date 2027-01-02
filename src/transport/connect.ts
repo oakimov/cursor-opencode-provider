@@ -575,12 +575,13 @@ function timeoutMs(name: string, value: number | undefined, fallback: number): n
   return resolved
 }
 
-function toTransportError(value: unknown, fallback: string): CursorTransportError {
+function toTransportError(value: unknown, fallback: string, rstCode?: number): CursorTransportError {
   if (value instanceof CursorTransportError) return value
   return new CursorTransportError(fallback, {
     transient: true,
     replaySafe: true,
-    code: errorCode(value),
+    code: errorCode(value) ?? (rstCode === http2.constants.NGHTTP2_CANCEL ? "ERR_HTTP2_STREAM_CANCEL" : undefined),
+    rstCode,
     cause: value,
   })
 }
@@ -1023,6 +1024,12 @@ export async function bidiRunStream(
   let responseHeaders: Record<string, unknown> = {}
   let responseTrailers: Record<string, unknown> = {}
   let rawStreamError: unknown
+  let aborted = false
+  let resetCode: number | undefined
+  const cancelled = () => resetCode === undefined ? aborted : resetCode === http2.constants.NGHTTP2_CANCEL
+  const abortMessage = "Cursor Run stream aborted before local close"
+  let endFrameSeen = false
+  let halfCloseTimer: ReturnType<typeof setTimeout> | undefined
   let streamFailure: CursorProviderError | null = null
   let terminalEvent: BidiTerminalEvent | undefined
   let terminalSettlementScheduled = false
@@ -1046,17 +1053,24 @@ export async function bidiRunStream(
   const observedFailure = (): CursorProviderError | undefined => {
     if (streamFailure) return streamFailure
     if (responseStatus !== 0 && responseStatus !== 200) {
-      streamFailure = cursorRunHttpError(responseStatus, responseHeaders)
-      return streamFailure
+      return cursorRunHttpError(responseStatus, responseHeaders)
     }
     const grpcStatus = responseTrailers["grpc-status"] ?? responseHeaders["grpc-status"]
     if (grpcStatus !== undefined && String(grpcStatus) !== "0") {
-      streamFailure = cursorRunGrpcError(String(grpcStatus), responseHeaders, responseTrailers)
-      return streamFailure
+      return cursorRunGrpcError(String(grpcStatus), responseHeaders, responseTrailers)
     }
     if (rawStreamError) {
-      streamFailure = toTransportError(rawStreamError, "Cursor Run transport interrupted")
-      return streamFailure
+      const error = toTransportError(rawStreamError, "Cursor Run transport interrupted", resetCode)
+      if (backpressured) error.replaySafe = false
+      return error
+    }
+    if (aborted || resetCode !== undefined) {
+      return new CursorTransportError(cancelled() ? abortMessage : "Cursor Run stream reset", {
+        transient: true,
+        replaySafe: !backpressured,
+        rstCode: resetCode,
+        code: cancelled() ? "ERR_HTTP2_STREAM_CANCEL" : "ERR_HTTP2_STREAM_ERROR",
+      })
     }
     return undefined
   }
@@ -1069,6 +1083,7 @@ export async function bidiRunStream(
   }
   const settleTerminal = (event: BidiTerminalEvent) => {
     if (terminalEvent) return
+    clearTimeout(halfCloseTimer)
     terminalEvent = event
     for (const listener of terminalListeners) {
       try { listener(event) } catch { /* observers cannot destabilize teardown */ }
@@ -1151,6 +1166,9 @@ export async function bidiRunStream(
     // A refused stream leaves the connection serving other Runs; close() lets them drain.
     retireCachedSession(origin, session)
     rawStreamError = undefined
+    aborted = false
+    resetCode = undefined
+    endFrameSeen = false
     writable = true
     remotelyClosed = false
     connectionLost = false
@@ -1199,7 +1217,10 @@ export async function bidiRunStream(
       unanswered = undefined
       notifyResend(false)
     }
+    // A competing write can see the error before the reset or trailers arrive.
+    // Cache the failure only when the reader and blocked writers settle.
     const failure = observedFailure()
+    if (failure) streamFailure = failure
     finishInbound(failure)
     stopInboundReader()
     settleTerminal(
@@ -1208,8 +1229,17 @@ export async function bidiRunStream(
         : { kind: "remote-clean-close" },
     )
   }
-  const scheduleTerminalSettlement = () => {
+  const scheduleTerminalSettlement = (responseEnd = false) => {
     if (terminalEvent || terminalSettlementScheduled) return
+    // Bun can emit a bare end a turn before CANCEL. A response may also end
+    // without ever closing a blocked request, so bound the wait in that case.
+    if (responseEnd && responseStatus === 200 && !endFrameSeen && !resetCode &&
+        !responseTrailers["grpc-status"] && !responseHeaders["grpc-status"]) {
+      clearReadIdleTimer()
+      halfCloseTimer ??= setTimeout(settleObservedTerminal, 25)
+      return
+    }
+    clearTimeout(halfCloseTimer)
     terminalSettlementScheduled = true
     // HTTP/2 often emits end/aborted immediately before error/close. One turn
     // lets the strongest terminal metadata win.
@@ -1246,7 +1276,10 @@ export async function bidiRunStream(
     if (consumed < merged.length) pendingChunks.push(merged.subarray(consumed))
     for (const frame of parsed) {
       frameArrivals.set(frame, ++lastArrival)
-      if (compress && frame.flags & FLAG_END_STREAM) noteCompressionStatus(endStreamStatus(frame))
+      if (frame.flags & FLAG_END_STREAM) {
+        endFrameSeen = true
+        if (compress) noteCompressionStatus(endStreamStatus(frame))
+      }
       enqueueFrame(frame)
     }
   }
@@ -1267,7 +1300,10 @@ export async function bidiRunStream(
     const replaced = () => generation !== streamGeneration
     let terminalSeen = false
     const noteConnectionState = () => {
-      if (target.rstCode === http2.constants.NGHTTP2_REFUSED_STREAM) refusedByCursor = true
+      // The runtime may expose the reset on only one of aborted/error/close.
+      const reset = target.rstCode
+      if (!locallyClosed && Number.isInteger(reset) && reset > 0) resetCode ??= reset
+      if (reset === http2.constants.NGHTTP2_REFUSED_STREAM) refusedByCursor = true
       if (terminalSeen) return
       terminalSeen = true
       connectionLost = owner.destroyed || _http2SessionTransportLost.has(owner)
@@ -1306,19 +1342,14 @@ export async function bidiRunStream(
       // Node and Bun also emit `aborted` for our own CANCEL reset while the
       // request side is still open; every local close sets the flag first.
       if (locallyClosed) return
-      rawStreamError ??= new CursorTransportError("Cursor Run stream aborted by remote", {
-        transient: true,
-        replaySafe: true,
-        rstCode: target.rstCode,
-        code: "ERR_HTTP2_STREAM_CANCEL",
-      })
+      aborted = true
       scheduleTerminalSettlement()
     })
     target.on("end", () => {
       if (replaced()) return
       noteConnectionState()
       writable = false
-      scheduleTerminalSettlement()
+      scheduleTerminalSettlement(true)
     })
     target.on("close", () => {
       releaseHttp2Session(owner)
@@ -1333,10 +1364,10 @@ export async function bidiRunStream(
         // them; the next Run opens a fresh HTTP/2 session.
         retireCachedSession(origin, owner)
       }
-      trace(
-        `h2 stream closed (status=${responseStatus}, local=${locallyClosed}, ` +
-          `err=${rawStreamError instanceof Error ? rawStreamError.message : "none"})`,
-      )
+      const reason = rawStreamError instanceof Error ? rawStreamError.message
+        : cancelled() ? abortMessage
+        : resetCode ? `HTTP/2 RST ${resetCode}` : "none"
+      trace(`h2 stream closed (status=${responseStatus}, local=${locallyClosed}, err=${reason})`)
       scheduleTerminalSettlement()
     })
   }
@@ -1434,17 +1465,12 @@ export async function bidiRunStream(
       return new Promise<void>((resolve, reject) => {
         let settled = false
         let target = stream
-        let failLater: (() => void) | undefined
         const detach = () => {
           target.removeListener("drain", onDrain)
-          target.removeListener("error", onError)
-          target.removeListener("close", onClose)
           resendListeners.delete(onResend)
         }
         const attach = () => {
           target.once("drain", onDrain)
-          target.once("error", onError)
-          target.once("close", onClose)
           if (unanswered || resending) resendListeners.add(onResend)
         }
         const finish = (error?: CursorProviderError) => {
@@ -1456,37 +1482,16 @@ export async function bidiRunStream(
           else resolve()
         }
         const onDrain = () => {
+          if (target !== stream || resending || streamUnusable()) return
           backpressured = false
           finish()
         }
-        const failOnError = (cause: Error) => {
-          streamFailure ??= toTransportError(cause, "Cursor Run stream drain failed")
-          streamFailure.replaySafe = false
-          finish(streamFailure)
-        }
-        const failOnClose = () => {
-          finish(
-            locallyClosed
-              ? new CursorLocalCancellationError("Cursor Run stream closed locally during drain")
-              : observedFailure() ?? new CursorRunInterruptedError("Cursor Run stream closed before drain"),
-          )
-        }
-        // While the Run may still go out on a new connection, that decision settles the wait.
-        const mayResend = () => !locallyClosed && (unanswered !== undefined || resending !== undefined)
-        const onError = (cause: Error) => {
-          if (!mayResend()) return failOnError(cause)
-          failLater ??= () => failOnError(cause)
-        }
-        const onClose = () => {
-          if (!mayResend()) return failOnClose()
-          failLater ??= failOnClose
-        }
+        // A failed drain shares the reader's terminal error. Rejecting it on
+        // the first error or close loses later reset codes and trailers.
         const onResend = (resent: boolean) => {
-          if (settled) return
-          if (!resent) return (failLater ?? failOnClose)()
+          if (settled || !resent) return
           detach()
           target = stream
-          failLater = undefined
           if (!backpressured) return finish()
           attach()
         }

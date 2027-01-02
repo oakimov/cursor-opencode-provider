@@ -355,6 +355,9 @@ recognize matching completions too. Follow-ups retain
 checkpoints received while opening the new Run. Two resumed attempts that stream without saving a
 checkpoint end the turn.
 History recovery keeps completed results from earlier resumed Runs too.
+Timing and model usage updates do not count as tool results. If a retry stops,
+check which tools finished before continuing. The error includes the HTTP/2
+reset code when the runtime supplies one.
 Completed inline catalog lookups do not block it; unfinished, spilled, malformed,
 and unknown server-side work still do. For recovery metadata without prompts or
 tool payloads, set `CURSOR_PROVIDER_RECOVERY_DEBUG=1` before starting the host.

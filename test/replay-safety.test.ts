@@ -808,6 +808,38 @@ describe("Cursor CLI 2026.09.28 frame shapes", () => {
     })
   }
 
+  // The 2.0.25 and 2.0.31 agent hosts also send timing and model usage.
+  it("accepts a single microsecond timestamp alongside a recognized update", () => {
+    const micros = [...varint(1001 << 3), 1]
+    const analyze = (extra: number[]) => analyzeReplayFrame(Uint8Array.from(update(1, text, extra)),
+      { interactionUpdate: { text_delta: { text: "hm" } } }).barrier
+    expect(analyze([...startedAt, ...micros])).toBeUndefined()
+    expect(analyze([...micros, ...micros])).toBe("unknown-or-malformed-frame")
+    expect(analyze(lengthDelimited(1001))).toBe("unknown-or-malformed-frame")
+  })
+
+  it("recognizes model usage without accepting mixed, duplicated or malformed fields", () => {
+    const usage = [...callId, 16, 1, 24, 2, 32, 3, 40, 4, 48, 5]
+    const valid = updateFrame(31, usage)
+    const decoded = decodeMessage<{ interaction_update: Record<string, unknown> }>("AgentServerMessage", valid)
+    expect(analyzeReplayFrame(valid, { interactionUpdate: decoded.interaction_update }).barrier).toBeUndefined()
+    expect(analyzeReplayFrame(valid, { interactionUpdate: { user_message_appended: {} } }).barrier).toBe("unknown-or-malformed-frame")
+    for (const body of [[], [10, 0], [10, 1, 255], [...usage, 16, 2], [...usage, ...callId], [...usage, 56, 1],
+      [...callId, 18, 0], [...callId, 16, ...Array(9).fill(255), 1]]) {
+      expect(analyzeReplayFrame(updateFrame(31, body), { interactionUpdate: {} }).barrier).toBe("unknown-or-malformed-frame")
+    }
+  })
+
+  it("checks timing fields instead of discarding arbitrary bytes beside an update", () => {
+    const timing = (fields: number[]) => lengthDelimited(8, Uint8Array.from(fields))
+    const legs = (fields: number[]) => lengthDelimited(9, Uint8Array.from(fields))
+    const analyze = (fields: number[]) => analyzeReplayFrame(Uint8Array.from([...update(13, []), ...timing(fields)]),
+      { interactionUpdate: { heartbeat: {} } }).barrier
+    expect(analyze([...fixed64(1), 56, 1, ...legs([...fixed64(2), 80, 3])])).toBeUndefined()
+    for (const extra of [[8, 1], [56, 2], [56, 1, 56, 1], [80, 0], legs([96, 0]), legs([88, 128, 128, 128, 128, 16]),
+      [9, 0, 0, 0, 0, 0, 0, 0xf0, 0x7f]]) expect(analyze(extra)).toBe("unknown-or-malformed-frame")
+  })
+
   it("accepts a message id only on a text delta, once and length-delimited", () => {
     const flag = [...varint(2 << 3), 0]
     const barrier = (field: number, body: number[]) => analyzeReplayFrame(Uint8Array.from(update(field, body)), {

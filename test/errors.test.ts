@@ -332,6 +332,19 @@ describe("Cursor provider errors", () => {
     expect(suppressed.message).toContain("automatic retry unsafe")
   })
 
+  it("keeps known reset diagnostics on a suppressed retry without exposing raw errors", () => {
+    const stopped = (code: string, rstCode?: number) => hostFacingError(retrySuppressedError(
+      new CursorTransportError("Cursor Run transport interrupted", {
+        code, rstCode, transient: true, replaySafe: false, cause: new Error("private detail"),
+      }), "after visible output", 1, 3))
+    const error = stopped("ERR_HTTP2_STREAM_CANCEL", 8)
+    expect(error.message).toContain("ERR_HTTP2_STREAM_CANCEL, HTTP/2 RST 8")
+    expect(error.message).not.toContain("private detail")
+    expect(error).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+    expect(stopped("ERR_HTTP2_STREAM_CANCEL").message).not.toContain("RST")
+    expect(stopped("private code", 0).message).not.toMatch(/private|RST/)
+  })
+
   it("projects spent and unsafe retries as terminal even when their cause was an HTTP 503", () => {
     const last = cursorHttpError("Cursor request failed:", 503)
     const failures = [
