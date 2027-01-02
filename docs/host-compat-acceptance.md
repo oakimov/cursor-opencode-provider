@@ -161,6 +161,17 @@ isolated host state, and provider debug logs. Use Cursor's own summary path
 7. Verify no turn is injected into subagent or hidden sessions.
 8. New session: pick `plan` in the agent picker (Tab) before asking for a plan. Verify `host-agent-mode: host entered plan agent`, the Run logs `cursorMode=plan`, and steps 4–6 hold without any SwitchMode: CreatePlan persists through the host file tool then bridges to `plan_exit`, with no MCP `plan_exit` call by the model and no `get_mcp_tools` lookup.
 
+## Usage selection on OpenCode 2.x
+
+In two Locations with the same login, select different `x-cursor-team-id`
+values that appear in the login's `GetTeams` response. Compare the allowance
+and spend with the matching dashboard views. Refresh one and verify that the
+other keeps its reading. Switch to a login without the configured membership
+and check that usage follows its default. With no selection, verify that
+usage skips the membership lookup. If the login has two provider entries,
+set distinct IDs. Check that the primary entry wins, removing its header
+uses the existing selection, and an invalid value uses the login default.
+
 ## OpenCode 2.x
 
 Install and leftover-dump cleanup: [OpenCode 2.x setup](./opencode-2.md) ([safe transition](./opencode-2.md#safe-transition)).

@@ -25,6 +25,12 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   case-insensitive volumes, and raw UTF-8 replaced lone surrogates. Preserve
   the exact subject when deriving the filename, check distinct accounts after
   restart and leave ambiguous old records unread (`test/usage-cache.test.ts`).
+  A selected dashboard scope also changes the reading for the same subject.
+  A fixture with two selections shared one stale snapshot before the file
+  name, watch and retry timer included the selection. A delayed membership
+  answer can also outlive an account switch. Selecting A, B, then A before
+  B answers leaves the original watch in place. The lookup order catches
+  the late B answer even when the watch never changed (`test/opencode2-usage.test.ts`).
 - **OpenCode 2.6+ Desktop skips legacy `.cjs` GUI bundles.** Export
   `./gui-experimental` as `dist/gui-experimental/plugin.toml` (Psychoscript
   contract `1.22`, `capabilities = ["server-rpc"]`, `entry = "init.js"`),
