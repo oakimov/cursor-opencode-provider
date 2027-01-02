@@ -2,7 +2,7 @@ import { nativeAccess, type NativeMediaOptions } from "../native-media.js"
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { CURSOR_PROVIDER_ID } from "../shared.js"
+import { CURSOR_DISPLAY_NAME, CURSOR_PROVIDER_ID, GROKBUILD_PROVIDER_ID } from "../shared.js"
 import {
   CURSOR_VARIANT_PARAMETERS_KEY,
   CURSOR_WIRE_MODEL_ID_KEY,
@@ -289,20 +289,27 @@ export function applyCursorProviderInventory(
   models: ModelInfo[],
   sourceConnection?: ConnectionInfo,
   media?: NativeMediaOptions,
+  primary: typeof CURSOR_PROVIDER_ID | typeof GROKBUILD_PROVIDER_ID = CURSOR_PROVIDER_ID,
 ): ReadonlyMap<string, string> {
   const catalog = Object.values(modelsToCatalogModelMap(models, media))
   if (!models.length) return new Map()
 
-  editor.add({
+  // 2.7 looks up saved models and agent defaults before model.resolve, which
+  // can only redirect within a provider. Publish both paths on the same login.
+  const add = (id: string, legacy: boolean) => editor.add({
     info: {
-      id: CURSOR_PROVIDER_ID,
-      name: "Cursor",
+      id,
+      name: legacy ? `${CURSOR_DISPLAY_NAME} (legacy)` : CURSOR_DISPLAY_NAME,
+      ...(legacy ? { canonical: primary } : {}),
       activation: "enabled",
       package: CURSOR_AISDK_PACKAGE,
       integrationID: CURSOR_INTEGRATION_ID,
     },
-    models: catalog,
+    models: primary === CURSOR_PROVIDER_ID ? catalog
+      : catalog.map(model => ({ ...model, providerID: id, status: legacy ? "deprecated" : model.status })),
     ...(sourceConnection ? { sourceConnection } : {}),
   })
+  add(primary, false)
+  if (primary !== CURSOR_PROVIDER_ID) add(CURSOR_PROVIDER_ID, true)
   return new Map(catalog.map(model => [model.id, model.modelID]))
 }

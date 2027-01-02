@@ -16,7 +16,7 @@
 import { createElement, spread } from "@opentui/solid"
 import { createMemo, createSignal } from "solid-js"
 import { cursorUsageRpc } from "../opencode2/usage-rpc.js"
-import { CURSOR_PROVIDER_ID } from "../shared.js"
+import { isCursorProvider } from "../shared.js"
 import { createUsageFeed, type UsageClient } from "../usage-feed.js"
 import { usageStatusLine, usageView, type UsageCard, type UsageLine, type UsageMetric, type UsageTone } from "../usage-format.js"
 
@@ -121,7 +121,7 @@ const plugin = {
     }
 
     const isCursorSession = (sessionID: string | undefined) =>
-      sessionID !== undefined && ctx.data.session.get(sessionID)?.model?.providerID === CURSOR_PROVIDER_ID
+      sessionID !== undefined && isCursorProvider(ctx.data.session.get(sessionID)?.model?.providerID, state().providerID)
 
     const color = (tone: UsageTone): Color => {
       const text = ctx.theme.text

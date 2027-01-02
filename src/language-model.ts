@@ -425,6 +425,7 @@ import {
   CURSOR_INTERRUPTED_CALLS_OPTION,
   CURSOR_LATEST_ANSWER_OPTION,
   CURSOR_HOST_AGENT_OPTION,
+  GROKBUILD_PROVIDER_ID,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
   CURSOR_SESSION_GENERATE_OPTION,
   CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION,
@@ -1277,6 +1278,16 @@ export function createCursorLanguageModel(
   // Credential resolution and session setup can fail before a stream exists.
   // Both public entrypoints must project those failures just like pump errors.
   const doStream = async (callOptions: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> => {
+    // OpenCode namespaces request settings by provider id. Keep the wire
+    // adapter's cursor options and let explicit grokbuild values win.
+    const settings = callOptions.providerOptions
+    if (providerId === GROKBUILD_PROVIDER_ID && settings?.grokbuild) {
+      const { grokbuild, ...rest } = settings
+      callOptions = {
+        ...callOptions,
+        providerOptions: { ...rest, cursor: { ...rest.cursor, ...grokbuild } },
+      }
+    }
     if (options.nativeMedia) {
       callOptions = restoreSelectedVideos(callOptions,
         resolveCursorWireModelId(callOptions.providerOptions?.cursor, modelId), options.nativeMedia)

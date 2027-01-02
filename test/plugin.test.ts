@@ -1490,6 +1490,23 @@ describe("loadModels on cache miss", () => {
     expect(saved.expires).toBeGreaterThan(Date.now() + 59 * DAY_S * 1000)
   })
 
+  it("uses the Grok Build label without changing the login key or a configured name", async () => {
+    const plugin = await CursorPlugin(pluginInput())
+    const config: { provider?: Record<string, unknown> } = {}
+    await plugin.config?.(config as never)
+    expect(Object.keys(config.provider!)).toEqual(["cursor"])
+    expect(config.provider!.cursor).toMatchObject({ name: "Grok Build" })
+    expect(plugin.auth?.provider).toBe("cursor")
+    const oauth = plugin.auth?.methods.find(method => method.type === "oauth")
+    expect(oauth?.label).toBe("Grok Build account (browser login)")
+    expect((await oauth?.authorize({}))?.instructions).toContain("sign in to Grok Build")
+    const key = plugin.auth?.methods.find(method => method.type === "api")
+    expect(key?.prompts?.[0]).toMatchObject({ key: "apiKey", message: "Grok Build API key" })
+    const existing = { provider: { cursor: { name: "My subscription" } } }
+    await plugin.config?.(existing as never)
+    expect(existing.provider.cursor.name).toBe("My subscription")
+  })
+
   it("returns empty models when auth.json is absent", async () => {
     const plugin = await CursorPlugin(pluginInput())
     const config: { provider?: Record<string, { models?: Record<string, unknown> }> } = {}

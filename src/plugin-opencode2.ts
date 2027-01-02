@@ -4,6 +4,8 @@ import { admitAttachments, includeAttachments } from "./opencode2/attachment-inp
 import { selectTurnVideos } from "./opencode2/native-video.js"
 import {
   CURSOR_PROVIDER_ID,
+  GROKBUILD_PROVIDER_ID,
+  isCursorProvider,
   CURSOR_COMPACTION_CODE_OPTION,
   CURSOR_COMPACTION_FAILURE_OPTION,
   CURSOR_COMPACTION_HOOK_OPTION,
@@ -301,6 +303,9 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     }
 
     let models: ModelInfo[] = []
+    const primaryID = ctx.options?.providerID === GROKBUILD_PROVIDER_ID ? GROKBUILD_PROVIDER_ID : CURSOR_PROVIDER_ID
+    const managed = (id: unknown) => isCursorProvider(id, primaryID)
+    const dual = primaryID !== CURSOR_PROVIDER_ID
     const nativeMedia = parseNativeMedia(ctx.options?.nativeMedia)
     let wireModels: ReadonlyMap<string, string> = new Map()
     const attachmentTarget = (id: string) => {
@@ -338,9 +343,9 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           if (nativeCompaction) {
             const summary = event.kind === "compaction" && event.agent === "compaction"
             if (event.kind === "primary" || (event.kind === "compaction" && !summary)) {
-              if (ref.providerID === CURSOR_PROVIDER_ID) cursorPrimaries.set(event.sessionID, event)
+              if (managed(ref.providerID)) cursorPrimaries.set(event.sessionID, event)
               else cursorPrimaries.delete(event.sessionID)
-            } else if (summary && ref.providerID !== CURSOR_PROVIDER_ID) {
+            } else if (summary && !managed(ref.providerID)) {
               // Request the complete session selection. The host resolves
               // only same-provider overrides, so selectModel uses the
               // original context model with its own credentials and hooks.
@@ -350,7 +355,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           }
           // Keep the picker and saved labels unchanged. An explicit variant
           // in the host's effective catalog takes priority over an alias.
-          if (ref.providerID !== CURSOR_PROVIDER_ID || !ref.variant || !/^[a-z][a-z0-9.-]*$/.test(ref.variant)) return
+          if (!managed(ref.providerID) || !ref.variant || !/^[a-z][a-z0-9.-]*$/.test(ref.variant)) return
           const listed = await hostModels.list().catch((error: unknown) => {
             trace(`opencode2 variants: model lookup failed: ${String(error)}`)
             return undefined
@@ -359,7 +364,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           if (!model) return
           const variant = shortVariantAliases(model.variants, model.limit.context).get(ref.variant)
           if (variant) event.model = { ...ref, variant }
-        }, nativeCompaction ? undefined : { providerID: CURSOR_PROVIDER_ID }))
+        }, nativeCompaction || dual ? undefined : { providerID: CURSOR_PROVIDER_ID }))
       } catch (error) {
         // Earlier hosts can still select the display IDs.
         trace(`opencode2 variants: model resolve hook unavailable: ${String(error)}`)
@@ -374,7 +379,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         if (disposed) return
         const candidate = candidateInventory?.current() ? candidateInventory : undefined
         const wires = applyCursorProviderInventory(editor, candidate?.models ?? models,
-          candidate ? candidate.connection : sourceConnection, nativeMedia)
+          candidate ? candidate.connection : sourceConnection, nativeMedia, primaryID)
         // The host can discard a transform after editor.add. Only published
         // inventories may take ownership of an attachment from the host.
         if (candidate) candidate.wires = wires
@@ -421,13 +426,13 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     // ── AI SDK wiring ────────────────────────────────────────
     const createHostSdk = (providerID: string, hostOptions: Record<string, unknown>) => createSdk({
-      name: providerID || CURSOR_PROVIDER_ID,
+      name: providerID || primaryID,
       // Per-request workspace comes from the session's directory header.
       workspaceRoot,
       cacheDir,
       ...hostOptions,
-      nativeMedia: providerID === CURSOR_PROVIDER_ID ? nativeMedia : undefined,
-      childTasks: providerID === CURSOR_PROVIDER_ID ? hostChildTasks(ctx.session) : undefined,
+      nativeMedia: managed(providerID) ? nativeMedia : undefined,
+      childTasks: managed(providerID) ? hostChildTasks(ctx.session) : undefined,
       // Resolve the current login for every Run, including during compaction.
       getAccessToken: (request) => requireCursorAccessToken(ctx.integration, request),
       defaultDialect: OPENCODE_2_TOOL_DIALECT,
@@ -435,7 +440,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     await track(
       ctx.aisdk.hook("sdk", async (event) => {
-        if (!isCursorPackage(event.package, event.model.providerID)) return
+        if (!managed(event.model.providerID) && !isCursorPackage(event.package, event.model.providerID)) return
         // Replace the generic loader's SDK, which may have captured a token.
         event.sdk = createHostSdk(event.model.providerID, event.options)
       }),
@@ -443,7 +448,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     await track(
       ctx.aisdk.hook("language", (event) => {
-        if (event.model.providerID !== CURSOR_PROVIDER_ID) return
+        if (!managed(event.model.providerID)) return
         if (!event.language && typeof event.sdk?.languageModel === "function") {
           // `modelID` is the Cursor wire id; `id` may be a synthetic long-context entry.
           event.language = event.sdk.languageModel(event.model.modelID || event.model.id)
@@ -599,7 +604,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         const context = ctx.session.context
           ? await ctx.session.context({ sessionID: event.sessionID }).catch(() => undefined)
           : undefined
-        if (isBackgroundCompaction(event.messages, context, CURSOR_PROVIDER_ID)) {
+        if (isBackgroundCompaction(event.messages, context, managed)) {
           // A background precompute runs beside the live step; Cursor summarizes
           // in the background itself, as for Cursor CLI. OpenCode stops asking
           // after two declines until the next compaction.
@@ -662,23 +667,23 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     }
 
     if (nativeMedia) {
-      await track(ctx.session.hook("prompt", event => admitAttachments(ctx, event, nativeMedia, attachmentTarget)))
+      await track(ctx.session.hook("prompt", event => admitAttachments(ctx, event, nativeMedia, attachmentTarget, primaryID)))
     }
     let refreshModelsOnContext: (() => void) | undefined
     await track(
       ctx.session.hook("context", async (event) => {
         // Count turns as activity even when the event stream is unavailable.
         refreshModelsOnContext?.()
-        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
+        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID, primaryID)
         // Cursor's provider options are request-level; other providers'
         // protocols validate or forward them as unknown parameters.
-        if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
+        if (!managed(event.model?.providerID)) return
         if (event.agent !== "compaction") {
           const target = nativeMedia && attachmentTarget(event.model.id)
           await includeAttachments(ctx, event, nativeMedia, target?.wire, target?.limits)
           if (nativeMedia && target) {
             const access = nativeAccess(nativeMedia, target.wire)
-            selectTurnVideos(event, target.wire, target.limits, access.video, access.pdf)
+            selectTurnVideos(event, target.wire, target.limits, access.video, access.pdf, primaryID)
           }
         }
         markCompactionAndOptions(event, event.agent === "compaction")
@@ -725,7 +730,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       }
     }
 
-    await track(
+    for (const providerID of dual ? [primaryID, CURSOR_PROVIDER_ID] : [primaryID]) await track(
       ctx.session.hook(
         "model.request",
         async (event) => {
@@ -745,14 +750,14 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
             "x-opencode-directory": encodeURIComponent(directory),
           }
         },
-        { providerID: CURSOR_PROVIDER_ID },
+        { providerID },
       ),
     )
 
     await track(
       ctx.session.hook("compaction", async (event) => {
-        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
-        if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
+        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID, primaryID)
+        if (!managed(event.model?.providerID)) return
         markCompactionAndOptions(event, true)
         await rememberSessionDirectory(event.sessionID)
         await answerCursorCompaction(event)
@@ -761,8 +766,8 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     await track(
       ctx.session.hook("generate", async (event) => {
-        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
-        if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
+        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID, primaryID)
+        if (!managed(event.model?.providerID)) return
         markCompactionAndOptions(event, false)
         // OpenCode 2's `SessionGenerate.generate` (`packages/core/src/session/generate.ts`)
         // runs one-shot generation (e.g. `warming` pings, `/btw`) without
@@ -775,8 +780,8 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     await track(
       ctx.session.hook("title", async (event) => {
-        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
-        if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
+        event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID, primaryID)
+        if (!managed(event.model?.providerID)) return
         markCompactionAndOptions(event, false)
         await rememberSessionDirectory(event.sessionID)
       }),
@@ -906,7 +911,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     ;(retry as unknown as { unref?: () => void }).unref?.()
 
     // ── Usage limits ────────────────────────────────────────
-    const usage = await registerCursorUsage(ctx).catch((error: unknown) => {
+    const usage = await registerCursorUsage(ctx, undefined, primaryID).catch((error: unknown) => {
       // Usage is a display aid: a host that refuses the RPC keeps the provider.
       trace(`opencode2 usage: rpc registration failed: ${errorMessage(error)}`)
       return undefined
@@ -935,7 +940,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     // Own the observer before iteration: an iterator can throw synchronously
     // and invoke onStreamClosed before subscribeSessionActivity returns.
     observePermissionCalls()
-    const unsubscribe = subscribeSessionActivity(ctx, refreshModels, onCredentialSwitch, onHostEvent, () => {
+    const unsubscribe = subscribeSessionActivity(ctx, managed, refreshModels, onCredentialSwitch, onHostEvent, () => {
       hostEventsObserved = false
       releasePermissionCalls()
     })
@@ -1029,6 +1034,7 @@ function waitForHostSwitchReaction(
 
 function subscribeSessionActivity(
   ctx: PluginContext,
+  managed: (id: unknown) => boolean,
   onEvent?: () => void,
   onCredentialSwitch?: () => void,
   onToolEvent?: (event: unknown) => void,
@@ -1046,7 +1052,7 @@ function subscribeSessionActivity(
         if (event.type === "session.compaction.ended"
           && typeof event.id === "string" && typeof payload?.sessionID === "string"
           && typeof payload.model?.providerID === "string"
-          && payload.model.providerID !== CURSOR_PROVIDER_ID) {
+          && !managed(payload.model.providerID)) {
           void noteHostHistoryRewrite(opencodeGlobalCacheDir(), payload.sessionID, event.id).catch((error) => {
             trace(`host compaction: persistence failed: ${String(error)}`)
           })

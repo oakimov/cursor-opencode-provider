@@ -1,5 +1,5 @@
 import { earlyRowHistoryText, parseEarlyRowToolCallId } from "../early-tool-rows.js"
-import { CURSOR_PROVIDER_ID } from "../shared.js"
+import { isCursorProvider } from "../shared.js"
 
 /**
  * Preserve native result status before OpenCode's AI SDK lowers errors to text.
@@ -95,20 +95,22 @@ function replayCursorRows(message: Record<string, unknown>, content: readonly un
 export function preserveNativeToolResults(
   messages: readonly unknown[] | undefined, refusals: ReadonlyMap<string, ToolRefusal> = new Map(),
   providerID?: string,
+  primary?: string,
 ): any[] {
   if (!Array.isArray(messages)) return []
+  const managed = isCursorProvider(providerID, primary)
   return messages.map(message => {
     const msg = record(message)
     if (!msg || !Array.isArray(msg.content)) return message
     // OpenCode forwards part metadata as provider options to the selected SDK.
     // Other providers need Cursor edit history, but no Cursor status metadata.
-    if (providerID !== undefined && providerID !== CURSOR_PROVIDER_ID) {
+    if (providerID !== undefined && !managed) {
       if (msg.role !== "assistant") return message
       return replayCursorRows(msg, msg.content)
     }
     // The host lowers a hosted error inside an assistant message to text too.
     // Other assistant messages keep their identity.
-    const hosted = msg.role === "assistant" && providerID === CURSOR_PROVIDER_ID
+    const hosted = msg.role === "assistant" && managed
       && msg.content.some(part => record(part)?.type === "tool-result")
     if (msg.role !== "tool" && !hosted) return message
     return { ...msg, content: msg.content.map(item => {

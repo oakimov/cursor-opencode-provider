@@ -16,7 +16,7 @@ OpenCode installs npm plugins with Bun at startup (cached under `~/.cache/openco
   "provider": {
     "cursor": {
       "npm": "cursor-opencode-provider",
-      "name": "Cursor",
+      "name": "Grok Build",
       "models": {}
     }
   }
@@ -32,7 +32,7 @@ npm install cursor-opencode-provider
 # or: bun add cursor-opencode-provider
 ```
 
-If the `cursor` provider block is omitted, the classic plugin auto-registers it on startup (as **Cursor Integration**) using this package's entry. Model entries come from the local cache. After auth, startup and reload recheck Cursor's model list even when that cache is still fresh. If the recheck fails, the cached list stays in place.
+If the `cursor` provider block is omitted, the classic plugin auto-registers it on startup (as **Grok Build**) using this package's entry. If you set `provider.cursor.name`, OpenCode keeps that name. Model entries come from the local cache. After auth, startup and reload recheck Cursor's model list even when that cache is still fresh. If the recheck fails, the cached list stays in place.
 
 ## From a local clone
 
@@ -51,7 +51,7 @@ Point classic OpenCode config at the built files with absolute `file://` URLs:
   "provider": {
     "cursor": {
       "npm": "file:///absolute/path/to/cursor-opencode-provider/dist/index.js",
-      "name": "Cursor",
+      "name": "Grok Build",
       "models": {}
     }
   }
@@ -86,7 +86,7 @@ OpenCode 1.18 prefers `package.json` `exports["./server"]` when resolving a pack
 opencode auth login
 ```
 
-Choose the **cursor** provider, then browser login (PKCE) or a legacy (`crsr_...`) or fine-grained (`grok_...`) API key from the [Cursor API Keys page](https://cursor.com/dashboard/api). A fine-grained key needs the [Sign in to the Cursor CLI and SDK permission](https://docs.grok.com/build/agents-window/security/api-keys#permissions). After login, the plugin fetches available models into `<host-cache>/cursor-models.json`.
+Choose **Grok Build** (or your custom provider name), then browser login (PKCE) or a legacy (`crsr_...`) or fine-grained (`grok_...`) API key from the [Cursor API Keys page](https://cursor.com/dashboard/api). A fine-grained key needs the [Sign in to the Cursor CLI and SDK permission](https://docs.grok.com/build/agents-window/security/api-keys#permissions). After login, the plugin fetches available models into `<host-cache>/cursor-models.json`.
 
 ## Select a model
 
@@ -375,8 +375,8 @@ the host receives ends that window; the next stall starts a new one.
 
 | Problem | What to try |
 |---------|-------------|
-| No Cursor models in the picker | Confirm Cursor auth (`opencode auth login` → **cursor**). Restart OpenCode — if auth is present and the cache is empty, models are fetched on startup. Confirm `provider.cursor.npm` is the package name (or a built `file://…/dist/index.js`). |
+| No Grok Build models in the picker | Confirm Cursor auth (`opencode auth login` → **Grok Build**). Restart OpenCode — if auth is present and the cache is empty, models are fetched on startup. Confirm `provider.cursor.npm` is the package name (or a built `file://…/dist/index.js`). |
 | Empty or stale model list | Delete `<host-cache>/cursor-models.json` (default `~/.cache/opencode/`) and restart. Existing Cursor auth is enough to refill the cache. |
 | Image save / web search missing | You loaded v2 without the classic `plugin` entry. Keep both. |
-| `401` / "sign in to Cursor again" | A browser login renews itself through Cursor's `/oauth/token` and is saved back to `auth.json`; an API-key login re-exchanges its stored key. Run `opencode auth login` → **cursor** again when the error says the session was ended, the key was rejected, or the login was saved without its key (API-key logins made before the key was kept in `metadata.apiKey`). |
+| `401` / "sign in to Cursor again" | A browser login renews itself through Cursor's `/oauth/token` and is saved back to `auth.json`; an API-key login re-exchanges its stored key. Run `opencode auth login` → **Grok Build** again when the error says the session was ended, the key was rejected, or the login was saved without its key (API-key logins made before the key was kept in `metadata.apiKey`). |
 | Content refusal that looks like auth | When the model's provider refuses the request for its content, Cursor can return the same Connect code and login action as a rejected session. The provider reports that as a refused request (final, no token renewal), not as a failed login. Do not re-authenticate for that message. |

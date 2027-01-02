@@ -1,4 +1,5 @@
 import { cursorApiBaseURL, cursorWebsiteURL } from "../plugin-core.js"
+import { CURSOR_DISPLAY_NAME } from "../shared.js"
 import {
   buildLoginUrl,
   decodeJwtExpiryMs,
@@ -53,7 +54,7 @@ async function authorizeOAuth() {
 
   return {
     url,
-    instructions: "Open this URL in a browser to sign in to Cursor",
+    instructions: `Open this URL in a browser to sign in to ${CURSOR_DISPLAY_NAME}`,
     mode: "auto" as const,
     callback: pollForTokens(params.uuid, params.verifier, apiBaseURL).then(
       (result): CredentialOAuth => ({
@@ -102,7 +103,7 @@ export async function refreshOAuth(credential: CredentialOAuth): Promise<Credent
 export function applyCursorIntegration(draft: IntegrationDraft): void {
   draft.update(CURSOR_INTEGRATION_ID, (integration) => {
     integration.id = CURSOR_INTEGRATION_ID
-    integration.name = "Cursor"
+    integration.name = CURSOR_DISPLAY_NAME
   })
 
   draft.method.update({
@@ -110,7 +111,7 @@ export function applyCursorIntegration(draft: IntegrationDraft): void {
     method: {
       id: CURSOR_OAUTH_METHOD_ID,
       type: "oauth",
-      label: "Cursor account (browser login)",
+      label: `${CURSOR_DISPLAY_NAME} account (browser login)`,
     },
     authorize: authorizeOAuth,
     refresh: refreshOAuth,

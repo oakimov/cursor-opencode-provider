@@ -6,6 +6,7 @@ import {
   CURSOR_COMPACTION_PENDING_OPTION,
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
   CURSOR_COMPACTION_OPTION,
+  CURSOR_DISPLAY_NAME,
   CURSOR_DROPPED_VARIANT_OPTION,
   CURSOR_HOST_AGENT_OPTION,
   CURSOR_INTERRUPTED_CALLS_OPTION,
@@ -698,7 +699,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
         return
       }
       cfg.provider[CURSOR_PROVIDER_ID] = {
-        name: "Cursor Integration",
+        name: CURSOR_DISPLAY_NAME,
         npm: MODULE_URL,
         models,
       }
@@ -709,7 +710,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
       methods: [
         {
           type: "oauth",
-          label: "Cursor account (browser login)",
+          label: `${CURSOR_DISPLAY_NAME} account (browser login)`,
           async authorize(): Promise<AuthOAuthResult> {
             const params = generatePkceParams()
             const challenge = await generatePkceChallenge(params.verifier)
@@ -719,7 +720,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
 
             return {
               url,
-              instructions: "Open this URL in a browser to sign in to Cursor",
+              instructions: `Open this URL in a browser to sign in to ${CURSOR_DISPLAY_NAME}`,
               method: "auto",
               async callback() {
                 const result = await pollForTokens(params.uuid, params.verifier, apiBaseUrl)
@@ -741,7 +742,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
             {
               type: "text",
               key: "apiKey",
-              message: "Cursor API key",
+              message: `${CURSOR_DISPLAY_NAME} API key`,
               placeholder: "crsr_... or grok_...",
               validate(value: string) {
                 if (!isExchangeableApiKey(value)) return "API key should start with crsr_ or grok_"

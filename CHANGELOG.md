@@ -11,6 +11,7 @@
 
 ### Changed
 
+- OpenCode 1.x and 2.x show **Grok Build** in the model picker and browser login. The provider id defaults to `cursor`. On 2.x you can [enable `grokbuild/` model paths](docs/opencode-2.md#optional-grokbuild-model-paths) and keep using saved `cursor/` sessions with the same login.
 - `scripts/isolated-check.sh` runs `bun install --frozen-lockfile` in the harness checkout unless a completed install is recorded for the current `bun.lock`, instead of skipping the live compaction run ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - `bun run test` runs the test files in parallel, slowest first. CI, publishing and the review harness use the same runner ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - The Docker review harness uses Bun 1.5.0. Rebuild its image once with `--build-image` ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).

@@ -140,6 +140,8 @@ function hostCompact(value: number): string {
   return `${value < 0 ? "-" : ""}${Math.round(scaled)}${["", "k", "m", "b", "t"][unit]}`
 }
 
+type UsageEvent = { type: string; data: unknown; serverId?: string; directory?: string }
+
 function createHost(options: {
   live?: boolean
   server?: string | null
@@ -147,7 +149,7 @@ function createHost(options: {
   providerId?: string | null
   dir?: "ltr" | "rtl"
   locale?: string
-  rpc?: (rpcId: string, method: string, input: unknown, options: { server?: string }) => Promise<{ ok: boolean; status: number; json?: unknown; text: string; error?: string }>
+  rpc?: (rpcId: string, method: string, input: unknown, options: { server?: string; directory?: string }) => Promise<{ ok: boolean; status: number; json?: unknown; text: string; error?: string }>
 } = {}) {
   let live = options.live ?? true
   let providerId: string | null = options.providerId === undefined ? "cursor" : options.providerId
@@ -162,7 +164,8 @@ function createHost(options: {
   const rpcCalls: Array<{ rpcId: string; method: string; input: unknown; options: unknown }> = []
   const pills: PillRegistration[] = []
   const commands: CommandRegistration[] = []
-  const events = new Map<string, FakeSignal<[{ type: string; data: unknown; serverId?: string }]>>()
+  const events = new Map<string, FakeSignal<[UsageEvent]>>()
+  const routeChanged = createFakeSignal<[]>()
   const connected = createFakeSignal<[boolean]>()
   const i18nChanged = createFakeSignal<[]>()
   const disposing = createFakeSignal<[string?]>()
@@ -175,9 +178,10 @@ function createHost(options: {
   }
 
   const services: Record<string, unknown> = {
+    App: { RouteChanged: routeChanged },
     Server: {
       IsLive: () => live,
-      RpcAsync: async (rpcId: string, method: string, input: unknown, requestOptions: { server?: string }) => {
+      RpcAsync: async (rpcId: string, method: string, input: unknown, requestOptions: { server?: string; directory?: string }) => {
         rpcCalls.push({ rpcId, method, input, options: requestOptions })
         if (options.rpc) return options.rpc(rpcId, method, input, requestOptions)
         return { ok: true, status: 200, json: { output: baseState }, text: "" }
@@ -185,7 +189,7 @@ function createHost(options: {
       OnEvent: (prefix: string) => {
         let sig = events.get(prefix)
         if (!sig) {
-          sig = createFakeSignal<[{ type: string; data: unknown; serverId?: string }]>()
+          sig = createFakeSignal<[UsageEvent]>()
           events.set(prefix, sig)
         }
         return sig
@@ -275,8 +279,11 @@ function createHost(options: {
     setLocale: (v: string) => { locale = v; i18nChanged.fire() },
     setTheme: (id: string, isDark: boolean) => { themeId = id; dark = isDark },
     setNow: (v: number) => { now = v },
-    emitChanged: (data: unknown, serverId?: string) =>
-      events.get("rpc.cursor.usage.changed")!.fire({ type: "rpc.cursor.usage.changed", data, ...(serverId ? { serverId } : {}) }),
+    navigate: () => routeChanged.fire(),
+    emitChanged: (data: unknown, serverId?: string, folder?: string) =>
+      events.get("rpc.cursor.usage.changed")!.fire({
+        type: "rpc.cursor.usage.changed", data, ...(serverId ? { serverId } : {}), ...(folder ? { directory: folder } : {}),
+      }),
     emitConnected: (up: boolean) => connected.fire(up),
     dispose: () => disposing.fire("quit"),
   }
@@ -330,6 +337,18 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
     expect((h.command().enabled as () => boolean)()).toBe(false)
     expect((h.toggle().enabled as () => boolean)()).toBe(false)
     expect(h.rpcCalls).toEqual([{ rpcId: "cursor.usage", method: "get", input: {}, options: REQUEST_OPTIONS }])
+  })
+
+  it("shows the pill on grokbuild only when the server opted in", async () => {
+    const h = createHost({ providerId: "grokbuild" })
+    cleanups.push(() => h.dispose())
+    setupDesktopUsage(h.ctx as never)
+    await settle()
+    expect(h.pill().show(h.pillProps)).toBeNull()
+    h.emitChanged({ ...baseState, providerID: "grokbuild" })
+    expect(h.pill().show(h.pillProps)).toMatchObject({ label: "Cursor 50% left" })
+    h.setProvider("cursor")
+    expect(h.pill().show(h.pillProps)).toMatchObject({ label: "Cursor 50% left" })
   })
 
   it("retries initial RPC errors via task.delay and shows the pill on Cursor sessions only", async () => {
@@ -682,6 +701,47 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
     }
   })
 
+  it("reads the new project's provider choice before showing its usage on the same server", async () => {
+    let fail = false
+    const h = createHost({
+      rpc: async (_id, _method, _input, { directory }) => {
+        if (fail) return { ok: false, status: 404, text: "" }
+        const output = directory === "/opt-in" ? { ...baseState, providerID: "grokbuild" } : baseState
+        return { ok: true, status: 200, json: { output }, text: "" }
+      },
+    })
+    cleanups.push(() => h.dispose())
+    setupDesktopUsage(h.ctx as never)
+    await settle()
+    expect(h.pill().show(h.pillProps)).not.toBeNull()
+
+    h.setProvider("grokbuild")
+    h.setDirectory("/opt-in")
+    h.navigate()
+    h.emitChanged(baseState, "local", "/workspace")
+    await settle()
+    expect(h.rpcCalls.at(-1)!.options).toEqual({ ...REQUEST_OPTIONS, directory: "/opt-in" })
+    expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 50% left")
+    h.navigate()
+    expect(h.rpcCalls).toHaveLength(2)
+
+    fail = true
+    h.setDirectory("/workspace")
+    expect(h.pill().show(h.pillProps)).toBeNull()
+    expect(h.pill().renderMenu!(h.view, h.pillProps)).toBeNull()
+    h.navigate()
+    await settle()
+    h.emitChanged({ ...baseState, providerID: "grokbuild" }, "local", "/opt-in")
+    expect(h.pill().show(h.pillProps)).toBeNull()
+    h.setProvider("cursor")
+    expect(h.pill().show(h.pillProps)).toBeNull()
+    fail = false
+    h.command().run()
+    await settle()
+    expect(h.pill().show(h.pillProps)).not.toBeNull()
+    expect(h.rpcCalls).toHaveLength(4)
+  })
+
   it("asks in the workspace of the Cursor composer, where a plugin listed only in a project answers", async () => {
     const h = createHost({ providerId: "anthropic", directory: "" })
     cleanups.push(() => h.dispose())
@@ -1007,7 +1067,12 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
         throw new Error(`unexpected require: ${name}`)
       }, module, module.exports)
 
-      const h = createHost({ rpc: async () => ({ ok: true, status: 200, json: { output: spendState(1_500_000, 42) }, text: "" }) })
+      const h = createHost({
+        rpc: async (_id, _method, _input, { directory }) => {
+          const output = directory === "/opt-in" ? { ...baseState, providerID: "grokbuild" } : spendState(1_500_000, 42)
+          return { ok: true, status: 200, json: { output }, text: "" }
+        },
+      })
       cleanups.push(() => h.dispose())
       ;(module.exports.__setup as (ctx: unknown) => void)(h.ctx)
       await settle()
@@ -1016,6 +1081,14 @@ describe("Cursor usage OpenCode Desktop (Psychoscript) plugin", () => {
       expect(texts).toContain("1.5M")
       expect(texts).toContain("Extra usage (team): $0.00 / $34,300.00")
       expect(texts.some((text) => text.includes("% / day to last until reset"))).toBe(true)
+
+      // The shipped bundle also has to drop the menu memo from the old project.
+      h.setDirectory("/opt-in")
+      h.setProvider("grokbuild")
+      h.navigate()
+      await settle()
+      expect(h.pill().show(h.pillProps)?.label).toBe("Cursor 50% left")
+      expect(allTexts(h.pill().renderMenu!(h.view, h.pillProps)!)).not.toContain("$1,234.50")
     } finally {
       ;(globalThis as { Intl?: unknown }).Intl = savedIntl
     }
