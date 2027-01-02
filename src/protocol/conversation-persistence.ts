@@ -80,7 +80,7 @@ type ConversationStore = {
   /** The snapshot decoded by loadStore, held only until its first reader takes it. */
   value?: PersistedConversation
   loadStatus: ConversationLoadStatus
-  writeChain: Promise<void>
+  writeChain: Promise<unknown>
 }
 
 export type ConversationLoadStatus = "restored" | "missing" | "invalid" | "expired"
@@ -727,7 +727,7 @@ async function discardCacheCandidate(
   return removable ? "removed" : "preserved"
 }
 
-async function writeConversationFile(cacheDir: string, value: PersistedConversation): Promise<void> {
+async function writeConversationFile(cacheDir: string, value: PersistedConversation): Promise<boolean> {
   const directory = conversationCacheDirectoryPath(cacheDir)
   const filePath = conversationCacheFilePath(cacheDir, value.sessionKey)
   const tempPath = path.join(
@@ -749,6 +749,9 @@ async function writeConversationFile(cacheDir: string, value: PersistedConversat
         `requestContextBytes=${encoded.requestContextBytes} ` +
         `toolCatalogBytes=${Buffer.byteLength(JSON.stringify(value.toolCatalog))}`,
     )
+    // A successful rename alone does not mean the reader can recover this payload.
+    return encoded.requestContextBytes > 0 && protobufBytes.length <= MAX_CONVERSATION_CACHE_BYTES
+      && compressed.length <= MAX_CONVERSATION_CACHE_BYTES && value.toolCatalog.every(tool => !!tool.name)
   } finally {
     await unlink(tempPath).catch(() => {})
   }
@@ -769,7 +772,7 @@ async function ensureCacheDirectory(directory: string): Promise<void> {
   }
 }
 
-function queueWrite(store: ConversationStore, value: PersistedConversation): Promise<void> {
+function queueWrite(store: ConversationStore, value: PersistedConversation): Promise<boolean> {
   const snapshot = cloneConversation(value)
   const filePath = conversationCacheFilePath(store.cacheDir, store.sessionKey)
   const write = store.writeChain.catch(() => {}).then(() =>
@@ -1218,7 +1221,7 @@ export async function getPersistedTurnProvenance(
   return { conversationId: head.conversationId, turnProvenance: head.turnProvenance }
 }
 
-/** Replace one session's durable snapshot and refresh its retention lease. */
+/** Replace one session's snapshot. Return whether it fits the reader's limits. */
 export async function persistConversation(
   cacheDir: string,
   value: Omit<PersistedConversation, "updatedAt" | "postCompactionRebase" | "toolCatalog"> & {
@@ -1226,7 +1229,7 @@ export async function persistConversation(
     toolCatalog?: OpencodeToolDef[]
   },
   now = Date.now(),
-): Promise<void> {
+): Promise<boolean> {
   const store = await getStore(cacheDir, value.sessionKey, now)
   // queueWrite takes its own copy; the store keeps only the head.
   const snapshot: PersistedConversation = {
@@ -1242,8 +1245,9 @@ export async function persistConversation(
     conversationCacheFilePath(cacheDir, value.sessionKey),
   ))
   await testHook?.("before-write", conversationCacheFilePath(cacheDir, value.sessionKey))
-  await queueWrite(store, snapshot)
+  const readable = await queueWrite(store, snapshot)
   scheduleMaintenance(path.resolve(cacheDir), now)
+  return readable
 }
 
 /** Delete only the expected binding so an overlapping newer turn cannot be removed. */

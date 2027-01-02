@@ -333,7 +333,9 @@ import {
   SYSTEM_UPDATE_OPEN,
   wrappedHostNote,
 } from "./protocol/host-tail-note.js"
+import { holdConversation } from "./protocol/conversation-memory.js"
 import {
+  needsConversationPayload,
   clearPersistedConversationState,
   hydrateConversationState,
   onCopyStateReplaced,
@@ -1298,6 +1300,7 @@ export function createCursorLanguageModel(
     let outage: OfflineWait | undefined
     for (;;) {
       try {
+        using setup = holdConversation(opencodeSessionKey(callOptions))
         return await doStreamImpl(modelId, options, callOptions, retryPolicy, admission, requestedAt)
       } catch (error) {
         const retryBudget = admission.budget()
@@ -1705,6 +1708,7 @@ export async function summarizeForHostCompaction(input: {
       throw new CursorLocalCancellationError("Cursor summary cancelled")
     }
   }
+  using summary = holdConversation(sessionKey)
   if (sessionKey) beginShellCompletionCompaction(sessionKey)
   try {
     assertNotStopped()
@@ -2621,6 +2625,8 @@ async function doStreamImpl(
   return {
     stream: new ReadableStream<V3Part>({
       async pull(controller) {
+        // Recovery can close the old Run before waiting to open its replacement.
+        using recovery = holdConversation(sessionKeyForCall)
         // The outer try is a safety net for any throw that escapes pump() —
         // e.g. an unhandled decode/gunzip error or a frames-iterator throw on
         // a non-200 HTTP/2 response. Without it the pull promise rejects, the
@@ -3285,7 +3291,9 @@ async function restoreSessionState(sessionKey: string | undefined, cacheDir: str
     // A Run this copy still holds for the session owns its live conversation state.
     const ownsRun = !!sessionManager.findOpenByOpenCodeSessionId(sessionKey)
       || sessionManager.openSessionsStoppedWith(sessionKey).length > 0
-    const restored = ownsRun ? undefined : await hydrateConversationState(cacheDir, sessionKey).catch((error) => {
+    // An isolated helper can be open while the parent is still on disk.
+    const live = ownsRun && !needsConversationPayload(cacheDir, sessionKey)
+    const restored = live ? undefined : await hydrateConversationState(cacheDir, sessionKey).catch((error) => {
       trace(`conversation persistence: restore failed sessionKey=${sessionKey}: ${String(error)}`)
       return undefined
     })
@@ -4257,6 +4265,7 @@ async function startSession(
     closed: false,
   }
   userTurnHostNotes.sent(session)
+  session.conversationLease = holdConversation(sessionKey)
   sessionManager.registerSession(session)
 
   attachSessionHeartbeat(session)
