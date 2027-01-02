@@ -579,7 +579,7 @@ print(handoff([{"kind": "summary", "text": "Parser done"}, {"kind": "step", "com
     }
   })
 
-  test("each remaining variant pair differs only in the behavior its case is about", () => {
+  describe("each variant pair differs only in the behavior its case is about", () => {
     // [case, bundled test, probe printing JSON, defective result, correct result]
     const pairs: [string, string, string, unknown, unknown][] = [
       ["job-watches", "test_jobs.py", `
@@ -682,20 +682,22 @@ with tempfile.TemporaryDirectory() as folder:
     result = [save(root, "x.txt", "X") == f"saved {asked}", open(asked).read()]
 `, [false, "X"], [true, "X"]],
     ]
-    try {
-      for (const [id, bundled, probe, buggy, fixed] of pairs) {
-        for (const [variant, expected] of [["buggy", buggy], ["fixed", fixed]] as const) {
-          const { result, checkout } = prepare(["prepare", "--case", id, "--variant", variant, "--skill", "revised"])
-          expect(result.status, result.stderr).toBe(0)
-          const own = python([`tests/${bundled}`], checkout)
-          expect(own.status, `${id} ${variant}: ${own.stderr}`).toBe(0)
-          const probed = python(["-c", `${probe}\nimport json\nprint(json.dumps(result))`], checkout)
-          expect(probed.status, `${id} ${variant}: ${probed.stderr}`).toBe(0)
-          expect(JSON.parse(probed.stdout), `${id} ${variant}`).toEqual(expected)
+    for (const [id, bundled, probe, buggy, fixed] of pairs) {
+      test(id, () => {
+        try {
+          for (const [variant, expected] of [["buggy", buggy], ["fixed", fixed]] as const) {
+            const { result, checkout } = prepare(["prepare", "--case", id, "--variant", variant, "--skill", "revised"])
+            expect(result.status, result.stderr).toBe(0)
+            const own = python([`tests/${bundled}`], checkout)
+            expect(own.status, `${id} ${variant}: ${own.stderr}`).toBe(0)
+            const probed = python(["-c", `${probe}\nimport json\nprint(json.dumps(result))`], checkout)
+            expect(probed.status, `${id} ${variant}: ${probed.stderr}`).toBe(0)
+            expect(JSON.parse(probed.stdout), `${id} ${variant}`).toEqual(expected)
+          }
+        } finally {
+          removeOuts()
         }
-      }
-    } finally {
-      removeOuts()
+      })
     }
   })
 

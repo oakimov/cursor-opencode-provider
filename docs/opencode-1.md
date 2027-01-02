@@ -129,6 +129,11 @@ the [billing diagnostics](cache-log-runbook.md#3-validate-the-totals-sent-to-ope
 
 ## Conversation recovery
 
+A saved session can leave memory after 15 idle minutes or sooner when the
+provider copy has more than 64 MiB of idle checkpoints and blobs. The next
+request reloads the snapshot. If it has expired or disappeared, the request
+starts from host history. A Run waiting on a tool keeps its state in memory.
+
 If a full conversation save fails, the provider invalidates the older snapshot
 and its quarantine copies without allocating a directory or inode. After a
 restart, the next turn builds from host history until a successful save lands.

@@ -420,6 +420,8 @@ export type CursorSession = {
   editToolCalls?: Map<string, { path: string; completeRead?: boolean }>
   /** Monotonic synthetic exec ids for bridged (display-only) OpenCode tool calls. */
   nextBridgedExecId: number
+  /** Keep the saved payload available between host tool steps and for read-only Runs. */
+  conversationLease?: Disposable
   /** KV blob store: blob_id (hex) → data, for Cursor's out-of-band payload channel. */
   blobs: Map<string, Uint8Array>
   /** McpToolDefinition list advertised this turn — echoed into the request_context reply. */
@@ -1145,6 +1147,8 @@ export class SessionManager {
     session.displayToolCalls?.clear()
     session.mirroredTodos = undefined
     session.blobs?.clear()
+    session.conversationLease?.[Symbol.dispose]()
+    session.conversationLease = undefined
     this.sessions.delete(session)
     if (session.openCodeSessionId) {
       const runs = openRunsBySession.get(session.openCodeSessionId)

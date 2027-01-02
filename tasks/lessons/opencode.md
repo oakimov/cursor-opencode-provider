@@ -1002,9 +1002,12 @@ These are failure lessons shared by both hosts, not a replacement for
   restoring a candidate cannot escape invalidation. A receipt rewrite of the
   old snapshot is not a full save (`persistConversationState`,
   `test/host-history-rewrite.test.ts`, `test/conversation-maintenance.test.ts`).
-- **Bound indexes without discarding warm state.** Soft binding eviction must
-  retain checkpoint/blobs/context and allow disk hydration; a process cap must
-  not close pumping or pending Runs (`test/session.test.ts`).
+- **Bound payloads separately from indexes.** Soft binding eviction kept warm
+  state safe for held Runs but left every saved blob in memory (#368). A KV
+  write can replace bytes while a snapshot is being saved without changing the
+  checkpoint or blob count. Check both revisions before releasing the pair,
+  and test the next KV reply after reload (`test/conversation-memory.test.ts`,
+  `test/session-generate.test.ts`, `test/session.test.ts`).
 - **Exercise Node and Bun filesystem edges.** Descriptor ownership, disappearing
   directory entries and either-side rename failures differ
   (`test/conversation-maintenance.test.ts`).
@@ -1212,7 +1215,11 @@ These are failure lessons shared by both hosts, not a replacement for
   eight more tests (#353). Use `waitUntil` (`test/wait-until.ts`); move the clock
   past a deadline the code reads from it (`setSystemTime`); hold a timer of the
   code that would do what the test expects of an event, such as the 3 s model
-  retry in `test/plugin-opencode2.test.ts`. To find such tests, starve them:
+  retry in `test/plugin-opencode2.test.ts`. Several successful eval runs or
+  fixture preparations together exhausted a single deadline. Test each pair
+  separately and bound the wait for each driver's next run marker
+  (`test/review-eval.test.ts`, `test/compaction-eval-score.test.ts`).
+  To find such tests, starve them:
   `taskset -c 0 bun run test --parallel=10 <files>`.
 - **A new model writes before its first call.** `languageModel()` starts creating
   its cache directory without waiting, so a test that removed the directory early
